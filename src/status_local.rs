@@ -166,7 +166,7 @@ pub fn doctor(path: &Path) -> Result<(String, Vec<(String, String)>), String> {
                 crate::spec::AGENT_SECRETARY,
                 crate::spec::WORKER_AGENT_PREFIX,
             ],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .and_then(Iterator::collect)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -220,7 +220,7 @@ fn merge_entry_context(path: &Path, id: i64) -> Result<PendingContext, EntryErro
         .query_row(
             "SELECT kind, status, context_json FROM pending WHERE id = ?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| r.try_into(),
         )
         .optional()
         .map_err(|e| EntryError::Unreadable(format!("cannot read pending entry {id}: {e}")))?;
@@ -339,14 +339,7 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
                 (julianday('now') - julianday(heartbeat_at)) * 86400.0
          FROM dispatcher WHERE id = 1",
         [],
-        |r| {
-            Ok((
-                r.get::<_, Option<i64>>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<f64>>(3)?,
-            ))
-        },
+        |r| <(Option<i64>, i64, Option<String>, Option<f64>)>::try_from(r),
     );
     let (pid, subscribed, beat, age) = row.unwrap_or((None, 0, None, None));
     let running = age.is_some_and(|a| a < STALE.as_secs_f64());
@@ -555,7 +548,7 @@ fn recorded_upgrade(conn: &Connection) -> (Option<String>, bool) {
            AND e.occurred_at >= d.started_at
          ORDER BY e.id DESC LIMIT 1",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.try_into(),
     )
     .unwrap_or((None, false))
 }
@@ -1810,7 +1803,7 @@ fn pull_request_history(conn: &Connection, prs: &[Value]) -> rusqlite::Result<Ve
             continue;
         };
         let rows = stmt.query_map(params![repo, pr], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            <(String, Option<String>)>::try_from(r)
         })?;
         let mut changes = Vec::new();
         for row in rows {
@@ -1977,7 +1970,7 @@ pub fn stop_answers(path: &Path, ids: &[i64]) -> Result<BTreeMap<i64, String>, S
                           WHEN 'withdrawn' THEN 'withdrawn' ELSE 'waiting' END
              FROM pending WHERE id IN (SELECT value FROM json_each(?1))",
         )?
-        .query_map([json!(ids).to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([json!(ids).to_string()], |r| r.try_into())?
         .collect()
     };
     read().map_err(|e| format!("cannot read {}: {e}", path.display()))
@@ -2157,7 +2150,7 @@ fn ledger(conn: &Connection, repo: Option<&str>) -> Value {
             "SELECT occurred_at, actor FROM events WHERE kind = 'goal_ledger_placed'
              AND json_extract(payload_json, '$.repo') = ?1 ORDER BY id DESC LIMIT 1",
             [repo.to_lowercase()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .ok();
     json!({"state": state, "clauses": clauses,
@@ -2234,14 +2227,7 @@ fn report(path: &std::path::Path) -> Result<(String, bool), String> {
                 (julianday('now') - julianday(heartbeat_at)) * 86400.0
          FROM dispatcher WHERE id = 1",
         [],
-        |r| {
-            Ok((
-                r.get::<_, Option<i64>>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<f64>>(3)?,
-            ))
-        },
+        |r| <(Option<i64>, i64, Option<String>, Option<f64>)>::try_from(r),
     );
     let (pid, subscribed, beat, age) = row.unwrap_or((None, 0, None, None));
     let (Some(beat), Some(age)) = (beat, age) else {

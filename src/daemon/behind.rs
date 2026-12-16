@@ -125,7 +125,7 @@ impl Behind {
                 "SELECT slug, coalesce(default_branch, 'main') FROM projects
                  WHERE status = 'active' ORDER BY id",
             )?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([], |r| r.try_into())?
             .collect::<std::result::Result<_, _>>()?;
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));

@@ -361,7 +361,7 @@ fn live_lane(c: &Connection, project: i64) -> rusqlite::Result<Option<(i64, bool
             lane_sql("g.id")
         ),
         [project],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.try_into(),
     )
     .optional()
 }
@@ -392,7 +392,7 @@ pub fn keep_setting_lanes(w: &StateWriter) -> Result<()> {
                     setting_lane_sql("g.id")
                 ),
                 [on.project],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| r.try_into(),
             )
             .optional()?;
         let follows = match newest {
@@ -714,10 +714,7 @@ pub(super) fn approve_check(w: &StateWriter, role: Role, args: &Value) -> Option
             "SELECT issue, left_out_why FROM range_candidates
              WHERE range_id = ?1 AND read_id = ?2 AND left_out_why LIKE 'waits_for%'",
         )
-        .and_then(|mut q| {
-            q.query_map(params![id, read], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect()
-        })
+        .and_then(|mut q| q.query_map(params![id, read], |r| r.try_into())?.collect())
         .ok()?;
     // What they wait for is asked about too, whether or not it is the range's.
     let mut issues: BTreeSet<i64> = check.issues.iter().copied().collect();
@@ -943,7 +940,7 @@ fn person_told(w: &StateWriter, actor: &str, action: &str, args: &Value, r: &Val
         "SELECT p.slug, g.at_once FROM ranges g JOIN projects p ON p.id = g.project_id
          WHERE g.id = ?1",
         [id],
-        |q| Ok((q.get(0)?, q.get(1)?)),
+        |q| q.try_into(),
     )?;
     let reason = args
         .get("reason")
@@ -1395,7 +1392,7 @@ fn end_repeating_drafts(w: &StateWriter) -> Result<()> {
              WHERE g.status = 'proposed' AND g.proposed_by = 'makibad'
                AND g.replaces IS NOT NULL",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([], |r| r.try_into())?
         .collect::<rusqlite::Result<_>>()?;
     for (draft, id, slug) in drafts {
         let held = held_by(w, id)?;
@@ -1507,18 +1504,7 @@ fn draft_successor(w: &StateWriter, id: i64, project: i64, slug: &str) -> Result
             "SELECT takes, at_once, budget_tasks, brief_head, budget_hours, budget_fixes,
                     follow_ups, design_ahead FROM ranges WHERE id = ?1",
             [id],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
-            },
+            |r| r.try_into(),
         )?;
     let model = model(w.conn(), id)?;
     let draft = insert_proposal(
@@ -2264,7 +2250,7 @@ pub(super) fn stopped(w: &StateWriter, actor: &str, id: i64) -> Result<()> {
              JOIN runs r ON r.id = p.run_id JOIN ranges g ON g.id = r.range_id
              WHERE p.id = ?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let Some((range, task, question, to)) = row else {
@@ -2306,7 +2292,7 @@ pub(super) fn stop_parts_missing(c: &Connection, id: i64) -> rusqlite::Result<Ve
              FROM pending p JOIN runs r ON r.id = p.run_id
              WHERE p.id = ?1 AND r.range_id IS NOT NULL AND p.prompt_text IS NULL",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let Some((kind, answer)) = row else {
@@ -2358,7 +2344,7 @@ pub(super) fn stop(w: &StateWriter, s: &Stop) -> Result<(i64, bool)> {
              FROM pending WHERE json_extract(context_json, '$.range_id') = ?1
                AND json_extract(context_json, '$.key') = ?2 ORDER BY id DESC LIMIT 1",
             params![s.range, s.key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     if let Some((id, false)) = known {
@@ -2471,7 +2457,7 @@ pub(super) fn hand_merge(w: &StateWriter, h: &HandMerge, more: Value) -> Result<
                AND json_extract(context_json, '$.head') = ?3
              ORDER BY id DESC LIMIT 1",
             params![h.repo, h.pr, h.head],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     if let Some((id, status, withdrawn_by, key, answer)) = newest {
@@ -2526,9 +2512,7 @@ fn replaces_asked(w: &StateWriter, task: &str, lines: [&str; 2], new: i64) -> Re
                AND coalesce(json_extract(p.context_json, '$.kind'), '') != 'design'
              ORDER BY p.id",
         )?
-        .query_map(params![task, lines[0], lines[1], new], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?
+        .query_map(params![task, lines[0], lines[1], new], |r| r.try_into())?
         .collect::<std::result::Result<_, _>>()?;
     for (id, owner) in asked {
         w.conn().execute(
@@ -2735,7 +2719,7 @@ pub(super) fn approval_of(w: &StateWriter, task: &str) -> Result<Option<(i64, Op
             "SELECT g.id, g.approval_mode FROM runs r JOIN ranges g ON g.id = r.range_id
              WHERE r.task_id = ?1",
             [task],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?)
 }

@@ -279,7 +279,7 @@ fn due(w: &StateWriter) -> Result<Vec<Due>> {
                  ORDER BY e.id",
             )?
             .query_map(params![d.project, MERGE_WAIT.as_secs() as i64], |r| {
-                Ok((r.get(0)?, r.get(1)?))
+                r.try_into()
             })?
             .collect::<std::result::Result<_, _>>()?;
         d.waiting = unscanned
@@ -319,12 +319,7 @@ pub(super) fn candidates_in(
     ))?;
     let rows = q
         .query_map(params![project, task], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<i64>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-            ))
+            <(String, Option<String>, Option<i64>, Option<String>)>::try_from(r)
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows

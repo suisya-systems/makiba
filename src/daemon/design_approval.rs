@@ -267,7 +267,7 @@ pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<
                AND json_extract(p.context_json, '$.kind') = 'design'
                AND coalesce(json_extract(p.context_json, '$.owner'), 0) = 0",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let Some((task, project, edits)) = entry else {
@@ -291,7 +291,7 @@ pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<
                AND json_extract(result_json, '$.result.kind') = 'design'
              ORDER BY id DESC LIMIT 1",
             [crate::spec::worker_agent_id(&task)],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let Some((command, args, result)) = round else {
@@ -446,7 +446,7 @@ pub fn extra_round(
                AND COALESCE(json_extract(result_json, '$.result.verdict'), '') != 'unavailable'
              ORDER BY id DESC LIMIT 1",
             [crate::spec::worker_agent_id(task)],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let Some((command, result)) = round else {

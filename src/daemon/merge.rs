@@ -319,12 +319,7 @@ fn open_attempts(w: &StateWriter) -> Result<Vec<Attempt>> {
          ORDER BY e.id"
     ))?;
     let rows = st.query_map([], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, String>(3)?,
-        ))
+        <(i64, Option<String>, Option<String>, String)>::try_from(r)
     })?;
     let mut out = Vec::new();
     for row in rows {
@@ -1042,9 +1037,7 @@ fn open_requests(w: &StateWriter) -> Result<Vec<Request>> {
                            AND json_extract(o.payload_json, '$.request') = e.id)
          ORDER BY e.id",
     )?;
-    let rows = st.query_map([], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
-    })?;
+    let rows = st.query_map([], |r| <(i64, Option<String>)>::try_from(r))?;
     let mut out = Vec::new();
     for row in rows {
         let (id, text) = row?;

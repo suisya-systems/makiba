@@ -51,7 +51,7 @@ fn recorded(dir: &Path, idem: &str) -> Option<(String, Option<String>)> {
         .query_row(
             "SELECT status, result_json FROM commands WHERE verb = 'restart' AND idem = ?1",
             [idem],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()
         .ok()

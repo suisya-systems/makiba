@@ -679,13 +679,7 @@ impl StateWriter {
                     .query_row(
                         "SELECT id, project_id, workstream_id FROM runs WHERE task_id = ?1",
                         [t],
-                        |r| {
-                            Ok((
-                                r.get::<_, i64>(0)?,
-                                r.get::<_, i64>(1)?,
-                                r.get::<_, Option<i64>>(2)?,
-                            ))
-                        },
+                        |r| <(i64, i64, Option<i64>)>::try_from(r),
                     )
                     .optional()?;
                 if let Some((r, p, w)) = row {

@@ -1183,7 +1183,7 @@ fn artifact_language(repo: Option<&str>) -> String {
     let projects: Vec<(String, Option<String>)> = conn
         .prepare("SELECT slug, origin_url FROM projects")
         .and_then(|mut s| {
-            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            s.query_map([], |r| r.try_into())?
                 .collect::<rusqlite::Result<Vec<_>>>()
         })
         .unwrap_or_default();

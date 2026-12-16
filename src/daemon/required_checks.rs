@@ -89,7 +89,7 @@ fn newest_history(c: &Connection, t: &Target) -> rusqlite::Result<Option<(Value,
          ORDER BY id DESC",
     )?;
     let rows = st.query_map(rusqlite::params![EVENT, t.slug, t.repo, t.branch], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        <(String, String)>::try_from(r)
     })?;
     for row in rows {
         let (p, at) = row?;
@@ -172,7 +172,7 @@ fn targets(c: &Connection) -> rusqlite::Result<Vec<Target>> {
             "SELECT slug, origin_url, coalesce(default_branch, 'main') FROM projects
              WHERE status = 'active' ORDER BY id",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([], |r| r.try_into())?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows
         .into_iter()
@@ -197,7 +197,7 @@ fn newest_ok(c: &Connection, t: &Target) -> rusqlite::Result<Option<(Value, Stri
                AND json_extract(payload_json, '$.ok') = 1
              ORDER BY id DESC LIMIT 1",
             rusqlite::params![EVENT, t.slug, t.repo, t.branch],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     Ok(row.map(|(p, at)| (serde_json::from_str(&p).unwrap_or(Value::Null), at)))
@@ -218,7 +218,7 @@ fn newest_failed(c: &Connection, t: &Target) -> rusqlite::Result<Option<(String,
                                 AND json_extract(payload_json, '$.ok') = 1), 0)
          ORDER BY id DESC LIMIT 1",
         rusqlite::params![EVENT, t.slug, t.repo, t.branch],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.try_into(),
     )
     .optional()
 }

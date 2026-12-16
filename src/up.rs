@@ -1459,7 +1459,7 @@ pub fn resume_as(
                    AND (?1 IS NULL OR r.id IN (SELECT value FROM json_each(?1)))
                  ORDER BY r.id",
             )?
-            .query_map([&only], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map([&only], |r| r.try_into())?
             .collect::<std::result::Result<_, _>>()?;
         for (_, from, conversation) in &runs {
             daemon::launch::add_relaunch(w, *from, conversation.as_deref(), actor)?;

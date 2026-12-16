@@ -283,7 +283,7 @@ fn shell_after(w: &StateWriter, args: &Value, kinds: &[&str]) -> Result<Option<i
         .query_row(
             "SELECT status, context_json FROM pending WHERE id = ?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()
         .map_err(internal)?;
@@ -422,10 +422,7 @@ fn shell_step(w: &StateWriter, role: Role, args: &Value) -> Response {
              WHERE status = 'escalated' AND run_id IS NULL AND json_valid(context_json)
                AND json_extract(context_json, '$.by') = ?1 ORDER BY id",
         )
-        .and_then(|mut q| {
-            q.query_map([step::BY], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect()
-        })
+        .and_then(|mut q| q.query_map([step::BY], |r| r.try_into())?.collect())
         .map_err(internal)?;
     for (id, context) in open {
         let context = PendingContext::lossy(&context);
@@ -570,7 +567,7 @@ fn explain_refusal(
                 takes_explain_sql("p")
             ),
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     Ok(match row {
@@ -664,7 +661,7 @@ fn hold_question_ended(
              WHERE p.id = ?1 AND json_valid(p.context_json)
                AND json_extract(p.context_json, '$.hold') IS NOT NULL",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let Some((hold, task)) = row else {
@@ -695,7 +692,7 @@ pub(super) fn lift_holds_landed(w: &StateWriter) -> crate::db::Result<()> {
                AND r.status NOT IN ('completed', 'abandoned')
              ORDER BY h.id",
         )?;
-        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        q.query_map([], |r| r.try_into())?
             .collect::<rusqlite::Result<_>>()?
     };
     for (hold, task, until, reason) in named {
@@ -829,7 +826,7 @@ fn caller(conn: &Connection, key: &str) -> rusqlite::Result<Option<(String, Role
         .query_row(
             "SELECT agent_id, role FROM agents WHERE key_sha256 = ?1 AND revoked_at IS NULL",
             [sha256_hex(key)],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     Ok(row.and_then(|(id, role)| {
@@ -2436,14 +2433,7 @@ fn answered_decides(c: &Connection, task: &str, question: &str) -> Result<(), Do
         .map_err(internal)?;
     let rows = q
         .query_map([task], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, bool>(5)?,
-            ))
+            <(i64, String, String, String, String, bool)>::try_from(r)
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
         .map_err(internal)?;
@@ -2546,7 +2536,7 @@ fn same_stop_entry(
                 context["review_kind"].as_str().unwrap_or("diff"),
                 own,
             ],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()
         .map_err(internal)?;
@@ -2846,7 +2836,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                              WHERE p.id = ?1 AND p.status = 'open' AND p.kind = 'question'
                                AND p.prompt_text IS NULL AND json_valid(p.context_json)",
                             [id],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
+                            |r| r.try_into(),
                         )
                         .optional()
                         .map_err(internal)?;
@@ -2943,7 +2933,7 @@ pub(crate) fn set_aside_entries(c: &Connection) -> rusqlite::Result<Vec<(i64, St
         "SELECT id, question, coalesce(json_extract(context_json, '$.set_aside'), '')
          FROM pending WHERE status = 'set_aside' AND json_valid(context_json) ORDER BY id",
     )?
-    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    .query_map([], |r| r.try_into())?
     .collect()
 }
 
@@ -3179,12 +3169,12 @@ fn rounds_shown(
                  FROM pending WHERE id = ?1",
                 [id],
                 |r| {
-                    Ok((
-                        r.get::<_, Option<String>>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                    ))
+                    <(
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                    )>::try_from(r)
                 },
             )
             .map_err(internal)?;
@@ -3412,7 +3402,7 @@ fn renewed_escalated(c: &Connection, task: &str, q: &str) -> Result<Option<i64>,
         )
         .map_err(internal)?;
     let asking: Vec<(i64, String)> = st
-        .query_map(params![task, q], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_map(params![task, q], |r| r.try_into())
         .and_then(|rows| rows.collect())
         .map_err(internal)?;
     let mut escalated = asking
@@ -3615,7 +3605,7 @@ impl Question {
                         COALESCE(json_extract(context_json, '$.review_kind'), 'diff')
                  FROM pending WHERE id = ?1",
                 [self.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.try_into(),
             )
             .optional()?;
         use rusqlite::types::Value as Sql;
@@ -3730,16 +3720,7 @@ fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError
                     p.prompt_text IS NOT NULL
              FROM pending p LEFT JOIN runs r ON r.id = p.run_id WHERE p.id = ?1",
             params![id, UP_BY],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            },
+            |r| r.try_into(),
         )
         .optional()
         .map_err(internal)?;
@@ -4408,7 +4389,7 @@ fn prompt_read(w: &StateWriter, base: &dyn Base, args: &Value) -> Result<Pressin
             "SELECT r.task_id, p.prompt_sum, p.created_at FROM pending p
              JOIN runs r ON r.id = p.run_id WHERE p.id = ?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| r.try_into(),
         )
         .map_err(internal)?;
     let base_err =
@@ -5333,9 +5314,7 @@ pub(crate) fn up_needs_person_pass(
     let what = subject.replace('_', " ");
     let known: Option<(i64, String)> = w
         .conn()
-        .query_row(UP_ENTRY, params![UP_BY, subject], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        .query_row(UP_ENTRY, params![UP_BY, subject], |r| r.try_into())
         .optional()?;
     // A clean `up` withdraws the entry by itself (`up_clean`): the key step's when that step is
     // clean (Issue 696), a failure's when `up` runs to its end (Issue 815).
@@ -6116,7 +6095,7 @@ fn failed_ci_at(
                                  AND json_extract(b.payload_json, '$.test_commit') = 1
                                  AND lower(json_extract(b.payload_json, '$.head')) = lower(?2))",
             params![task, head],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()
         .map_err(internal)
@@ -6208,7 +6187,7 @@ fn auto_push(w: &StateWriter, task: &str, head: &str, last: &str) -> Result<Auto
                AND json_extract(args_json, '$.task') = ?1
              ORDER BY id LIMIT 1",
             [task],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()
         .map_err(internal)?;

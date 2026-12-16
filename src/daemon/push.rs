@@ -185,7 +185,7 @@ pub(crate) fn open_pr(c: &rusqlite::Connection, task: &str) -> Result<Option<(St
                 super::belt::pr_closed_sql("r")
             ),
             [task],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let Some((Some(repo), Some(pr))) = found else {
@@ -247,7 +247,7 @@ impl Before {
              ORDER BY p.id DESC",
         )?;
         let prs: Vec<(String, i64)> = st
-            .query_map([task], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([task], |r| r.try_into())?
             .collect::<std::result::Result<_, _>>()?;
         let mut failed = BTreeSet::new();
         for (repo, pr) in &prs {
@@ -386,7 +386,7 @@ pub fn design_wait(c: &rusqlite::Connection, task: &str) -> Result<Option<String
          ORDER BY p.id",
     )?;
     let entries: Vec<(i64, String, Option<String>, Option<String>)> = st
-        .query_map([task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .query_map([task], |r| r.try_into())?
         .collect::<std::result::Result<_, _>>()?;
     let approved = |(_, status, answer, by): &(i64, String, Option<String>, Option<String>)| {
         status == "answered"
@@ -2987,7 +2987,7 @@ fn record_head(w: &StateWriter, j: &Job, head: &str, base_merge: bool) -> Result
                 super::belt::current_pr_sql("r", "pr")
             ),
             [&j.task],
-            |q| Ok((q.get(0)?, q.get(1)?)),
+            |q| q.try_into(),
         )
         .map(Some)
         .or_else(|e| match e {

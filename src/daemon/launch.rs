@@ -717,7 +717,7 @@ pub fn add_relaunch(
         "SELECT l.spawn_id, r.task_id FROM run_launch l JOIN runs r ON r.id = l.run_id
          WHERE l.id = last_insert_rowid()",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.try_into(),
     )?;
     w.append_event(&NewEvent {
         kind: "run_taken",
