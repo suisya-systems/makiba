@@ -5,6 +5,7 @@
 # existing test; and the push refuses a branch of such a task that changes one. One path or
 # folder per line; any other line makes the whole list unreadable, and then every design goes to
 # the person. This file is under .github/, so a change of it is itself a trust boundary.
+# A listed file's module folder (foo/ beside a listed foo.rs) is listed with it (Issue 2240).
 
 # Build and dependencies
 Cargo.toml
@@ -40,6 +41,7 @@ src/holder_cost.rs
 # call, the belt, and this approval
 src/daemon/mod.rs
 src/daemon/door.rs
+src/daemon/door/
 src/daemon/gate.rs
 src/daemon/merge.rs
 src/daemon/auto_merge.rs
@@ -47,6 +49,7 @@ src/daemon/required_checks.rs
 src/daemon/ready.rs
 src/daemon/landing.rs
 src/daemon/prwatch.rs
+src/daemon/prwatch/
 src/daemon/behind.rs
 src/daemon/push.rs
 src/daemon/run_repo.rs
@@ -61,6 +64,7 @@ src/daemon/review.rs
 src/daemon/review_rules.rs
 src/daemon/call.rs
 src/daemon/belt.rs
+src/daemon/belt/
 src/daemon/design_approval.rs
 
 # Tests that guard safety (Issue 1535): every test a line or step of src/lines.rs names, and the
@@ -410,3 +414,4 @@ tests/test_release_checkout_credentials.py
 # Named for what they guard, listed as the earlier ones are
 tests/gate_base_changed_again_1609.rs
 tests/merge_words_1552.rs
+tests/trust_paths_module_folders.rs
