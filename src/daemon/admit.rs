@@ -71,7 +71,7 @@ pub fn ask(
         .query_row(
             "SELECT status, range_id FROM runs WHERE task_id = ?1",
             [task],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let range = match run {
@@ -99,7 +99,7 @@ pub fn ask(
             "SELECT id, payload_json FROM events WHERE kind = 'push_content_refused'
                AND json_extract(payload_json, '$.task_id') = ?1 ORDER BY id DESC LIMIT 1",
             [task],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let Some((refusal, payload)) = refusal else {
@@ -205,7 +205,7 @@ pub fn granted(w: &StateWriter, id: i64) -> Result<std::result::Result<(), Strin
             "SELECT r.task_id, p.context_json FROM pending p LEFT JOIN runs r ON r.id = p.run_id
              WHERE p.id = ?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let Some((Some(task), context)) = row else {

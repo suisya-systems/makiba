@@ -149,7 +149,7 @@ pub fn open_wait(c: &Connection, task: &str) -> rusqlite::Result<Option<Wait>> {
                                AND s.kind = 'ahead_settled')
              ORDER BY e.id LIMIT 1",
             [task],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     match p {
@@ -326,7 +326,7 @@ fn dep(c: &Connection, waiting: &str, issue: i64, task: &str) -> rusqlite::Resul
         .query_row(
             "SELECT id, status FROM runs WHERE task_id = ?1",
             [task],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     // The Issue lands through the first run that may land it (`ANY_LANDERS`, oldest first) closed
@@ -336,9 +336,7 @@ fn dep(c: &Connection, waiting: &str, issue: i64, task: &str) -> rusqlite::Resul
             "SELECT l.task, d.status FROM ({ANY_LANDERS}) l JOIN runs d ON d.id = l.run
              WHERE l.waiting = ?1 AND l.issue = ?2 ORDER BY d.id"
         ))?
-        .query_map(rusqlite::params![waiting, issue], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?
+        .query_map(rusqlite::params![waiting, issue], |r| r.try_into())?
         .collect::<rusqlite::Result<_>>()?;
     let mut landed_by = None;
     let (mut merged, mut in_clone, mut in_clone_id) = (None, None, None);
@@ -389,9 +387,8 @@ fn landing(c: &Connection, task: &str) -> rusqlite::Result<Landing> {
     // of another, replaced since or of another repository with the same number, is not this
     // task's landing.
     let payload = |sql: &str, key: &str| -> rusqlite::Result<Option<(i64, Value)>> {
-        let p: Option<(i64, String)> = c
-            .query_row(sql, [task, key], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
+        let p: Option<(i64, String)> =
+            c.query_row(sql, [task, key], |r| r.try_into()).optional()?;
         Ok(p.and_then(|(id, p)| serde_json::from_str(&p).ok().map(|v| (id, v))))
     };
     let merged = payload(
@@ -428,7 +425,7 @@ fn landing(c: &Connection, task: &str) -> rusqlite::Result<Landing> {
                            AND json_extract(e.payload_json, '$.pr') = ?3
                          ORDER BY e.id DESC LIMIT 1",
                         rusqlite::params![task, m["repo"].as_str(), m["pr"].as_i64()],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| r.try_into(),
                     )
                     .optional()?;
                 p.and_then(|(id, p)| serde_json::from_str(&p).ok().map(|v| (id, v)))
@@ -621,16 +618,7 @@ pub fn settle(w: &StateWriter) -> Result<()> {
                                AND s.kind = 'ahead_settled')
              ORDER BY r.id",
         )?
-        .query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-            ))
-        })?
+        .query_map([], |r| r.try_into())?
         .collect::<std::result::Result<_, _>>()?;
     for (task, status, range, run, project, payload) in runs {
         let mut wait = wait_with_extended(w.conn(), run, &payload)?;
@@ -849,7 +837,7 @@ pub fn answered(w: &StateWriter, pending: i64, answer: &str) -> Result<()> {
                     json_extract(context_json, '$.ahead_issue')
              FROM pending WHERE id = ?1",
             [pending],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let Some((Some(task), Some(issue))) = row else {

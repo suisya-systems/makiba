@@ -235,7 +235,7 @@ fn open_run(c: &Connection, task: &str) -> Result<std::result::Result<OpenRun, S
                      ORDER BY l.id DESC LIMIT 1)
              FROM runs r WHERE r.task_id = ?1",
             [task],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     Ok(match row {
@@ -557,7 +557,7 @@ pub fn granted(w: &StateWriter, id: i64) -> Result<std::result::Result<(), Strin
             "SELECT r.task_id, p.context_json FROM pending p LEFT JOIN runs r ON r.id = p.run_id
              WHERE p.id = ?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let Some((Some(task), context)) = row else {

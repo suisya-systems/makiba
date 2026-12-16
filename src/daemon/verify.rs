@@ -270,7 +270,7 @@ impl Verify {
                 self.written,
                 self.marks,
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| r.try_into(),
         )?)
     }
 }
@@ -496,13 +496,7 @@ pub(super) fn fail(
                     COALESCE(r.task_id, l.role), l.role
              FROM run_launch l LEFT JOIN runs r ON r.id = l.run_id WHERE l.id = ?1",
             [id],
-            |r| {
-                Ok((
-                    r.get::<_, bool>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            },
+            |r| <(bool, String, String)>::try_from(r),
         )?;
         let n = w.conn().execute(
             "UPDATE run_launch SET stage = 'failed', failed_reason = ?2 WHERE id = ?1 AND stage = ?3",

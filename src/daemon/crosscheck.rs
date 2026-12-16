@@ -322,7 +322,7 @@ fn newest_ended(c: &Connection, waits_on: i64) -> Result<Option<(i64, Value)>> {
                AND json_extract(payload_json, '$.waits_on') = ?1
              ORDER BY id DESC LIMIT 1",
             [waits_on],
-            |q| Ok((q.get(0)?, q.get(1)?)),
+            |q| q.try_into(),
         )
         .optional()?;
     Ok(row.map(|(id, p)| (id, serde_json::from_str(&p).unwrap_or(Value::Null))))
@@ -532,7 +532,7 @@ fn due(c: &Connection) -> Result<Vec<Due>> {
             .query_row(
                 "SELECT slug, coalesce(default_branch, 'main') FROM projects WHERE id = ?1",
                 [s.project],
-                |q| Ok((q.get::<_, String>(0)?, q.get::<_, String>(1)?)),
+                |q| <(String, String)>::try_from(q),
             )
             .optional()?
         else {
@@ -548,13 +548,7 @@ fn due(c: &Connection) -> Result<Vec<Due>> {
             )?
             .query_map(
                 params![s.project, MERGE_WAIT.as_secs() as i64, LANDINGS_READ],
-                |q| {
-                    Ok((
-                        q.get::<_, i64>(0)?,
-                        q.get::<_, Option<String>>(1)?,
-                        q.get::<_, bool>(2)?,
-                    ))
-                },
+                |q| <(i64, Option<String>, bool)>::try_from(q),
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?
             .into_iter()

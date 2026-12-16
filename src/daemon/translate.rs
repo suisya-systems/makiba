@@ -322,7 +322,7 @@ fn titles(c: &Connection) -> Result<BTreeMap<(String, i64), (i64, Want)>> {
     let mut st =
         c.prepare("SELECT id, slug, origin_url FROM projects WHERE status = 'active' ORDER BY id")?;
     let projects: Vec<(i64, String, Option<String>)> = st
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([], |r| r.try_into())?
         .collect::<rusqlite::Result<_>>()?;
     for (id, slug, origin) in projects {
         let artifact = language::get(c, &slug, "artifact_language")?.unwrap_or_else(|| "en".into());
@@ -380,7 +380,7 @@ fn task_wants(c: &Connection) -> Result<Vec<Want>> {
            AND r.title IS NOT NULL AND r.title <> '' ORDER BY r.id",
     )?;
     let rows: Vec<(String, String, Option<String>, String)> = st
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .query_map([], |r| r.try_into())?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows
         .into_iter()

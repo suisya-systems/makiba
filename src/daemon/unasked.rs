@@ -80,7 +80,7 @@ impl SecretaryTurns {
                 "SELECT spawn_id, created_at FROM agents WHERE agent_id = ?1
                  ORDER BY id DESC LIMIT 1",
                 [AGENT_SECRETARY],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.try_into(),
             )
             .optional()?;
         let Some((Some(spawn), launched)) = newest else {
@@ -95,7 +95,7 @@ impl SecretaryTurns {
                 "SELECT id, occurred_at, payload_json FROM events
                  WHERE id > ?1 AND kind = 'terminal_turn' ORDER BY id",
             )?
-            .query_map([cursor], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map([cursor], |r| r.try_into())?
             .collect::<std::result::Result<_, _>>()?;
         self.cursor = Some(cursor);
         for (id, at, payload) in rows {

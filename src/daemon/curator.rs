@@ -202,19 +202,8 @@ fn closed_account(w: &StateWriter, after: i64) -> Result<Option<(String, i64)>> 
              WHERE e.kind = 'run_closed' AND e.id > ?1
              ORDER BY e.id LIMIT ?2",
         )?;
-        st.query_map([after, ACCOUNT_BATCH], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-            ))
-        })?
-        .collect::<std::result::Result<_, _>>()?
+        st.query_map([after, ACCOUNT_BATCH], |r| r.try_into())?
+            .collect::<std::result::Result<_, _>>()?
     };
     let Some(through) = closes.last().map(|c| c.0) else {
         return Ok(None);
@@ -263,7 +252,7 @@ fn account_of(w: &StateWriter, run: i64, task: &str, out: &mut String) -> Result
     };
     let texts = |sql: &str, key: &dyn rusqlite::ToSql| -> Result<Vec<(String, String)>> {
         let mut st = w.conn().prepare(sql)?;
-        let rows = st.query_map([key], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let rows = st.query_map([key], |r| r.try_into())?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     };
     let said = |v: &Value| v.as_str().unwrap_or("not recorded").to_string();
@@ -330,7 +319,7 @@ fn account_of(w: &StateWriter, run: i64, task: &str, out: &mut String) -> Result
              ORDER BY event_id",
         )?;
         st.query_map(rusqlite::params![run, spec::AGENT_SECRETARY], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            r.try_into()
         })?
         .collect::<std::result::Result<_, _>>()?
     };

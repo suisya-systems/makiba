@@ -205,7 +205,7 @@ impl Triage {
             let mut st = w.conn().prepare(
                 "SELECT slug, origin_url FROM projects WHERE status = 'active' ORDER BY slug",
             )?;
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            st.query_map([], |r| r.try_into())?
                 .collect::<std::result::Result<_, _>>()?
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -254,7 +254,7 @@ fn due(w: &StateWriter, interval_ms: i64, every_ms: i64) -> Result<Option<Due>> 
                 (SELECT (julianday('now') - julianday(occurred_at)) * 86400000.0 FROM events
                   WHERE kind = 'work_discovery_scanned' ORDER BY id DESC LIMIT 1)",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| r.try_into(),
     )?;
     // Each of the two ages below is read only where it decides, not on every tick: the first walks
     // back over the interval scans since the newest scan for a close.
@@ -1026,7 +1026,7 @@ fn stalls(w: &StateWriter, o: &Outcome, after: StallAfter) -> Result<Vec<Value>>
         super::belt::WAITING
     ))?;
     let runs: Vec<(String, String, String)> = st
-        .query_map([after.run_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([after.run_ms], |r| r.try_into())?
         .collect::<std::result::Result<_, _>>()?;
     for (task, title, at) in &runs {
         out.push(entry("run", task, &json!(title), at));
@@ -1221,13 +1221,7 @@ fn ci_passed_after_rerun(c: &Connection, repos: &[String]) -> rusqlite::Result<V
            AND julianday(occurred_at) >= julianday('now', ?1)
          ORDER BY id",
     )?;
-    let rows = st.query_map([CI_WINDOW], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })?;
+    let rows = st.query_map([CI_WINDOW], |r| <(String, String, String)>::try_from(r))?;
     // By repository, pull request and head: the failed result, when, and whether it was rerun.
     let mut failed = HashMap::<(String, i64, String), (Value, String, bool)>::new();
     let mut out = Vec::new();
@@ -1348,7 +1342,7 @@ fn record(
                AND json_extract(payload_json, '$.notified') = 1
              ORDER BY id DESC LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
         .optional()?;
     let (last_refs, last_diag) = last.unwrap_or_default();

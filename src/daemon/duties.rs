@@ -86,13 +86,7 @@ pub fn read(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
          WHERE status IN ('queued','in_use','review','suspended') ORDER BY task_id",
     )?;
     let runs = runs
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?
+        .query_map([], |r| <(i64, String, String)>::try_from(r))?
         .collect::<Result<Vec<_>, _>>()?;
     for (run, task, status) in runs {
         let worker = format!("{}{task}", crate::spec::WORKER_AGENT_PREFIX);
@@ -101,7 +95,7 @@ pub fn read(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
                 "SELECT id, occurred_at, json_extract(payload_json, '$.state') FROM events
                  WHERE run_id = ?1 AND kind = 'worker_reported' ORDER BY id DESC LIMIT 1",
                 [run],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| r.try_into(),
             )
             .ok();
         if let Some((event, at, state)) = &report {
@@ -181,13 +175,7 @@ pub fn read(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
         )?;
         let asked = asks
             .query_map([run], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
+                <(i64, i64, String, Option<String>, String)>::try_from(r)
             })?
             .collect::<Result<Vec<_>, _>>()?;
         for (message, event, at, ask, act) in asked {
@@ -252,13 +240,7 @@ pub fn read(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
              ORDER BY a.id",
         )?;
         let answers = q.query_map(params![run, worker, super::auto_refused::LINE], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<bool>>(4)?,
-            ))
+            <(i64, Option<String>, String, String, Option<bool>)>::try_from(r)
         })?;
         for a in answers {
             let (id, answer, by, at, mechanical) = a?;
@@ -299,13 +281,7 @@ fn explain_owed(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
         super::door::takes_explain_sql("p")
     );
     let mut st = conn.prepare(&sql)?;
-    let rows = st.query_map([], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })?;
+    let rows = st.query_map([], |r| <(i64, String, String)>::try_from(r))?;
     rows.map(|row| {
         let (id, task, at) = row?;
         Ok(Duty {

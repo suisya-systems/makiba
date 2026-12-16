@@ -326,7 +326,7 @@ pub fn unpark(w: &StateWriter, task: &str, reason: &str, detail: Value) -> Resul
                     coalesce((SELECT max(id) FROM pending WHERE run_id = r.id), 0)
              FROM runs r WHERE r.task_id = ?1",
             [task],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| r.try_into(),
         )?;
         let spawn = super::launch::add_relaunch(w, from, conversation.as_deref(), "makibad")?;
         w.append_event(&NewEvent {
@@ -410,9 +410,7 @@ pub fn settle(w: &StateWriter) -> Result<()> {
             newest =
                 super::door::newest_answered_sql("r.id", &super::door::abandon_question_sql("r"))
         ))?
-        .query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })?
+        .query_map([], |r| r.try_into())?
         .collect::<std::result::Result<_, _>>()?;
     for (task, status, id, question, answer) in runs {
         let reason = match status.as_deref() {
@@ -456,7 +454,7 @@ pub fn read_fields(c: &rusqlite::Connection, task: &str, status: &str) -> rusqli
             "SELECT p.id, p.question FROM pending p JOIN runs r ON r.id = p.run_id
              WHERE r.task_id = ?1 AND p.status = 'escalated' ORDER BY p.id",
         )?
-        .query_map([task], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([task], |r| r.try_into())?
         .collect::<rusqlite::Result<_>>()?;
     // Issue 1585: not a hand-merge request whose pull request is with GitHub.
     let held = super::door::with_github(c)?;
@@ -483,7 +481,7 @@ pub fn read_fields(c: &rusqlite::Connection, task: &str, status: &str) -> rusqli
                 "SELECT e.payload_json, e.occurred_at FROM events e JOIN runs r ON r.id = e.run_id
                  WHERE r.task_id = ?1 AND e.kind = 'run_unparked' ORDER BY e.id DESC LIMIT 1",
                 [task],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.try_into(),
             )
             .optional()?;
         if let Some((payload, at)) = woken {
