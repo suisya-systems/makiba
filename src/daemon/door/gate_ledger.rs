@@ -18,6 +18,9 @@ pub(super) struct GateRows {
     /// The other open pull requests of the repository (Issue 331), as `prwatch::followed` reads
     /// them; read again when the verdict is recorded, a difference there is "ask again".
     pub(super) others: Vec<OpenPr>,
+    /// Issue 2246: for each task of `others`, its branch's newest push refusal for protected paths
+    /// changed after the test commit (`check_change_first`); read again with `others`.
+    pub(super) sent_first: Vec<super::gate::SentFirst>,
     /// The merge orders the person set on the PR (Issue 338); the copy read again inside the
     /// verdict's transaction is the one judged.
     pub(super) orders: Vec<super::gate::After>,
@@ -165,7 +168,7 @@ pub(super) fn changed_while_gate_ran(
         Some("another verdict pinned a different test commit while the gate ran - ask the person")
     } else if now.task != rows.task || now.review != rows.review {
         Some("the PR's task or its reviews changed while the gate ran; ask again")
-    } else if now.others != rows.others {
+    } else if now.others != rows.others || now.sent_first != rows.sent_first {
         Some("the open pull requests of the repository changed while the gate ran; ask again")
     } else if now.tests_answer != rows.tests_answer || now.design_tests != rows.design_tests {
         Some("the answers to the PR's tests stops changed while the gate ran; ask again")
@@ -308,12 +311,15 @@ pub(super) fn only_open_prs_changed(
     now: &GateRows,
     v: &super::gate::Verdict,
 ) -> bool {
-    if rows.others == now.others {
+    if rows.others == now.others && rows.sent_first == now.sent_first {
         return false;
     }
+    // Issue 2246: the push refusals of those pull requests are read with them.
     let seen = std::mem::replace(&mut rows.others, now.others.clone());
+    let seen_first = std::mem::replace(&mut rows.sent_first, now.sent_first.clone());
     let only = changed_while_gate_ran(rows, now, v).is_none();
     rows.others = seen;
+    rows.sent_first = seen_first;
     only
 }
 
@@ -567,6 +573,7 @@ pub(super) fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Resul
         review.read = newest_diff_review(c, t, true)?;
     }
     let others = open_others(c, repo, pr)?;
+    let sent_first = sent_first_of(c, &others)?;
     // Issue 338: the merge orders the person set on this pull request, from the ledger only.
     let orders = super::gate::person_orders(c, repo, pr)?;
     let approvals = payloads("acceptance_approved")?;
@@ -616,6 +623,7 @@ pub(super) fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Resul
         task,
         review,
         others,
+        sent_first,
         orders,
         approvals,
         attempts,
@@ -624,6 +632,46 @@ pub(super) fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Resul
         no_ci: no_ci_rows(c, repo, pr)?,
         merge_yes,
     })
+}
+
+/// Issue 2246: for each task of `others`, the newest `check_change_first` (the push refusal of
+/// Issue 1436, `push::before_ci`) of a run of that task, or of a run of the same project on the
+/// same branch (a fix task goes on with another task's pull request): `(task, test commit,
+/// paths)`. A record that cannot be read is left out, so its pull request holds as before.
+fn sent_first_of(
+    c: &Connection,
+    others: &[OpenPr],
+) -> rusqlite::Result<Vec<super::gate::SentFirst>> {
+    let mut st = c.prepare(
+        "SELECT e.payload_json FROM events e JOIN runs r ON r.id = e.run_id
+           JOIN runs o ON o.task_id = ?1
+         WHERE e.kind = 'check_change_first'
+           AND (r.id = o.id OR (o.branch IS NOT NULL AND r.branch = o.branch
+                                AND r.project_id = o.project_id))
+         ORDER BY e.id DESC LIMIT 1",
+    )?;
+    let mut out: Vec<super::gate::SentFirst> = Vec::new();
+    for o in others {
+        if out.iter().any(|(t, _, _)| *t == o.task) {
+            continue;
+        }
+        let Some(text) = st
+            .query_row([&o.task], |r| r.get::<_, String>(0))
+            .optional()?
+        else {
+            continue;
+        };
+        let v: Value = serde_json::from_str(&text).unwrap_or_default();
+        let (Some(m), Some(paths)) = (v["test_commit"].as_str(), v["paths"].as_array()) else {
+            continue;
+        };
+        let paths = paths
+            .iter()
+            .filter_map(|p| p.as_str().map(String::from))
+            .collect();
+        out.push((o.task.clone(), m.to_string(), paths));
+    }
+    Ok(out)
 }
 
 /// Issue 843: the pending entries of `task` answered yes, by the person or (Issue 1201) the
@@ -1527,7 +1575,16 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
         .into_iter()
         .filter(|(_, n)| seen.insert(*n))
         .collect();
-    match gate::merge_order(&program, &clone, repo, &base, &base_branch, head, &others) {
+    match gate::merge_order(
+        &program,
+        &clone,
+        repo,
+        &base,
+        &base_branch,
+        head,
+        &others,
+        &rows.sent_first,
+    ) {
         // A pull request that could not be read from GitHub (Issue 512) is kept in the order:
         // `judge` decides what it means once every rule on the content has been applied.
         Ok(m) => v.merge_order = m,

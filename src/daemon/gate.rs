@@ -3197,7 +3197,15 @@ pub struct MergeOrder {
     /// `not_read` such a read, the order is not known, and the gate answers `unavailable` when no
     /// rule on the content refused the pull request; a read refused on what it answered holds.
     pub unavailable: Vec<String>,
+    /// Issue 2246: the open pull requests left out of `waits_for` because this change was sent
+    /// first by their own push's refusal (`SentFirst`), each still at its test commit alone.
+    pub sent_first: Vec<i64>,
 }
+
+/// Issue 2246: the newest push refusal of an open pull request's task for protected paths changed
+/// after its test commit (Issue 1436, the `check_change_first` record): `(task, test commit,
+/// refused paths)`.
+pub type SentFirst = (String, String, Vec<String>);
 
 impl MergeOrder {
     /// Why the order is not known (Issue 512): every pull request that holds it could not be read
@@ -3340,6 +3348,10 @@ pub fn person_orders(
 /// its test commit and check paths are read against its own fetched base. No project code runs.
 /// A pull request whose only check path is the acceptance checker waits for none and reads no
 /// other pull request (`landing::holds_open_tests`, Issue 1419); its paths are still returned.
+/// Issue 2246: one whose push was refused for paths this one changes, after the test commit it
+/// still holds alone (`sent_first`, `at_test_commit_alone`), is left out (`MergeOrder::sent_first`):
+/// this change is the pull request of its own that refusal sent first.
+#[allow(clippy::too_many_arguments)]
 pub fn merge_order(
     program: &str,
     clone: &Path,
@@ -3348,6 +3360,7 @@ pub fn merge_order(
     base_branch: &str,
     head: &str,
     others: &[(String, i64)],
+    sent_first: &[SentFirst],
 ) -> Result<MergeOrder, Reject> {
     let mut m = MergeOrder {
         paths: check_paths(clone, base, head)?,
@@ -3365,6 +3378,13 @@ pub fn merge_order(
             Ok(Some((find_manifest(clone, &b, &h)?, b, h)))
         });
         match read {
+            Ok(Some((Some((test_commit, _)), b, h)))
+                if sent_first.iter().any(|(t, c, paths)| {
+                    t == task && *c == test_commit && paths.iter().any(|p| m.paths.contains(p))
+                }) && at_test_commit_alone(clone, &b, &h, &test_commit) =>
+            {
+                m.sent_first.push(*pr);
+            }
             Ok(Some((Some((test_commit, declared)), b, h))) => m.waits_for.push(Waiting {
                 pr: *pr,
                 task: task.clone(),
@@ -3382,6 +3402,64 @@ pub fn merge_order(
         }
     }
     Ok(m)
+}
+
+/// Issue 2246: an open pull request at `h` on its base `b` still holds its test commit `m` alone:
+/// every commit after `m` is a clean merge of the base (`after_review`: an empty commit, a fix and
+/// its revert, or a merge with a change of its own are not), and its own change against its merge
+/// base is `m`'s alone: each path it changes is one `m` changed, as `m` left it. A git that fails
+/// answers no, so the pull request holds as before.
+fn at_test_commit_alone(clone: &Path, b: &str, h: &str, m: &str) -> bool {
+    let only_merges = matches!(
+        after_review(clone, b, m, h),
+        Ok((_, not_merges)) if not_merges.is_empty()
+    );
+    if !only_merges {
+        return false;
+    }
+    let names = |args: &[&str]| -> Option<BTreeSet<String>> {
+        let out = git(clone, args).ok()?;
+        Some(
+            out.split('\0')
+                .filter(|p| !p.is_empty())
+                .map(String::from)
+                .collect(),
+        )
+    };
+    let Some(mb) = git(clone, &["merge-base", b, h]).ok() else {
+        return false;
+    };
+    let Some(own) = names(&["diff", "--no-renames", "--name-only", "-z", mb.trim(), h]) else {
+        return false;
+    };
+    let Some(of_m) = names(&[
+        "diff-tree",
+        "-r",
+        "--root",
+        "--no-commit-id",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        m,
+    ]) else {
+        return false;
+    };
+    if !own.is_subset(&of_m) {
+        return false;
+    }
+    if own.is_empty() {
+        return true;
+    }
+    let mut args = vec![
+        "diff".to_string(),
+        "--quiet".to_string(),
+        m.to_string(),
+        h.to_string(),
+        "--".to_string(),
+    ];
+    args.extend(own.iter().map(|p| format!(":(literal){p}")));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    git_ok(clone, &args)
 }
 
 /// The first earlier verdict for the PR that saw a manifest: its commit, paths and digest.
