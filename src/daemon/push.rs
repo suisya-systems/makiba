@@ -134,6 +134,10 @@ struct Before {
     /// Issue 2001: set by the job's thread when the declared tests could not be judged before the
     /// push (`local_acceptance`): why, for the secretary's notice.
     unjudged: std::cell::RefCell<Option<String>>,
+    /// Issue 2246: set by the job's thread when `before_ci` refuses the head for protected paths
+    /// changed after the test commit (Issue 1436): the head refused, the test commit and the
+    /// paths, which the job's record (`check_change_first`) keeps for the merge order.
+    refused_first: std::cell::RefCell<Option<(String, String, Vec<String>)>>,
     /// Issue 2010: the known private strings (`private_strings::read`), read when the job starts,
     /// or why they cannot be, which refuses the job. `None` only where no pass started the job
     /// (this module's own tests): nothing is known then.
@@ -290,6 +294,7 @@ impl Before {
             overlap: super::overlap::others(c, task)?,
             local: None,
             unjudged: Default::default(),
+            refused_first: Default::default(),
             // Set by the pass that starts the job (`Push::private_strings`).
             private: None,
             tracked: super::tracked_files::Ledger::read(c, task)?,
@@ -497,6 +502,10 @@ fn before_ci(dir: &Path, j: &Job, base: &str, sent: &str) -> std::result::Result
             )
         })?;
         if !refused.is_empty() {
+            // Issue 2246: kept, so the pull request this change is sent to does not wait for this
+            // branch's (`gate::merge_order`).
+            *j.before.refused_first.borrow_mut() =
+                Some((sent.to_string(), m.clone(), refused.clone()));
             return Err(format!(
                 "commits after the test commit {} change {}, which the acceptance check protects \
                  once a test commit is made (declared tests, paths the test commit changed, test \
@@ -3276,6 +3285,18 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
         )?;
         if n == 0 {
             return Ok(());
+        }
+        // Issue 2246: a refusal for protected paths changed after the test commit (Issue 1436) is
+        // recorded, so the merge order of the pull request that change goes to first leaves this
+        // branch's out.
+        if let (Err(_), Some((head, m, paths))) = (outcome, &*j.before.refused_first.borrow()) {
+            write_event(
+                w,
+                "check_change_first",
+                "makibad",
+                Some(&j.task),
+                &json!({"task_id": j.task, "head": head, "test_commit": m, "paths": paths}),
+            )?;
         }
         // Issue 2001: its own notice, before any branch below that returns early (makibad opening
         // or recording the pull request), so a push whose declared tests could not be judged is
