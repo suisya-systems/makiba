@@ -22,6 +22,11 @@
 //! one makibad would ask for (told ready, no hold, no act); a refusal, a pending answer, an
 //! outcome of the person's `merge approve` or a merge act whose pull request could not be read is
 //! not asked again. Once the tries are used up, one `merge_auto_again_spent` and one notice say so.
+//!
+//! A head whose newest request the gate refused as `tests_edited` (Issue 2252) is asked for again
+//! once the yes to pending entries of its task names every edited test the refusal named, read by
+//! the gate's own reader (`door::tests_yeses`: the person's yes, or the operator's where it counts):
+//! once per newest such entry (`tests_idem`), under every other condition above.
 
 use super::door::{self, Door};
 use super::prwatch::ReadyCounted;
@@ -76,6 +81,13 @@ pub(super) fn again_idem(repo: &str, pr: i64, head: &str, ended: i64) -> String 
     format!("{}#again-{ended}", idem(repo, pr, head, None))
 }
 
+/// Issue 2252: the idem of makibad's request of `head` of `repo#pr` asked again because the yes to
+/// pending entry `entry` (the newest of those that cover it) lifts the gate's `tests_edited`
+/// refusal of that head.
+pub(super) fn tests_idem(repo: &str, pr: i64, head: &str, entry: i64) -> String {
+    format!("{}#tests-{entry}", idem(repo, pr, head, None))
+}
+
 /// `MAKIBA_AUTO_MERGE_AFTER_MS`, read once at start.
 pub fn after_from_env() -> Duration {
     std::env::var(AFTER_ENV)
@@ -98,6 +110,22 @@ pub(super) struct Waiting {
     pub after_gate: Option<i64>,
     /// Issue 1805: the request that could not be run, when the head is asked for again after it.
     pub again: Option<Again>,
+    /// Issue 2252: the `tests_edited` refusal a yes now covers, when the head is asked for again
+    /// after it.
+    pub after_tests: Option<TestsYes>,
+}
+
+/// Issue 2252: a refusal of the gate for edited tests that the yes to pending entries covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TestsYes {
+    /// The refusal's `acceptance_gate` record.
+    pub gate: i64,
+    /// The newest of `entries`: the request's idem names it.
+    pub entry: i64,
+    /// The entries answered yes that name the edited tests, oldest first.
+    pub entries: Vec<i64>,
+    /// The edited tests the refusal named.
+    pub paths: Vec<String>,
 }
 
 /// Issue 1805: the newest merge request of a head, which could not be run.
@@ -272,6 +300,76 @@ fn wait_over(
         |q| q.get(0),
     )?;
     Ok((!open && !asked).then_some(id))
+}
+
+/// Issue 2252: the refusal of `head` of `repo#pr` for edited tests that the yes to pending entries
+/// of `task` now covers: its newest `merge` judgement (`record`, when given) has verdict
+/// `tests_edited`, every edited test it names is named by an entry the gate itself counts
+/// (`door::tests_yeses`), and makibad has not asked on the newest of those entries. The gate
+/// refuses `tests_edited` only while those entries do not cover the edits, so a yes came after the
+/// refusal; the idem asks once per such entry, so a refusal again asks nothing until a new one.
+fn tests_yes_due(
+    c: &Connection,
+    task: &str,
+    (repo, pr, head): (&str, i64, &str),
+    record: Option<i64>,
+) -> Result<Option<TestsYes>> {
+    let row: Option<(i64, String)> = c
+        .query_row(
+            "SELECT id, payload_json FROM events WHERE kind = 'acceptance_gate'
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2
+               AND lower(json_extract(payload_json, '$.head')) = lower(?3)
+               AND json_extract(payload_json, '$.via') = 'merge'
+               AND (?4 IS NULL OR id = ?4)
+             ORDER BY id DESC LIMIT 1",
+            params![repo, pr, head, record],
+            |q| q.try_into(),
+        )
+        .optional()?;
+    let Some((gate, payload)) = row else {
+        return Ok(None);
+    };
+    let payload: Value = serde_json::from_str(&payload).unwrap_or_default();
+    if payload["verdict"] != json!("tests_edited") {
+        return Ok(None);
+    }
+    let paths: Vec<String> = payload["edited_tests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str().map(str::to_string))
+        .collect();
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let yeses = door::tests_yeses(c, task)?;
+    if !paths
+        .iter()
+        .all(|p| yeses.iter().any(|(_, l)| l.contains(p)))
+    {
+        return Ok(None);
+    }
+    let entries: Vec<i64> = yeses
+        .iter()
+        .filter(|(_, l)| paths.iter().any(|p| l.contains(p)))
+        .map(|(id, _)| *id)
+        .collect();
+    let Some(&entry) = entries.iter().max() else {
+        return Ok(None);
+    };
+    let asked: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'merge' AND actor = 'makibad'
+           AND idem = ?1)",
+        [tests_idem(repo, pr, head, entry)],
+        |q| q.get(0),
+    )?;
+    Ok((!asked).then_some(TestsYes {
+        gate,
+        entry,
+        entries,
+        paths,
+    }))
 }
 
 /// The kept hold of `task` that stands, if any (Issue 1556, section 4): its ordinary hold
@@ -473,7 +571,7 @@ fn requested(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
 
 /// Section 2's rule for `head` of `repo#pr`, the set time aside: `Some` while it waits; never while
 /// an update of its task runs (Issue 893). Run by the pass, and again by the door's final
-/// transaction of makibad's request.
+/// transaction of makibad's request (`waiting_after`).
 pub(super) fn waiting(
     c: &Connection,
     repo: &str,
@@ -481,13 +579,26 @@ pub(super) fn waiting(
     head: &str,
     after_gate: Option<i64>,
 ) -> Result<Option<Waiting>> {
+    waiting_after(c, repo, pr, head, after_gate, None)
+}
+
+/// `waiting`, with the record a request asked again after a merge-order wait (`after_gate`) or
+/// after a `tests_edited` refusal a yes covers (`after_tests`, Issue 2252) names: the door's
+/// final transaction of makibad's request.
+pub(super) fn waiting_after(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+    head: &str,
+    after_gate: Option<i64>,
+    after_tests: Option<i64>,
+) -> Result<Option<Waiting>> {
     waiting_in(
         c,
         &super::prwatch::followed(c, None)?,
-        repo,
-        pr,
-        head,
+        (repo, pr, head),
         after_gate,
+        after_tests,
     )
 }
 
@@ -496,15 +607,16 @@ pub(super) fn waiting(
 fn waiting_in(
     c: &Connection,
     follows: &[super::prwatch::Followed],
-    repo: &str,
-    pr: i64,
-    head: &str,
+    (repo, pr, head): (&str, i64, &str),
     after_gate: Option<i64>,
+    after_tests: Option<i64>,
 ) -> Result<Option<Waiting>> {
-    Ok(match judge_in(c, follows, repo, pr, head, after_gate)? {
-        Judged::Waits(wt) => Some(wt),
-        _ => None,
-    })
+    Ok(
+        match judge_in(c, follows, (repo, pr, head), after_gate, after_tests)? {
+            Judged::Waits(wt) => Some(wt),
+            _ => None,
+        },
+    )
 }
 
 /// What section 2's rule says of a head.
@@ -521,10 +633,9 @@ enum Judged {
 fn judge_in(
     c: &Connection,
     follows: &[super::prwatch::Followed],
-    repo: &str,
-    pr: i64,
-    head: &str,
+    (repo, pr, head): (&str, i64, &str),
     after_gate: Option<i64>,
+    after_tests: Option<i64>,
 ) -> Result<Judged> {
     let Some(f) = follows
         .iter()
@@ -550,24 +661,34 @@ fn judge_in(
     {
         return Ok(Judged::No);
     }
-    let (after_gate, again) = if requested(c, &f.repo, pr, head)? {
-        match wait_over(c, follows, &f.repo, pr, head, after_gate)? {
-            Some(id) => (Some(id), None),
-            // A request that follows a merge-order wait is that wait's or nothing.
-            None if after_gate.is_some() => return Ok(Judged::No),
-            None => match again_due(c, &f.repo, pr, head)? {
-                Some(a) if a.tries < AGAIN_TRIES => (None, Some(a)),
-                Some(a) => {
-                    return Ok(Judged::Spent {
-                        task: f.task,
-                        again: a,
-                    });
-                }
-                None => return Ok(Judged::No),
-            },
+    let of = (f.repo.as_str(), pr, head);
+    let (after_gate, again, after_tests) = if !requested(c, &f.repo, pr, head)? {
+        (None, None, None)
+    } else if after_tests.is_some() {
+        // Issue 2252: a request that follows a `tests_edited` refusal is that refusal's or nothing.
+        match tests_yes_due(c, &f.task, of, after_tests)? {
+            Some(t) => (None, None, Some(t)),
+            None => return Ok(Judged::No),
         }
     } else {
-        (None, None)
+        match wait_over(c, follows, &f.repo, pr, head, after_gate)? {
+            Some(id) => (Some(id), None, None),
+            // A request that follows a merge-order wait is that wait's or nothing.
+            None if after_gate.is_some() => return Ok(Judged::No),
+            None => match tests_yes_due(c, &f.task, of, None)? {
+                Some(t) => (None, None, Some(t)),
+                None => match again_due(c, &f.repo, pr, head)? {
+                    Some(a) if a.tries < AGAIN_TRIES => (None, Some(a), None),
+                    Some(a) => {
+                        return Ok(Judged::Spent {
+                            task: f.task,
+                            again: a,
+                        });
+                    }
+                    None => return Ok(Judged::No),
+                },
+            },
+        }
     };
     let since: String = c.query_row(
         "SELECT max(occurred_at) FROM events
@@ -583,6 +704,7 @@ fn judge_in(
         since,
         after_gate,
         again,
+        after_tests,
     }))
 }
 
@@ -657,6 +779,7 @@ fn failed_waiting_in(
         since,
         after_gate: None,
         again: None,
+        after_tests: None,
     }))
 }
 
@@ -743,7 +866,7 @@ fn stalled_one(
         return Ok(None);
     }
     // Issue 1805: a head makibad is to ask for again moves by itself.
-    if waiting_in(c, follows, repo, pr, head, None)?.is_some() {
+    if waiting_in(c, follows, (repo, pr, head), None, None)?.is_some() {
         return Ok(None);
     }
     Ok(Some(waits_for(c, follows, &runs, (repo, pr, head), held)?))
@@ -967,7 +1090,7 @@ impl AutoMerge {
             if self.running.contains_key(&key) {
                 continue;
             }
-            let waiting = match judge_in(w.conn(), &follows, &f.repo, f.pr, &head, None)? {
+            let waiting = match judge_in(w.conn(), &follows, (&f.repo, f.pr, &head), None, None)? {
                 Judged::Waits(wt) => Some(wt),
                 Judged::Spent { task, again } => {
                     spent(w, &task, &f.repo, f.pr, &head, &again)?;
@@ -1031,6 +1154,13 @@ impl AutoMerge {
                 auto["again_how"] = json!(a.how);
                 auto["again_try"] = json!(a.tries + 1);
                 auto["method"] = json!(a.method);
+            }
+            // Issue 2252: no readiness read: a yes, not a landing, moved the head.
+            if let Some(t) = &wt.after_tests {
+                auto["after_tests"] = json!(t.gate);
+                auto["tests_yes"] = json!(t.entry);
+                auto["tests_entries"] = json!(t.entries);
+                auto["tests_paths"] = json!(t.paths);
             }
             if let Some(id) = wt.after_gate {
                 if self
@@ -1224,6 +1354,20 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
             "its merge request at that head ended {}; ask {} of {AGAIN_TRIES}",
             text(&auto["again_how"]),
             text(&auto["again_try"])
+        )
+    } else if auto["after_tests"].is_i64() {
+        let list = |v: &Value| -> String {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .map(text)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "the gate refused that head for the existing tests it edits ({}), and the yes to pending entries {} names them all",
+            list(&auto["tests_paths"]),
+            list(&auto["tests_entries"])
         )
     } else if auto["approvable"].is_i64() {
         "its CI failed in acceptance alone, and every acceptance-check line of its log is approvable"
