@@ -23,7 +23,9 @@
 
 use crate::base::{Base, Terminal};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+#[cfg(test)]
+use crate::db::writer::NewEvent;
+use crate::db::writer::{StateWriter, write_event};
 use crate::spec::{self, TAG_ORG, TAG_ROLE, TAG_SPAWN};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
@@ -587,15 +589,14 @@ impl Curator {
                 Ok(spawn) => spawn,
                 Err(e) => return Ok(Err(e)),
             };
-            w.append_event(&NewEvent {
-                kind: "curator_counted",
-                actor: Some("makibad"),
-                payload: Some(
-                    &json!({"spawn_id": spawn, "knowledge": folder, "notes": names,
-                                      "closed_through": through}),
-                ),
-                ..Default::default()
-            })?;
+            write_event(
+                w,
+                "curator_counted",
+                "makibad",
+                None,
+                &json!({"spawn_id": spawn, "knowledge": folder, "notes": names,
+                        "closed_through": through}),
+            )?;
             Ok(Ok(()))
         });
         let refused = match launched {
@@ -658,12 +659,13 @@ impl Curator {
                 .collect::<std::result::Result<_, _>>()?
         };
         for spawn in spawns {
-            w.append_event(&NewEvent {
-                kind: "curator_started",
-                actor: Some("makibad"),
-                payload: Some(&json!({"spawn_id": spawn})),
-                ..Default::default()
-            })?;
+            write_event(
+                w,
+                "curator_started",
+                "makibad",
+                None,
+                &json!({"spawn_id": spawn}),
+            )?;
         }
         Ok(())
     }

@@ -8,7 +8,9 @@
 use super::language;
 use super::owner_repo_from_url;
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+#[cfg(test)]
+use crate::db::writer::NewEvent;
+use crate::db::writer::{StateWriter, write_event};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -197,15 +199,14 @@ pub fn write_report(
         return Ok(None);
     }
     let lines = lines_of(&lang, id, &landed, &unlanded, &waiting);
-    w.append_event(&NewEvent {
-        kind: "range_reported",
-        actor: Some("makibad"),
-        payload: Some(
-            &json!({"range_id": id, "trigger": trigger, "reason": reason,
+    write_event(
+        w,
+        "range_reported",
+        "makibad",
+        None,
+        &json!({"range_id": id, "trigger": trigger, "reason": reason,
             "language": lang, "landed": landed, "unlanded": unlanded, "waiting": waiting}),
-        ),
-        ..Default::default()
-    })?;
+    )?;
     Ok(Some(lines))
 }
 

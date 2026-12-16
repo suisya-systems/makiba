@@ -12,7 +12,7 @@
 //! reads shows them, and only for the title they were written for; no rule, brief or gate does.
 
 use super::door::{Response, internal, refuse, str_arg, usage};
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use crate::pending::PendingContext;
 use crate::spec::{DoorError, ErrorKind};
 use rusqlite::{Connection, OptionalExtension};
@@ -393,13 +393,7 @@ pub(super) fn set_issue_words(w: &StateWriter, actor: &str, args: &Value) -> Res
         .map(|i| words_of(i, &repo, &language))
         .collect::<Result<Vec<_>, _>>()?;
     for p in &payloads {
-        w.append_event(&NewEvent {
-            kind: "issue_words_set",
-            actor: Some(actor),
-            payload: Some(p),
-            ..Default::default()
-        })
-        .map_err(internal)?;
+        write_event(w, "issue_words_set", actor, None, p).map_err(internal)?;
     }
     let all = all_issue_words(c).map_err(internal)?;
     let missing: Vec<Value> = recorded_titles(c, project, &repo)

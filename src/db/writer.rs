@@ -158,6 +158,26 @@ pub struct NewEvent<'a> {
     pub workstream_slug: Option<&'a str>,
 }
 
+/// Append an event that names only its kind, actor, run and payload (Issue 2224): the row
+/// `append_event` writes for a `NewEvent` with just those fields. A free function, not a method,
+/// so that tests/sql_names_writers.rs follows each call's `kind` to the kinds `src/spec.rs` lists.
+#[track_caller]
+pub fn write_event(
+    w: &StateWriter,
+    kind: &str,
+    actor: &str,
+    task: Option<&str>,
+    payload: &Value,
+) -> Result<i64> {
+    w.append_event(&NewEvent {
+        kind,
+        actor: Some(actor),
+        payload: Some(payload),
+        run_task_id: task,
+        ..Default::default()
+    })
+}
+
 /// The `SET` clause of an update built from the fields that were supplied.
 #[derive(Default)]
 struct Sets {

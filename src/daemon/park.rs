@@ -31,7 +31,7 @@
 
 use crate::base::{Base, State};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use crate::spec::{TAG_ORG, TAG_SPAWN, TAG_TASK_ID};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -292,16 +292,16 @@ impl Park {
             } else {
                 None
             };
-            w.append_event(&NewEvent {
-                kind: "run_parked",
-                actor: Some("makibad"),
-                payload: Some(&json!({
+            write_event(
+                w,
+                "run_parked",
+                "makibad",
+                Some(&c.task),
+                &json!({
                     "task_id": c.task, "spawn_id": c.spawn, "pending": pending,
                     "idle_since": c.idle_since, "waits_for": waits_for,
-                })),
-                run_task_id: Some(&c.task),
-                ..Default::default()
-            })?;
+                }),
+            )?;
             Ok(true)
         })
     }
@@ -329,16 +329,16 @@ pub fn unpark(w: &StateWriter, task: &str, reason: &str, detail: Value) -> Resul
             |r| r.try_into(),
         )?;
         let spawn = super::launch::add_relaunch(w, from, conversation.as_deref(), "makibad")?;
-        w.append_event(&NewEvent {
-            kind: "run_unparked",
-            actor: Some("makibad"),
-            payload: Some(&json!({
+        write_event(
+            w,
+            "run_unparked",
+            "makibad",
+            Some(task),
+            &json!({
                 "task_id": task, "reason": reason, "detail": detail, "spawn_id": spawn,
                 "pending_max": pending_max,
-            })),
-            run_task_id: Some(task),
-            ..Default::default()
-        })?;
+            }),
+        )?;
         Ok(true)
     })
 }

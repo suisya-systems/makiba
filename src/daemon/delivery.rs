@@ -25,7 +25,7 @@
 
 use crate::agents::{Agent, Composer};
 use crate::base::{Base, BaseError, State, Terminal};
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use crate::spec::{AGENT_SECRETARY, BODY_LIMIT, CUT_AT, WAKE_LINE};
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
@@ -679,12 +679,7 @@ pub fn send_typed(
             if super::park::parked_worker(w, recipient)?.is_some() {
                 return Ok(None);
             }
-            let event = w.append_event(&NewEvent {
-                kind: "message_sent",
-                actor: Some(sender),
-                payload: Some(&payload),
-                ..Default::default()
-            })?;
+            let event = write_event(w, "message_sent", sender, None, &payload)?;
             w.conn().execute(
                 "INSERT INTO messages (event_id, sender, recipient, kind, body) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![event, sender, recipient, kind, body],

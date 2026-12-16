@@ -23,7 +23,7 @@
 use super::prwatch::parse_time;
 use crate::agents::{Said, TurnLine};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -187,12 +187,7 @@ impl SecretaryTurns {
                 }
             }
         }
-        w.append_event(&NewEvent {
-            kind: "secretary_turn_read",
-            actor: Some("makibad"),
-            payload: Some(&payload),
-            ..Default::default()
-        })?;
+        write_event(w, "secretary_turn_read", "makibad", None, &payload)?;
         Ok(())
     }
 }

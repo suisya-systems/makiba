@@ -16,7 +16,7 @@
 
 use super::gh::{GhError, run_gh};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use crate::spec::AGENT_SECRETARY;
 use crate::work_discovery::{self as wd, Fetch, Limits, ScanConfig, Truncation};
 use rusqlite::{Connection, OptionalExtension};
@@ -1391,12 +1391,7 @@ fn record(
         let backlog = o.issues.iter().filter(|i| i.backlog);
         payload["backlog_refs"] = json!(backlog.map(|i| &i.reference).collect::<Vec<_>>());
         payload["project_repos"] = json!(o.projects);
-        w.append_event(&NewEvent {
-            kind: "work_discovery_scanned",
-            actor: Some("makibad"),
-            payload: Some(&payload),
-            ..Default::default()
-        })?;
+        write_event(w, "work_discovery_scanned", "makibad", None, &payload)?;
         if notify && let Ok(scan) = &o.scan {
             let seen: BTreeSet<&str> = last_diag
                 .as_deref()

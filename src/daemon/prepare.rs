@@ -25,7 +25,7 @@ use super::run_repo;
 use crate::agents::{self, Agent, Role, TaskSettings};
 use crate::base::BaseDenies;
 use crate::db::Result;
-use crate::db::writer::StateWriter;
+use crate::db::writer::{StateWriter, write_event};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -740,13 +740,13 @@ impl Prepare {
                     )
                     .map_err(|e| db(e.into()))?;
                 if !recorded {
-                    w.append_event(&crate::db::writer::NewEvent {
-                        kind: "run_worktree_made",
-                        actor: Some("makibad"),
-                        payload: Some(&serde_json::json!({"start": start})),
-                        run_task_id: l.task.as_deref(),
-                        ..Default::default()
-                    })
+                    write_event(
+                        w,
+                        "run_worktree_made",
+                        "makibad",
+                        l.task.as_deref(),
+                        &serde_json::json!({"start": start}),
+                    )
                     .map_err(db)?;
                 }
             }

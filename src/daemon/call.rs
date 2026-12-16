@@ -23,7 +23,9 @@
 //! hold the tick; at `TIMEOUT` its whole group is killed. A call not recorded when `makibad`
 //! stops is made again after the restart (at least once).
 
+#[cfg(test)]
 use crate::db::writer::NewEvent;
+use crate::db::writer::write_event;
 use crate::db::{Result, StateWriter};
 use crate::status_local::Mask;
 use rusqlite::Connection;
@@ -676,12 +678,7 @@ impl Call {
         let Some(d) = self.done.as_ref() else {
             return Ok(());
         };
-        w.append_event(&NewEvent {
-            kind: d.kind,
-            actor: Some("makibad"),
-            payload: Some(&d.payload),
-            ..Default::default()
-        })?;
+        write_event(w, d.kind, "makibad", None, &d.payload)?;
         let Some(d) = self.done.take() else {
             return Ok(());
         };

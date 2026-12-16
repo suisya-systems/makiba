@@ -34,7 +34,7 @@
 //! closes stays until the entry is answered or withdrawn.
 
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -371,16 +371,16 @@ pub fn ask(
         return Ok(Err(format!("the copy cannot be held: {}", e.kind())));
     }
     undo.push((path, None));
-    w.append_event(&NewEvent {
-        kind: "transfer_asked",
-        actor: Some("makibad"),
-        payload: Some(&json!({
+    write_event(
+        w,
+        "transfer_asked",
+        "makibad",
+        Some(task),
+        &json!({
             "task_id": task, "pending_id": id, "name": name, "size": size, "sha256": sha,
             "blob": blob,
-        })),
-        run_task_id: Some(task),
-        ..Default::default()
-    })?;
+        }),
+    )?;
     Ok(Ok(
         json!({"pending_id": id, "name": name, "size": size, "sha256": sha}),
     ))
@@ -575,16 +575,16 @@ pub fn granted(w: &StateWriter, id: i64) -> Result<std::result::Result<(), Strin
     let blob = t["blob"]
         .as_str()
         .filter(|b| b.len() == 40 && b.bytes().all(|c| c.is_ascii_hexdigit()));
-    w.append_event(&NewEvent {
-        kind: "file_transferred",
-        actor: Some("makibad"),
-        payload: Some(&json!({
+    write_event(
+        w,
+        "file_transferred",
+        "makibad",
+        Some(&task),
+        &json!({
             "task_id": task, "pending_id": id, "name": name, "size": size, "sha256": sha,
             "blob": blob, "to": to, "recovered": placed == Placed::Recovered,
-        })),
-        run_task_id: Some(&task),
-        ..Default::default()
-    })?;
+        }),
+    )?;
     // The staged copy is removed by `sweep`, once this record is committed.
     // Woken first, so that the wake names the transfer; the notice then waits in its box.
     super::park::unpark(w, &task, "transfer", json!(id))?;

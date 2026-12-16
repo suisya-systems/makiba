@@ -87,7 +87,7 @@
 use super::belt::{AWAITED, current_pr_sql, pr_closed_sql};
 use super::gh::{Failure, GhError, SLICE, run_gh};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{NewEvent, StateWriter, write_event};
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -2323,13 +2323,7 @@ fn record_result_lines(
             && watch_events(w.conn(), "ci_watch_retried", &d.repo, d.pr, &d.head)? < retries
             && watch_events(w.conn(), "ci_watch_failed", &d.repo, d.pr, &d.head)? < retries
         {
-            w.append_event(&NewEvent {
-                kind,
-                actor: Some("makibad"),
-                payload: Some(&payload),
-                run_task_id: task.as_deref(),
-                ..Default::default()
-            })?;
+            write_event(w, kind, "makibad", task.as_deref(), &payload)?;
             return Ok(());
         }
         if let (Outcome::Concluded(s, _), Some(runs)) = (&d.outcome, run_attempts)
@@ -2343,13 +2337,7 @@ fn record_result_lines(
         {
             payload["acceptance_check"] = json!(lines);
         }
-        w.append_event(&NewEvent {
-            kind,
-            actor: Some("makibad"),
-            payload: Some(&payload),
-            run_task_id: task.as_deref(),
-            ..Default::default()
-        })?;
+        write_event(w, kind, "makibad", task.as_deref(), &payload)?;
         // A failed CI brings a parked run back with that reason (Issue 283). A watch that ended
         // without a result does not: it goes to the secretary only.
         let failed_task = match (&d.outcome, &task) {
@@ -2372,13 +2360,13 @@ fn record_result_lines(
             && s.status == "failed"
             && acceptance_approvable
         {
-            w.append_event(&NewEvent {
-                kind: "acceptance_approvable",
-                actor: Some("makibad"),
-                payload: Some(&json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head})),
-                run_task_id: Some(task),
-                ..Default::default()
-            })?;
+            write_event(
+                w,
+                "acceptance_approvable",
+                "makibad",
+                Some(task),
+                &json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head}),
+            )?;
         }
         let told = match failed_task {
             Some(task) if lone_test_commit => tell_to_go_on(w, d, task)?,
@@ -2477,14 +2465,14 @@ fn record_result_lines(
             )?;
         if current && !asked && let Some(task) = &task {
             if super::auto_merge::ordinary_hold(w.conn(), task)?.is_none() {
-                w.append_event(&NewEvent {
-                    kind: "merge_held",
-                    actor: Some("makibad"),
-                    payload: Some(&json!({"keep": true, "task_id": task,
-                                          "reason": "not followed", "by": "makibad"})),
-                    run_task_id: Some(task),
-                    ..Default::default()
-                })?;
+                write_event(
+                    w,
+                    "merge_held",
+                    "makibad",
+                    Some(task),
+                    &json!({"keep": true, "task_id": task,
+                            "reason": "not followed", "by": "makibad"}),
+                )?;
             }
             let h = super::belt::HandMerge {
                 task,
@@ -2896,14 +2884,14 @@ fn apply_entered(w: &StateWriter, m: &Membership) -> Result<()> {
             if since {
                 continue;
             }
-            w.append_event(&NewEvent {
-                kind: "merge_queue_entered",
-                actor: Some("makibad"),
-                payload: Some(&json!({"repo": f.repo, "pr": f.pr, "head": v["headRefOid"],
-                                      "entry": v["mergeQueueEntry"], "attempt": null})),
-                run_task_id: Some(&f.task),
-                ..Default::default()
-            })?;
+            write_event(
+                w,
+                "merge_queue_entered",
+                "makibad",
+                Some(&f.task),
+                &json!({"repo": f.repo, "pr": f.pr, "head": v["headRefOid"],
+                        "entry": v["mergeQueueEntry"], "attempt": null}),
+            )?;
         }
         Ok(())
     })
@@ -3380,13 +3368,7 @@ fn watch_again(w: &StateWriter, delay: Duration, retries: i64) -> Result<()> {
                 } else {
                     payload
                 };
-                w.append_event(&NewEvent {
-                    kind,
-                    actor: Some("makibad"),
-                    payload: Some(payload),
-                    run_task_id: Some(&task),
-                    ..Default::default()
-                })?;
+                write_event(w, kind, "makibad", Some(&task), payload)?;
             }
             Ok(())
         })?;
@@ -3411,13 +3393,13 @@ fn end_row(w: &StateWriter, id: i64, reason: &str) -> Result<()> {
     if n == 0 {
         return Ok(());
     }
-    w.append_event(&NewEvent {
-        kind: "ci_watch_failed",
-        actor: Some("makibad"),
-        payload: Some(&json!({"repo": repo, "pr": pr, "head_oid": head, "reason": reason})),
-        run_task_id: task.as_deref(),
-        ..Default::default()
-    })?;
+    write_event(
+        w,
+        "ci_watch_failed",
+        "makibad",
+        task.as_deref(),
+        &json!({"repo": repo, "pr": pr, "head_oid": head, "reason": reason}),
+    )?;
     Ok(())
 }
 
@@ -3483,13 +3465,7 @@ fn apply_state(w: &StateWriter, d: &StateDone) -> Result<bool> {
             return Ok(false);
         }
         let event = |kind: &str, payload: Value| -> Result<i64> {
-            w.append_event(&NewEvent {
-                kind,
-                actor: Some("makibad"),
-                payload: Some(&payload),
-                run_task_id: Some(task),
-                ..Default::default()
-            })
+            write_event(w, kind, "makibad", Some(task), &payload)
         };
         match v["state"].as_str() {
             Some("MERGED") => {
@@ -3876,16 +3852,16 @@ fn request_dequeue(w: &StateWriter, r: &MergeRead, head: &str, key: DequeueKey) 
         DequeueKey::Act(a) => (Some(a), None),
         DequeueKey::Stay(s) => (None, Some(s)),
     };
-    w.append_event(&NewEvent {
-        kind: "queue_dequeue_requested",
-        actor: Some("makibad"),
-        payload: Some(&json!({
+    write_event(
+        w,
+        "queue_dequeue_requested",
+        "makibad",
+        Some(&r.f.task),
+        &json!({
             "repo": r.f.repo, "pr": r.f.pr, "head": head, "task_id": r.f.task,
             "attempt": attempt, "stay": stay, "entry": entry, "boot": super::merge::boot(),
-        })),
-        run_task_id: Some(&r.f.task),
-        ..Default::default()
-    })?;
+        }),
+    )?;
     Ok(())
 }
 
@@ -3964,18 +3940,18 @@ pub(super) fn unmergeable_wait(
     pr_base: Option<&str>,
 ) -> Result<i64> {
     let base = run_base(w.conn(), task)?.map(|(b, _)| b);
-    w.append_event(&NewEvent {
-        kind: "queue_readiness",
-        actor: Some("makibad"),
-        payload: Some(&json!({
+    write_event(
+        w,
+        "queue_readiness",
+        "makibad",
+        Some(task),
+        &json!({
             "repo": repo, "pr": pr, "head_oid": head, "task_id": task, "base": base,
             "base_tip": null, "ci_base": null, "merge_state": null, "verdict": "update",
             "reason": "unmergeable", "landings": [], "watched": false, "command": null,
             "waiting": true, "waits_for": ahead, "dequeue": dequeue, "pr_base": pr_base,
-        })),
-        run_task_id: Some(task),
-        ..Default::default()
-    })
+        }),
+    )
 }
 
 /// An open wait (`unmergeable_wait`): the newest `queue_readiness` of the run's newest recorded
@@ -4133,19 +4109,19 @@ fn end_wait(w: &StateWriter, wait: &Wait, left: &[(i64, &str)], pr_base: &str) -
             .iter()
             .map(|(n, how)| json!({"pr": n, "how": how}))
             .collect();
-        let record = w.append_event(&NewEvent {
-            kind: "queue_readiness",
-            actor: Some("makibad"),
-            payload: Some(&json!({
+        let record = write_event(
+            w,
+            "queue_readiness",
+            "makibad",
+            Some(task),
+            &json!({
                 "repo": repo, "pr": pr, "head_oid": now.head, "task_id": task, "base": base,
                 "base_tip": null, "ci_base": null, "merge_state": null, "verdict": "update",
                 "reason": "unmergeable", "landings": [], "watched": false, "command": null,
                 "waiting": false, "waits_for": [], "left": listed, "dequeue_wait": wait.id,
                 "pr_base": pr_base,
-            })),
-            run_task_id: Some(task),
-            ..Default::default()
-        })?;
+            }),
+        )?;
         // Issue 1807: makibad's own update with the pull request's base, as the readiness pass
         // writes one, named by the record.
         let command = if has_worktree {
@@ -4275,15 +4251,15 @@ fn record_read(w: &StateWriter, r: &MergeRead) -> Result<bool> {
         if same {
             return Ok(false);
         }
-        w.append_event(&NewEvent {
-            kind: "pr_read",
-            actor: Some("makibad"),
-            payload: Some(&json!({"repo": repo, "pr": pr, "task_id": r.f.task,
-                                  "head_oid": r.head, "title": r.title, "merge_state": class,
-                                  "merge_state_status": r.status, "is_draft": r.draft})),
-            run_task_id: Some(&r.f.task),
-            ..Default::default()
-        })?;
+        write_event(
+            w,
+            "pr_read",
+            "makibad",
+            Some(&r.f.task),
+            &json!({"repo": repo, "pr": pr, "task_id": r.f.task,
+                    "head_oid": r.head, "title": r.title, "merge_state": class,
+                    "merge_state_status": r.status, "is_draft": r.draft}),
+        )?;
         Ok(true)
     })
 }
@@ -5730,13 +5706,7 @@ fn decide_for(
         {
             payload["after"] = json!({"pr": after, "head": head, "merged": merged});
         }
-        let event = w.append_event(&NewEvent {
-            kind: "queue_readiness",
-            actor: Some("makibad"),
-            payload: Some(&payload),
-            run_task_id: Some(task),
-            ..Default::default()
-        })?;
+        let event = write_event(w, "queue_readiness", "makibad", Some(task), &payload)?;
         let short = |h: &str| h[..h.len().min(7)].to_string();
         let at = short(&c.head);
         let link = format!("https://github.com/{repo}/pull/{pr}");
@@ -5912,13 +5882,7 @@ pub fn register_with(
         payload["base_merge"] = json!(true);
     }
     w.transaction(|w| {
-        w.append_event(&NewEvent {
-            kind,
-            actor: Some("makibad"),
-            payload: Some(&payload),
-            run_task_id: Some(task),
-            ..Default::default()
-        })?;
+        write_event(w, kind, "makibad", Some(task), &payload)?;
         w.conn().execute(
             "UPDATE pr_watches SET status = 'superseded',
                finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
@@ -5960,13 +5924,13 @@ pub fn register_with(
             }
             Some((id, s)) => return Ok(Registered { watch_id: id, status: s }),
         };
-        w.append_event(&NewEvent {
-            kind: "ci_watch_started",
-            actor: Some("makibad"),
-            payload: Some(&json!({"repo": repo, "pr": pr, "head_oid": head})),
-            run_task_id: Some(task),
-            ..Default::default()
-        })?;
+        write_event(
+            w,
+            "ci_watch_started",
+            "makibad",
+            Some(task),
+            &json!({"repo": repo, "pr": pr, "head_oid": head}),
+        )?;
         Ok(Registered { watch_id, status })
     })
 }
@@ -6118,13 +6082,7 @@ fn take_up(
         payload["run_attempt"] = json!(attempt);
     }
     for (kind, payload) in [("ci_rerun", &payload), ("ci_watch_started", &watched)] {
-        w.append_event(&NewEvent {
-            kind,
-            actor: Some("makibad"),
-            payload: Some(payload),
-            run_task_id: Some(task),
-            ..Default::default()
-        })?;
+        write_event(w, kind, "makibad", Some(task), payload)?;
     }
     Ok(Registered {
         watch_id: id,

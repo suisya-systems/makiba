@@ -30,7 +30,7 @@
 use super::monitor::{Memory, append, mine, parse_kind, parse_state, spawn_of};
 use crate::base::{Terminal, TerminalRef};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{NewEvent, StateWriter, write_event};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -293,12 +293,7 @@ pub(super) fn rebuild(
     }
 
     let payload = json!({"reason": reason, "terminals": ours.len(), "restart": restart});
-    w.append_event(&NewEvent {
-        kind: "base_resynced",
-        actor: Some("makibad"),
-        payload: Some(&payload),
-        ..Default::default()
-    })?;
+    write_event(w, "base_resynced", "makibad", None, &payload)?;
     Ok(())
 }
 

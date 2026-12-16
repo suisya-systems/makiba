@@ -21,7 +21,7 @@
 use crate::agents::version;
 use crate::base::{self, BaseError};
 use crate::daemon::{self, launch, person_key};
-use crate::db::writer::StateWriter;
+use crate::db::writer::{StateWriter, write_event};
 use crate::spec::ErrorKind;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
@@ -997,15 +997,16 @@ fn claim_up_pass(
             "it is not the person's unclaimed pass of this case (found {found:?})"
         ));
     }
-    w.append_event(&crate::db::writer::NewEvent {
-        kind: "stop_pass_used",
-        actor: Some("makibad"),
-        payload: Some(&serde_json::json!({
+    write_event(
+        w,
+        "stop_pass_used",
+        "makibad",
+        None,
+        &serde_json::json!({
             "pass_event": event, "holder": crate::stop_pass::HOLDER_UP, "case_sum": sum,
             "where": {"key": resolved(key)},
-        })),
-        ..Default::default()
-    })
+        }),
+    )
     .map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -1024,13 +1025,8 @@ fn record_passed_key(dir: &Path, key: &Path, why: &str, event: i64) -> Result<()
         }
     }
     with_ledger(dir, |w| {
-        w.append_event(&crate::db::writer::NewEvent {
-            kind: "approval_key_made",
-            actor: Some("person"),
-            payload: Some(&payload),
-            ..Default::default()
-        })
-        .map_err(|e| (ErrorKind::Internal, e.to_string()))
+        write_event(w, "approval_key_made", "person", None, &payload)
+            .map_err(|e| (ErrorKind::Internal, e.to_string()))
     })
     .map(|_| ())
     .map_err(|(_, e)| e)
@@ -1634,13 +1630,7 @@ fn approval_key_make() -> Result<(), Failure> {
         ))
     } else {
         with_ledger(&dir, |w| {
-            let id = w
-                .append_event(&crate::db::writer::NewEvent {
-                    kind: "approval_key_made",
-                    actor: Some("person"),
-                    payload: Some(&payload),
-                    ..Default::default()
-                })
+            let id = write_event(w, "approval_key_made", "person", None, &payload)
                 .map_err(|e| (ErrorKind::Internal, e.to_string()))?;
             // Issue 702: the secretary hears of it in the same transaction (Issue 612).
             let body = daemon::approval_key_log::made_notice(&key.to_string_lossy(), id, &payload);

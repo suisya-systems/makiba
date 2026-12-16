@@ -17,7 +17,7 @@
 //!   is refused again. A no or a withdrawal records nothing.
 
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -305,15 +305,15 @@ pub fn granted(w: &StateWriter, id: i64) -> Result<std::result::Result<(), Strin
     if a["task"].as_str() != Some(task.as_str()) {
         return Ok(Err(format!("pending entry {id} names another task")));
     }
-    w.append_event(&NewEvent {
-        kind: "files_admitted",
-        actor: Some("makibad"),
-        payload: Some(&json!({
+    write_event(
+        w,
+        "files_admitted",
+        "makibad",
+        Some(&task),
+        &json!({
             "task_id": task, "pending_id": id, "refusal": refusal, "head": head, "files": files,
-        })),
-        run_task_id: Some(&task),
-        ..Default::default()
-    })?;
+        }),
+    )?;
     super::park::unpark(w, &task, "admit", json!(id))?;
     let agent = crate::spec::worker_agent_id(&task);
     super::door::notice(

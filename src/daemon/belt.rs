@@ -46,7 +46,9 @@
 use super::door::{Response, internal, refuse, str_arg, usage};
 use super::gh::{GhError, run_gh};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, RunUpsert, StateWriter};
+#[cfg(test)]
+use crate::db::writer::NewEvent;
+use crate::db::writer::{RunUpsert, StateWriter, write_event};
 use crate::spec::{DoorError, ErrorKind, Role};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
@@ -582,13 +584,7 @@ fn event(
     task: Option<&str>,
     payload: Value,
 ) -> Result<i64> {
-    w.append_event(&NewEvent {
-        kind,
-        actor: Some(actor),
-        payload: Some(&payload),
-        run_task_id: task,
-        ..Default::default()
-    })
+    write_event(w, kind, actor, task, &payload)
 }
 
 // ---- the verb ------------------------------------------------------------------------------

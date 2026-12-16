@@ -27,7 +27,9 @@ use super::belt::{current_pr_sql, in_clone};
 use super::gate;
 use super::gh::run_gh;
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+#[cfg(test)]
+use crate::db::writer::NewEvent;
+use crate::db::writer::{StateWriter, write_event};
 use crate::spec::{AGENT_SECRETARY, worker_agent_id};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -519,13 +521,7 @@ fn write(w: &StateWriter, d: &Due, s: &Scan) -> Result<()> {
             "not_read": not_read.iter().map(|t| json!({"task_id": t.0.0, "why": t.1}))
                 .collect::<Vec<Value>>(),
         });
-        w.append_event(&NewEvent {
-            kind: "landing_scanned",
-            actor: Some("makibad"),
-            payload: Some(&payload),
-            run_task_id: Some(&d.task),
-            ..Default::default()
-        })?;
+        write_event(w, "landing_scanned", "makibad", Some(&d.task), &payload)?;
         if tasks.is_empty() && not_read.is_empty() {
             return Ok(());
         }

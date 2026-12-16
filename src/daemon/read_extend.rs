@@ -36,7 +36,9 @@
 
 use crate::agents::read_scope::{self, Lists};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+#[cfg(test)]
+use crate::db::writer::NewEvent;
+use crate::db::writer::{StateWriter, write_event};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -335,13 +337,7 @@ pub fn record(
     if let Some(place) = outcome.place() {
         payload["place"] = json!(place);
     }
-    w.append_event(&NewEvent {
-        kind: "read_refused",
-        actor: Some("makibad"),
-        payload: Some(&payload),
-        run_task_id: Some(task),
-        ..Default::default()
-    })?;
+    write_event(w, "read_refused", "makibad", Some(task), &payload)?;
     if let Outcome::Added(place) = outcome {
         add(
             w,
@@ -370,13 +366,7 @@ fn add(w: &StateWriter, actor: &str, task: &str, path: &str, more: Value) -> Res
     if let (Some(p), Some(m)) = (payload.as_object_mut(), more.as_object()) {
         p.extend(m.clone());
     }
-    w.append_event(&NewEvent {
-        kind: "read_path_added",
-        actor: Some(actor),
-        payload: Some(&payload),
-        run_task_id: Some(task),
-        ..Default::default()
-    })?;
+    write_event(w, "read_path_added", actor, Some(task), &payload)?;
     Ok(true)
 }
 

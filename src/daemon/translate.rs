@@ -20,7 +20,7 @@ use super::owner_repo_from_url;
 use super::prepare::Places;
 use super::review::{self, Programs, Reader, Snapshot};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -564,12 +564,7 @@ fn write(w: &StateWriter, job: &Job, payload: &Value) -> Result<()> {
                     .is_some_and(|r| r.eq_ignore_ascii_case(&want.repo))
         });
         if current && !written {
-            w.append_event(&NewEvent {
-                kind: "issue_words_set",
-                actor: Some("makibad"),
-                payload: Some(payload),
-                ..Default::default()
-            })?;
+            write_event(w, "issue_words_set", "makibad", None, payload)?;
         }
         Ok(())
     })
