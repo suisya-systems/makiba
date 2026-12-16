@@ -8206,6 +8206,19 @@ fn merge_hold(
                 )));
             }
             let mut held = json!({"status": "held", "hold": hold});
+            // Issue 2266: makibad's own push of a head the worker reported, accepted: its job may
+            // have started already, and a hold read at its start cannot stop it then.
+            let under_way: Option<i64> = w.conn().query_row(
+                "SELECT min(id) FROM commands WHERE verb = 'push' AND actor = 'makibad'
+                   AND status = 'accepted' AND json_valid(args_json)
+                   AND json_extract(args_json, '$.task') = ?1
+                   AND json_type(args_json, '$.reported') = 'text'",
+                [&task],
+                |r| r.get(0),
+            )?;
+            if let Some(id) = under_way {
+                held["push_under_way"] = json!(id);
+            }
             if let Some(until) = &until {
                 held["until"] = json!({"after": until["after"], "number": until["number"],
                                        "repo": until["repo"], "project": until["project"]});
