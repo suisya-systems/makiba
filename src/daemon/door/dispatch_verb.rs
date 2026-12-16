@@ -1,0 +1,404 @@
+//! `dispatch` (spec section 12): the Issue it reads, the private brief and the queued run.
+
+use super::*;
+
+/// A name that becomes a path component and part of an agent id: `[A-Za-z0-9._-]`, not starting
+/// with `.` or `-`.
+pub(crate) fn plain_name(what: &str, s: &str) -> Result<(), DoorError> {
+    let ok = !s.is_empty()
+        && !s.starts_with(['.', '-'])
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(usage(format!(
+            "{what} is letters, digits, '.', '_' and '-', and does not start with '.' or '-': {s:?}"
+        )))
+    }
+}
+
+/// The project of a `document` dispatch given none (spec section 12 requires one for `code` only).
+const DOCUMENTS_PROJECT: &str = "documents";
+
+/// How long a dispatch waits for the Issue it names (Issue 317): under the 30 s `makiba dispatch`
+/// waits for the door's answer.
+pub(super) const ISSUE_READ_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// An Issue as a dispatch read it: its title, its text as the brief carries it, and the model its
+/// body chooses (Issue 1513).
+pub(super) struct ReadIssue {
+    title: String,
+    text: String,
+    model: Option<&'static str>,
+}
+
+/// The Issue a dispatch names, or why it could not be read (Issue 317).
+type IssueRead = Result<ReadIssue, String>;
+
+/// The Issue a dispatch names, when it names a valid one.
+/// Only for a dispatch whose kind and project are valid: the project becomes a path in the read
+/// (`triage::repo_of`), so nothing is read for one that `dispatch` refuses. A code dispatch has a
+/// project of its own: `documents` is a document's only (Issue 355).
+pub(super) fn dispatch_issue(args: &Value) -> Option<i64> {
+    let kind = args.get("kind").and_then(Value::as_str);
+    let named = args
+        .get("project")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if !matches!(kind, Some("code" | "document"))
+        || (kind == Some("code") && !named)
+        || plain_name("project", dispatch_project(args)).is_err()
+    {
+        return None;
+    }
+    args.get("issue").and_then(Value::as_i64).filter(|n| *n > 0)
+}
+
+/// The GitHub URL of the dispatch's project, if it has one recorded.
+pub(super) fn dispatch_origin(w: &StateWriter, args: &Value) -> rusqlite::Result<Option<String>> {
+    let slug = dispatch_project(args);
+    Ok(w.conn()
+        .query_row(
+            "SELECT origin_url FROM projects WHERE slug = ?1",
+            [slug],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+fn dispatch_project(args: &Value) -> &str {
+    args.get("project")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DOCUMENTS_PROJECT)
+}
+
+/// Read Issue `n` of the dispatch's project with `gh issue view`, outside the door's lock: its
+/// title, body and comments, in the form a range's brief has (`belt::issue_text`).
+pub(super) fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRead {
+    // One deadline for the whole read: finding the repository, then `gh`.
+    let started = Instant::now();
+    let slug = dispatch_project(args);
+    let repos = super::prepare::Places::from_env(Path::new("")).repos;
+    let repo = super::triage::repo_of_within(slug, origin, &repos, ISSUE_READ_TIMEOUT).ok_or_else(
+        || format!("project {slug} has no GitHub repository, or its clone did not say in time"),
+    )?;
+    let left = ISSUE_READ_TIMEOUT.saturating_sub(started.elapsed());
+    if left.is_zero() {
+        return Err("gh timed out".into());
+    }
+    let program = super::gh::program();
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let text = super::gh::run_gh_for(
+        &program,
+        &[
+            "issue",
+            "view",
+            &n.to_string(),
+            "--repo",
+            &format!("github.com/{repo}"),
+            "--json",
+            "title,body,comments",
+        ],
+        &never,
+        left,
+    )
+    .map_err(|e| match e {
+        super::gh::GhError::Missing => format!("{program} not found"),
+        super::gh::GhError::Cancelled => "cancelled".into(),
+        super::gh::GhError::Failed(f) => f.message,
+    })?;
+    let v: Value =
+        serde_json::from_str(&text).map_err(|_| "gh issue view wrote no JSON".to_string())?;
+    let comments: Vec<Value> = v["comments"]
+        .as_array()
+        .map(|cs| {
+            cs.iter()
+                .map(|c| {
+                    json!({"author": c["author"]["login"].as_str().unwrap_or("-"),
+                           "at": c["createdAt"], "body": c["body"]})
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let title = v["title"].as_str().unwrap_or("");
+    let body = v["body"].as_str().unwrap_or("");
+    Ok(ReadIssue {
+        title: title.to_string(),
+        text: super::belt::issue_text(n, title, body, &comments),
+        model: super::belt::issue_model(body),
+    })
+}
+
+/// The arguments that become a brief, and what a refusal calls each: a `dispatch`'s brief, and a
+/// `range`'s brief head, the head of every brief of its tasks (Issue 2085).
+const BRIEF_ARGS: [(&str, &str); 2] = [("brief", "the brief"), ("brief_head", "the brief head")];
+
+/// The arguments a refused caller's record keeps (Issue 2049): where `private_brief` refuses a
+/// `dispatch` or a `range`, its briefs are left out of them.
+pub(super) fn withheld<'a>(
+    w: &StateWriter,
+    state: &Path,
+    verb: &str,
+    args: &'a Value,
+) -> Cow<'a, Value> {
+    // No run comes of a refused caller's act, so no repository's name is left out of the list.
+    if ![Verb::Dispatch.as_str(), Verb::Range.as_str()].contains(&verb)
+        || private_brief(w, state, args, false).is_none()
+    {
+        return Cow::Borrowed(args);
+    }
+    let mut kept = args.clone();
+    for (name, _) in BRIEF_ARGS {
+        if args.get(name).is_some() {
+            kept[name] = json!("<withheld>");
+        }
+    }
+    Cow::Owned(kept)
+}
+
+/// Why a dispatch's brief or a range's brief head (`BRIEF_ARGS`) is refused, when it is (Issues
+/// 2049, 2085): it holds a string makibad knows to be private to the person's machine, or the list
+/// of those strings cannot be known. The list is the push's, from the hooks folder; without that
+/// file it is made here as makibad makes it (`private_repos::list_now`). With `run`, the text is
+/// read for the run of the project `args` names, which may write its own repository's name
+/// (`private_repos::without_own`). Only the text as given is read: what makibad appends to it is
+/// not the caller's. No value is shown.
+pub(super) fn private_brief(
+    w: &StateWriter,
+    state: &Path,
+    args: &Value,
+    run: bool,
+) -> Option<DoorError> {
+    // A brief that is not a string is refused later, but recorded with that refusal.
+    let briefs: Vec<(&str, String)> = BRIEF_ARGS
+        .iter()
+        .filter_map(|(name, what)| {
+            let mut text = String::new();
+            strings(args.get(name).filter(|b| !b.is_null())?, &mut text);
+            Some((*what, text))
+        })
+        .collect();
+    if briefs.is_empty() {
+        return None;
+    }
+    let hooks = super::prepare::Places::from_env(state)
+        .settings
+        .with_file_name("git-hooks");
+    let list = match private_strings::read(&hooks).or_else(|_| private_repos::list_now(w)) {
+        Ok(list) => list,
+        Err(why) => {
+            return Some(refuse(
+                ErrorKind::Internal,
+                format!(
+                    "the list of known private strings cannot be read or derived ({why}); nothing was recorded"
+                ),
+                "",
+            ));
+        }
+    };
+    let list = if run {
+        private_repos::without_own(list, w.conn(), dispatch_project(args))
+    } else {
+        list
+    };
+    let (what, kind, line) = briefs.iter().find_map(|(what, text)| {
+        let (kind, line) = private_strings::first(text.as_bytes(), &list)?;
+        Some((what, kind, line))
+    })?;
+    Some(refuse(
+        ErrorKind::Conflict,
+        format!(
+            "{what} holds {} (line {line}); nothing was recorded",
+            kind.words()
+        ),
+        "write <home> (or ~ for a path under it), example.com, another project and the like in its place",
+    ))
+}
+
+/// Every string in `v`, its objects' keys too, one after another on lines of their own.
+fn strings(v: &Value, out: &mut String) {
+    let mut add = |s: &str| {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(s);
+    };
+    match v {
+        Value::String(s) => add(s),
+        Value::Array(items) => items.iter().for_each(|i| strings(i, out)),
+        Value::Object(map) => {
+            for (key, value) in map {
+                strings(&Value::String(key.clone()), out);
+                strings(value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `dispatch` (spec section 12): a `queued` run, its first `run_launch` row and `delegate_sent`.
+/// The caller's transaction holds them together with the command's record. `issue` is the read of
+/// the Issue it names, made before the transaction (Issue 317): its text follows the brief, and the
+/// line naming the curated index follows that (`belt::index_line`); a dispatch without an Issue
+/// keeps its brief as given.
+pub(super) fn dispatch(
+    w: &StateWriter,
+    agent: &str,
+    actor: &str,
+    args: &Value,
+    issue_read: Option<&IssueRead>,
+) -> Response {
+    let kind = str_arg(args, "kind")?;
+    if !["code", "document"].contains(&kind) {
+        return Err(usage(format!("kind is code or document, not {kind:?}")));
+    }
+    let task = str_arg(args, "task_id")?;
+    plain_name("task_id", task)?;
+    let title = str_arg(args, "title")?;
+    let brief = str_arg(args, "brief")?;
+    if title.trim().is_empty() || brief.trim().is_empty() {
+        return Err(usage("the title and the brief are not empty"));
+    }
+    let opt = |name: &str| {
+        args.get(name)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    let project = match (opt("project"), kind) {
+        (Some(p), _) => p,
+        (None, "code") => return Err(usage("--project is required for kind code")),
+        (None, _) => DOCUMENTS_PROJECT,
+    };
+    plain_name("project", project)?;
+    if kind == "code" && super::project::under_way(w, project).map_err(internal)? {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!("the repository of project {project} is being fetched"),
+            "dispatch once the notice says the project tool is done",
+        ));
+    }
+    if run_exists(w, task)? {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!("task {task:?} was dispatched already"),
+            "a task id is used once; dispatch under another id",
+        ));
+    }
+    let issue = match args.get("issue") {
+        None | Some(Value::Null) => None,
+        Some(n) => Some(
+            n.as_i64()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| usage("issue is an Issue number"))?,
+        ),
+    };
+    // Issue 1548: what a code task of an early project is told, or nothing.
+    let early = match kind {
+        "code" => super::belt::early_line(w.conn(), project).map_err(internal)?,
+        _ => String::new(),
+    };
+    // The brief the worker starts from, and what the answer says of the Issue's text.
+    let (brief, issue_text) = match (issue, issue_read) {
+        (Some(_), Some(Ok(read))) => (
+            format!(
+                "{}{}{early}{}",
+                brief.trim_end(),
+                read.text,
+                super::belt::index_line()
+            ),
+            Some("read".into()),
+        ),
+        (Some(n), read) => {
+            let why = match read {
+                Some(Err(why)) => why.as_str(),
+                _ => "it was not read",
+            };
+            (
+                format!(
+                    "{}\n\nIssue #{n}: makibad could not read its text at dispatch ({why}). Ask the secretary for it.\n{early}{}",
+                    brief.trim_end(),
+                    super::belt::index_line()
+                ),
+                Some(format!("unreadable: {why}")),
+            )
+        }
+        (None, _) if early.is_empty() => (brief.to_string(), None),
+        (None, _) => (format!("{}\n{early}", brief.trim_end()), None),
+    };
+    // Issue 337: a task whose test commit waits for the person's approval of its design.
+    let design_first = match args.get("design_first") {
+        None | Some(Value::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| usage("design_first is true or false"))?,
+    };
+    // Issue 1792: the pattern and the form of an approved skill candidate's task, which makibad
+    // writes into the landing record when its pull request merges (form_landed.rs).
+    let candidate = match (opt("pattern"), opt("form")) {
+        (None, None) => None,
+        (Some(pattern), Some(form)) => {
+            kebab("pattern", pattern)?;
+            if !FORMS.contains(&form) {
+                return Err(usage(format!(
+                    "form is one of {}, not {form:?}",
+                    FORMS.join(", ")
+                )));
+            }
+            Some((pattern, form))
+        }
+        _ => return Err(usage("pattern and form are given together")),
+    };
+    // Issue 1513: the model the dispatch names, else the one its Issue's line chooses.
+    let model = opt("model").or(match (issue, issue_read) {
+        (Some(_), Some(Ok(read))) => read.model,
+        _ => None,
+    });
+    let refs = issue.map(|n| super::belt::issue_ref(project, n));
+    let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
+    let spawn = random_key().map_err(internal)?[..32].to_string();
+    let worktree = super::prepare::Places::from_env(Path::new(""))
+        .workplace(kind, project, task)
+        .display()
+        .to_string();
+    let store = || -> crate::db::Result<()> {
+        w.upsert_run(&RunUpsert {
+            task_id: task,
+            project_slug: project,
+            title: Some(title),
+            status: Some("queued"),
+            branch: opt("branch"),
+            issue_refs: (!refs.is_empty()).then_some(&refs[..]),
+            ..Default::default()
+        })?;
+        w.conn().execute(
+            "INSERT INTO run_launch (run_id, spawn_id, kind, agent, model, brief, worktree)
+             VALUES ((SELECT id FROM runs WHERE task_id = ?1), ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![task, spawn, kind, agent, model, brief, worktree],
+        )?;
+        let mut sent = json!({"task_id": task, "spawn_id": spawn, "kind": kind});
+        if design_first {
+            sent["design_first"] = json!(true);
+        }
+        if let Some((pattern, form)) = candidate {
+            sent["pattern"] = json!(pattern);
+            sent["form"] = json!(form);
+        }
+        // Issue 1437: the Issue's own title, which `title` (the task's) need not be.
+        if let (Some(_), Some(Ok(read))) = (issue, issue_read)
+            && !read.title.trim().is_empty()
+        {
+            sent["issue_title"] = json!(read.title);
+        }
+        write_event(w, "delegate_sent", actor, Some(task), &sent)?;
+        Ok(())
+    };
+    store().map_err(internal)?;
+    let mut answer = json!({"task_id": task, "spawn_id": spawn, "status": "queued"});
+    if let Some(t) = issue_text {
+        answer["issue_text"] = json!(t);
+    }
+    Ok(answer)
+}
