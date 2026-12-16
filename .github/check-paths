@@ -1,0 +1,9 @@
+# This repository's own check paths (Issue 2275).
+#
+# A project's check paths are a built-in set plus the entries of this file, read at the base.
+# One path or folder per line (a folder written with a trailing /); a line starting with # and a
+# blank line are skipped; any other line makes the whole list unreadable. This file is under
+# .github/, so a change of it is itself a trust boundary.
+
+# Tools
+tools/
