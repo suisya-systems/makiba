@@ -247,7 +247,9 @@ impl PendingContext {
         if case == "shell_step" {
             let s = self.shell()?;
             crate::daemon::shell_step::line_of(s)?;
-            for part in ["step", "key", "project", "value", "how", "after", "task"] {
+            for part in [
+                "step", "key", "project", "value", "how", "after", "task", "version", "repo",
+            ] {
                 fixed[part] = s[part].clone();
             }
             // Why the person runs it, in the secretary's words (the conversation language).

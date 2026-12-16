@@ -268,6 +268,40 @@ fn shell_step_refusal(w: &StateWriter, v: Verb, args: &Value) -> rusqlite::Resul
     }))
 }
 
+/// `after` of a shell step (Issue 2176, 2217): none, or the id of a shell step of one of the
+/// `kinds`, still escalated or done.
+fn shell_after(w: &StateWriter, args: &Value, kinds: &[&str]) -> Result<Option<i64>, DoorError> {
+    let what = kinds.join(" or ");
+    let id = match args.get("after") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => v
+            .as_i64()
+            .ok_or_else(|| usage(format!("after is the id of a shell step of a {what}")))?,
+    };
+    let before: Option<(String, String)> = w
+        .conn()
+        .query_row(
+            "SELECT status, context_json FROM pending WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let ok = before.as_ref().is_some_and(|(status, context)| {
+        let context = PendingContext::lossy(context);
+        let done = status == "escalated" || context.done_at().is_some();
+        done && context
+            .shell()
+            .is_some_and(|s| kinds.iter().any(|k| s["step"] == *k))
+    });
+    if !ok {
+        return Err(usage(format!(
+            "after is the id of a shell step of a {what}, still escalated or done: {id} is not"
+        )));
+    }
+    Ok(Some(id))
+}
+
 /// `pending` action `shell_step` (Issue 2176), the secretary's: one escalated entry with no run
 /// for a step only the person's own shell can do, a setting (`key`, `value`, `project`) or a
 /// restart (`how`, and `after`, the setting step it follows), with `why` and maybe `task`.
@@ -346,37 +380,39 @@ fn shell_step(w: &StateWriter, role: Role, args: &Value) -> Response {
             let Some(line) = step::restart_line(how) else {
                 return Err(usage(format!("how is down_up or restart, not {how:?}")));
             };
-            let after = match args.get("after") {
-                None | Some(Value::Null) => None,
-                Some(v) => Some(
-                    v.as_i64()
-                        .ok_or_else(|| usage("after is the id of a shell step of a setting"))?,
-                ),
-            };
-            if let Some(id) = after {
-                let before: Option<(String, String)> = c
-                    .query_row(
-                        "SELECT status, context_json FROM pending WHERE id = ?1",
-                        [id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(internal)?;
-                let setting = before.as_ref().is_some_and(|(status, context)| {
-                    let context = PendingContext::lossy(context);
-                    let done = status == "escalated" || context.done_at().is_some();
-                    done && context.shell().is_some_and(|s| s["step"] == "setting")
-                });
-                if !setting {
-                    return Err(usage(format!(
-                        "after is the id of a shell step of a setting, still escalated or done: {id} is not"
-                    )));
-                }
-            }
+            let after = shell_after(w, args, &["setting", "install"])?;
             json!({"step": "restart", "key": null, "project": null, "value": null,
                    "how": how, "after": after, "task": task, "command": line})
         }
-        other => return Err(usage(format!("step is setting or restart, not {other:?}"))),
+        // Issue 2217: the install of a released version, one fixed command.
+        "install" => {
+            let version = str_arg(args, "version")?;
+            let Some(line) = step::install_line(version) else {
+                return Err(usage(format!(
+                    "version is a release, three numbers like 0.6.0, not {version:?}"
+                )));
+            };
+            let after = shell_after(w, args, &step::STEPS)?;
+            json!({"step": "install", "key": null, "project": null, "value": null,
+                   "how": null, "after": after, "task": task, "command": line,
+                   "version": version, "repo": null})
+        }
+        // Issue 2217: `makiba setup <OWNER/NAME>`, one fixed command.
+        "setup" => {
+            let repo = str_arg(args, "repo")?;
+            let Some(line) = step::setup_line(repo) else {
+                return Err(usage(format!("repo is OWNER/NAME of GitHub, not {repo:?}")));
+            };
+            let after = shell_after(w, args, &step::STEPS)?;
+            json!({"step": "setup", "key": null, "project": null, "value": null,
+                   "how": null, "after": after, "task": task, "command": line,
+                   "version": null, "repo": repo})
+        }
+        other => {
+            return Err(usage(format!(
+                "step is setting, install, setup or restart, not {other:?}"
+            )));
+        }
     };
     let command = shell["command"].as_str().unwrap_or_default().to_string();
     // One open step per command and `after`.
@@ -17116,7 +17152,7 @@ fn tool(v: Verb) -> Value {
             &["task_id"],
         ),
         Verb::Pending => (
-            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it sets such an allowance, and that yes raises the task's allowance to the entry's number by itself. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why, and background where the entry has one), and in language the code of the language they are written in (words in another are refused): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them, and apart from them explain_asked, the person's requests for more explanation. explained (id, text, and optionally language and plain) records your explanation after the person asked for more explanation of an entry (makibad's notice says so): the entry stayed open with no answer; with plain it rewrites the plain words the entry holds, only where they were written for it, and the entry keeps its number. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; when an entry already holds that question, escalate with its id and covers links it (also an escalated or answered one) instead of making another; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold. shell_step records a step only the person's own shell can do, never only in the conversation: step setting (key, value, and project for a project's key) or step restart (how: down_up for makiba down && makiba up, which relaunches the workers, restart for makiba restart; after, the id of the setting step it must follow), why (one line, in the conversation language) and optionally task. makibad builds the command, puts it on the person's screen, runs nothing and changes no setting; nobody answers it yes or no. makibad withdraws it and tells you when it sees it done: the setting reads the value back, or makibad started again (for down_up, after a makiba down and the makiba up that relaunched the runs); after an after, only once that setting took effect.",
+            "Keep the pending table of questions: add (task, question, and its context: background, if_yes, if_no, recommend, why), escalate or withdraw (id), list. An entry is escalated only with all five parts; recommend may say there is none, with the reason in why. add of the same open question fills in the parts given. The person is asked once: add is refused, with the entry's number, while an unanswered entry of the task asks about the same stop (a stop question makibad wrote, or your own escalated design or review-round question). stop_line (budget, tests, gate) names the stop your question is about, own says it is about none of them; a stop makibad writes later of that line takes your entry's place. For a range task's stop, add also stop_kind (design, scope, order, naming, other) and recommend_answer (yes, no or none), the recommendation as an answer. A design that edits existing tests names them in edits_tests (repository-relative paths, each also on the question's first line): the person's yes lets the merge gate pass edits of exactly those files. Set owner true only where the person has said the decision is theirs, or a rule requires it: the operator's answer to it is refused, and an add never clears the mark. A question that asks for more than 5 diff rounds or 3 design rounds of a task gives review_rounds (the rounds in all, or unlimited), named on the question's first line and in the plain question, and for design rounds review_kind design, the word design on the first line and no stop_kind design: only the person's own yes to it sets such an allowance, and that yes raises the task's allowance to the entry's number by itself. plain holds the question again in plain words, in the conversation language (question, if_yes, if_no, recommend, why, and background where the entry has one), and in language the code of the language they are written in (words in another are refused): what the person reads first; escalate needs it once a conversation language is set. count gives the answers of a period (from, to) by who decided and who entered them, and apart from them explain_asked, the person's requests for more explanation. explained (id, text, and optionally language and plain) records your explanation after the person asked for more explanation of an entry (makibad's notice says so): the entry stayed open with no answer; with plain it rewrites the plain words the entry holds, only where they were written for it, and the entry keeps its number. set_aside (id, reason) is the secretary's own: it sets aside the entry of a step auto mode refused for the secretary when nothing needs it, with a one-line reason; the entry leaves the person's list but stays listed with the reason, and the person can still answer or withdraw it. After the anomaly unasked_question (a turn of yours that ended with a question to the person and no pending entry), give add or escalate covers, the turn key the notice names; when an entry already holds that question, escalate with its id and covers links it (also an escalated or answered one) instead of making another; if no question to the person was meant, not_pending with covers and why no_question, or why no_task for a question no task can hold. shell_step records a step only the person's own shell can do, never only in the conversation: step setting (key, value, and project for a project's key) or step restart (how: down_up for makiba down && makiba up, which relaunches the workers, restart for makiba restart; after, the id of the setting or install step it must follow) or step install (version, a release like 0.6.0: the cargo install of that tag) or step setup (repo, OWNER/NAME: makiba setup OWNER/NAME; one step per project); an install or setup step may also give after, the id of any shell step it must follow; why (one line, in the conversation language) and optionally task. makibad builds the command, puts it on the person's screen, runs nothing and changes no setting; nobody answers it yes or no. makibad withdraws it and tells you when it sees it done: the setting reads the value back, or makibad started again (for down_up, after a makiba down and the makiba up that relaunched the runs), the installed makiba reads that version or a newer one, or that project's setup was applied; after an after, only once that step is done.",
             Map::from_iter(
                 [
                     (
@@ -17126,8 +17162,11 @@ fn tool(v: Verb) -> Value {
                     // Issue 2176: `shell_step`'s parts.
                     (
                         "step".into(),
-                        json!({"type": "string", "enum": ["setting", "restart"]}),
+                        json!({"type": "string", "enum": ["setting", "restart", "install", "setup"]}),
                     ),
+                    // Issue 2217: `install`'s release and `setup`'s repository.
+                    ("version".into(), text.clone()),
+                    ("repo".into(), text.clone()),
                     ("key".into(), text.clone()),
                     ("value".into(), text.clone()),
                     ("project".into(), text.clone()),
