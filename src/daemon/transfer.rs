@@ -342,56 +342,29 @@ pub fn ask(
         "task": task, "name": name, "size": size, "sha256": sha, "blob": blob, "reason": reason,
         "launch": launch, "worktree": worktree,
     });
-    let id = match range {
-        Some(range) => {
+    let id = super::admit::put_to_person(
+        w,
+        super::admit::OwnerAsk {
+            task,
+            range,
+            line: LINE,
+            question,
+            background,
+            if_yes,
+            if_no,
+            recommend,
+            why,
+            object: vec![("transfer", object)],
+        },
+        || {
             let n: i64 = w.conn().query_row(
                 "SELECT count(*) FROM events WHERE kind = 'transfer_asked'",
                 [],
                 |r| r.get(0),
             )?;
-            let (id, _) = super::belt::stop(
-                w,
-                &super::belt::Stop {
-                    range,
-                    task: Some(task),
-                    line: LINE,
-                    key: format!("{LINE}:{task}:{}", n + 1),
-                    question: question.clone(),
-                    background,
-                    if_yes,
-                    if_no,
-                    recommend,
-                    why,
-                    recommend_answer: "none",
-                    more: json!({"owner": true, "transfer": object}),
-                },
-            )?;
-            id
-        }
-        None => {
-            let context = json!({
-                "stop_line": LINE, "by": "makibad", "to": crate::spec::AGENT_PERSON,
-                "owner": true, "background": background, "if_yes": if_yes, "if_no": if_no,
-                "recommend": recommend, "why": why, "recommend_answer": "none",
-                "transfer": object,
-            });
-            w.conn().execute(
-                "INSERT INTO pending (run_id, kind, question, context_json, status)
-                 VALUES ((SELECT id FROM runs WHERE task_id = ?1), 'question', ?2, ?3, 'escalated')",
-                params![task, question, context.to_string()],
-            )?;
-            let id = w.conn().last_insert_rowid();
-            super::door::notice(
-                w,
-                crate::spec::AGENT_SECRETARY,
-                task,
-                &format!(
-                    "Pending entry {id} is escalated for the person: {question} Put it to the person; only the person answers it, never typed."
-                ),
-            )?;
-            id
-        }
-    };
+            Ok(format!("{LINE}:{task}:{}", n + 1))
+        },
+    )?;
     let path = staged(&state, id, &name);
     if let Err(e) = stage(&path, &bytes) {
         let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
@@ -551,19 +524,10 @@ fn place(
 /// kept folder, `file_transferred` is recorded, the staged copy is removed, and the worker is told
 /// and woken.
 pub fn granted(w: &StateWriter, id: i64) -> Result<std::result::Result<(), String>> {
-    let row: Option<(Option<String>, String)> = w
-        .conn()
-        .query_row(
-            "SELECT r.task_id, p.context_json FROM pending p LEFT JOIN runs r ON r.id = p.run_id
-             WHERE p.id = ?1",
-            [id],
-            |r| r.try_into(),
-        )
-        .optional()?;
-    let Some((Some(task), context)) = row else {
-        return Ok(Err(format!("pending entry {id} belongs to no run")));
+    let (task, context) = match super::admit::entry_task_context(w, id)? {
+        Ok(r) => r,
+        Err(why) => return Ok(Err(why)),
     };
-    let context = crate::pending::PendingContext::lossy(&context);
     let t = context.transfer().cloned().unwrap_or(Value::Null);
     let (Some(name), Some(sha), Some(size), Some(launch), Some(worktree)) = (
         t["name"].as_str(),

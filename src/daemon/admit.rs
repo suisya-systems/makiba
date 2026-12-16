@@ -138,8 +138,21 @@ pub fn ask(
     let object = json!({
         "task": task, "refusal": refusal, "head": head, "files": files, "reason": reason,
     });
-    let id = match range {
-        Some(range) => {
+    let id = put_to_person(
+        w,
+        OwnerAsk {
+            task,
+            range,
+            line: LINE,
+            question,
+            background,
+            if_yes,
+            if_no,
+            recommend,
+            why,
+            object: vec![("admit", object)],
+        },
+        || {
             let k: i64 = c.query_row(
                 "SELECT count(*) FROM pending p JOIN runs r ON r.id = p.run_id
                   WHERE r.task_id = ?1 AND json_valid(p.context_json)
@@ -147,58 +160,115 @@ pub fn ask(
                 [task],
                 |r| r.get(0),
             )?;
-            let (id, _) = super::belt::stop(
-                w,
-                &super::belt::Stop {
-                    range,
-                    task: Some(task),
-                    line: LINE,
-                    key: format!("{LINE}:{task}:{}", k + 1),
-                    question: question.clone(),
-                    background,
-                    if_yes,
-                    if_no,
-                    recommend,
-                    why,
-                    recommend_answer: "none",
-                    more: json!({"owner": true, "admit": object}),
-                },
-            )?;
-            id
-        }
-        None => {
-            let context = json!({
-                "stop_line": LINE, "by": "makibad", "to": crate::spec::AGENT_PERSON,
-                "owner": true, "background": background, "if_yes": if_yes, "if_no": if_no,
-                "recommend": recommend, "why": why, "recommend_answer": "none",
-                "admit": object,
-            });
-            c.execute(
-                "INSERT INTO pending (run_id, kind, question, context_json, status)
-                 VALUES ((SELECT id FROM runs WHERE task_id = ?1), 'question', ?2, ?3, 'escalated')",
-                params![task, question, context.to_string()],
-            )?;
-            let id = c.last_insert_rowid();
-            super::door::notice(
-                w,
-                crate::spec::AGENT_SECRETARY,
-                task,
-                &format!(
-                    "Pending entry {id} is escalated for the person: {question} Put it to the person; only the person answers it, never typed."
-                ),
-            )?;
-            id
-        }
-    };
+            Ok(format!("{LINE}:{task}:{}", k + 1))
+        },
+    )?;
     Ok(Ok(
         json!({"pending_id": id, "files": n, "refusal": refusal}),
     ))
 }
 
-/// The person's yes to admit entry `id`, in the answer's transaction: `Err` with why when it is
-/// refused (nothing is recorded), else `files_admitted` from the entry's own list, and the worker
-/// is told and woken.
-pub fn granted(w: &StateWriter, id: i64) -> Result<std::result::Result<(), String>> {
+/// One question only the person answers, for `put_to_person`: the texts, and the entry's own
+/// object(s) kept under their context keys (`admit`, `transfer`, `read_path` with `project`).
+pub(super) struct OwnerAsk<'a> {
+    pub(super) task: &'a str,
+    /// The run's range: a belt stop when there is one, else an escalated entry.
+    pub(super) range: Option<i64>,
+    pub(super) line: &'a str,
+    pub(super) question: String,
+    pub(super) background: String,
+    pub(super) if_yes: String,
+    pub(super) if_no: String,
+    pub(super) recommend: &'a str,
+    pub(super) why: &'a str,
+    pub(super) object: Vec<(&'a str, Value)>,
+}
+
+/// Put the question to the person and return the entry's id: a belt stop (its key from `key`,
+/// read only when there is a range) for a run of a range, else an `escalated` entry and a notice
+/// to the secretary. In the caller's transaction.
+pub(super) fn put_to_person(
+    w: &StateWriter,
+    ask: OwnerAsk,
+    key: impl FnOnce() -> Result<String>,
+) -> Result<i64> {
+    let OwnerAsk {
+        task,
+        range,
+        line,
+        question,
+        background,
+        if_yes,
+        if_no,
+        recommend,
+        why,
+        object,
+    } = ask;
+    if let Some(range) = range {
+        let mut more = serde_json::Map::new();
+        more.insert("owner".into(), json!(true));
+        for (k, v) in object {
+            more.insert(k.into(), v);
+        }
+        let (id, _) = super::belt::stop(
+            w,
+            &super::belt::Stop {
+                range,
+                task: Some(task),
+                line,
+                key: key()?,
+                question,
+                background,
+                if_yes,
+                if_no,
+                recommend,
+                why,
+                recommend_answer: "none",
+                more: Value::Object(more),
+            },
+        )?;
+        return Ok(id);
+    }
+    let mut context = serde_json::Map::new();
+    for (k, v) in [
+        ("stop_line", json!(line)),
+        ("by", json!("makibad")),
+        ("to", json!(crate::spec::AGENT_PERSON)),
+        ("owner", json!(true)),
+        ("background", json!(background)),
+        ("if_yes", json!(if_yes)),
+        ("if_no", json!(if_no)),
+        ("recommend", json!(recommend)),
+        ("why", json!(why)),
+        ("recommend_answer", json!("none")),
+    ] {
+        context.insert(k.into(), v);
+    }
+    for (k, v) in object {
+        context.insert(k.into(), v);
+    }
+    w.conn().execute(
+        "INSERT INTO pending (run_id, kind, question, context_json, status)
+         VALUES ((SELECT id FROM runs WHERE task_id = ?1), 'question', ?2, ?3, 'escalated')",
+        params![task, question, Value::Object(context).to_string()],
+    )?;
+    let id = w.conn().last_insert_rowid();
+    super::door::notice(
+        w,
+        crate::spec::AGENT_SECRETARY,
+        task,
+        &format!(
+            "Pending entry {id} is escalated for the person: {question} Put it to the person; only the person answers it, never typed."
+        ),
+    )?;
+    Ok(id)
+}
+
+/// The task and the parsed context of pending entry `id`, or why it belongs to no run.
+pub(super) fn entry_task_context(
+    w: &StateWriter,
+    id: i64,
+) -> Result<std::result::Result<(String, crate::pending::PendingContext), String>> {
     let row: Option<(Option<String>, String)> = w
         .conn()
         .query_row(
@@ -211,7 +281,17 @@ pub fn granted(w: &StateWriter, id: i64) -> Result<std::result::Result<(), Strin
     let Some((Some(task), context)) = row else {
         return Ok(Err(format!("pending entry {id} belongs to no run")));
     };
-    let context = crate::pending::PendingContext::lossy(&context);
+    Ok(Ok((task, crate::pending::PendingContext::lossy(&context))))
+}
+
+/// The person's yes to admit entry `id`, in the answer's transaction: `Err` with why when it is
+/// refused (nothing is recorded), else `files_admitted` from the entry's own list, and the worker
+/// is told and woken.
+pub fn granted(w: &StateWriter, id: i64) -> Result<std::result::Result<(), String>> {
+    let (task, context) = match entry_task_context(w, id)? {
+        Ok(r) => r,
+        Err(why) => return Ok(Err(why)),
+    };
     let a = context.admit().cloned().unwrap_or(Value::Null);
     let (Some(refusal), Some(head), Some(files)) = (
         a["refusal"].as_i64(),

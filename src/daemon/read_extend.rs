@@ -416,46 +416,22 @@ fn ask(w: &StateWriter, task: &str, message: i64, path: &str) -> Result<i64> {
     let if_no = "Nothing opens; the worker goes on without it.".to_string();
     let recommend = "None: makiba cannot tell whether the task needs it.";
     let why = "Only the worker knows what it needed the path for.";
-    if let Some(range) = range {
-        let (id, _) = super::belt::stop(
-            w,
-            &super::belt::Stop {
-                range,
-                task: Some(task),
-                line: LINE,
-                key: format!("{LINE}:{task}:{message}"),
-                question,
-                background,
-                if_yes,
-                if_no,
-                recommend,
-                why,
-                recommend_answer: "none",
-                more: json!({"owner": true, "read_path": path, "project": project}),
-            },
-        )?;
-        return Ok(id);
-    }
-    let context = json!({
-        "stop_line": LINE, "by": "makibad", "to": crate::spec::AGENT_PERSON, "owner": true,
-        "read_path": path, "project": project, "background": background, "if_yes": if_yes,
-        "if_no": if_no, "recommend": recommend, "why": why, "recommend_answer": "none",
-    });
-    w.conn().execute(
-        "INSERT INTO pending (run_id, kind, question, context_json, status)
-         VALUES ((SELECT id FROM runs WHERE task_id = ?1), 'question', ?2, ?3, 'escalated')",
-        params![task, question, context.to_string()],
-    )?;
-    let id = w.conn().last_insert_rowid();
-    super::door::notice(
+    super::admit::put_to_person(
         w,
-        crate::spec::AGENT_SECRETARY,
-        task,
-        &format!(
-            "Pending entry {id} is escalated for the person: {question} Put it to the person; only the person answers it, never typed."
-        ),
-    )?;
-    Ok(id)
+        super::admit::OwnerAsk {
+            task,
+            range,
+            line: LINE,
+            question,
+            background,
+            if_yes,
+            if_no,
+            recommend,
+            why,
+            object: vec![("read_path", json!(path)), ("project", json!(project))],
+        },
+        || Ok(format!("{LINE}:{task}:{message}")),
+    )
 }
 
 /// The path pending entry `id` asks about, when it is such an entry.
