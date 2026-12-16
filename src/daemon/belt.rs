@@ -241,8 +241,6 @@ mod surface;
 mod verb;
 
 pub(crate) use self::admission::{issue_model, local_refs_on_lines};
-#[cfg(test)]
-pub(super) use self::fill::ahead_of;
 pub(super) use self::fill::{AWAITED, is_current_pr_sql, issue_text, named};
 use self::fill::{
     built_waits, count, dispatch, fresh_read, global_free, held_checks, next_candidate, open_runs,
@@ -265,6 +263,14 @@ pub(super) use self::surface::{in_force_line, one_range, recorded_capacity};
 pub use self::surface::{read_belt, read_ranges, read_ranges_with};
 pub(super) use self::verb::{approve_check, closed_on_github, range, range_checked};
 use self::verb::{closed_check, end_range, left_inside, slug_of, still_running};
+// Paths belt.rs gave before the split that no caller names today; kept so
+// that every path outside the module stays as it was.
+#[allow(unused_imports)]
+pub(super) use self::fill::ahead_of;
+#[allow(unused_imports)]
+pub(crate) use self::lane::is_lane;
+#[allow(unused_imports)]
+pub(super) use self::verb::{Answer, Closed, ClosedCheck};
 #[cfg(test)]
 use self::{admission::*, fill::*, read::*, surface::*, verb::*};
 
