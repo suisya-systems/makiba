@@ -18,7 +18,14 @@ bin=$1/bin
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$VERSION/cargo-nextest-$VERSION-$TARGET.tar.gz"
-curl -fsSL --retry 3 "$url" -o "$work/archive" || { echo "install-nextest: cannot fetch $url" >&2; exit 1; }
+# curl's own --retry skips a connection reset (exit 35), so the fetch is tried up to 4 times here
+# (Issue 2238). Only the fetch is retried: the SHA-256 check below runs on whatever the last fetch left.
+attempt=1
+until curl -fsSL --retry 3 "$url" -o "$work/archive"; do
+  [ "$attempt" -lt 4 ] || { echo "install-nextest: cannot fetch $url" >&2; exit 1; }
+  attempt=$((attempt + 1))
+  sleep "${NEXTEST_RETRY_DELAY:-2}"
+done
 got=$(sha256sum "$work/archive" | cut -d' ' -f1)
 if [ "$got" != "$SHA256" ]; then
   echo "install-nextest: SHA-256 of $url is $got, the pin says $SHA256; nothing installed" >&2
