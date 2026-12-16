@@ -10,10 +10,11 @@
 //! repository: its record is `<state>/git-hooks/auto-refused-secretary/<tool_use_id>.json`, the
 //! state folder named by `MAKIBA_STATE_DIR` as its launch sets it, where its sandbox cannot write.
 
+use super::full_suite::{folder, git};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 
 /// The folder of the records under the hooks path.
 pub const DIR: &str = "auto-refused";
@@ -97,37 +98,4 @@ fn of_the_task(payload: &Value) -> Result<PathBuf, String> {
     )?;
     let task = Path::new(&common).file_name().ok_or("no git folder")?;
     Ok(Path::new(&hooks).join(DIR).join(task))
-}
-
-// `git` and `folder` are as in `full_suite`.
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args.first().unwrap_or(&""),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .trim_end_matches('\n')
-        .to_string())
-}
-
-/// The agent's folder: `CLAUDE_PROJECT_DIR`, else the payload's `cwd`, else the current folder.
-fn folder(payload: &Value) -> PathBuf {
-    if let Some(d) = std::env::var_os("CLAUDE_PROJECT_DIR").filter(|d| !d.is_empty()) {
-        return PathBuf::from(d);
-    }
-    let cwd = super::field(payload, "/cwd");
-    if !cwd.is_empty() {
-        return PathBuf::from(cwd);
-    }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }

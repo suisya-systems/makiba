@@ -498,6 +498,20 @@ fn mode_here() -> &'static str {
     crate::daemon::gate::mode_of(std::env::var(crate::daemon::gate::MODE_ENV).ok().as_deref()).0
 }
 
+/// A query of `cols` from the newest event of `kind` that the `makibad` of the `dispatcher` row
+/// recorded: one whose pid is that row's, written at or after that row's start, so a record of an
+/// earlier `makibad` (even one with the same pid) is not read. `kind` is a literal of this file.
+fn newest_of_this_start(cols: &str, kind: &str) -> String {
+    format!(
+        "SELECT {cols}
+         FROM events e JOIN dispatcher d ON d.id = 1
+         WHERE e.kind = '{kind}'
+           AND json_extract(e.payload_json, '$.pid') = d.pid
+           AND e.occurred_at >= d.started_at
+         ORDER BY e.id DESC LIMIT 1"
+    )
+}
+
 /// The mode the running `makibad` recorded in its `dispatcher_started` (Issue 383): the newest
 /// such event of the pid in `dispatcher`, written at or after that row's start, so a record of an
 /// earlier `makibad` (even one with the same pid) is not read. None when `makibad` is not
@@ -508,12 +522,10 @@ fn recorded_mode(conn: &Connection, running: bool) -> Option<String> {
     }
     let value: Option<String> = conn
         .query_row(
-            "SELECT json_extract(e.payload_json, '$.merge_approval_mode')
-             FROM events e JOIN dispatcher d ON d.id = 1
-             WHERE e.kind = 'dispatcher_started'
-               AND json_extract(e.payload_json, '$.pid') = d.pid
-               AND e.occurred_at >= d.started_at
-             ORDER BY e.id DESC LIMIT 1",
+            &newest_of_this_start(
+                "json_extract(e.payload_json, '$.merge_approval_mode')",
+                "dispatcher_started",
+            ),
             [],
             |r| r.get(0),
         )
@@ -529,12 +541,10 @@ fn recorded_mode(conn: &Connection, running: bool) -> Option<String> {
 /// newest start of a build before Issue 411 has no session.
 fn recorded_session(conn: &Connection) -> Option<String> {
     conn.query_row(
-        "SELECT json_extract(e.payload_json, '$.base_session')
-         FROM events e JOIN dispatcher d ON d.id = 1
-         WHERE e.kind = 'dispatcher_started'
-           AND json_extract(e.payload_json, '$.pid') = d.pid
-           AND e.occurred_at >= d.started_at
-         ORDER BY e.id DESC LIMIT 1",
+        &newest_of_this_start(
+            "json_extract(e.payload_json, '$.base_session')",
+            "dispatcher_started",
+        ),
         [],
         |r| r.get(0),
     )
@@ -547,13 +557,11 @@ fn recorded_session(conn: &Connection) -> Option<String> {
 /// false when it recorded none (a build before this one).
 fn recorded_upgrade(conn: &Connection) -> (Option<String>, bool) {
     conn.query_row(
-        "SELECT json_extract(e.payload_json, '$.version'),
-                coalesce(json_extract(e.payload_json, '$.can_upgrade'), 0)
-         FROM events e JOIN dispatcher d ON d.id = 1
-         WHERE e.kind = 'dispatcher_started'
-           AND json_extract(e.payload_json, '$.pid') = d.pid
-           AND e.occurred_at >= d.started_at
-         ORDER BY e.id DESC LIMIT 1",
+        &newest_of_this_start(
+            "json_extract(e.payload_json, '$.version'),
+                coalesce(json_extract(e.payload_json, '$.can_upgrade'), 0)",
+            "dispatcher_started",
+        ),
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
@@ -565,12 +573,7 @@ fn recorded_upgrade(conn: &Connection) -> (Option<String>, bool) {
 /// last read gave no version.
 fn recorded_release(conn: &Connection) -> Option<String> {
     conn.query_row(
-        "SELECT json_extract(e.payload_json, '$.version')
-         FROM events e JOIN dispatcher d ON d.id = 1
-         WHERE e.kind = 'release_read'
-           AND json_extract(e.payload_json, '$.pid') = d.pid
-           AND e.occurred_at >= d.started_at
-         ORDER BY e.id DESC LIMIT 1",
+        &newest_of_this_start("json_extract(e.payload_json, '$.version')", "release_read"),
         [],
         |r| r.get(0),
     )
@@ -584,12 +587,10 @@ fn recorded_release(conn: &Connection) -> Option<String> {
 fn build_behind(conn: &Connection) -> (Option<String>, Option<Value>) {
     let build: Option<String> = conn
         .query_row(
-            "SELECT json_extract(e.payload_json, '$.build_commit')
-             FROM events e JOIN dispatcher d ON d.id = 1
-             WHERE e.kind = 'dispatcher_started'
-               AND json_extract(e.payload_json, '$.pid') = d.pid
-               AND e.occurred_at >= d.started_at
-             ORDER BY e.id DESC LIMIT 1",
+            &newest_of_this_start(
+                "json_extract(e.payload_json, '$.build_commit')",
+                "dispatcher_started",
+            ),
             [],
             |r| r.get(0),
         )
@@ -597,12 +598,7 @@ fn build_behind(conn: &Connection) -> (Option<String>, Option<Value>) {
         .flatten();
     let behind: Option<String> = conn
         .query_row(
-            "SELECT e.payload_json
-             FROM events e JOIN dispatcher d ON d.id = 1
-             WHERE e.kind = 'build_behind'
-               AND json_extract(e.payload_json, '$.pid') = d.pid
-               AND e.occurred_at >= d.started_at
-             ORDER BY e.id DESC LIMIT 1",
+            &newest_of_this_start("e.payload_json", "build_behind"),
             [],
             |r| r.get(0),
         )

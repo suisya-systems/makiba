@@ -266,7 +266,7 @@ fn targets(w: &[Tok]) -> bool {
     wide || !narrowed
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(super) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -287,7 +287,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// The agent's folder: `CLAUDE_PROJECT_DIR`, else the payload's `cwd`, else the current folder.
-fn folder(payload: &Value) -> PathBuf {
+pub(super) fn folder(payload: &Value) -> PathBuf {
     if let Some(d) = std::env::var_os("CLAUDE_PROJECT_DIR").filter(|d| !d.is_empty()) {
         return PathBuf::from(d);
     }

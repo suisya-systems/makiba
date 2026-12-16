@@ -2308,7 +2308,7 @@ fn record_result_lines(
                     "The CI watch of {}#{} at {short} ended without a result: {reason}. {}Run `makiba pr pushed` again for this head to watch it again.",
                     d.repo,
                     d.pr,
-                    if retries_done(w.conn(), &d.repo, d.pr, &d.head)? > 0 {
+                    if watch_events(w.conn(), "ci_watch_retried", &d.repo, d.pr, &d.head)? > 0 {
                         "makibad watched this head again and it ended the same way. "
                     } else {
                         ""
@@ -2322,8 +2322,8 @@ fn record_result_lines(
         if let Outcome::Failed(reason) = &d.outcome
             && retryable(reason)
             && !known_without_ci(w.conn(), &d.repo, reason)?
-            && retries_done(w.conn(), &d.repo, d.pr, &d.head)? < retries
-            && ends_without_result(w.conn(), &d.repo, d.pr, &d.head)? < retries
+            && watch_events(w.conn(), "ci_watch_retried", &d.repo, d.pr, &d.head)? < retries
+            && watch_events(w.conn(), "ci_watch_failed", &d.repo, d.pr, &d.head)? < retries
         {
             w.append_event(&NewEvent {
                 kind,
@@ -3219,28 +3219,17 @@ fn known_without_ci(c: &Connection, repo: &str, reason: &str) -> Result<bool> {
     )?)
 }
 
-/// How many times makibad watched `head` of `repo#pr` again (`ci_watch_retried`).
-fn retries_done(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<i64> {
+/// How many `kind` events makibad recorded for `head` of `repo#pr`: with `ci_watch_retried`, how
+/// many times it watched that head again; with `ci_watch_failed`, how many watches of it already
+/// ended without a result, so that an activation another path begins again (the attempt scout)
+/// cannot keep the secretary from hearing for good.
+fn watch_events(c: &Connection, kind: &str, repo: &str, pr: i64, head: &str) -> Result<i64> {
     Ok(c.query_row(
-        "SELECT COUNT(*) FROM events WHERE kind = 'ci_watch_retried'
-           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-           AND json_extract(payload_json, '$.pr') = ?2
-           AND json_extract(payload_json, '$.head_oid') = ?3",
-        params![repo, pr, head],
-        |r| r.get(0),
-    )?)
-}
-
-/// How many watches of `head` of `repo#pr` already ended without a result (`ci_watch_failed`),
-/// so that an activation another path begins again (the attempt scout) cannot keep the
-/// secretary from hearing for good.
-fn ends_without_result(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<i64> {
-    Ok(c.query_row(
-        "SELECT COUNT(*) FROM events WHERE kind = 'ci_watch_failed'
-           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-           AND json_extract(payload_json, '$.pr') = ?2
-           AND json_extract(payload_json, '$.head_oid') = ?3",
-        params![repo, pr, head],
+        "SELECT COUNT(*) FROM events WHERE kind = ?1
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?2)
+           AND json_extract(payload_json, '$.pr') = ?3
+           AND json_extract(payload_json, '$.head_oid') = ?4",
+        params![kind, repo, pr, head],
         |r| r.get(0),
     )?)
 }
@@ -3333,7 +3322,7 @@ fn watch_again(w: &StateWriter, delay: Duration, retries: i64) -> Result<()> {
                 )
                 .optional()?
                 .flatten();
-            let done = retries_done(c, &repo, pr, &head)?;
+            let done = watch_events(c, "ci_watch_retried", &repo, pr, &head)?;
             let old_stamp: String = c.query_row(
                 "SELECT started_at FROM pr_watches WHERE id = ?1",
                 [id],
