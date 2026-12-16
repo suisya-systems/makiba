@@ -443,6 +443,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
 pub const COMMAND_ARGS_PATHS: &[&str] = &[
     "$.abandon",
     "$.action",
+    "$.answer",
     "$.auto.approvable",
     "$.base",
     "$.covers",
