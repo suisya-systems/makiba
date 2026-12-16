@@ -743,8 +743,10 @@ fn a_kind_named_only_in_spec_rs_is_not_named_in_src() {
 }
 
 /// Each `fn close` that begins a line of `text` (bare or with a visibility), from its line to the
-/// line before its closing brace at the margin, labelled `<path> fn close`, in text order.
+/// line before its closing brace at the margin, labelled `<path> fn close`, in text order. The
+/// start of the text begins a line too.
 fn close_fns(path: &str, text: &str) -> Vec<(String, String)> {
+    let text = format!("\n{text}");
     let mut found = Vec::new();
     for head in [
         "\nfn close(",
@@ -764,6 +766,29 @@ fn close_fns(path: &str, text: &str) -> Vec<(String, String)> {
         .into_iter()
         .map(|(_, body)| (format!("{path} fn close"), body))
         .collect()
+}
+
+#[test]
+fn every_fn_close_that_begins_a_line_is_found() {
+    let first = "pub(super) fn close(c: &C) {\n    one();\n}\n";
+    let later = "use x;\n\nfn close(c: &C) {\n    two();\n}\n";
+    let inner = "fn f() {\n    fn close() {}\n}\nimpl X {\n    pub fn close(&self) {}\n}\n";
+    assert_eq!(
+        close_fns("a.rs", first),
+        [(
+            "a.rs fn close".to_string(),
+            "\npub(super) fn close(c: &C) {\n    one();".to_string()
+        )]
+    );
+    assert_eq!(
+        close_fns("b.rs", later),
+        [(
+            "b.rs fn close".to_string(),
+            "\nfn close(c: &C) {\n    two();".to_string()
+        )]
+    );
+    assert_eq!(close_fns("c.rs", &format!("{first}{later}")).len(), 2);
+    assert!(close_fns("d.rs", inner).is_empty());
 }
 
 /// The SQL text of `fn close` of src/daemon/door.rs and of the `.rs` files of its module folder
