@@ -116,4 +116,4 @@ jobs:
         run: |
           sh scripts/release-manifest.sh check "$VERSION" dist
           gh release create "v$VERSION" dist/*.tar.gz dist/manifest.json scripts/install.sh \
-            --verify-tag --title "makiba $VERSION" --notes "Install: see docs/installing.md"
+            --verify-tag --title "makiba $VERSION" --notes "Install: see docs/installing.md" --generate-notes
