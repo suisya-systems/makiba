@@ -1237,7 +1237,7 @@ fn prompt(
             "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {LEFT_OUT}{rules}{same} {CUT} {FORM}"
         )
     } else {
-        diff_prompt(question, rules, refactor, same_checks)
+        diff_prompt_with(question, rules, refactor, accepted, same_checks)
     }
 }
 
@@ -1245,11 +1245,24 @@ fn prompt(
 /// that hold for any repository.
 const REFACTOR_OBSERVABLE: &str = "A change that only moves where a log records its source location (file and line), such as a moved call site or calls routed through one function that reports its caller (Rust `#[track_caller]` and the like), is not observable behaviour by that alone; what the log line says besides the location still counts. In a repository whose own instructions (AGENTS.md or CLAUDE.md) state that nothing outside it builds against its code, a moved item's old internal path need not stay re-exported, as long as no file of the repository still names the old path; elsewhere a public path that is gone is a change a caller of a public item can observe.";
 
-/// The reader's prompt for a diff round: the text `prompt` gives when `design` is false.
+/// The reader's prompt for a diff round: the text `prompt` gives when `design` is false, for a
+/// round given no accepted changes.
 pub fn diff_prompt(
     question: Option<&str>,
     rules: bool,
     refactor: Option<&str>,
+    same_checks: bool,
+) -> String {
+    diff_prompt_with(question, rules, refactor, false, same_checks)
+}
+
+/// `diff_prompt`; a refactor-only round with `accepted` (Issue 2269) also names `ACCEPTED_FILE`
+/// and says how a change that matches an acceptance in it is listed.
+fn diff_prompt_with(
+    question: Option<&str>,
+    rules: bool,
+    refactor: Option<&str>,
+    accepted: bool,
     same_checks: bool,
 ) -> String {
     let asked = match question {
@@ -1266,12 +1279,22 @@ pub fn diff_prompt(
         String::new()
     };
     // Issue 1103: a change declared refactor-only lands without a failing test only on a
-    // passed round that was asked to check the claim.
+    // passed round that was asked to check the claim. Issue 2269: the changes the person accepted
+    // at design, which makibad read from the ledger, are not counted against the claim.
     let refactor = match refactor {
-        Some(r) => format!(
-            " The change declares itself refactor-only (trailer `{}: {r}`): it must change no behaviour that a user, a caller of a public item, a test or CI can observe. {REFACTOR_OBSERVABLE} List every change of behaviour you find as a [Blocker], and say under a line `REFACTOR:` whether the claim holds.",
-            super::gate::REFACTOR
-        ),
+        Some(r) => {
+            let accepted = if accepted {
+                format!(
+                    " The person accepted, in their own yes to this task's design, the behaviour changes written in {ACCEPTED_FILE} here (makibad read them from the ledger, not from the worker): read it. List a change of behaviour that matches one of them, and goes no further than it, as a [Minor] that names that acceptance (its pending entry), not as a [Blocker], and do not count it against the claim. A defect, or a change beyond the accepted difference, is a finding as before."
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                " The change declares itself refactor-only (trailer `{}: {r}`): it must change no behaviour that a user, a caller of a public item, a test or CI can observe. {REFACTOR_OBSERVABLE} List every change of behaviour you find as a [Blocker], and say under a line `REFACTOR:` whether the claim holds.{accepted}",
+                super::gate::REFACTOR
+            )
+        }
         None => String::new(),
     };
     let same = if same_checks {
