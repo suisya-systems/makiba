@@ -82,6 +82,9 @@ pub const DIFF_FILE: &str = "MAKIBA_REVIEW.diff";
 pub const NOTE_FILE: &str = "MAKIBA_DESIGN.md";
 /// The path rules of the base that apply to the change (Issue 1010, `review_rules`).
 pub const RULES_FILE: &str = "MAKIBA_RULES.md";
+/// Issue 2269: the behaviour changes the person accepted in their own yes to the task's design,
+/// read from the ledger, for a diff round on a change declared refactor-only.
+pub const ACCEPTED_FILE: &str = "MAKIBA_ACCEPTED.md";
 /// The longest note a diff round takes, in bytes: the note goes into the reader's prompt, which
 /// codex takes as one argument, and Linux refuses an argument over 128 KiB (`MAX_ARG_STRLEN`).
 pub const QUESTION_MAX: usize = 32 * 1024;
@@ -295,6 +298,12 @@ impl Snapshot {
     fn has_rules(&self) -> bool {
         self.tree.join(RULES_FILE).is_file()
     }
+
+    /// Whether makibad gave the reader the changes the person accepted at design (Issue 2269):
+    /// `snapshot` leaves a file of `ACCEPTED_FILE`'s name in the tree only when it wrote one.
+    fn has_accepted(&self) -> bool {
+        self.tree.join(ACCEPTED_FILE).is_file()
+    }
 }
 
 impl Drop for Snapshot {
@@ -324,7 +333,9 @@ fn plain(s: &str) -> bool {
 /// Write the snapshot of the run `task`: the base is the branch's own (Issue 779), the merge-base
 /// of the run's `HEAD` with the project clone's `origin/<branch>` (or its local branch), so a
 /// `main` that moved on after the branch started is neither named nor diffed from; the head is
-/// the run's `HEAD`; both commit ids read by makibad.
+/// the run's `HEAD`; both commit ids read by makibad. Issue 2269: `accepted` (entry id, the
+/// person's words) is written to `ACCEPTED_FILE` for a diff round on a change declared
+/// refactor-only; any other round's tree holds no file of that name.
 pub fn snapshot(
     places: &Places,
     task: &str,
@@ -332,6 +343,7 @@ pub fn snapshot(
     branch: &str,
     workplace: &Path,
     note: Option<&str>,
+    accepted: &[(i64, String)],
 ) -> Result<Snapshot, String> {
     if !plain(branch) {
         return Err(format!(
@@ -490,6 +502,17 @@ pub fn snapshot(
     match &rules {
         Some(r) => write(RULES_FILE, r.as_bytes())?,
         None => remove_in(&snap.tree, &snap.tree.join(RULES_FILE))?,
+    }
+    // Issue 2269: a file of the accepted file's name is makibad's alone, as the rules file is: a
+    // worker's file of that name is taken out, so no worker can pass its words for the person's.
+    if note.is_none() && snap.refactor.is_some() && !accepted.is_empty() {
+        let text: String = accepted
+            .iter()
+            .map(|(id, words)| format!("## pending entry {id}\n\n{}\n\n", words.trim()))
+            .collect();
+        write(ACCEPTED_FILE, text.as_bytes())?;
+    } else {
+        remove_in(&snap.tree, &snap.tree.join(ACCEPTED_FILE))?;
     }
     if let Some(n) = note {
         write(NOTE_FILE, n.as_bytes())?;
@@ -788,7 +811,7 @@ impl Targets {
                     snap.changed
                         .iter()
                         .map(String::as_str)
-                        .filter(|n| *n != RULES_FILE),
+                        .filter(|n| *n != RULES_FILE && *n != ACCEPTED_FILE),
                 )
                 .collect()
         };
@@ -1185,12 +1208,14 @@ fn said_same(message: &str) -> bool {
 /// The reader's prompt. A diff round's `question` (the review call's note, Issue 551) is shown to
 /// the reader as the question of the worker or the secretary who asked for the round, and the
 /// answer is asked to address it. A round with `rules` names the rules file (Issue 1010; a design
-/// round too, Issue 1045).
+/// round too, Issue 1045). A refactor-only round with `accepted` names the file of the changes the
+/// person accepted at design (Issue 2269).
 fn prompt(
     design: bool,
     question: Option<&str>,
     rules: bool,
     refactor: Option<&str>,
+    accepted: bool,
     same_checks: bool,
     design_held: Option<Vec<String>>,
 ) -> String {
@@ -1227,11 +1252,22 @@ fn prompt(
         };
         // Issue 1103: a change declared refactor-only lands without a failing test only on a
         // passed round that was asked to check the claim.
+        // Issue 2269: the changes the person accepted in their own yes to the task's design, which
+        // makibad read from the ledger, are not counted against the claim.
         let refactor = match refactor {
-            Some(r) => format!(
-                " The change declares itself refactor-only (trailer `{}: {r}`): it must change no behaviour that a user, a caller of a public item, a test or CI can observe. List every change of behaviour you find as a [Blocker], and say under a line `REFACTOR:` whether the claim holds.",
-                super::gate::REFACTOR
-            ),
+            Some(r) => {
+                let accepted = if accepted {
+                    format!(
+                        " The person accepted, in their own yes to this task's design, the behaviour changes written in {ACCEPTED_FILE} here (makibad read them from the ledger, not from the worker): read it. List a change of behaviour that matches one of them, and goes no further than it, as a [Minor] that names that acceptance (its pending entry), not as a [Blocker], and do not count it against the claim. A defect, or a change beyond the accepted difference, is a finding as before."
+                    )
+                } else {
+                    String::new()
+                };
+                format!(
+                    " The change declares itself refactor-only (trailer `{}: {r}`): it must change no behaviour that a user, a caller of a public item, a test or CI can observe. List every change of behaviour you find as a [Blocker], and say under a line `REFACTOR:` whether the claim holds.{accepted}",
+                    super::gate::REFACTOR
+                )
+            }
             None => String::new(),
         };
         let same = if same_checks {
@@ -2061,6 +2097,7 @@ fn run_other(
             question,
             snap.has_rules(),
             snap.refactor.as_deref(),
+            snap.has_accepted(),
             snap.asks_same_checks(design, question),
             snap.design_held(),
         ),
@@ -2108,6 +2145,7 @@ fn run_same(
             question,
             snap.has_rules(),
             snap.refactor.as_deref(),
+            snap.has_accepted(),
             snap.asks_same_checks(design, question),
             snap.design_held(),
         )),

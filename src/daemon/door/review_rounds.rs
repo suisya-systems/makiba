@@ -656,6 +656,26 @@ impl Door {
             let why = super::review::scrub(why);
             return fail(&w, Ok(base_answer("not-established", "none", &why)));
         }
+        // Issue 2269: the changes the person accepted at design, read from the ledger, which the
+        // snapshot gives a refactor-only diff round's reader.
+        let accepted = if design {
+            Vec::new()
+        } else {
+            let w = self.writer();
+            match super::design_approval::accepted_at_design(w.conn(), &task) {
+                Ok(a) => a,
+                Err(e) => {
+                    return fail(
+                        &w,
+                        Err(refuse(
+                            ErrorKind::Conflict,
+                            format!("the review could not be prepared: {e}"),
+                            "no round was spent",
+                        )),
+                    );
+                }
+            }
+        };
         let snap = match super::review::snapshot(
             &places,
             &task,
@@ -663,6 +683,7 @@ impl Door {
             &run.branch,
             &run.workplace,
             note.filter(|_| design),
+            &accepted,
         ) {
             Ok(s) => s,
             Err(why) => {
