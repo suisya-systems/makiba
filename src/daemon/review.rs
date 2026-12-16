@@ -762,7 +762,7 @@ struct Stream {
     messages: Vec<String>,
     error: Option<String>,
     /// Issue 2214: what the reader program itself said of an error, in order: codex's `error` and
-    /// `turn.failed` messages, the text and subtype of the fresh session's error result. Never a
+    /// `turn.failed` messages, the text of the fresh session's error result. Never a
     /// message of the model.
     diagnostics: Vec<String>,
 }
@@ -1018,10 +1018,10 @@ fn read_same(out: &str, t: &Targets) -> Stream {
                         "the session ended in error: {}",
                         v["subtype"].as_str().unwrap_or("?")
                     ));
+                    // Its text, when it has one: the subtype names only the kind of end.
                     r.diagnostics.extend(
-                        [v["result"].as_str(), v["subtype"].as_str()]
-                            .into_iter()
-                            .flatten()
+                        v["result"]
+                            .as_str()
                             .filter(|s| !s.trim().is_empty())
                             .map(String::from),
                     );
@@ -2118,14 +2118,16 @@ fn unavailable(why: &str) -> bool {
 fn judge(reader: String, ran: &Ran, read: Stream) -> Answer {
     // The findings are the final message's: an earlier message's line does not stand for it.
     let found = read.messages.last().and_then(|m| findings(m));
-    // Issue 2214: only the reader program's own error output says it was unavailable: its error
-    // events or error result, and its stderr; never the model's messages or its commands.
+    // Issue 2214: only the reader program's own error output says it was unavailable, and only its
+    // last error: the last of its error events or its error result, else the last line of its
+    // stderr; never the model's messages or its commands. A reconnect the reader got past is not
+    // the failure it ended on.
     let unavailable_said = || {
         read.diagnostics
-            .iter()
+            .last()
             .map(|d| d.trim())
-            .chain(ran.err.lines().map(str::trim))
-            .find(|l| unavailable(l))
+            .or_else(|| ran.err.lines().map(str::trim).rfind(|l| !l.is_empty()))
+            .filter(|l| unavailable(l))
             .map(String::from)
     };
     let mut unavailable_at = None;

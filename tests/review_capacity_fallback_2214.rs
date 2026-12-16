@@ -110,6 +110,11 @@ fn stand_in(path: &Path, body: &str) {
 /// A door on an `in_use` code run of `task` with one commit, codex as `OTHER` and the fresh
 /// session as `same`.
 fn door(task: &str, same_body: &str) -> (Door, String) {
+    door_with(task, OTHER, same_body)
+}
+
+/// `door` with codex as `other_body`.
+fn door_with(task: &str, other_body: &str, same_body: &str) -> (Door, String) {
     let root = root();
     let state = root.join(format!("state-{task}"));
     std::fs::create_dir_all(&state).unwrap();
@@ -155,7 +160,7 @@ fn door(task: &str, same_body: &str) -> (Door, String) {
     std::fs::create_dir_all(bin.join("same")).unwrap();
     let other = bin.join("other/codex");
     let same = bin.join("same/claude");
-    stand_in(&other, OTHER);
+    stand_in(&other, other_body);
     stand_in(&same, same_body);
     std::fs::write(worktree.join("a.txt"), "a\n").unwrap();
     git(&worktree, &["add", "a.txt"]);
@@ -200,3 +205,26 @@ fn a_fallback_that_read_the_change_is_judged_on_its_answer() {
     let v = diff(&door, &worker).unwrap();
     assert_eq!(v["round"], 2, "{v}");
 }
+
+/// Codex that reconnected, went on and read the change, then failed for another cause: its last
+/// error is what is judged, so the round is not established in one attempt and counted, not
+/// retried and left uncounted on the earlier notice.
+#[test]
+fn a_reconnect_the_reader_got_past_does_not_make_a_later_failure_unavailable() {
+    let (door, worker) = door_with("cf3", RECOVERED_THEN_FAILED, SAME_UNUSABLE);
+    let v = diff(&door, &worker).unwrap();
+    assert_eq!(v["verdict"], "not-established", "{v}");
+    assert_eq!(v["reader"], "codex", "{v}");
+    assert_eq!(v["attempts"], 1, "{v}");
+    assert_eq!(v["reason"], "the turn failed: tool call limit", "{v}");
+    assert!(v.get("counted").is_none(), "{v}");
+    let v = diff(&door, &worker).unwrap();
+    assert_eq!(v["round"], 2, "{v}");
+}
+
+/// Codex: a reconnect notice, then it reads the diff, then its turn fails for another cause.
+const RECOVERED_THEN_FAILED: &str = r#"printf '%s\n' '{"type":"turn.started"}'
+printf '%s\n' '{"type":"error","message":"Reconnecting... 1/5 (Selected model is at capacity. Please try a different model.)"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution","command":"cat MAKIBA_REVIEW.diff","exit_code":0,"status":"completed"}}'
+printf '%s\n' '{"type":"turn.failed","error":{"message":"the turn failed: tool call limit"}}'
+exit 1"#;
