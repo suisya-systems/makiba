@@ -18,7 +18,7 @@
 //!   must follow), the later of that and the setting step's `done_at`; while that step is still
 //!   escalated the restart is not done. A setting step the secretary withdrew holds it no longer;
 //! - `install` (Issue 2217; `cargo install` of a released `version`): the installed binary (the
-//!   file `makibad` was started from, `--version`) reads that version or a newer one; `done_at` is
+//!   file the command writes, `~/.local/bin/makiba --version`) reads that version or a newer one; `done_at` is
 //!   when makibad saw it. With `after`, only once the step it follows is no longer escalated.
 //! - `setup` (`makiba setup <OWNER/NAME>`): a `setup_applied` of that repository (compared
 //!   ignoring case) later than `from`, counted as for a restart. A setup that finds nothing to
@@ -272,12 +272,27 @@ fn version_in(out: &str) -> Option<String> {
     crate::upgrade::is_version(v).then(|| v.to_string())
 }
 
-/// The version the installed binary prints for `--version`: the file `makibad` was started from,
-/// run for at most three seconds. `None` when it cannot be run or prints no version.
+/// The version the installed binary prints for `--version`: the file the install command writes
+/// (`~/.local/bin/makiba`, the `--root ~/.local` of [`install_line`]), run for at most three
+/// seconds and at most once in two seconds. `None` when it cannot be run, prints no version, or
+/// was run lately.
 pub fn installed_version() -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let file = super::exe::started_path()?;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
+            return None;
+        }
+        *last = Some(Instant::now());
+    }
+    let file = std::path::Path::new(&std::env::var_os("HOME")?)
+        .join(".local")
+        .join("bin")
+        .join("makiba");
     let mut child = Command::new(file)
         .arg("--version")
         .stdin(Stdio::null())
