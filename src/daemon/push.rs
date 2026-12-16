@@ -602,6 +602,23 @@ fn lacks_test(
     {
         return Ok(None);
     }
+    // Issue 2230: a `Refactor-Only:` line git does not read, because it stands outside the
+    // message's last paragraph, is named in place of the generic words.
+    if gate::refactor_declared(dir, base, sent).is_none()
+        && let Some(commit) = refactor_outside(dir, base, sent)
+    {
+        let key = gate::REFACTOR;
+        return Ok(Some(format!(
+            "the branch's commit {} holds a `{key}:` line outside the message's last paragraph, \
+             where git reads trailers, so git does not read it: the branch declares no \
+             refactor-only change for a diff review to check, and its change to {file} stands \
+             with no test placed first. Put the line in the last paragraph, with the other \
+             trailers such as `Co-Authored-By:` and no blank line between them (`git log -1 \
+             --format='%(trailers)'` lists it), as the section Test first of the worker's rules \
+             says, then ask the diff review again and push.",
+            &commit[..commit.len().min(12)]
+        )));
+    }
     Ok(Some(format!(
         "the branch declares no acceptance test ({}) and changes {file}, which a test could cover, \
          so the merge gate would not land it by itself, and {mend}, which also says what a change \
@@ -609,6 +626,39 @@ fn lacks_test(
          the person.",
         gate::TRAILER
     )))
+}
+
+/// Issue 2230: the newest own commit of `base..sent` (the commits `gate::refactor_values` reads)
+/// whose message has a line starting `Refactor-Only:` (key case ignored, as git matches it) in a
+/// paragraph that is not the message's last, where git does not read it as a trailer. A read that
+/// fails names none.
+fn refactor_outside(dir: &Path, base: &str, sent: &str) -> Option<String> {
+    let not_base = format!("^{base}");
+    let list = git(
+        dir,
+        &["rev-list", "--first-parent", "--no-merges", sent, &not_base],
+    )
+    .ok()?;
+    let key = format!("{}:", gate::REFACTOR.to_ascii_lowercase());
+    list.split_whitespace()
+        .find(|sha| {
+            let Ok(text) = git(dir, &["log", "-1", "--no-walk", "--format=%B", sha]) else {
+                return false;
+            };
+            let lines: Vec<&str> = text.trim_end().lines().collect();
+            // The start of the last paragraph: after the last line that is blank.
+            let last = lines
+                .iter()
+                .rposition(|l| l.trim().is_empty())
+                .map_or(0, |i| i + 1);
+            lines[..last].iter().any(|l| {
+                let l = l.trim_start();
+                l.len() >= key.len()
+                    && l.is_char_boundary(key.len())
+                    && l[..key.len()].eq_ignore_ascii_case(&key)
+            })
+        })
+        .map(str::to_string)
 }
 
 /// Whether a workflow at `base` runs on pull requests (`on_pull_request`).
