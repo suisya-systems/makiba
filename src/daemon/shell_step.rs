@@ -230,11 +230,46 @@ fn restart_from(w: &StateWriter, step: &Open, shell: &Value) -> Result<Option<St
     if status == "escalated" {
         return Ok(None);
     }
-    let done_at = PendingContext::lossy(&context).done_at().map(String::from);
+    let context = PendingContext::lossy(&context);
+    // After an install, the restart may come before makibad saw the install done: it counts from
+    // its own recording, and only a start of that version or a newer one (`install_before`).
+    if shell["step"] == "restart" && context.shell().is_some_and(|s| s["step"] == "install") {
+        return Ok(Some(step.created_at.clone()));
+    }
+    let done_at = context.done_at().map(String::from);
     Ok(Some(match done_at {
         Some(at) if at > step.created_at => at,
         _ => step.created_at.clone(),
     }))
+}
+
+/// The version of the install step that `shell`'s `after` names, `None` when it follows none.
+fn install_before(w: &StateWriter, shell: &Value) -> Result<Option<String>> {
+    let Some(after) = shell["after"].as_i64() else {
+        return Ok(None);
+    };
+    let context: Option<String> = w
+        .conn()
+        .query_row(
+            "SELECT context_json FROM pending WHERE id = ?1",
+            [after],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(context.and_then(|c| {
+        let c = PendingContext::lossy(&c);
+        let s = c.shell()?;
+        (s["step"] == "install")
+            .then(|| s["version"].as_str().map(String::from))
+            .flatten()
+    }))
+}
+
+/// The version in what `makiba --version` printed (`makiba 0.6.0`, or the bare `0.6.0`).
+fn version_in(out: &str) -> Option<String> {
+    let out = out.trim();
+    let v = out.strip_prefix("makiba ").unwrap_or(out).trim();
+    crate::upgrade::is_version(v).then(|| v.to_string())
 }
 
 /// The version the installed binary prints for `--version`: the file `makibad` was started from,
@@ -269,8 +304,7 @@ pub fn installed_version() -> Option<String> {
         .take(256)
         .read_to_string(&mut out)
         .ok()?;
-    let out = out.trim();
-    (status.success() && crate::upgrade::is_version(out)).then(|| out.to_string())
+    status.success().then(|| version_in(&out)).flatten()
 }
 
 /// When a setup step is done: the first `setup_applied` of `repo` later than `from`.
@@ -293,17 +327,31 @@ fn now(w: &StateWriter) -> Result<String> {
 }
 
 /// When a restart step is done, counted from `from`.
-fn restart_done(w: &StateWriter, how: &str, from: &str) -> Result<Option<String>> {
+fn restart_done(
+    w: &StateWriter,
+    how: &str,
+    from: &str,
+    min_version: Option<&str>,
+) -> Result<Option<String>> {
     let started_since = |since: &str, strict: bool| -> Result<Option<String>> {
         let op = if strict { ">" } else { ">=" };
-        Ok(w.conn().query_row(
-            &format!(
-                "SELECT min(occurred_at) FROM events
-                 WHERE kind = 'dispatcher_started' AND occurred_at {op} ?1"
-            ),
-            [since],
-            |r| r.get(0),
-        )?)
+        let mut q = w.conn().prepare(&format!(
+            "SELECT occurred_at, json_extract(payload_json, '$.version') FROM events
+             WHERE kind = 'dispatcher_started' AND occurred_at {op} ?1 ORDER BY occurred_at"
+        ))?;
+        let rows = q
+            .query_map([since], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().find_map(|(at, version)| {
+            let fits = min_version.is_none_or(|want| {
+                version
+                    .as_deref()
+                    .is_some_and(|v| crate::upgrade::not_newer(want, v))
+            });
+            fits.then_some(at)
+        }))
     };
     match how {
         "restart" => started_since(from, true),
@@ -429,10 +477,18 @@ pub fn settle_with(w: &StateWriter, installed: &dyn Fn() -> Option<String>) -> R
                         "setup_applied",
                         setup_done(w, shell["repo"].as_str().unwrap_or_default(), &from)?,
                     ),
-                    _ => (
-                        "started",
-                        restart_done(w, shell["how"].as_str().unwrap_or_default(), &from)?,
-                    ),
+                    _ => {
+                        let want = install_before(w, &shell)?;
+                        (
+                            "started",
+                            restart_done(
+                                w,
+                                shell["how"].as_str().unwrap_or_default(),
+                                &from,
+                                want.as_deref(),
+                            )?,
+                        )
+                    }
                 }
             };
             if let Some(at) = at
@@ -453,4 +509,68 @@ pub fn shown(shell: &Value) -> Value {
         "value": shell["value"], "how": shell["how"], "after": shell["after"],
         "task": shell["task"], "command": shell["command"],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{settle_with, version_in};
+    use crate::db::writer::{NewEvent, StateWriter};
+    use serde_json::json;
+
+    fn step(w: &StateWriter, shell: serde_json::Value) -> i64 {
+        let context = json!({"by": super::BY, "shell": shell, "why": "w"});
+        w.conn()
+            .execute(
+                "INSERT INTO pending (run_id, kind, question, context_json, status)
+                 VALUES (NULL, 'question', 'q', ?1, 'escalated')",
+                [context.to_string()],
+            )
+            .unwrap();
+        w.conn().last_insert_rowid()
+    }
+
+    #[test]
+    fn a_restart_after_an_install_counts_a_start_of_that_version_made_before_it_was_seen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&tmp.path().join("state.db")).unwrap();
+        let install = step(&w, json!({"step": "install", "version": "0.6.0"}));
+        let restart = step(
+            &w,
+            json!({"step": "restart", "how": "restart", "after": install}),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let start = |version: &str| {
+            w.append_event(&NewEvent {
+                kind: "dispatcher_started",
+                actor: Some("makibad"),
+                payload: Some(&json!({"version": version})),
+                ..Default::default()
+            })
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        // A start of the old version is no evidence; the new version's start is, though makibad
+        // saw the installed file only after it.
+        start("0.5.6");
+        assert_eq!(settle_with(&w, &|| None).unwrap(), 0);
+        start("0.6.0");
+        assert_eq!(settle_with(&w, &|| Some("0.6.0".into())).unwrap(), 2);
+        let status = |id: i64| -> String {
+            w.conn()
+                .query_row("SELECT status FROM pending WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(status(install), "withdrawn");
+        assert_eq!(status(restart), "withdrawn");
+    }
+
+    #[test]
+    fn the_version_is_read_from_what_makiba_prints() {
+        assert_eq!(version_in("makiba 0.6.0\n").as_deref(), Some("0.6.0"));
+        assert_eq!(version_in("0.6.0").as_deref(), Some("0.6.0"));
+        assert_eq!(version_in("makiba 0.6"), None);
+        assert_eq!(version_in("other 0.6.0"), None);
+    }
 }
