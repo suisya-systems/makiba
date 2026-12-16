@@ -611,29 +611,7 @@ pub(super) fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Resul
     // Issue 843: the person's yes to an entry of the task that names the existing tests it edits.
     let design_tests = match &task {
         None => Vec::new(),
-        Some(t) => {
-            let mut st = c.prepare(
-                "SELECT p.id, json_extract(p.context_json, '$.edits_tests') FROM pending p
-                   JOIN runs r ON r.id = p.run_id
-                 WHERE r.task_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
-                   AND p.answer = 'yes' AND p.answered_by IN (?2, ?3)
-                   AND coalesce(json_extract(p.context_json, '$.by'), '') != 'makibad'
-                   AND json_type(p.context_json, '$.edits_tests') = 'array'
-                 ORDER BY p.id",
-            )?;
-            // Issue 1201: the operator's yes counts as the person's here.
-            st.query_map(
-                params![t, crate::spec::AGENT_PERSON, crate::spec::AGENT_OPERATOR],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .into_iter()
-            .map(|(id, list)| {
-                let paths: Vec<String> = serde_json::from_str(&list).unwrap_or_default();
-                (id, paths)
-            })
-            .collect()
-        }
+        Some(t) => tests_yeses(c, t)?,
     };
     Ok(GateRows {
         latest_ci: ci
@@ -694,6 +672,35 @@ fn sent_first_of(
         out.push((o.task.clone(), m.to_string(), paths));
     }
     Ok(out)
+}
+
+/// Issue 843: the pending entries of `task` answered yes, by the person or (Issue 1201) the
+/// operator, that name in `edits_tests` the existing test files they let the gate pass (id,
+/// paths), oldest first. The gate's reader (`gate_rows`), and makibad's when it asks again for a
+/// head the gate refused as `tests_edited` (Issue 2252, `auto_merge`).
+pub(crate) fn tests_yeses(c: &Connection, task: &str) -> rusqlite::Result<Vec<(i64, Vec<String>)>> {
+    let mut st = c.prepare(
+        "SELECT p.id, json_extract(p.context_json, '$.edits_tests') FROM pending p
+           JOIN runs r ON r.id = p.run_id
+         WHERE r.task_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
+           AND p.answer = 'yes' AND p.answered_by IN (?2, ?3)
+           AND coalesce(json_extract(p.context_json, '$.by'), '') != 'makibad'
+           AND json_type(p.context_json, '$.edits_tests') = 'array'
+         ORDER BY p.id",
+    )?;
+    // Issue 1201: the operator's yes counts as the person's here.
+    Ok(st
+        .query_map(
+            params![task, crate::spec::AGENT_PERSON, crate::spec::AGENT_OPERATOR],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|(id, list)| {
+            let paths: Vec<String> = serde_json::from_str(&list).unwrap_or_default();
+            (id, paths)
+        })
+        .collect())
 }
 
 /// Issue 1759: the person's newest approval of a landing of `repo#pr`: the newest of its

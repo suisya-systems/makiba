@@ -205,6 +205,24 @@ fn written_on(path: &Path, text: &str) -> Option<String> {
     (of == crate::daemon::door::sha256_hex(text)).then(|| template.to_string())
 }
 
+/// Write `text` to `path` so that a reader sees the old file or the whole new one, never an empty
+/// or cut-short file (Issue 2233): written beside it, then renamed into place.
+fn write_whole(path: &Path, text: &str) -> io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".{}.{}.new",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let temp = path.with_file_name(name);
+    if let Err(e) = std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, path)) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Write the settings file `path`, and with `template` (the SHA-256 of the role's `settings.json`
 /// under it) what `written_on` reads. That file failing holds no preparation.
 fn write_settings(
@@ -213,10 +231,10 @@ fn write_settings(
     template: Option<String>,
 ) -> io::Result<()> {
     let text = format!("{settings}\n");
-    std::fs::write(path, &text)?;
+    write_whole(path, &text)?;
     if let Some(template) = template {
         let kept = format!("{template} {}", crate::daemon::door::sha256_hex(&text));
-        if let Err(e) = std::fs::write(path.with_extension("prepared"), kept) {
+        if let Err(e) = write_whole(&path.with_extension("prepared"), &kept) {
             eprintln!(
                 "makibad: {}: {e}",
                 path.with_extension("prepared").display()
