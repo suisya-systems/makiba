@@ -12,8 +12,9 @@
 //!
 //! The other direction (Issue 567): a head whose own changes since that base touch a check
 //! (`landing::is_check_path`, the list the merge order of Issue 331 uses) is also not ready while
-//! a landing since added or changed a test (a file under `TESTS`, any test: the one that failed
-//! PR 534 reached the checker through `include_str!` without naming it).
+//! a landing since added or changed a test (`gate::is_test`, Issue 2274: any file under a folder
+//! `tests`, of any language, fixtures included, or a test by its language's own name anywhere;
+//! the one that failed PR 534 reached the checker through `include_str!` without naming it).
 //!
 //! A reading may also read the head against its peers (Issue 573, docs/design/queue-overlap.md):
 //! the followed pull requests of the same repository before it in the queue's order, which the
@@ -32,17 +33,18 @@ use std::time::{Duration, Instant};
 /// head the rule before told ready not ready now (what makes a landing count, a head's own checks,
 /// `landing::CHECKS`): a record with no mark, or another, covers no tip, and its head's base is
 /// read whole once (Issue 585).
-pub const RULE: i64 = 1;
+/// Version 2 (Issue 2274): a landed test is any file `gate::is_test` takes, not only one under
+/// `tests/`.
+pub const RULE: i64 = 2;
 
 /// The readiness rule in one sentence (Issue 1132), for the notice that asks for a judgement by
 /// hand. It states what `RULE` versions: a change of one changes the other.
 pub const RULE_TEXT: &str = "a head is ready when its CI passed, it does not conflict with its \
 base, and no landing since the newest base commit it holds changed a file under tools/, .github/ \
 or tests/common/ or the file scripts/acceptance-check.sh, or, where the head itself changes one of \
-these, added or changed a file under tests/";
-
-/// Where a test lies (Issue 567): any file under it, of any language, fixtures included.
-pub const TESTS: &str = "tests/";
+these, added or changed a file under tests/ or another test file: one under a folder tests or \
+__tests__, or named *_test.go, test_*.py, *_test.py, or <name>.test.<ext> or <name>.spec.<ext> in \
+JavaScript or TypeScript";
 
 /// A landing on the base that changed what the checks check, with the paths that count.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -435,8 +437,8 @@ fn conflict_files(code: i32, out: &str) -> Option<Option<Vec<String>>> {
 }
 
 /// The paths of the landing `sha` (against its first parent) that count: a check (`checked`),
-/// and, with `tests_count` (the head changes a check, Issue 567), a test added or changed under
-/// `TESTS` (a deletion cannot fail, so it does not count).
+/// and, with `tests_count` (the head changes a check, Issue 567), a test added or changed
+/// (`gate::is_test`, Issue 2274; a deletion cannot fail, so it does not count).
 fn landing_paths(g: &Git, sha: &str, tests_count: bool) -> Result<Vec<String>, String> {
     let parents = g.run(&["rev-list", "--parents", "-n", "1", sha])?;
     // (status, path) of each change.
@@ -473,7 +475,7 @@ fn landing_paths(g: &Git, sha: &str, tests_count: bool) -> Result<Vec<String>, S
     Ok(changed
         .into_iter()
         .filter(|(status, p)| {
-            checked(p) || (tests_count && p.starts_with(TESTS) && !status.starts_with('D'))
+            checked(p) || (tests_count && super::gate::is_test(p) && !status.starts_with('D'))
         })
         .map(|(_, p)| p)
         .collect())
@@ -482,7 +484,7 @@ fn landing_paths(g: &Git, sha: &str, tests_count: bool) -> Result<Vec<String>, S
 /// Whether a change of `path` by a landing counts for every head (docs/design/queue-ready.md
 /// section 1): it is a check of `landing::CHECKS`, the acceptance checker included (Issue 585);
 /// every change under `.github/` counts. For a head that itself changes a check, a test added or
-/// changed under `TESTS` counts too (Issue 567).
+/// changed (`gate::is_test`) counts too (Issue 567, Issue 2274).
 pub(super) fn checked(path: &str) -> bool {
     super::landing::is_check_path(path)
 }
