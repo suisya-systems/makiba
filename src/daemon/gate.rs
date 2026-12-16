@@ -2004,18 +2004,36 @@ pub(crate) fn is_test(path: &str) -> bool {
 /// not, nor is a change to production lines alone, nor a file with no test item at `mb`. A test
 /// module kept in a file of its own (`#[cfg(test)] mod tests;` names it, its file is not read) is
 /// not seen. A git that fails is an error.
+/// Issue 2260: a removed line is let pass when one of the test items holding it is moved
+/// unchanged: its key (`test_item_key`) is among `moved` (`moved_test_items`), so head holds it,
+/// indentation outside literals aside, in some `.rs` file as often as the merge base does. A line
+/// of any other test item still counts. When the file is not UTF-8, no item of it is moved.
 fn unit_tests_edited(
     repo: &Path,
     mb: &str,
     old: &(String, String),
     head: &str,
     path: &str,
+    moved: &BTreeSet<ItemKey>,
 ) -> Result<bool, Reject> {
     let text = git(repo, &["cat-file", "blob", &old.1])?;
     let items = test_items(&text);
     if items.is_empty() {
         return Ok(false);
     }
+    // The items read from the strict text only: `git` decodes lossily, and two blobs that differ
+    // in a byte that is not UTF-8 must never share a key.
+    let strict = blob_text(repo, &old.1).filter(|t| *t == text);
+    let unchanged: Vec<(usize, usize)> = items
+        .iter()
+        .copied()
+        .filter(|&(s, e)| {
+            strict
+                .as_deref()
+                .and_then(|t| test_item_key(t, s, e))
+                .is_some_and(|k| moved.contains(&k))
+        })
+        .collect();
     let spec = format!(":(literal){path}");
     let diff = git(
         repo,
@@ -2051,7 +2069,9 @@ fn unit_tests_edited(
             continue;
         };
         if l.starts_with('-') {
-            if items.iter().any(|(s, e)| (*s..=*e).contains(n)) {
+            let within = |list: &[(usize, usize)]| list.iter().any(|(s, e)| (*s..=*e).contains(n));
+            // Inside a test item, and inside none that is moved unchanged.
+            if within(&items) && !within(&unchanged) {
                 return Ok(true);
             }
             *n += 1;
@@ -2060,6 +2080,98 @@ fn unit_tests_edited(
         }
     }
     Ok(false)
+}
+
+/// Issue 2260: what a test item is compared by when it moves: its text, and its tokens when the
+/// text tokenizes (`test_item_key`).
+type ItemKey = (String, Option<String>);
+
+/// Issue 2260: the key of the test item on lines `s..=e` (1-based, inclusive, as `test_items`
+/// gives them) of `text`: the lines joined with `\n`, with the longest run of spaces and tabs that
+/// begins every non-blank line taken off each line (a line of blanks alone made empty), and the
+/// item's tokens as `proc_macro2` prints them. Leading whitespace means something in Rust only
+/// inside a literal over several lines, and the tokens keep each literal's source text exactly,
+/// so two items of one key differ at most in the indentation of lines outside every literal.
+/// Text that does not tokenize is keyed by its lines as they are, with no tokens: only the same
+/// bytes match it. `None` for an item `test_items` read by its last fallback (to the end of the
+/// file, `usize::MAX`) or a range outside the text: such an item is never moved.
+fn test_item_key(text: &str, s: usize, e: usize) -> Option<ItemKey> {
+    let lines: Vec<&str> = text.lines().collect();
+    if s == 0 || e < s || e > lines.len() {
+        return None;
+    }
+    let item = &lines[s - 1..e];
+    let raw = item.join("\n");
+    let Ok(tokens) = raw.parse::<proc_macro2::TokenStream>() else {
+        return Some((raw, None));
+    };
+    let blank = |l: &str| l.trim_matches([' ', '\t']).is_empty();
+    let indent = |l: &'_ str| -> usize { l.len() - l.trim_start_matches([' ', '\t']).len() };
+    let mut common: Option<&str> = None;
+    for l in item.iter().filter(|l| !blank(l)) {
+        let lead = &l[..indent(l)];
+        common = Some(match common {
+            None => lead,
+            Some(c) => {
+                let n = c
+                    .bytes()
+                    .zip(lead.bytes())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                &c[..n]
+            }
+        });
+    }
+    let cut = common.map_or(0, str::len);
+    let dedented: Vec<&str> = item
+        .iter()
+        .map(|l| if blank(l) { "" } else { &l[cut..] })
+        .collect();
+    Some((dedented.join("\n"), Some(tokens.to_string())))
+}
+
+/// Issue 2260: the keys (`test_item_key`) of the test items that head holds at least as often as
+/// the merge base does, among the regular `.rs` files whose entry differs between `at_mb` and
+/// `at_head` (a file that is the same on both sides adds the same count to each, so this is the
+/// count over every `.rs` file). Each blob is read as strict UTF-8 (`blob_text`). A file at the
+/// merge base that cannot be read so makes no item moved (an empty set); one at head holds no
+/// item there.
+fn moved_test_items(repo: &Path, at_mb: &Tree, at_head: &Tree) -> BTreeSet<ItemKey> {
+    let regular = |e: &&(String, String)| e.0 == "100644" || e.0 == "100755";
+    let paths: BTreeSet<&String> = at_mb
+        .keys()
+        .chain(at_head.keys())
+        .filter(|p| p.ends_with(".rs") && at_mb.get(*p) != at_head.get(*p))
+        .collect();
+    let mut counts: BTreeMap<ItemKey, (usize, usize)> = BTreeMap::new();
+    for p in paths {
+        for (at_base, side) in [(true, at_mb), (false, at_head)] {
+            let Some(entry) = side.get(p).filter(regular) else {
+                continue;
+            };
+            let Some(text) = blob_text(repo, &entry.1) else {
+                if at_base {
+                    return BTreeSet::new();
+                }
+                continue;
+            };
+            for (s, e) in test_items(&text) {
+                if let Some(k) = test_item_key(&text, s, e) {
+                    let c = counts.entry(k).or_default();
+                    if at_base {
+                        c.0 += 1;
+                    } else {
+                        c.1 += 1;
+                    }
+                }
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|(_, (m, h))| *m > 0 && h >= m)
+        .map(|(k, _)| k)
+        .collect()
 }
 
 /// The start of a test item: the outer attribute that begins `text` (after blanks; it may go on
@@ -2773,20 +2885,22 @@ pub fn edited_tests(
         .map(|(p, _)| p)
         .collect();
     // Issue 694: a Rust source file is read against the merge base, the pull request's own diff.
-    let mut mb_tree: Option<(String, Tree)> = None;
+    let mut mb_tree: Option<(String, Tree, BTreeSet<ItemKey>)> = None;
     let mut out = Vec::new();
     for p in kept {
         if !is_test(p) {
             if mb_tree.is_none() {
                 let mb = git(repo, &["merge-base", base, head])?.trim().to_string();
                 let t = tree(repo, &mb)?;
-                mb_tree = Some((mb, t));
+                // Issue 2260: the test items head holds unchanged, read once.
+                let moved = moved_test_items(repo, &t, &th);
+                mb_tree = Some((mb, t, moved));
             }
-            let Some((mb, at_mb)) = mb_tree.as_ref() else {
+            let Some((mb, at_mb, moved)) = mb_tree.as_ref() else {
                 continue;
             };
             match at_mb.get(p) {
-                Some(old) if unit_tests_edited(repo, mb, old, head, p)? => {}
+                Some(old) if unit_tests_edited(repo, mb, old, head, p, moved)? => {}
                 _ => continue,
             }
         }
