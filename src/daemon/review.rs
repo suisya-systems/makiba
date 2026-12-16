@@ -2146,8 +2146,9 @@ fn judge(reader: String, ran: &Ran, read: Stream) -> Answer {
                 .unwrap_or_else(|| "the reader exited with a failure".into()),
         )
     } else if let Some(e) = &read.error {
-        unavailable_at = unavailable_said();
-        Some(unavailable_at.clone().unwrap_or_else(|| e.clone()))
+        // A run that exited 0 is never unavailable, whatever notice its stream holds: it may have
+        // got past a reconnect and given findings, which no other reader's answer replaces.
+        Some(e.clone())
     } else if read.reads == 0 {
         Some(format!(
             "the reader opened no file of the change under review (an empty pass); {}",

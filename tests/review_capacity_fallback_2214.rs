@@ -222,6 +222,37 @@ fn a_reconnect_the_reader_got_past_does_not_make_a_later_failure_unavailable() {
     assert_eq!(v["round"], 2, "{v}");
 }
 
+/// Codex that reconnected, went on, read the change, found a Blocker and exited 0: that run is no
+/// unavailable reader, so no fresh session's clean pass stands in for it and no retry runs. It is
+/// judged as before Issue 2214 (an error event in its stream: not established, counted).
+#[test]
+fn a_reader_that_got_past_a_reconnect_and_finished_is_not_replaced() {
+    let (door, worker) = door_with("cf4", RECOVERED_AND_FINISHED, SAME_CLEAN);
+    let v = diff(&door, &worker).unwrap();
+    assert_eq!(v["reader"], "codex", "{v}");
+    assert_ne!(v["verdict"], "unavailable", "{v}");
+    assert_ne!(
+        v["findings"],
+        json!({"blocker": 0, "major": 0, "minor": 0}),
+        "{v}"
+    );
+    assert_eq!(v["attempts"], 1, "{v}");
+    assert!(v.get("fallback_reason").is_none(), "{v}");
+    assert!(v.get("counted").is_none(), "{v}");
+}
+
+/// Codex: a reconnect notice, then it reads the diff, finds a Blocker and exits 0.
+const RECOVERED_AND_FINISHED: &str = r#"printf '%s\n' '{"type":"turn.started"}'
+printf '%s\n' '{"type":"error","message":"Reconnecting... 1/5 (Selected model is at capacity. Please try a different model.)"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution","command":"cat MAKIBA_REVIEW.diff","exit_code":0,"status":"completed"}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"[Blocker] a.txt:1 - wrong - fix\nFINDINGS: blocker=1 major=0 minor=0"}}'"#;
+
+/// The fresh session that reads the diff and finds nothing.
+const SAME_CLEAN: &str = r#"cat > /dev/null
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"u1","name":"Read","input":{"file_path":"MAKIBA_REVIEW.diff"}}]}}'
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"the diff"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"FINDINGS: blocker=0 major=0 minor=0"}'"#;
+
 /// Codex: a reconnect notice, then it reads the diff, then its turn fails for another cause.
 const RECOVERED_THEN_FAILED: &str = r#"printf '%s\n' '{"type":"turn.started"}'
 printf '%s\n' '{"type":"error","message":"Reconnecting... 1/5 (Selected model is at capacity. Please try a different model.)"}'
