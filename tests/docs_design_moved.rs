@@ -3,7 +3,8 @@
 //! - The folder is gone.
 //! - Only the files of [`CITING`] still name its path: comment citations of the records, test data
 //!   that uses such a path, and the text of tools/build_issues.py. A file may lose its citations,
-//!   none may gain one.
+//!   none may gain one. A `.rs` file of the folder of a split module root (src/daemon/door/,
+//!   belt/, prwatch/), other than tests.rs, counts as its root (Issue 2241).
 //! - No code outside a test module opens a path there.
 //! - No Markdown file links into it by a relative path.
 
@@ -253,16 +254,82 @@ fn the_folder_is_gone() {
 fn only_the_listed_files_name_the_folder() {
     let mut args = vec!["grep", "-l", "-z", "-F", FOLDER, "--"];
     args.extend(CODE);
-    let allowed: BTreeSet<&str> = CITING.iter().copied().collect();
-    let new: Vec<String> = git_paths(&args)
-        .into_iter()
-        .filter(|f| !allowed.contains(f.as_str()))
-        .collect();
+    let new = not_allowed(git_paths(&args), CITING);
     assert!(
         new.is_empty(),
         "these files name {FOLDER}, which moved to the records repository; cite the code \
          instead:\n{}",
         new.join("\n")
+    );
+}
+
+/// The module roots whose folders the splits of Issues 2227-2229 move parts into.
+const MODULE_ROOTS: [&str; 3] = [
+    "src/daemon/belt.rs",
+    "src/daemon/door.rs",
+    "src/daemon/prwatch.rs",
+];
+
+/// The path `path` is checked as: the module root, for a `.rs` file at any depth under the folder
+/// of one of [`MODULE_ROOTS`] not named `tests.rs`; else `path` itself (Issue 2241).
+fn as_root(path: &str) -> &str {
+    let rust =
+        path.ends_with(".rs") && Path::new(path).file_name().is_some_and(|n| n != "tests.rs");
+    MODULE_ROOTS
+        .into_iter()
+        .find(|r| {
+            rust && path
+                .strip_prefix(r.strip_suffix(".rs").unwrap())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .unwrap_or(path)
+}
+
+/// The paths of `paths` that `allowed` does not list, a file of a module folder checked as its
+/// root.
+fn not_allowed(paths: Vec<String>, allowed: &[&str]) -> Vec<String> {
+    let allowed: BTreeSet<&str> = allowed.iter().copied().collect();
+    paths
+        .into_iter()
+        .filter(|f| !allowed.contains(as_root(f)))
+        .collect()
+}
+
+#[test]
+fn a_file_of_a_module_folder_cites_as_its_root() {
+    for (path, root) in [
+        ("src/daemon/door/a.rs", "src/daemon/door.rs"),
+        ("src/daemon/belt/x/y.rs", "src/daemon/belt.rs"),
+        ("src/daemon/prwatch/a.rs", "src/daemon/prwatch.rs"),
+        ("src/daemon/prwatch/tests.rs", "src/daemon/prwatch/tests.rs"),
+        ("src/daemon/door/x/tests.rs", "src/daemon/door/x/tests.rs"),
+        ("src/daemon/door/notes.md", "src/daemon/door/notes.md"),
+        ("src/daemon/belt/a.sql", "src/daemon/belt/a.sql"),
+        ("src/daemon/other/a.rs", "src/daemon/other/a.rs"),
+        ("src/daemon/doors/a.rs", "src/daemon/doors/a.rs"),
+        ("src/daemon/door.rs", "src/daemon/door.rs"),
+    ] {
+        assert_eq!(as_root(path), root, "{path}");
+    }
+    let paths = [
+        "src/daemon/door.rs",
+        "src/daemon/door/a.rs",
+        "src/daemon/belt/a.rs",
+        "src/daemon/door/tests.rs",
+        "src/daemon/door/notes.md",
+        "src/daemon/other/a.rs",
+    ];
+    assert_eq!(
+        not_allowed(
+            paths.iter().map(|p| p.to_string()).collect(),
+            &["src/daemon/door.rs"]
+        ),
+        [
+            "src/daemon/belt/a.rs",
+            "src/daemon/door/tests.rs",
+            "src/daemon/door/notes.md",
+            "src/daemon/other/a.rs",
+        ]
     );
 }
 

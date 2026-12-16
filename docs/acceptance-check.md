@@ -171,7 +171,7 @@ A pull request that only adds or changes tests, or only restructures code, has n
 
 - **Test-only** (`gate::test_only`, git alone). The pull request's own change (from its merge base, renames read as both paths) touches at least one path under `tests/`. Every path it touches is either under `tests/` and not test infrastructure (`INFRA_NAMES`, `INFRA_PREFIXES`), or Markdown or under `docs/`. A change to code, a manifest, `scripts/`, `tools/`, `.github/` or a root config makes it not test-only.
 - **Refactor-only**, declared by the worker and checked by the review. Three conditions:
-  - A commit of the pull request's own (its first-parent line the base cannot reach, merges left out, each commit read alone) carries the trailer `Refactor-Only: <what is restructured and why behaviour is unchanged>`.
+  - A commit of the pull request's own (its first-parent line the base cannot reach, merges left out, each commit read alone) carries the trailer `Refactor-Only: <what is restructured and why behaviour is unchanged>` in its message's last paragraph (git's trailer block; a line elsewhere is not read).
   - The pull request touches nothing under `.github/`.
   - The passed diff review the gate judges from (of this head, or carried to it over clean merges of the base; a carry over a merge that resolved conflicts does not count, Issue 1849) was asked to check the claim. A diff round on a head whose own commits carry the trailer tells the reader that every change of behaviour is a Blocker, and records `refactor_claimed: true` on its result. A round run before the trailer was added does not count.
 
