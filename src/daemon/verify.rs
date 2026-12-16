@@ -31,7 +31,7 @@ use super::dialogs::Decision;
 use crate::agents;
 use crate::base::{Base, State, Status, Terminal};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{NewEvent, StateWriter, write_event};
 use crate::spec::{AGENT_SECRETARY, ErrorKind, TAG_SPAWN};
 use rusqlite::params;
 use serde_json::json;
@@ -422,13 +422,13 @@ fn verified(w: &StateWriter, row: &Row, event: i64) -> Result<bool> {
         if n == 0 {
             return Ok(false);
         }
-        w.append_event(&NewEvent {
-            kind: "worker_spawn_verified",
-            actor: Some("makibad"),
-            payload: Some(&json!({"task_id": row.task, "spawn_id": row.spawn, "event_id": event})),
-            run_task_id: row.task.as_deref(),
-            ..Default::default()
-        })?;
+        write_event(
+            w,
+            "worker_spawn_verified",
+            "makibad",
+            row.task.as_deref(),
+            &json!({"task_id": row.task, "spawn_id": row.spawn, "event_id": event}),
+        )?;
         // ponytail: a run closed while its launch was under way is not brought back.
         if let Some(run) = row.run_id {
             w.conn().execute(
@@ -505,10 +505,12 @@ pub(super) fn fail(
         if n == 0 {
             return Ok(false);
         }
-        w.append_event(&NewEvent {
-            kind: "worker_spawn_failed",
-            actor: Some("makibad"),
-            payload: Some(&json!({
+        write_event(
+            w,
+            "worker_spawn_failed",
+            "makibad",
+            task,
+            &json!({
                 "spawn_id": spawn,
                 "stage": stage,
                 "reason": why,
@@ -518,10 +520,8 @@ pub(super) fn fail(
                 "terminals": sight.terminals.iter()
                     .map(|(name, address)| json!({"name": name, "address": address}))
                     .collect::<Vec<_>>(),
-            })),
-            run_task_id: task,
-            ..Default::default()
-        })?;
+            }),
+        )?;
         if resumed {
             super::resume::revoke_keys(w, spawn)?;
             super::launch::add_relaunch(w, id, None, "makibad")?;

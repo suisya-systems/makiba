@@ -7,7 +7,7 @@
 //! The file is only read: it keeps its lines, and a line whose exact text an event already holds
 //! is not taken again.
 
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -86,12 +86,7 @@ pub fn take_in(w: &StateWriter, dir: &Path) -> Result<usize, String> {
                 _ => json!({}),
             };
             payload["from_log"] = json!({"file": file, "line": line});
-            let id = w.append_event(&NewEvent {
-                kind: "approval_key_made",
-                actor: Some("person"),
-                payload: Some(&payload),
-                ..Default::default()
-            })?;
+            let id = write_event(w, "approval_key_made", "person", None, &payload)?;
             let path = payload["path"].as_str().unwrap_or("-");
             crate::daemon::door::person_act(w, None, &made_notice(path, id, &payload))?;
             taken.insert((*line).to_string());

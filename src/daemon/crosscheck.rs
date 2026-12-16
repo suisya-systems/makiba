@@ -34,7 +34,7 @@ use super::landing::{Candidate, candidates_in, still};
 use super::prepare::Places;
 use super::push::{self, Local};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -1061,13 +1061,7 @@ fn write(
             "merged": merged, "checked": checked, "tasks": shown,
             "took_ms": took.as_millis() as i64,
         });
-        w.append_event(&NewEvent {
-            kind: "crosscheck_ended",
-            actor: Some("makibad"),
-            payload: Some(&payload),
-            run_task_id: Some(&d.task),
-            ..Default::default()
-        })?;
+        write_event(w, "crosscheck_ended", "makibad", Some(&d.task), &payload)?;
         let named: Vec<Value> = shown
             .into_iter()
             .filter(|t| t["outcome"].as_str().is_some_and(|o| NAMED.contains(&o)))

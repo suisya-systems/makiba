@@ -6,7 +6,7 @@
 //! The clock lives for one tick and keeps nothing across ticks or a restart: a tick that never
 //! ends is never said here (the outside watch of Issue 563 sees it).
 
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -65,12 +65,7 @@ impl Clock {
         let payload = json!({"total_ms": ms(total),
                              "slowest": {"pass": slowest.0, "ms": ms(slowest.1)},
                              "passes": passes});
-        if let Err(e) = w.append_event(&NewEvent {
-            kind: "tick_slow",
-            actor: Some("makibad"),
-            payload: Some(&payload),
-            ..Default::default()
-        }) {
+        if let Err(e) = write_event(w, "tick_slow", "makibad", None, &payload) {
             eprintln!("makibad: cannot record the slow tick: {e}");
         }
     }

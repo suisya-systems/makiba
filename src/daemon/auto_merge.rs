@@ -26,7 +26,7 @@
 use super::door::{self, Door};
 use super::prwatch::ReadyCounted;
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -1087,13 +1087,7 @@ fn spent(
         }
         let payload = json!({"repo": repo, "pr": pr, "head": head, "task_id": task,
                              "tries": again.tries, "command": again.ended, "how": again.how});
-        w.append_event(&NewEvent {
-            kind: "merge_auto_again_spent",
-            actor: Some("makibad"),
-            payload: Some(&payload),
-            run_task_id: Some(task),
-            ..Default::default()
-        })?;
+        write_event(w, "merge_auto_again_spent", "makibad", Some(task), &payload)?;
         let short = &head[..head.len().min(7)];
         let body = format!(
             "makibad asked again for the merge of {repo}#{pr} at {short} {} times after it could not be run (unavailable or not known), and the last ended so too ({}): it asks no more for that head. Deal with the cause, then call merge for that head. https://github.com/{repo}/pull/{pr}",
@@ -1165,13 +1159,13 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
                          "verdict": verdict, "reason": reason,
                          "attempt": r.get("attempt").cloned().unwrap_or(Value::Null),
                          "pending_id": r.get("pending_id").cloned().unwrap_or(Value::Null)});
-    w.append_event(&NewEvent {
-        kind: "merge_auto_requested",
-        actor: Some("makibad"),
-        payload: Some(&payload),
-        run_task_id: (!task.is_empty()).then_some(task),
-        ..Default::default()
-    })?;
+    write_event(
+        w,
+        "merge_auto_requested",
+        "makibad",
+        (!task.is_empty()).then_some(task),
+        &payload,
+    )?;
     let text = |v: &Value| {
         v.as_str()
             .map(str::to_string)

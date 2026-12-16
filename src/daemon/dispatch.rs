@@ -10,7 +10,7 @@
 //! they do the taken launch keeps counting against capacity.
 
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use serde_json::json;
 
 /// The default of `max_concurrent_workers`.
@@ -158,13 +158,13 @@ impl Dispatch {
         let Some((task, spawn)) = next else {
             return Ok(None);
         };
-        w.append_event(&NewEvent {
-            kind: "run_taken",
-            actor: Some("makibad"),
-            payload: Some(&json!({"task_id": task, "spawn_id": spawn})),
-            run_task_id: Some(&task),
-            ..Default::default()
-        })?;
+        write_event(
+            w,
+            "run_taken",
+            "makibad",
+            Some(&task),
+            &json!({"task_id": task, "spawn_id": spawn}),
+        )?;
         Ok(Some(task))
     }
 }

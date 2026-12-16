@@ -17,7 +17,7 @@ use super::door::sha256_hex;
 use crate::agents;
 use crate::base::{Base, BlockKind, State, Terminal};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use crate::spec::{TAG_SPAWN, worker_agent_id};
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
@@ -253,14 +253,7 @@ fn record(w: &StateWriter, s: &Scene, screen: &[String]) -> Result<()> {
         // Escalated here, so a range task's stop is recorded as the escalation call did.
         super::belt::stopped(w, "makibad", id)?;
         let payload = json!({"pending_id": id, "prompt_sum": sum, "key": null});
-        w.append_event(&NewEvent {
-            kind: "prompt_seen",
-            actor: Some("makibad"),
-            payload: Some(&payload),
-            run_task_id: Some(&s.task),
-            ..Default::default()
-        })
-        .map(drop)
+        write_event(w, "prompt_seen", "makibad", Some(&s.task), &payload).map(drop)
     })
 }
 

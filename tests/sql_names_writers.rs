@@ -73,6 +73,9 @@ struct Found {
     unresolved: Vec<String>,
     writers: Vec<String>,
     bound: Vec<String>,
+    /// The calls of a fn whose kind is its own parameter, met while one site was resolved: writers
+    /// when that site is a `NewEvent` (Issue 2224), nothing when it is a bound kind.
+    calls: Vec<String>,
 }
 
 fn is_ident(b: u8) -> bool {
@@ -793,6 +796,9 @@ impl Src {
                     return fail(into, format!("{} has no call", d.name));
                 }
                 for (ci, ca, cb) in calls {
+                    if depth == 0 {
+                        into.calls.push(self.files[ci].place(ca));
+                    }
                     let args = split_top(&self.files[ci].mask, ca, cb, b',');
                     match args.get(index) {
                         Some((x, y)) => self.resolve(ci, *x, *y, depth + 1, site, into),
@@ -997,6 +1003,10 @@ impl Src {
                         .unresolved
                         .push(format!("{site}: a NewEvent with no kind")),
                 }
+                // Issue 2224: a call of a fn whose `NewEvent` takes its kind straight from a
+                // parameter (`write_event`) writes an event at the call, as a literal does.
+                let calls = std::mem::take(&mut found.calls);
+                found.writers.extend(calls);
             }
             for &(o, c) in &f.strings {
                 let sql = &f.text[o + 1..c];
@@ -1017,6 +1027,8 @@ impl Src {
                             .unresolved
                             .push(format!("{site}: the parameter list has no element {n}")),
                     }
+                    // The callers of a fn that binds its kind parameter read events: no writers.
+                    found.calls.clear();
                 }
             }
         }
@@ -1225,6 +1237,36 @@ fn kinds_of(files: &[(&str, &str)]) -> (BTreeSet<String>, Vec<String>) {
 
 fn set(v: &[&str]) -> BTreeSet<String> {
     v.iter().map(|s| s.to_string()).collect()
+}
+
+/// Issue 2224: each call of a fn whose `NewEvent` takes its kind from a parameter is a writer; a
+/// call of a fn that binds its kind parameter in SQL is none.
+#[test]
+fn the_calls_of_a_writer_fn_are_writers_and_of_a_reader_fn_none() {
+    let found = Src::of(&[(
+        "src/a.rs",
+        r#"fn write_event(w: &W, kind: &str) -> Result<i64> {
+    w.append_event(&NewEvent { kind, ..Default::default() })
+}
+fn count(c: &C, kind: &str) -> i64 {
+    c.query_row("SELECT COUNT(*) FROM events WHERE kind = ?1", params![kind], |r| r.get(0))
+}
+fn f(w: &W, c: &C) {
+    write_event(w, "k_one");
+    write_event(w, "k_two");
+    count(c, "k_three");
+    count(c, "k_four");
+}"#,
+    )])
+    .read();
+    assert!(found.unresolved.is_empty(), "{:?}", found.unresolved);
+    assert_eq!(
+        found.kinds.keys().cloned().collect::<BTreeSet<_>>(),
+        set(&["k_one", "k_two", "k_three", "k_four"])
+    );
+    // The literal and the two calls of write_event; count's calls are no writers.
+    assert_eq!(found.writers.len(), 3, "{:?}", found.writers);
+    assert_eq!(found.bound.len(), 1, "{:?}", found.bound);
 }
 
 #[test]

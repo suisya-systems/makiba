@@ -28,7 +28,7 @@
 
 use super::gh::{GhError, run_gh};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{NewEvent, StateWriter, write_event};
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::params;
 use serde_json::json;
@@ -177,12 +177,7 @@ impl Behind {
         // This start told one already: a repeat waits for another message (Issue 1555).
         let repeat = self.told.is_some();
         w.transaction(|w| {
-            w.append_event(&NewEvent {
-                kind: KIND,
-                actor: Some("makibad"),
-                payload: Some(&payload),
-                ..Default::default()
-            })?;
+            write_event(w, KIND, "makibad", None, &payload)?;
             if let (Some(_), Some(body), true) = (&tell, &body, gate.send) {
                 let message = send(w, body)?;
                 if repeat {

@@ -39,7 +39,7 @@ use super::prepare::Places;
 use super::run_repo;
 use super::serial;
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use crate::hooks::git_hook::find;
 use crate::hooks::private_repos;
 use crate::hooks::private_strings::{self, Known, Tally};
@@ -954,14 +954,14 @@ fn attempt(
         head,
         language.as_deref().unwrap_or("en"),
     );
-    let id = w.append_event(&NewEvent {
-        kind: "pr_open_attempted",
-        actor: Some("makibad"),
-        payload: Some(&json!({"task_id": j.task, "repo": repo, "branch": j.branch,
-                              "base": j.before.default_branch, "head": head})),
-        run_task_id: Some(&j.task),
-        ..Default::default()
-    })?;
+    let id = write_event(
+        w,
+        "pr_open_attempted",
+        "makibad",
+        Some(&j.task),
+        &json!({"task_id": j.task, "repo": repo, "branch": j.branch,
+                "base": j.before.default_branch, "head": head}),
+    )?;
     Ok(Some((id, text)))
 }
 
@@ -1014,16 +1014,14 @@ fn finish_open(w: &StateWriter, a: &Attempt, opened: &Opened) -> Result<()> {
                 (outcome, Some(*pr), why)
             }
         };
-        w.append_event(&NewEvent {
-            kind: "pr_open_ended",
-            actor: Some("makibad"),
-            payload: Some(
-                &json!({"attempt": a.id, "task_id": a.task, "repo": a.repo, "pr": pr,
-                                  "outcome": outcome, "why": why}),
-            ),
-            run_task_id: Some(&a.task),
-            ..Default::default()
-        })?;
+        write_event(
+            w,
+            "pr_open_ended",
+            "makibad",
+            Some(&a.task),
+            &json!({"attempt": a.id, "task_id": a.task, "repo": a.repo, "pr": pr,
+                    "outcome": outcome, "why": why}),
+        )?;
         if let Some(why) = why {
             eprintln!("makibad: pull request of {}: {why}", a.task);
             let body = format!(
@@ -3147,13 +3145,7 @@ fn append_wait(w: &StateWriter, j: &Job, kind: &str, head: Option<&str>) -> Resu
     if let Some(head) = head {
         payload["head"] = json!(head);
     }
-    w.append_event(&NewEvent {
-        kind,
-        actor: Some("makibad"),
-        payload: Some(&payload),
-        run_task_id: Some(&j.task),
-        ..Default::default()
-    })?;
+    write_event(w, kind, "makibad", Some(&j.task), &payload)?;
     Ok(())
 }
 
@@ -3256,16 +3248,16 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
         if let Ok(Done::Current { head, shared, .. }) = outcome
             && *shared != serial::recorded_shared(w.conn(), &j.task)?
         {
-            w.append_event(&NewEvent {
-                kind: "branch_found",
-                actor: Some("makibad"),
-                payload: Some(&json!({
+            write_event(
+                w,
+                "branch_found",
+                "makibad",
+                Some(&j.task),
+                &json!({
                     "task_id": j.task, "branch": j.branch, "base": base,
                     "head": head, "shared": shared,
-                })),
-                run_task_id: Some(&j.task),
-                ..Default::default()
-            })?;
+                }),
+            )?;
         }
         // Issue 1642: the notice asks nothing of the secretary, so it waits for another message.
         let mut held = false;
@@ -3279,14 +3271,14 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
                 branch_pr,
                 shared,
             }) => {
-                w.append_event(&NewEvent {
-                    kind: "branch_pushed",
-                    actor: Some("makibad"),
-                    payload: Some(&json!({"task_id": j.task, "branch": j.branch, "head": head,
-                                          "test_commit": test_commit, "shared": shared})),
-                    run_task_id: Some(&j.task),
-                    ..Default::default()
-                })?;
+                write_event(
+                    w,
+                    "branch_pushed",
+                    "makibad",
+                    Some(&j.task),
+                    &json!({"task_id": j.task, "branch": j.branch, "head": head,
+                            "test_commit": test_commit, "shared": shared}),
+                )?;
                 let plain = format!(
                     "The branch {} of {} is pushed to origin at {head}. Record it with pr \
                      (opened or pushed) and this head.",
@@ -3366,16 +3358,16 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
                 base_merge,
                 shared,
             }) => {
-                w.append_event(&NewEvent {
-                    kind: "branch_updated",
-                    actor: Some("makibad"),
-                    payload: Some(&json!({
+                write_event(
+                    w,
+                    "branch_updated",
+                    "makibad",
+                    Some(&j.task),
+                    &json!({
                         "task_id": j.task, "branch": j.branch, "base": base,
                         "old": old, "new": new, "shared": shared,
-                    })),
-                    run_task_id: Some(&j.task),
-                    ..Default::default()
-                })?;
+                    }),
+                )?;
                 let (record, recorded) = match record_head(w, j, new, *base_merge)? {
                     Some(said) => (said, readiness_recorded(w, j, new)?),
                     // Issue 1809: the secretary's update, no readiness judged.
@@ -3534,17 +3526,17 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
                 why,
                 files,
             }) => {
-                w.append_event(&NewEvent {
-                    kind: "push_content_refused",
-                    actor: Some("makibad"),
-                    payload: Some(&json!({
+                write_event(
+                    w,
+                    "push_content_refused",
+                    "makibad",
+                    Some(&j.task),
+                    &json!({
                         "task_id": j.task, "command_id": j.command, "head": head, "base": base,
                         "files": files.iter().map(super::tracked_files::Refused::json)
                             .collect::<Vec<_>>(),
-                    })),
-                    run_task_id: Some(&j.task),
-                    ..Default::default()
-                })?;
+                    }),
+                )?;
                 let told =
                     tell_worker(w, &j.task, &format!("makibad did not push {head}: {why}."))?;
                 let next = if told {

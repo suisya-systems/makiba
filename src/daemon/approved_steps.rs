@@ -34,7 +34,7 @@
 
 use super::gh::{GhError, run_gh};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -637,13 +637,13 @@ fn record(w: &StateWriter, a: &Approval, mut payload: Value) -> Result<i64> {
     payload["repo"] = json!(a.repo);
     payload["pr"] = json!(a.pr);
     payload["head"] = json!(a.head);
-    w.append_event(&NewEvent {
-        kind: KIND,
-        actor: Some("makibad"),
-        payload: Some(&payload),
-        run_task_id: (!a.task.is_empty()).then_some(a.task.as_str()),
-        ..Default::default()
-    })
+    write_event(
+        w,
+        KIND,
+        "makibad",
+        (!a.task.is_empty()).then_some(a.task.as_str()),
+        &payload,
+    )
 }
 
 /// The newest `acceptance_approved` (0: none), read through the kind's index.

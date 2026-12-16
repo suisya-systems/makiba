@@ -32,7 +32,7 @@
 
 use super::belt::{Stop, stop};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{NewEvent, StateWriter, write_event};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -521,16 +521,16 @@ fn stopped_event(
     tool_use_id: &Value,
     pending: Option<i64>,
 ) -> Result<()> {
-    w.append_event(&NewEvent {
-        kind: "auto_mode_stopped",
-        actor: Some("makibad"),
-        payload: Some(&json!({
+    write_event(
+        w,
+        "auto_mode_stopped",
+        "makibad",
+        Some(task),
+        &json!({
             "task_id": task, "message_id": message,
             "tool_use_id": tool_use_id, "pending_id": pending,
-        })),
-        run_task_id: Some(task),
-        ..Default::default()
-    })?;
+        }),
+    )?;
     Ok(())
 }
 

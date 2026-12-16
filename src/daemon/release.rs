@@ -14,7 +14,7 @@
 
 use super::gh::{GhError, run_gh_tail};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -125,15 +125,7 @@ impl Drop for Release {
 
 fn write(w: &StateWriter, version: Option<&str>) -> Result<()> {
     let payload = json!({"pid": std::process::id(), "version": version});
-    w.transaction(|w| {
-        w.append_event(&NewEvent {
-            kind: "release_read",
-            actor: Some("makibad"),
-            payload: Some(&payload),
-            ..Default::default()
-        })
-        .map(|_| ())
-    })
+    w.transaction(|w| write_event(w, "release_read", "makibad", None, &payload).map(|_| ()))
 }
 
 /// The version of the manifest that the first of `programs` that is there prints.

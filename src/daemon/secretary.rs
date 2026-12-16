@@ -17,7 +17,7 @@
 use crate::agents::PersonInput;
 use crate::base::{Base, State, Terminal};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{NewEvent, StateWriter, write_event};
 use crate::spec::{self, TAG_ORG, TAG_SPAWN};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -329,12 +329,7 @@ impl Secretary {
             match stage {
                 Some((s, _)) if s == "verified" => w.transaction(|w| {
                     let payload = json!({"old": r.old, "new": new});
-                    w.append_event(&NewEvent {
-                        kind: "secretary_renewed",
-                        actor: Some("makibad"),
-                        payload: Some(&payload),
-                        ..Default::default()
-                    })?;
+                    write_event(w, "secretary_renewed", "makibad", None, &payload)?;
                     give_open_questions_again(w)?;
                     finish(w, r.id, Ok(json!({"old": r.old, "new": new})), None)
                 }),

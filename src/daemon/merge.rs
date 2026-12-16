@@ -37,7 +37,7 @@ use super::door::{self, Awaiting, MERGE_OUTCOMES};
 use super::gh::{self, GhError};
 use super::prwatch;
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -812,13 +812,7 @@ fn finish(w: &StateWriter, a: &Attempt, o: &Outcome, held: Option<bool>) -> Resu
             Some(false) => format!("{body} {CLONE_LACKS}"),
             None => body,
         };
-        w.append_event(&NewEvent {
-            kind,
-            actor: Some("makibad"),
-            payload: Some(&payload),
-            run_task_id: a.task.as_deref(),
-            ..Default::default()
-        })?;
+        write_event(w, kind, "makibad", a.task.as_deref(), &payload)?;
         if let Some(command) = a.command {
             let (status, error_kind) = if done {
                 ("done", None)
@@ -1480,15 +1474,15 @@ fn finish_dequeue(w: &StateWriter, r: &Request, o: &DqOutcome) -> Result<()> {
         if ended {
             return Ok(());
         }
-        w.append_event(&NewEvent {
-            kind: "queue_dequeue_ended",
-            actor: Some("makibad"),
-            payload: Some(&json!({"request": r.id, "repo": r.repo, "pr": r.pr, "head": r.head,
-                                  "outcome": outcome, "ahead": ahead, "state": state,
-                                  "why": why})),
-            run_task_id: Some(&r.task),
-            ..Default::default()
-        })?;
+        write_event(
+            w,
+            "queue_dequeue_ended",
+            "makibad",
+            Some(&r.task),
+            &json!({"request": r.id, "repo": r.repo, "pr": r.pr, "head": r.head,
+                    "outcome": outcome, "ahead": ahead, "state": state,
+                    "why": why}),
+        )?;
         let at = format!("{}#{} at {}", r.repo, r.pr, r.head);
         match *outcome {
             "dequeued" => {

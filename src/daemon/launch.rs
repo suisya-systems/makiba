@@ -46,7 +46,7 @@ use crate::agents::{self, Agent, AgentLaunch, DoorAccess, Role};
 use crate::base::Terminal;
 use crate::base::{Base, LaunchSpec};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use crate::spec::{self, TAG_KEY, TAG_ORG, TAG_ROLE, TAG_SPAWN, TAG_TASK_ID};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -719,13 +719,13 @@ pub fn add_relaunch(
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    w.append_event(&NewEvent {
-        kind: "run_taken",
-        actor: Some(actor),
-        payload: Some(&json!({"task_id": task, "spawn_id": spawn})),
-        run_task_id: Some(&task),
-        ..Default::default()
-    })?;
+    write_event(
+        w,
+        "run_taken",
+        actor,
+        Some(&task),
+        &json!({"task_id": task, "spawn_id": spawn}),
+    )?;
     Ok(spawn)
 }
 
@@ -760,13 +760,13 @@ fn record_with(w: &StateWriter, row: &Row, more: Option<serde_json::Value>) -> R
         {
             payload[k] = v.clone();
         }
-        w.append_event(&NewEvent {
-            kind: "worker_spawned",
-            actor: Some("makibad"),
-            payload: Some(&payload),
-            run_task_id: row.task.as_deref(),
-            ..Default::default()
-        })?;
+        write_event(
+            w,
+            "worker_spawned",
+            "makibad",
+            row.task.as_deref(),
+            &payload,
+        )?;
         Ok(true)
     })
 }

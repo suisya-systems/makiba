@@ -21,7 +21,7 @@
 //!   thread. The next start clears it (`clear_at_start`): the file on disk is what runs then.
 
 use crate::build::{hash, running_file, short};
-use crate::db::writer::NewEvent;
+use crate::db::writer::{NewEvent, write_event};
 use crate::db::{Result, StateWriter};
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::params;
@@ -318,12 +318,7 @@ pub fn clear_at_start(w: &StateWriter) -> Result<()> {
     drop(q);
     w.transaction(|w| {
         for p in &open {
-            w.append_event(&NewEvent {
-                kind: "anomaly_cleared",
-                actor: Some("makibad"),
-                payload: Some(p),
-                ..Default::default()
-            })?;
+            write_event(w, "anomaly_cleared", "makibad", None, p)?;
         }
         Ok(())
     })

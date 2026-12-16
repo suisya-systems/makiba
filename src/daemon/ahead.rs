@@ -20,7 +20,9 @@
 
 use super::belt::{Stop, named, stop};
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+#[cfg(test)]
+use crate::db::writer::NewEvent;
+use crate::db::writer::{StateWriter, write_event};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 
@@ -176,13 +178,7 @@ pub fn still_waits_for(c: &Connection, task: &str) -> rusqlite::Result<Vec<i64>>
 }
 
 fn event(w: &StateWriter, kind: &str, task: &str, payload: Value) -> Result<i64> {
-    w.append_event(&NewEvent {
-        kind,
-        actor: Some("makibad"),
-        payload: Some(&payload),
-        run_task_id: Some(task),
-        ..Default::default()
-    })
+    write_event(w, kind, "makibad", Some(task), &payload)
 }
 
 /// What the door does with a worker's report on its own task.

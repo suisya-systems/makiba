@@ -15,7 +15,7 @@
 use crate::base::Base;
 use crate::channel::Hub;
 use crate::cli::LINE_MAX;
-use crate::db::writer::{NewEvent, RunUpsert, StateWriter};
+use crate::db::writer::{NewEvent, RunUpsert, StateWriter, write_event};
 use crate::hooks::{private_repos, private_strings};
 use crate::pending::PendingContext;
 use crate::spec::{
@@ -670,14 +670,14 @@ fn hold_question_ended(
     let Some((hold, task)) = row else {
         return Ok(());
     };
-    w.append_event(&NewEvent {
-        kind: "merge_hold_lifted",
-        actor: Some(actor),
-        payload: Some(&json!({"task_id": task, "hold": hold, "pending_id": id,
-                              "reason": reason, "by": actor})),
-        run_task_id: Some(&task),
-        ..Default::default()
-    })?;
+    write_event(
+        w,
+        "merge_hold_lifted",
+        actor,
+        Some(&task),
+        &json!({"task_id": task, "hold": hold, "pending_id": id,
+                "reason": reason, "by": actor}),
+    )?;
     Ok(())
 }
 
@@ -721,15 +721,15 @@ pub(super) fn lift_holds_landed(w: &StateWriter) -> crate::db::Result<()> {
         } else {
             "Issue"
         };
-        w.append_event(&NewEvent {
-            kind: "merge_hold_lifted",
-            actor: Some("makibad"),
-            payload: Some(&json!({"task_id": task, "hold": hold, "by": "makibad",
-                                  "reason": format!("{what} {repo}#{number} landed"),
-                                  "until": until})),
-            run_task_id: Some(&task),
-            ..Default::default()
-        })?;
+        write_event(
+            w,
+            "merge_hold_lifted",
+            "makibad",
+            Some(&task),
+            &json!({"task_id": task, "hold": hold, "by": "makibad",
+                    "reason": format!("{what} {repo}#{number} landed"),
+                    "until": until}),
+        )?;
         super::verify::notify_secretary(
             w,
             Some(&task),
@@ -1774,12 +1774,7 @@ pub(super) fn insert_command(
             RequestTask::Shared(ts) => payload["tasks"] = json!(ts),
             RequestTask::None => {}
         }
-        w.append_event(&NewEvent {
-            kind: "command_received",
-            actor: Some(actor),
-            payload: Some(&payload),
-            ..Default::default()
-        })?;
+        write_event(w, "command_received", actor, None, &payload)?;
         Ok(id)
     };
     w.write(run)
@@ -2358,14 +2353,7 @@ fn design_approved(w: &StateWriter, id: i64) -> Result<Option<Value>, DoorError>
     let mut payload = on.clone();
     payload["pending_id"] = json!(id);
     payload["task_id"] = json!(task);
-    w.append_event(&NewEvent {
-        kind: "design_approved",
-        actor: Some(by),
-        payload: Some(&payload),
-        run_task_id: Some(&task),
-        ..Default::default()
-    })
-    .map_err(internal)?;
+    write_event(w, "design_approved", by, Some(&task), &payload).map_err(internal)?;
     // Issue 1804: the worker is told the answer as an answer of the door is, and a parked run is
     // woken by it, named as such (Issue 283).
     let question: String = w
@@ -3636,18 +3624,18 @@ impl Question {
         if !raises {
             return Ok(());
         }
-        w.append_event(&NewEvent {
-            kind: "codex_round_cap_changed",
-            actor: Some(actor),
-            payload: Some(&json!({
+        write_event(
+            w,
+            "codex_round_cap_changed",
+            actor,
+            Some(task),
+            &json!({
                 "task": task, "mode": mode, "allowed": allowed_json(rounds),
                 "previous": allowed_json(previous),
                 "reason": format!("the person answered pending entry {} yes", self.id),
                 "pending": self.id,
-            })),
-            run_task_id: Some(task),
-            ..Default::default()
-        })?;
+            }),
+        )?;
         Ok(())
     }
 
@@ -3670,16 +3658,16 @@ impl Question {
             return Ok(());
         };
         let pass = crate::stop_pass::language_case(&repo, pr, &head, &self.question);
-        w.append_event(&NewEvent {
-            kind: "stop_passed",
-            actor: Some(crate::spec::AGENT_PERSON),
-            payload: Some(&json!({
+        write_event(
+            w,
+            "stop_passed",
+            crate::spec::AGENT_PERSON,
+            Some(task),
+            &json!({
                 "pending_id": self.id, "holder": crate::stop_pass::HOLDER_LANGUAGE,
                 "case": pass["case"], "case_sum": pass["case_sum"], "note": null,
-            })),
-            run_task_id: Some(task),
-            ..Default::default()
-        })?;
+            }),
+        )?;
         Ok(())
     }
 }
@@ -3991,15 +3979,14 @@ fn explain(w: &StateWriter, actor: &str, args: &Value) -> Response {
         .map(str::trim)
         .filter(|n| !n.is_empty());
     let entry = explain_entry(w.conn(), id)?;
-    let event = w
-        .append_event(&NewEvent {
-            kind: "pending_explain_asked",
-            actor: Some(actor),
-            payload: Some(&json!({"pending_id": id, "note": note, "task_id": entry.task})),
-            run_task_id: entry.task.as_deref(),
-            ..Default::default()
-        })
-        .map_err(internal)?;
+    let event = write_event(
+        w,
+        "pending_explain_asked",
+        actor,
+        entry.task.as_deref(),
+        &json!({"pending_id": id, "note": note, "task_id": entry.task}),
+    )
+    .map_err(internal)?;
     let language = match &entry.language {
         Some(l) => l.clone(),
         None => super::language::read_language(w.conn()).map_err(internal)?,
@@ -4104,16 +4091,14 @@ fn explained(w: &StateWriter, role: Role, args: &Value) -> Response {
         )
         .map_err(internal)?;
     }
-    w.append_event(&NewEvent {
-        kind: "pending_explained",
-        actor: Some(crate::spec::AGENT_SECRETARY),
-        payload: Some(
-            &json!({"pending_id": id, "text": text, "language": language,
-                              "plain_renewed": plain.is_some(), "asked": asked}),
-        ),
-        run_task_id: entry.task.as_deref(),
-        ..Default::default()
-    })
+    write_event(
+        w,
+        "pending_explained",
+        crate::spec::AGENT_SECRETARY,
+        entry.task.as_deref(),
+        &json!({"pending_id": id, "text": text, "language": language,
+                "plain_renewed": plain.is_some(), "asked": asked}),
+    )
     .map_err(internal)?;
     Ok(json!({"id": id, "status": "explained", "plain_renewed": plain.is_some()}))
 }
@@ -4576,15 +4561,8 @@ fn answer_prompt(
             )
             .map_err(internal)?;
         let payload = json!({"pending_id": p.id, "prompt_sum": p.sum, "key": p.key});
-        let event = w
-            .append_event(&NewEvent {
-                kind: "prompt_answered",
-                actor: Some(actor),
-                payload: Some(&payload),
-                run_task_id: Some(&p.task),
-                ..Default::default()
-            })
-            .map_err(internal)?;
+        let event =
+            write_event(w, "prompt_answered", actor, Some(&p.task), &payload).map_err(internal)?;
         let command = insert_command(w, actor, VERB, args, idem, "accepted", &unknown)
             .ok_or_else(|| internal("cannot record the request"))?;
         let received: String = w
@@ -5067,13 +5045,7 @@ fn dispatch(
         {
             sent["issue_title"] = json!(read.title);
         }
-        w.append_event(&NewEvent {
-            kind: "delegate_sent",
-            actor: Some(actor),
-            payload: Some(&sent),
-            run_task_id: Some(task),
-            ..Default::default()
-        })?;
+        write_event(w, "delegate_sent", actor, Some(task), &sent)?;
         Ok(())
     };
     store().map_err(internal)?;
@@ -6542,14 +6514,7 @@ fn report_saving(
         if let Some((_, outcome)) = &refused_read {
             payload["read_outcome"] = json!(outcome.word());
         }
-        w.append_event(&NewEvent {
-            kind: "worker_reported",
-            actor: Some(actor),
-            payload: Some(&payload),
-            run_task_id: Some(task),
-            ..Default::default()
-        })
-        .map_err(internal)?;
+        write_event(w, "worker_reported", actor, Some(task), &payload).map_err(internal)?;
         // After `worker_reported`, so an entry it asks is numbered above its `pending_max`.
         if let Some((path, outcome)) = &refused_read {
             super::read_extend::record(w, task, id, path, outcome).map_err(internal)?;
@@ -6671,14 +6636,7 @@ fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
         return match answer {
             super::suite::Ask::Grant => {
                 let payload = json!({"task_id": task});
-                let event = w
-                    .append_event(&NewEvent {
-                        kind: "suite_granted",
-                        actor: Some(actor),
-                        payload: Some(&payload),
-                        run_task_id: Some(task),
-                        ..Default::default()
-                    })
+                let event = write_event(w, "suite_granted", actor, Some(task), &payload)
                     .map_err(internal)?;
                 Ok(json!({
                     "granted": true,
@@ -6708,14 +6666,7 @@ fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
                     "how": how,
                     "place": place,
                 });
-                w.append_event(&NewEvent {
-                    kind: "suite_refused",
-                    actor: Some(actor),
-                    payload: Some(&payload),
-                    run_task_id: Some(task),
-                    ..Default::default()
-                })
-                .map_err(internal)?;
+                write_event(w, "suite_refused", actor, Some(task), &payload).map_err(internal)?;
                 let why = if h.granted {
                     format!("task {} holds the full-suite grant", h.task)
                 } else {
@@ -6752,15 +6703,7 @@ fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
         .map_err(internal)?
         .is_some();
     let payload = json!({"task_id": task, "by": actor, "reason": reason, "grant": grant});
-    let event = w
-        .append_event(&NewEvent {
-            kind: "suite_released",
-            actor: Some(actor),
-            payload: Some(&payload),
-            run_task_id: Some(task),
-            ..Default::default()
-        })
-        .map_err(internal)?;
+    let event = write_event(w, "suite_released", actor, Some(task), &payload).map_err(internal)?;
     suite_hand_off(w).map_err(internal)?;
     Ok(json!({"released": grant.is_some(), "left_queue": queued, "task": task, "event": event}))
 }
@@ -6779,13 +6722,7 @@ pub(super) fn suite_hand_off(w: &StateWriter) -> crate::db::Result<Option<String
         return Ok(None);
     };
     let payload = json!({"task_id": task, "handed": true});
-    w.append_event(&NewEvent {
-        kind: "suite_granted",
-        actor: Some("makibad"),
-        payload: Some(&payload),
-        run_task_id: Some(&task),
-        ..Default::default()
-    })?;
+    write_event(w, "suite_granted", "makibad", Some(&task), &payload)?;
     // The notice starts a turn that runs the suite: a run in review is at work again and counts
     // again, as a message sends it back (`sent_back`, Issue 654).
     sent_back(w, &worker_agent_id(&task))?;
@@ -7049,43 +6986,43 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
                     reason.as_deref().unwrap_or_default(),
                     pending,
                 );
-                let event = w.append_event(&NewEvent {
-                    kind: "stop_passed",
-                    actor: Some(crate::spec::AGENT_PERSON),
-                    payload: Some(&json!({
+                let event = write_event(
+                    w,
+                    "stop_passed",
+                    crate::spec::AGENT_PERSON,
+                    Some(task),
+                    &json!({
                         "pending_id": pending, "holder": crate::stop_pass::HOLDER_LIMIT,
                         "case": p["case"], "case_sum": p["case_sum"], "note": null,
-                    })),
-                    run_task_id: Some(task),
-                    ..Default::default()
-                })?;
+                    }),
+                )?;
                 Some((event, p["case_sum"].clone()))
             }
             None => None,
         };
-        let closed_event = w.append_event(&NewEvent {
-            kind: KIND_RUN_CLOSED,
-            actor: Some(actor),
-            payload: Some(&json!({
+        let closed_event = write_event(
+            w,
+            KIND_RUN_CLOSED,
+            actor,
+            Some(task),
+            &json!({
                 "task_id": task, "status": outcome, "reason": abandon_reason, "limit": record,
-            })),
-            run_task_id: Some(task),
-            ..Default::default()
-        })?;
+            }),
+        )?;
         // Issue 1754: the run's close ends its holds, and the questions of its holds for the
         // person go with them.
         withdraw_hold_questions(w, task)?;
         if let Some((event, sum)) = &limit_pass {
-            w.append_event(&NewEvent {
-                kind: "stop_pass_used",
-                actor: Some("makibad"),
-                payload: Some(&json!({
+            write_event(
+                w,
+                "stop_pass_used",
+                "makibad",
+                Some(task),
+                &json!({
                     "pass_event": event, "holder": crate::stop_pass::HOLDER_LIMIT,
                     "case_sum": sum, "where": {"run_closed": closed_event},
-                })),
-                run_task_id: Some(task),
-                ..Default::default()
-            })?;
+                }),
+            )?;
         }
         // Issue 727: the closed run's grant ends with this transaction; its marker goes once the
         // door has committed it (`Door::handle`, Issue 1104), before makibad's next pass.
@@ -7622,13 +7559,7 @@ pub(super) fn note(w: &StateWriter, actor: &str, args: &Value) -> Response {
         .map_err(|e| internal(format!("cannot save the note in {}: {e}", raw.display())))?;
     let file = format!("raw/{name}");
     let payload = json!({"task_id": task, "file": file});
-    if let Err(e) = w.append_event(&NewEvent {
-        kind: "raw_note_saved",
-        actor: Some(actor),
-        payload: Some(&payload),
-        run_task_id: Some(task),
-        ..Default::default()
-    }) {
+    if let Err(e) = write_event(w, "raw_note_saved", actor, Some(task), &payload) {
         let _ = std::fs::remove_file(raw.join(&name));
         return Err(internal(e));
     }
@@ -7712,13 +7643,7 @@ fn candidate(
     let new = decide_entry(&text, pattern, &status, &decided, reason)?;
     let payload =
         json!({"pattern": pattern, "status": status, "decided": decided, "reason": reason});
-    w.append_event(&NewEvent {
-        kind: "skill_candidate_decided",
-        actor: Some(actor),
-        payload: Some(&payload),
-        ..Default::default()
-    })
-    .map_err(internal)?;
+    write_event(w, "skill_candidate_decided", actor, None, &payload).map_err(internal)?;
     replace_file(&path, new.as_bytes())
         .map_err(|e| internal(format!("cannot write {}: {e}", path.display())))?;
     undo.push((path, Some(text.into_bytes())));
@@ -7814,13 +7739,7 @@ fn goal(
                 "previous_sha256": old.as_ref().map(|b| hex_sha256(b)),
                 "previous_clauses": (before.status == GoalStatus::Ok).then_some(before.clauses.len()),
             });
-            w.append_event(&NewEvent {
-                kind: "goal_ledger_placed",
-                actor: Some(actor),
-                payload: Some(&payload),
-                ..Default::default()
-            })
-            .map_err(internal)?;
+            write_event(w, "goal_ledger_placed", actor, None, &payload).map_err(internal)?;
             let io =
                 |e: std::io::Error| internal(format!("cannot write {}: {e}", target.display()));
             std::fs::create_dir_all(target.parent().unwrap_or(&dir)).map_err(io)?;
@@ -8293,12 +8212,13 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
         )));
     }
     let store = || -> crate::db::Result<()> {
-        w.append_event(&NewEvent {
-            kind: "config_set",
-            actor: Some(actor),
-            payload: Some(&json!({"project": project, "key": key, "value": value})),
-            ..Default::default()
-        })?;
+        write_event(
+            w,
+            "config_set",
+            actor,
+            None,
+            &json!({"project": project, "key": key, "value": value}),
+        )?;
         // The secretary opens the project's pull requests and issues (skills makiba:pull-request, makiba:issue).
         if per_project {
             notice_untasked(
@@ -8362,12 +8282,13 @@ fn number_setting(w: &StateWriter, key: &str, actor: &str, action: &str, args: &
         )));
     };
     let value = n.to_string();
-    w.append_event(&NewEvent {
-        kind: "config_set",
-        actor: Some(actor),
-        payload: Some(&json!({"project": "", "key": key, "value": value})),
-        ..Default::default()
-    })
+    write_event(
+        w,
+        "config_set",
+        actor,
+        None,
+        &json!({"project": "", "key": key, "value": value}),
+    )
     .map_err(internal)?;
     Ok(shown(Some(&value)))
 }
@@ -8395,12 +8316,13 @@ fn allowed_owners(w: &StateWriter, actor: &str, action: &str, args: &Value) -> R
             "{key} is a comma list of GitHub owners, not {value:?}"
         )));
     };
-    w.append_event(&NewEvent {
-        kind: "config_set",
-        actor: Some(actor),
-        payload: Some(&json!({"project": "", "key": key, "value": value})),
-        ..Default::default()
-    })
+    write_event(
+        w,
+        "config_set",
+        actor,
+        None,
+        &json!({"project": "", "key": key, "value": value}),
+    )
     .map_err(internal)?;
     Ok(shown(Some(&value)))
 }
@@ -8429,12 +8351,13 @@ fn notify_command(w: &StateWriter, actor: &str, action: &str, args: &Value) -> R
         .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
         .unwrap_or_default();
     super::call::check_set(w.conn(), value, &state).map_err(usage)?;
-    w.append_event(&NewEvent {
-        kind: "config_set",
-        actor: Some(actor),
-        payload: Some(&json!({"project": "", "key": key, "value": value})),
-        ..Default::default()
-    })
+    write_event(
+        w,
+        "config_set",
+        actor,
+        None,
+        &json!({"project": "", "key": key, "value": value}),
+    )
     .map_err(internal)?;
     Ok(shown(Some(value)))
 }
@@ -8457,12 +8380,13 @@ fn network_hosts(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Re
     }
     let value = super::project::hosts_value(str_arg(args, "value")?).map_err(usage)?;
     expected(w, project, key, args)?;
-    w.append_event(&NewEvent {
-        kind: "config_set",
-        actor: Some(actor),
-        payload: Some(&json!({"project": project, "key": key, "value": value})),
-        ..Default::default()
-    })
+    write_event(
+        w,
+        "config_set",
+        actor,
+        None,
+        &json!({"project": project, "key": key, "value": value}),
+    )
     .map_err(internal)?;
     let mut v = shown(Some(&value));
     v["applies"] = json!(
@@ -8526,12 +8450,13 @@ fn secretary_read_paths(w: &StateWriter, actor: &str, action: &str, args: &Value
         .filter(|p| !new.contains(p))
         .map(|p| p.display().to_string())
         .collect();
-    w.append_event(&NewEvent {
-        kind: "config_set",
-        actor: Some(actor),
-        payload: Some(&json!({"project": "", "key": key, "value": value})),
-        ..Default::default()
-    })
+    write_event(
+        w,
+        "config_set",
+        actor,
+        None,
+        &json!({"project": "", "key": key, "value": value}),
+    )
     .map_err(internal)?;
     if !revoked.is_empty() {
         super::secretary::renew_for_revocation(w).map_err(internal)?;
@@ -8600,12 +8525,13 @@ fn required_checks(w: &StateWriter, actor: &str, action: &str, args: &Value) -> 
     }
     let value = super::required_checks::value(str_arg(args, "value")?).map_err(usage)?;
     expected(w, project, key, args)?;
-    w.append_event(&NewEvent {
-        kind: "config_set",
-        actor: Some(actor),
-        payload: Some(&json!({"project": project, "key": key, "value": value})),
-        ..Default::default()
-    })
+    write_event(
+        w,
+        "config_set",
+        actor,
+        None,
+        &json!({"project": project, "key": key, "value": value}),
+    )
     .map_err(internal)?;
     let mut v = shown(Some(&value));
     v["applies"] = json!("to the next merge request, against the newest read of the branch");
@@ -8979,12 +8905,7 @@ fn setup_request(w: &StateWriter, role: Role, actor: &str, args: &Value) -> Resp
 /// Keep the checked proposal `record` that `makibad` read at the secretary's request: its read
 /// number.
 pub(super) fn keep_asked_setup(w: &StateWriter, record: &Value) -> crate::db::Result<i64> {
-    w.append_event(&NewEvent {
-        kind: "setup_proposed",
-        actor: Some(AGENT_SECRETARY),
-        payload: Some(record),
-        ..Default::default()
-    })
+    write_event(w, "setup_proposed", AGENT_SECRETARY, None, record)
 }
 
 /// The kept proposal `read` of the request's repository: `stale` when it is not the current one,
@@ -9043,12 +8964,13 @@ fn set_asking(
     settings: &[(&str, &str)],
 ) -> crate::db::Result<()> {
     for (key, value) in settings {
-        w.append_event(&NewEvent {
-            kind: "config_set",
-            actor: Some(actor),
-            payload: Some(&json!({"project": project, "key": key, "value": value})),
-            ..Default::default()
-        })?;
+        write_event(
+            w,
+            "config_set",
+            actor,
+            None,
+            &json!({"project": project, "key": key, "value": value}),
+        )?;
         let body = format!("The person set {key} of project {project} to {value:?}.");
         person_act(w, None, &body)?;
     }
@@ -9176,15 +9098,8 @@ fn setup_reads(record: &Value) -> Result<Option<String>, DoorError> {
 /// `propose` keeps a record and answers its read number, `show` answers a current one, `apply`
 /// sets what it holds. An error rolls all of it back.
 fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response {
-    let event = |kind: &str, payload: &Value| {
-        w.append_event(&NewEvent {
-            kind,
-            actor: Some(actor),
-            payload: Some(payload),
-            ..Default::default()
-        })
-        .map_err(internal)
-    };
+    let event =
+        |kind: &str, payload: &Value| write_event(w, kind, actor, None, payload).map_err(internal);
     match super::setup::text(args, "action") {
         "propose" => {
             let read = event("setup_proposed", &setup_checked(args)?)?;
@@ -11753,13 +11668,7 @@ impl Door {
         } else if let Some(event) = pass_waits {
             payload["pass"] = json!(event);
         }
-        let written = w.append_event(&NewEvent {
-            kind: "acceptance_gate",
-            actor: Some(actor),
-            payload: Some(&payload),
-            run_task_id: now.task.as_deref(),
-            ..Default::default()
-        });
+        let written = write_event(w, "acceptance_gate", actor, now.task.as_deref(), &payload);
         let event_id = match written {
             Ok(id) => id,
             Err(e) => {
@@ -12274,12 +12183,13 @@ fn phase_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Re
                 "{key} is one of {PHASE_EARLY}, {PHASE_STABLE}, not {value:?}"
             )));
         }
-        w.append_event(&NewEvent {
-            kind: "config_set",
-            actor: Some(actor),
-            payload: Some(&json!({"project": project, "key": key, "value": value})),
-            ..Default::default()
-        })
+        write_event(
+            w,
+            "config_set",
+            actor,
+            None,
+            &json!({"project": project, "key": key, "value": value}),
+        )
         .map_err(internal)?;
         value.to_string()
     };
@@ -12322,12 +12232,13 @@ fn phase_seen(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Respo
         .map_err(internal)?
         .and_then(|v| v.parse::<i64>().ok());
     let value = before.map_or(given, |b| b.max(given)).to_string();
-    w.append_event(&NewEvent {
-        kind: "config_set",
-        actor: Some(actor),
-        payload: Some(&json!({"project": project, "key": key, "value": value})),
-        ..Default::default()
-    })
+    write_event(
+        w,
+        "config_set",
+        actor,
+        None,
+        &json!({"project": project, "key": key, "value": value}),
+    )
     .map_err(internal)?;
     Ok(json!({"key": key, "project": project, "value": value}))
 }
@@ -12418,13 +12329,7 @@ fn triage_lane_setting(w: &StateWriter, actor: &str, action: &str, args: &Value)
         let mode = super::gate::project_mode(w.conn(), Some(project)).map_err(internal)?;
         payload["approval_mode"] = json!(mode);
     }
-    w.append_event(&NewEvent {
-        kind: "config_set",
-        actor: Some(actor),
-        payload: Some(&payload),
-        ..Default::default()
-    })
-    .map_err(internal)?;
+    write_event(w, "config_set", actor, None, &payload).map_err(internal)?;
     let held = if value == "on" {
         super::belt::keep_setting_lanes(w).map_err(internal)?;
         super::belt::setting_held(w, project).map_err(internal)?
@@ -12455,12 +12360,13 @@ fn mode_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Res
             )));
         }
         active_project(w, project)?;
-        w.append_event(&NewEvent {
-            kind: "config_set",
-            actor: Some(actor),
-            payload: Some(&json!({"project": project, "key": key, "value": value})),
-            ..Default::default()
-        })
+        write_event(
+            w,
+            "config_set",
+            actor,
+            None,
+            &json!({"project": project, "key": key, "value": value}),
+        )
         .map_err(internal)?;
         Some(value.to_string())
     };
@@ -12587,16 +12493,14 @@ pub(super) fn merge_dequeued_with(
     why: &str,
     reason: Option<&str>,
 ) -> crate::db::Result<()> {
-    w.append_event(&NewEvent {
-        kind: "merge_dequeued",
-        actor: Some("makibad"),
-        payload: Some(
-            &json!({"repo": repo, "pr": pr, "head": head, "attempt": attempt,
-                              "why": why, "reason": reason}),
-        ),
-        run_task_id: Some(task),
-        ..Default::default()
-    })?;
+    write_event(
+        w,
+        "merge_dequeued",
+        "makibad",
+        Some(task),
+        &json!({"repo": repo, "pr": pr, "head": head, "attempt": attempt,
+                "why": why, "reason": reason}),
+    )?;
     let whose = if attempt.is_some() {
         "makibad's merge queue act for"
     } else {
@@ -12648,16 +12552,14 @@ pub(super) fn merge_dequeued_unmergeable(
     ahead: &[i64],
     base: &str,
 ) -> crate::db::Result<i64> {
-    let id = w.append_event(&NewEvent {
-        kind: "merge_dequeued",
-        actor: Some("makibad"),
-        payload: Some(
-            &json!({"repo": repo, "pr": pr, "head": head, "attempt": attempt,
-                              "why": "unmergeable", "reason": null, "ahead": ahead}),
-        ),
-        run_task_id: Some(task),
-        ..Default::default()
-    })?;
+    let id = write_event(
+        w,
+        "merge_dequeued",
+        "makibad",
+        Some(task),
+        &json!({"repo": repo, "pr": pr, "head": head, "attempt": attempt,
+                "why": "unmergeable", "reason": null, "ahead": ahead}),
+    )?;
     // Issue 1807: with a code worktree, makibad updates the branch itself when the wait ends.
     let itself = super::prwatch::run_base(w.conn(), task)?.is_some_and(|(_, wt)| wt);
     let (act, rest) = if itself {
@@ -12920,16 +12822,14 @@ fn refuse_request(
                 rusqlite::Error::QueryReturnedNoRows,
             ));
         };
-        w.append_event(&NewEvent {
-            kind: "merge_request_held",
-            actor: Some(actor),
-            payload: Some(
-                &json!({"command_id": command, "task_id": held.task, "repo": repo,
-                                  "pr": pr, "head": held.head, "hold": held.hold, "by": actor}),
-            ),
-            run_task_id: Some(&held.task),
-            ..Default::default()
-        })?;
+        write_event(
+            w,
+            "merge_request_held",
+            actor,
+            Some(&held.task),
+            &json!({"command_id": command, "task_id": held.task, "repo": repo,
+                    "pr": pr, "head": held.head, "hold": held.hold, "by": actor}),
+        )?;
         Ok(())
     })();
     match written.and_then(|()| w.commit()) {
@@ -13055,17 +12955,15 @@ fn refuse_unready(
                 rusqlite::Error::QueryReturnedNoRows,
             ));
         };
-        w.append_event(&NewEvent {
-            kind: "merge_request_unready",
-            actor: Some(actor),
-            payload: Some(
-                &json!({"command_id": command, "task_id": task, "repo": repo,
-                                  "pr": pr, "head": head, "readiness": u.readiness,
-                                  "verdict": u.verdict, "by": actor}),
-            ),
-            run_task_id: Some(task),
-            ..Default::default()
-        })?;
+        write_event(
+            w,
+            "merge_request_unready",
+            actor,
+            Some(task),
+            &json!({"command_id": command, "task_id": task, "repo": repo,
+                    "pr": pr, "head": head, "readiness": u.readiness,
+                    "verdict": u.verdict, "by": actor}),
+        )?;
         Ok(())
     })();
     match written.and_then(|()| w.commit()) {
@@ -13631,18 +13529,17 @@ fn stop_pass_in(w: &StateWriter, id: i64, shown: &str) -> Response {
         return Err(stale("changed while it was passed".into()));
     }
     let holder = pass["holder"].as_str().unwrap_or_default().to_string();
-    let event = w
-        .append_event(&NewEvent {
-            kind: "stop_passed",
-            actor: Some(crate::spec::AGENT_PERSON),
-            payload: Some(&json!({
-                "pending_id": id, "holder": holder, "case": pass["case"], "case_sum": sum,
-                "note": null,
-            })),
-            run_task_id: task.as_deref(),
-            ..Default::default()
-        })
-        .map_err(internal)?;
+    let event = write_event(
+        w,
+        "stop_passed",
+        crate::spec::AGENT_PERSON,
+        task.as_deref(),
+        &json!({
+            "pending_id": id, "holder": holder, "case": pass["case"], "case_sum": sum,
+            "note": null,
+        }),
+    )
+    .map_err(internal)?;
     let case = &pass["case"];
     let body = if holder == crate::stop_pass::HOLDER_UP {
         format!(
@@ -13757,18 +13654,17 @@ fn merge_attempt(
     let merge_pass = match approved_now {
         Some((entry, text)) => {
             let p = crate::stop_pass::merge_case(repo, pr, head, text);
-            let event = w
-                .append_event(&NewEvent {
-                    kind: "stop_passed",
-                    actor: Some("person"),
-                    payload: Some(&json!({
-                        "pending_id": entry, "holder": crate::stop_pass::HOLDER_MERGE,
-                        "case": p["case"], "case_sum": p["case_sum"], "note": null,
-                    })),
-                    run_task_id: Some(task),
-                    ..Default::default()
-                })
-                .map_err(|e| e.to_string())?;
+            let event = write_event(
+                w,
+                "stop_passed",
+                "person",
+                Some(task),
+                &json!({
+                    "pending_id": entry, "holder": crate::stop_pass::HOLDER_MERGE,
+                    "case": p["case"], "case_sum": p["case_sum"], "note": null,
+                }),
+            )
+            .map_err(|e| e.to_string())?;
             Some((event, p["case_sum"].clone()))
         }
         None => None,
@@ -13813,26 +13709,19 @@ fn merge_attempt(
         }
         payload["pass"] = json!(event);
     }
-    let attempt = w
-        .append_event(&NewEvent {
-            kind: "merge_attempted",
-            actor: Some(actor),
-            payload: Some(&payload),
-            run_task_id: Some(task),
-            ..Default::default()
-        })
+    let attempt = write_event(w, "merge_attempted", actor, Some(task), &payload)
         .map_err(|e| e.to_string())?;
     if let Some((event, _, sum)) = &j.pass {
-        w.append_event(&NewEvent {
-            kind: "stop_pass_used",
-            actor: Some("makibad"),
-            payload: Some(&json!({
+        write_event(
+            w,
+            "stop_pass_used",
+            "makibad",
+            Some(task),
+            &json!({
                 "pass_event": event, "holder": crate::stop_pass::HOLDER_GATE, "case_sum": sum,
                 "where": {"merge_attempted": attempt},
-            })),
-            run_task_id: Some(task),
-            ..Default::default()
-        })
+            }),
+        )
         .map_err(|e| e.to_string())?;
     }
     // Issue 1371: the person's yes that approved the change to the language check, recorded as
@@ -13855,43 +13744,43 @@ fn merge_attempt(
             .optional()
             .map_err(|e| e.to_string())?;
         if let Some((event, sum)) = unclaimed {
-            w.append_event(&NewEvent {
-                kind: "stop_pass_used",
-                actor: Some("makibad"),
-                payload: Some(&json!({
+            write_event(
+                w,
+                "stop_pass_used",
+                "makibad",
+                Some(task),
+                &json!({
                     "pass_event": event, "holder": crate::stop_pass::HOLDER_LANGUAGE,
                     "case_sum": sum, "where": {"merge_attempted": attempt},
-                })),
-                run_task_id: Some(task),
-                ..Default::default()
-            })
+                }),
+            )
             .map_err(|e| e.to_string())?;
         }
     }
     if let Some((event, sum)) = &merge_pass {
-        w.append_event(&NewEvent {
-            kind: "stop_pass_used",
-            actor: Some("makibad"),
-            payload: Some(&json!({
+        write_event(
+            w,
+            "stop_pass_used",
+            "makibad",
+            Some(task),
+            &json!({
                 "pass_event": event, "holder": crate::stop_pass::HOLDER_MERGE, "case_sum": sum,
                 "where": {"merge_attempted": attempt},
-            })),
-            run_task_id: Some(task),
-            ..Default::default()
-        })
+            }),
+        )
         .map_err(|e| e.to_string())?;
     }
     if let Some((event, sum)) = &authorized_pass {
-        w.append_event(&NewEvent {
-            kind: "stop_pass_used",
-            actor: Some("makibad"),
-            payload: Some(&json!({
+        write_event(
+            w,
+            "stop_pass_used",
+            "makibad",
+            Some(task),
+            &json!({
                 "pass_event": event, "holder": crate::stop_pass::HOLDER_ACCEPTANCE,
                 "case_sum": sum, "where": {"merge_attempted": attempt},
-            })),
-            run_task_id: Some(task),
-            ..Default::default()
-        })
+            }),
+        )
         .map_err(|e| e.to_string())?;
     }
     let mut answer = json!({"status": "accepted", "attempt": attempt, "repo": repo, "pr": pr,
@@ -13965,28 +13854,28 @@ fn acceptance_approved(
     // Issue 1373: the person's signature of the approval text is a pass of holder `acceptance`,
     // claimed by the request this approval authorizes.
     let p = crate::stop_pass::acceptance_case(repo, pr, head, method, text);
-    w.append_event(&NewEvent {
-        kind: "stop_passed",
-        actor: Some("person"),
-        payload: Some(&json!({
+    write_event(
+        w,
+        "stop_passed",
+        "person",
+        Some(task),
+        &json!({
             "pending_id": id, "holder": crate::stop_pass::HOLDER_ACCEPTANCE,
             "case": p["case"], "case_sum": p["case_sum"], "note": null,
-        })),
-        run_task_id: Some(task),
-        ..Default::default()
-    })?;
-    let event = w.append_event(&NewEvent {
-        kind: "acceptance_approved",
-        actor: Some(actor),
-        payload: Some(&json!({
+        }),
+    )?;
+    let event = write_event(
+        w,
+        "acceptance_approved",
+        actor,
+        Some(task),
+        &json!({
             "repo": repo, "github_repo": j.github_repo, "pr": pr, "head": head,
             "method": method, "failures": super::gate::failures_digest(&j.failures),
             "set": j.failures, "warnings": warnings, "pending_id": id, "comment": comment,
             "gate_event": j.event, "task_id": task,
-        })),
-        run_task_id: Some(task),
-        ..Default::default()
-    })?;
+        }),
+    )?;
     notice(
         w,
         crate::spec::AGENT_SECRETARY,
@@ -15111,14 +15000,7 @@ fn merge_order_set(
                     .optional()?;
                 let payload = json!({"repo": repo, "pr": pr, "after": after, "number": number,
                                      "project": project, "reason": reason, "by": actor});
-                let id = w
-                    .append_event(&NewEvent {
-                        kind: "merge_order_set",
-                        actor: Some(actor),
-                        payload: Some(&payload),
-                        run_task_id: task.as_deref(),
-                        ..Default::default()
-                    })
+                let id = write_event(w, "merge_order_set", actor, task.as_deref(), &payload)
                     .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
                 let landed =
                     super::gate::order_landed(w.conn(), &repo, after, number, project.as_deref())?;
@@ -15471,13 +15353,13 @@ fn merge_hold(
             {
                 return Ok(Err(e));
             }
-            let hold = w.append_event(&NewEvent {
-                kind: "merge_held",
-                actor: Some(actor),
-                payload: Some(&payload(json!({"keep": true, "pending_id": id}))),
-                run_task_id: Some(&task),
-                ..Default::default()
-            })?;
+            let hold = write_event(
+                w,
+                "merge_held",
+                actor,
+                Some(&task),
+                &payload(json!({"keep": true, "pending_id": id})),
+            )?;
             w.conn().execute(
                 "UPDATE pending SET status = 'escalated',
                    context_json = json_set(context_json, '$.hold', ?1) WHERE id = ?2",
@@ -15614,13 +15496,7 @@ fn merge_hold(
                     if let Some(until) = &until {
                         held["until"] = until.clone();
                     }
-                    let id = w.append_event(&NewEvent {
-                        kind: "merge_held",
-                        actor: Some(actor),
-                        payload: Some(&payload(held)),
-                        run_task_id: Some(&task),
-                        ..Default::default()
-                    })?;
+                    let id = write_event(w, "merge_held", actor, Some(&task), &payload(held))?;
                     if role == Role::Person {
                         person_act(
                             w,
@@ -15702,13 +15578,13 @@ fn merge_hold(
                 "",
             )));
         };
-        w.append_event(&NewEvent {
-            kind: "merge_hold_lifted",
-            actor: Some(actor),
-            payload: Some(&payload(json!({"hold": hold}))),
-            run_task_id: Some(&task),
-            ..Default::default()
-        })?;
+        write_event(
+            w,
+            "merge_hold_lifted",
+            actor,
+            Some(&task),
+            &payload(json!({"hold": hold})),
+        )?;
         if role == Role::Person {
             person_act(
                 w,
@@ -16058,14 +15934,7 @@ fn review_allowance(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if capped {
         payload["pending"] = json!(pending);
     }
-    w.append_event(&NewEvent {
-        kind: "codex_round_cap_changed",
-        actor: Some(actor),
-        payload: Some(&payload),
-        run_task_id: Some(task),
-        ..Default::default()
-    })
-    .map_err(internal)?;
+    write_event(w, "codex_round_cap_changed", actor, Some(task), &payload).map_err(internal)?;
     Ok(json!({
         "task": task,
         "kind": mode,
@@ -16597,17 +16466,17 @@ impl Door {
             if let Some(n) = note {
                 payload["note_sha256"] = json!(sha256_hex(n));
             }
-            let written = w.append_event(&NewEvent {
-                kind: if over {
+            let written = write_event(
+                &w,
+                if over {
                     "codex_round_denied"
                 } else {
                     "codex_round_started"
                 },
-                actor: Some(actor),
-                payload: Some(&payload),
-                run_task_id: Some(&task),
-                ..Default::default()
-            });
+                actor,
+                Some(&task),
+                &payload,
+            );
             let r: Response = if over {
                 Err(refuse(
                     ErrorKind::Conflict,
@@ -16653,16 +16522,16 @@ impl Door {
         let uncounted = a.unavailable
             && !a.established
             && started.is_some_and(|started| {
-                w.append_event(&NewEvent {
-                    kind: "codex_round_unavailable",
-                    actor: Some(actor),
-                    payload: Some(&json!({
+                write_event(
+                    &w,
+                    "codex_round_unavailable",
+                    actor,
+                    Some(&task),
+                    &json!({
                         "task": task, "mode": mode, "round": round, "head": snap.head,
                         "started": started, "reason": a.reason,
-                    })),
-                    run_task_id: Some(&task),
-                    ..Default::default()
-                })
+                    }),
+                )
                 .is_ok()
             });
         let findings = a

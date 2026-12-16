@@ -18,7 +18,9 @@
 
 use super::private_strings::{self, Kind, Known, MIN_LEN};
 use crate::daemon::gh;
-use crate::db::writer::{NewEvent, StateWriter};
+#[cfg(test)]
+use crate::db::writer::NewEvent;
+use crate::db::writer::{StateWriter, write_event};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -290,12 +292,7 @@ impl PrivateRepos {
             };
             // Only a github.com repository is read, so only one has a reading.
             let payload = json!({"repo": identity.1, "ok": ok, "private": private});
-            let appended = w.append_event(&NewEvent {
-                kind: EVENT,
-                actor: Some("makibad"),
-                payload: Some(&payload),
-                ..Default::default()
-            });
+            let appended = write_event(w, EVENT, "makibad", None, &payload);
             match appended {
                 Ok(_) => t.recorded = Some((ok, private)),
                 Err(e) => eprintln!("makibad: cannot record a repository's visibility: {e}"),

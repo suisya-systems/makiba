@@ -81,7 +81,7 @@ use self::monitor::Monitor;
 use self::prepare::{Places, Prepare};
 use crate::base::stub::Stub;
 use crate::base::{Base, BaseEvent};
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use serde_json::json;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, Write};
@@ -326,13 +326,7 @@ fn event(w: &StateWriter, kind: &str, base: &str, version: &str) -> crate::db::R
                          // The capacity the fill holds runs against, which the person's read of
                          // a range compares (Issue 613: `ranges[].slots`).
                          "max_concurrent_workers": dispatch::capacity_from_env()});
-    w.append_event(&NewEvent {
-        kind,
-        actor: Some("makibad"),
-        payload: Some(&payload),
-        ..Default::default()
-    })
-    .map(|_| ())
+    write_event(w, kind, "makibad", None, &payload).map(|_| ())
 }
 
 /// Run until SIGTERM or SIGINT. `connect` makes the base once the lock and the database are held.
@@ -440,12 +434,7 @@ fn serve_until(
         {
             let payload = json!({"pid": u.pid, "started_at": u.started_at,
                                  "heartbeat_at": u.heartbeat_at});
-            w.append_event(&NewEvent {
-                kind: "dispatcher_stop_unrecorded",
-                actor: Some("makibad"),
-                payload: Some(&payload),
-                ..Default::default()
-            })?;
+            write_event(w, "dispatcher_stop_unrecorded", "makibad", None, &payload)?;
         }
         w.conn()
             .execute(

@@ -20,7 +20,7 @@
 //! - `remove` ends the folder with the run's close.
 
 use crate::db::Result;
-use crate::db::writer::{NewEvent, StateWriter};
+use crate::db::writer::{StateWriter, write_event};
 use crate::hooks::tracked_files as hook;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -151,15 +151,15 @@ impl TrackedFiles {
                 }
             }
             w.transaction(|w| {
-                w.append_event(&NewEvent {
-                    kind: "tracked_write_answered",
-                    actor: Some("makibad"),
-                    payload: Some(&json!({
+                write_event(
+                    w,
+                    "tracked_write_answered",
+                    "makibad",
+                    Some(&task),
+                    &json!({
                         "task_id": task, "pending_id": id, "stop_id": stop, "answer": answer,
-                    })),
-                    run_task_id: Some(&task),
-                    ..Default::default()
-                })
+                    }),
+                )
                 .map(|_| ())
             })?;
         }
@@ -222,15 +222,15 @@ fn ask(w: &StateWriter, task: &str, id: &str, record: &Value) -> Result<()> {
     };
     let paths = list("paths");
     if !known {
-        w.append_event(&NewEvent {
-            kind: "tracked_write_stopped",
-            actor: Some("makibad"),
-            payload: Some(&json!({
+        write_event(
+            w,
+            "tracked_write_stopped",
+            "makibad",
+            Some(task),
+            &json!({
                 "task_id": task, "stop_id": id, "cause": cause, "paths": paths,
-            })),
-            run_task_id: Some(task),
-            ..Default::default()
-        })?;
+            }),
+        )?;
     }
     let shown = if paths.is_empty() {
         "no path named".to_string()

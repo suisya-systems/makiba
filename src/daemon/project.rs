@@ -18,7 +18,7 @@
 
 use super::door::Response;
 use crate::db::Result;
-use crate::db::writer::StateWriter;
+use crate::db::writer::{StateWriter, write_event};
 use crate::spec::{AGENT_SECRETARY, DoorError, ErrorKind, Role};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -163,12 +163,13 @@ pub(super) fn set_reads(
     project: &str,
     value: &str,
 ) -> crate::db::Result<()> {
-    w.append_event(&crate::db::writer::NewEvent {
-        kind: "config_set",
-        actor: Some(actor),
-        payload: Some(&json!({"project": project, "key": READS_KEY, "value": value})),
-        ..Default::default()
-    })?;
+    write_event(
+        w,
+        "config_set",
+        actor,
+        None,
+        &json!({"project": project, "key": READS_KEY, "value": value}),
+    )?;
     Ok(())
 }
 
@@ -257,12 +258,13 @@ pub(super) fn accept(
         ));
     }
     if let Some(value) = &hosts {
-        w.append_event(&crate::db::writer::NewEvent {
-            kind: "config_set",
-            actor: Some(actor),
-            payload: Some(&json!({"project": slug, "key": HOSTS_KEY, "value": value})),
-            ..Default::default()
-        })
+        write_event(
+            w,
+            "config_set",
+            actor,
+            None,
+            &json!({"project": slug, "key": HOSTS_KEY, "value": value}),
+        )
         .map_err(|e| refuse(ErrorKind::Internal, e.to_string(), ""))?;
     }
     Ok(json!({"slug": slug, "repo": repo, "status": "accepted"}))
