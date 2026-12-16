@@ -99,6 +99,7 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "release_read",
     "secretary_turn_read",
     "crosscheck_ended",
+    "codex_round_unavailable",
 ];
 
 /// Event kinds spec section 10 names in its prose and keeps out of the folder `spec/events/`
@@ -397,6 +398,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.spawn_id",
     "$.stage",
     "$.start",
+    "$.started",
     "$.started_at",
     "$.state",
     "$.status",

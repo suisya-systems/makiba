@@ -991,6 +991,8 @@ pub struct Door {
     state: PathBuf,
     /// The readers' programs, read when the door is made, so no request chooses them.
     review: super::review::Programs,
+    /// Issue 2214: the waits before each retry of a round whose reader was unavailable.
+    review_waits: Vec<std::time::Duration>,
     /// The tasks whose review runs now: one at a time per task.
     reviewing: Mutex<std::collections::HashSet<String>>,
     /// The entries an answer could not reopen, for the tick to reopen (Issue 629).
@@ -1011,6 +1013,7 @@ impl Door {
             agent,
             state,
             review: super::review::Programs::from_env(),
+            review_waits: super::review::RETRY_WAITS.to_vec(),
             reviewing: Mutex::new(Default::default()),
             reopens,
         }
@@ -1031,6 +1034,12 @@ impl Door {
     /// The boundary the readers run in (Issue 262): a program taking bubblewrap's arguments.
     pub fn with_review_boundary(mut self, boundary: PathBuf) -> Door {
         self.review.boundary = boundary;
+        self
+    }
+
+    /// The waits before each retry of a round whose reader was unavailable (Issue 2214).
+    pub fn with_review_waits(mut self, waits: Vec<std::time::Duration>) -> Door {
+        self.review_waits = waits;
         self
     }
 
@@ -15799,10 +15808,14 @@ fn merge_end(
 
 /// The rounds of `mode` (`diff` or `design`) a task has started; a row without a mode is `diff`.
 fn rounds_used(w: &StateWriter, task: &str, mode: &str) -> rusqlite::Result<i64> {
+    // Issue 2214: a round whose reader was unavailable is not counted.
     w.conn().query_row(
         "SELECT COUNT(*) FROM events WHERE kind = 'codex_round_started'
            AND json_extract(payload_json, '$.task') = ?1
-           AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = ?2",
+           AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = ?2
+           AND id NOT IN (SELECT json_extract(payload_json, '$.started') FROM events
+                          WHERE kind = 'codex_round_unavailable'
+                            AND json_extract(payload_json, '$.started') IS NOT NULL)",
         params![task, mode],
         |r| r.get(0),
     )
@@ -15827,7 +15840,10 @@ fn head_read(w: &StateWriter, task: &str, head: &str) -> rusqlite::Result<bool> 
         "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'codex_round_started'
            AND json_extract(payload_json, '$.task') = ?1
            AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = 'diff'
-           AND json_extract(payload_json, '$.head') = ?2)",
+           AND json_extract(payload_json, '$.head') = ?2
+           AND id NOT IN (SELECT json_extract(payload_json, '$.started') FROM events
+                          WHERE kind = 'codex_round_unavailable'
+                            AND json_extract(payload_json, '$.started') IS NOT NULL))",
         params![task, head],
         |r| r.get(0),
     )
@@ -16486,7 +16502,7 @@ impl Door {
             }
         }
         // Admission: count and record the round, or refuse it, in one short transaction.
-        let (round, allowed, extra) = {
+        let (round, allowed, extra, started) = {
             let w = self.writer();
             if let Err(e) = begin_as(&w, "door review") {
                 return Err(internal(e));
@@ -16577,19 +16593,53 @@ impl Door {
                 Ok(Value::Null)
             };
             let recorded = r.is_ok() || record(&w, actor, "review", args, idem, &r);
+            let started = written.as_ref().ok().copied();
             if written.is_err() || !recorded || w.commit().is_err() {
                 let _ = w.rollback();
                 return Err(internal("the round could not be recorded; nothing was run"));
             }
             r?;
-            (used + 1, allowed, extra)
+            (used + 1, allowed, extra, started)
         };
-        let a = super::review::run(&plan, &places, &snap, design, note.filter(|_| !design));
+        let a = super::review::run(
+            &plan,
+            &places,
+            &snap,
+            design,
+            note.filter(|_| !design),
+            &self.review_waits,
+        );
+        // Issue 2214: a round whose reader was still unavailable after its retries is answered
+        // `unavailable` and is not counted: its `codex_round_unavailable` names its start, which
+        // `rounds_used` and `head_read` then leave out. Should that record fail, the round stays
+        // counted and is answered not established, as before.
+        let w = self.writer();
+        let uncounted = a.unavailable
+            && !a.established
+            && started.is_some_and(|started| {
+                w.append_event(&NewEvent {
+                    kind: "codex_round_unavailable",
+                    actor: Some(actor),
+                    payload: Some(&json!({
+                        "task": task, "mode": mode, "round": round, "head": snap.head,
+                        "started": started, "reason": a.reason,
+                    })),
+                    run_task_id: Some(&task),
+                    ..Default::default()
+                })
+                .is_ok()
+            });
         let findings = a
             .findings
             .map(|[b, ma, mi]| json!({"blocker": b, "major": ma, "minor": mi}));
         let mut answer = json!({
-            "verdict": if a.established { "passed" } else { "not-established" },
+            "verdict": if a.established {
+                "passed"
+            } else if uncounted {
+                "unavailable"
+            } else {
+                "not-established"
+            },
             "kind": mode,
             "reader": a.reader,
             "round": round,
@@ -16598,7 +16648,11 @@ impl Door {
             "head": snap.head,
             "findings": findings,
             "text": a.text,
+            "attempts": a.attempts,
         });
+        if uncounted {
+            answer["counted"] = json!(false);
+        }
         if let Some(e) = extra {
             answer["extra"] = e["reason"].clone();
         }
@@ -16624,7 +16678,6 @@ impl Door {
         if let Some(r) = a.reason {
             answer["reason"] = json!(r);
         }
-        let w = self.writer();
         fail(&w, Ok(answer))
     }
 }
@@ -17237,7 +17290,7 @@ fn tool(v: Verb) -> Value {
             &["action"],
         ),
         Verb::Review => (
-            "A worker: have a second reader review your task, with kind design (the design as note) before code, again with the whole fixed design after a Blocker or Major, and with kind diff after your last commit, before report done; a note with kind diff is put to the reader as your question (at most 32 KiB) and the answer addresses it. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed or not-established), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 3, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED, except that a diff round on a committed head no diff round has read is run once, while the task has had fewer than 5 diff rounds. No task has more than 3 design rounds or 5 diff rounds without the person's yes, except one extra design round makibad runs itself when round 3 left no Blocker, the note states a fix for each Major left under `Fixes:` (one `- ` line each), and its `Files:` touch no trust boundary and no existing test. A worker may name its task in task; when given, task must be the worker's own task, and another task is refused. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason. A diff allowance above 5, a design allowance above 3, or unlimited, is refused unless pending names a pending entry of the task that the person themself answered yes, whose review_rounds covers it and whose review_kind is that kind (none is diff). The person's own yes to such an entry already raises the allowance to its review_rounds by itself.",
+            "A worker: have a second reader review your task, with kind design (the design as note) before code, again with the whole fixed design after a Blocker or Major, and with kind diff after your last commit, before report done; a note with kind diff is put to the reader as your question (at most 32 KiB) and the answer addresses it. makibad runs the reader (another model's program when usable, else the same model in a fresh session) on your committed head and answers with verdict (passed, not-established, or unavailable: the reader's model could not be reached after its retries, and that round is not counted), reader, round, allowed, findings (blocker, major, minor) and text. Rounds are capped: design 3, diff 3; over the cap it is refused with REVIEW_ROUND_DENIED, except that a diff round on a committed head no diff round has read is run once, while the task has had fewer than 5 diff rounds. No task has more than 3 design rounds or 5 diff rounds without the person's yes, except one extra design round makibad runs itself when round 3 left no Blocker, the note states a fix for each Major left under `Fixes:` (one `- ` line each), and its `Files:` touch no trust boundary and no existing test. A worker may name its task in task; when given, task must be the worker's own task, and another task is refused. The secretary: set a task's diff or design allowance with task, kind (diff when absent), allowed (a number or unlimited) and reason. A diff allowance above 5, a design allowance above 3, or unlimited, is refused unless pending names a pending entry of the task that the person themself answered yes, whose review_rounds covers it and whose review_kind is that kind (none is diff). The person's own yes to such an entry already raises the allowance to its review_rounds by itself.",
             Map::from_iter([
                 (
                     "kind".into(),
