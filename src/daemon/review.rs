@@ -2244,6 +2244,8 @@ fn pass(
             });
         }
     };
+    // Issue 2214: whether the other model's program fell back because its model was unavailable.
+    let mut other_unavailable = false;
     let fallback_reason = match &plan.other {
         Ok(program) => match run_other(
             &boundary, program, places, snap, design, question, until, attempt,
@@ -2261,6 +2263,7 @@ fn pass(
                 if plan.same.is_none() || !(before_reading || a.unavailable) {
                     return withheld(asked_only(a, asks, design));
                 }
+                other_unavailable = a.unavailable;
                 let why = match (a.unavailable, a.reason) {
                     (true, Some(r)) => r,
                     _ => why,
@@ -2286,21 +2289,38 @@ fn pass(
             attempts: 1,
         });
     };
+    // A fresh session that could not review either (it could not start, or failed before it read
+    // anything) leaves the pass one whose reader was unavailable when codex's model was: the round
+    // tries again. One that read the change is judged on its answer.
     let mut a = match run_same(
         &boundary, same, places, snap, design, question, until, attempt,
     ) {
-        Ok((ran, read)) => judge(FRESH.into(), &ran, read),
+        Ok((ran, read)) => {
+            let before_reading = !ran.ok && read.reads == 0;
+            let mut a = judge(FRESH.into(), &ran, read);
+            if other_unavailable && before_reading && !a.unavailable {
+                a.unavailable = true;
+                a.reason = a
+                    .reason
+                    .map(|r| format!("{fallback_reason}; the fresh session failed: {r}"));
+            }
+            a
+        }
         Err(e) => Answer {
             established: false,
             reader: FRESH.into(),
             fallback_reason: None,
-            reason: Some(format!("the fresh session could not start: {e}")),
+            reason: Some(if other_unavailable {
+                format!("{fallback_reason}; the fresh session could not start: {e}")
+            } else {
+                format!("the fresh session could not start: {e}")
+            }),
             findings: None,
             text: String::new(),
             tests: None,
             same_checks: None,
             adds_words: None,
-            unavailable: false,
+            unavailable: other_unavailable,
             attempts: 1,
         },
     };
