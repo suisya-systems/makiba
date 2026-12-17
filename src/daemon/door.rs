@@ -1971,7 +1971,16 @@ fn run(
                 let slug = str_arg(args, "slug")?;
                 plain_name("slug", slug)?;
                 let hosts = args.get("hosts").and_then(Value::as_str);
-                super::project::accept(w, role, actor, slug, str_arg(args, "repo")?, hosts)
+                let groups: Vec<String> = match args.get("groups") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .map(|g| g.as_str().map(String::from))
+                        .collect::<Option<_>>()
+                        .ok_or_else(|| usage("groups are names of tool groups"))?,
+                    Some(_) => return Err(usage("groups is a list of tool group names")),
+                };
+                super::project::accept(w, role, actor, slug, str_arg(args, "repo")?, hosts, &groups)
             }
             Some(Value::Bool(true)) => setup_request(w, role, actor, args),
             // A "true" in quotes, or a null, must never fall through to a registration.

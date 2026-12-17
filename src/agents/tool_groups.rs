@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 
 /// The project setting that holds the folders under home its workers may read beside their own
 /// places and the tool groups their worktree's files show. Written by makibad only (the door's
-/// `setup apply`); `config get` reads it, no verb sets it.
+/// `setup apply`, and `project` with the groups it names, Issue 2324); `config get` reads it, no
+/// `config` verb sets it.
 pub const READS_KEY: &str = "read_paths";
 
 /// The `TOOLS` entries every worker launch reopens, whatever its project: git's configuration and
