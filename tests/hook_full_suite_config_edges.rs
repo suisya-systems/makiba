@@ -194,6 +194,39 @@ fn a_fixed_selector_in_the_config_is_not_narrowed_by_the_forwarded_words() {
 }
 
 #[test]
+fn a_quote_or_an_option_that_takes_the_words_is_not_narrowing() {
+    let w = repo();
+    let d = w.path();
+    for ini in [
+        "[testenv]\ncommands = pytest \"tests\" {posargs}\n",
+        "[testenv]\ncommands = pytest --ignore {posargs}\n",
+        "[testenv]\ncommands = pytest -k {posargs}\n",
+        "[testenv]\ncommands = pytest {posargs} && pytest\n",
+    ] {
+        std::fs::write(d.join("tox.ini"), ini).unwrap();
+        check(d, &["tox -- tests/test_a.py"], 2);
+    }
+}
+
+#[test]
+fn quoted_words_and_comments_are_no_directory_change() {
+    let w = repo();
+    std::fs::write(
+        w.path().join("package.json"),
+        "{\"scripts\": {\"test\": \"vitest run\"}}",
+    )
+    .unwrap();
+    check(
+        w.path(),
+        &[
+            "echo \"cd\"; npm test -- src/a.test.ts",
+            "echo hi # cd sub\nnpm test -- src/a.test.ts",
+        ],
+        0,
+    );
+}
+
+#[test]
 fn a_lifecycle_script_that_calls_another_script_is_not_verified() {
     let w = repo();
     let d = w.path();

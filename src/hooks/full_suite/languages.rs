@@ -331,10 +331,8 @@ thread_local! {
 /// words after `--` go, and whether the command may run elsewhere: it has a `cd`, `pushd` or
 /// `popd`, or an option that names a folder, a workspace or a package.
 pub(super) fn set_folder(dir: &Path, command: &str) {
+    const CHANGING: &[&str] = &["cd", "pushd", "popd"];
     const MOVING: &[&str] = &[
-        "cd",
-        "pushd",
-        "popd",
         "--prefix",
         "--cwd",
         "--dir",
@@ -347,10 +345,30 @@ pub(super) fn set_folder(dir: &Path, command: &str) {
         "--root",
         "--workdir",
     ];
-    let spaced = command.replace(['(', ')', '{', '}', ';', '&', '|', '"', '\'', '\n'], " ");
-    let moved = spaced
-        .split_whitespace()
-        .any(|w| MOVING.contains(&w.split_once('=').map_or(w, |(n, _)| n)));
+    let option = |w: &str| MOVING.contains(&w.split_once('=').map_or(w, |(n, _)| n));
+    let moved = match words::simple_commands(command) {
+        // The program word of a simple command, or the word after `command` or `builtin`, is
+        // read as a `cd`; an option that names a folder is read anywhere in it. A quoted word
+        // that is no program is text.
+        Ok(simple) => simple.iter().any(|c| {
+            let mut program = c
+                .iter()
+                .filter(|w| !words::is_assignment(w))
+                .map(|w| &w.value);
+            let first = program.next().map(String::as_str);
+            let second = program.next().map(String::as_str);
+            let program = match first {
+                Some("command" | "builtin") => second,
+                other => other,
+            };
+            program.is_some_and(|p| CHANGING.contains(&p)) || c.iter().any(|w| option(&w.value))
+        }),
+        // A command the word reader cannot cut: its words as text, any of them.
+        Err(words::Lost) => command
+            .replace(['(', ')', '{', '}', ';', '&', '|', '"', '\'', '\n'], " ")
+            .split_whitespace()
+            .any(|w| CHANGING.contains(&w) || option(w)),
+    };
     FOLDER.with(|f| *f.borrow_mut() = Some(dir.to_path_buf()));
     MOVED.with(|m| m.set(moved));
 }
@@ -450,12 +468,14 @@ fn script(args: &[Tok]) -> bool {
     full_unless_narrowed(&all, Shape::Node, &[])
 }
 
-/// Whether the tox config the run reads forwards `{posargs}` to its commands. Where no config is
-/// there tox runs nothing, so true. The config is the file `-c` names (a folder holds the same
-/// files below), else the tox config of the folder: `tox.ini`, `tox.toml`, a `setup.cfg` with a
-/// `[tox:tox]` section, a `pyproject.toml` with a `[tool.tox` table. `posargs` is looked for as
-/// text: any section of the config that names it counts.
-fn tox_forwards_posargs(before: &[Tok]) -> bool {
+/// Whether the tox config the run reads leaves the words `after` the `--` narrowing: every
+/// command of it that runs pytest, read as plain words, takes them and selects only test files
+/// with them. Where no config is there tox runs nothing, so true. The config is the file `-c`
+/// names (a folder holds the same files below), else the tox config of the folder: `tox.ini`,
+/// `tox.toml`, a `setup.cfg` with a `[tox:tox]` section, a `pyproject.toml` with a `[tool.tox`
+/// table. A config with several environments is read whole; one command that cannot be read is
+/// not narrowing.
+fn tox_narrows(before: &[Tok], after: &[Tok]) -> bool {
     let Some(dir) = folder() else {
         return true;
     };
@@ -488,68 +508,165 @@ fn tox_forwards_posargs(before: &[Tok]) -> bool {
             }
         }
     }
-    configs.is_empty() || configs.iter().all(|c| config_forwards_posargs(c))
-}
-
-/// Whether the words a config line writes after pytest (not the posargs) are options this reader
-/// knows and select no test, or only test files: `pytest tests {posargs}` runs `tests` whatever is
-/// forwarded.
-fn fixed_words_narrow(line: &str) -> bool {
-    let tokens: Vec<&str> = if line.contains('"') {
-        line.split('"').skip(1).step_by(2).collect()
-    } else {
-        line.split_whitespace().collect()
-    };
-    let Some(at) = tokens
-        .iter()
-        .position(|t| matches!(*t, "pytest" | "py.test"))
-    else {
+    if configs.is_empty() {
         return true;
-    };
-    let toks: Vec<Tok> = tokens[at + 1..]
+    }
+    let forwarded: Vec<Tok> = after
         .iter()
-        .filter(|t| !t.is_empty() && !t.contains("posargs") && !t.contains(['{', '}', '[', ']']))
-        .map(|v| Tok { v, k: Kind::Lit })
+        .filter(|t| t.lit() != Some("--"))
+        .copied()
         .collect();
-    selects(&toks, Shape::Python, &[]).is_some()
+    configs.iter().all(|c| match pytest_commands(c) {
+        Some(commands) => {
+            !commands.is_empty() && commands.iter().all(|cmd| command_narrows(cmd, &forwarded))
+        }
+        None => false,
+    })
 }
 
-/// Whether the config text `text` forwards `posargs` to the commands that run pytest: some
-/// command line holds it, and none that mentions pytest lacks it (a command that runs the suite
-/// beside one that takes the words would run every test). The commands are the lines under a key
-/// that starts with `commands` (its own line and the indented lines after it, or a TOML array's);
-/// a `deps` entry or a comment is none. A config with several environments or commands is
-/// read whole, so one that cannot be shown to narrow every run of pytest is read as not narrowing.
-fn config_forwards_posargs(text: &str) -> bool {
+/// One word of a command the tox config writes: a word as it is, or the place where tox puts the
+/// words after `--`.
+#[derive(Debug, Clone, PartialEq)]
+enum Item {
+    Word(String),
+    Posargs,
+}
+
+/// Whether `s` names pytest as a word.
+fn mentions_pytest(s: &str) -> bool {
+    s.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+        .any(|t| matches!(t, "pytest" | "py.test"))
+}
+
+/// A command of an INI config (`pytest -q {posargs}`): only plain words and `{posargs}` (or
+/// `{posargs:default}` without a blank) are read; a quote, an escape, a substitution, a shell
+/// operator or another `{...}` makes the command unread (None).
+fn read_ini_command(v: &str) -> Option<Vec<Item>> {
+    let v = v.trim();
+    // The closing quote of a `legacy_tox_ini` string in pyproject.toml.
+    let v = match v.strip_suffix('"') {
+        Some(s) if !s.contains('"') => s,
+        _ => v,
+    };
+    if v.contains([
+        '"', '\'', '\\', '$', '`', '#', ';', '|', '&', '>', '<', '(', ')',
+    ]) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for t in v.split_whitespace() {
+        if t.starts_with("{posargs") && t.ends_with('}') && t.matches('{').count() == 1 {
+            out.push(Item::Posargs);
+        } else if t.contains(['{', '}']) {
+            return None;
+        } else {
+            out.push(Item::Word(t.to_string()));
+        }
+    }
+    Some(out)
+}
+
+/// The commands of a TOML array of arrays on a line (`[["pytest", { replace = "posargs" }]]`):
+/// strings without a quote or escape inside and `{ replace = "posargs" }` are read; anything else
+/// makes the line unread (None).
+fn read_toml_lists(v: &str) -> Option<Vec<Vec<Item>>> {
+    if v.contains(['\'', '\\']) || v.contains("default") || v.contains("extend") {
+        return None;
+    }
+    let mut out = Vec::new();
+    for seg in v.split('[').skip(1) {
+        let inner = seg.split(']').next().unwrap_or("");
+        if inner.trim().is_empty() {
+            continue;
+        }
+        let mut cmd = Vec::new();
+        for item in inner.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let squeezed: String = item.split_whitespace().collect();
+            if squeezed == "{replace=\"posargs\"}" {
+                cmd.push(Item::Posargs);
+            } else if item.len() >= 2
+                && item.starts_with('"')
+                && item.ends_with('"')
+                && !item[1..item.len() - 1].contains(['"', '{', '}'])
+            {
+                cmd.push(Item::Word(item[1..item.len() - 1].to_string()));
+            } else {
+                return None;
+            }
+        }
+        out.push(cmd);
+    }
+    Some(out)
+}
+
+/// The commands of the config text `text` that run pytest, each as its words; None when a
+/// command that mentions pytest cannot be read. The commands are the values of the keys that
+/// start with `commands` (the key's own line and the indented lines after it). A comment, a
+/// `deps` entry or a command that does not mention pytest is none.
+fn pytest_commands(text: &str) -> Option<Vec<Vec<Item>>> {
     let text = text.replace("\\n", "\n");
-    let mut commands = false;
-    let mut forwards = false;
+    let mut in_commands = false;
+    let mut out = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with(['#', ';']) {
             continue;
         }
+        let mut value = trimmed;
         if trimmed.len() == line.len() {
-            commands = line.starts_with("commands") && line.contains('=');
+            in_commands = line.starts_with("commands") && line.contains('=');
+            if in_commands {
+                value = line.split_once('=').map_or("", |(_, v)| v);
+            }
         }
-        if !commands {
+        let value = value.trim();
+        if !in_commands || value.is_empty() {
             continue;
         }
-        // Each run of pytest on the line takes the words: a line may hold several commands.
-        let takes = ["{posargs", "\"posargs\"", "'posargs'"]
-            .iter()
-            .map(|p| line.matches(p).count())
-            .sum::<usize>();
-        let runs = line
-            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-            .filter(|t| matches!(*t, "pytest" | "py.test"))
-            .count();
-        forwards |= takes > 0;
-        if runs > takes || !fixed_words_narrow(line) {
-            return false;
+        let read = if value.starts_with('[') {
+            read_toml_lists(value)
+        } else {
+            read_ini_command(value).map(|c| vec![c])
+        };
+        match read {
+            Some(commands) => out.extend(commands.into_iter().filter(|c| {
+                c.iter()
+                    .any(|i| matches!(i, Item::Word(w) if mentions_pytest(w)))
+            })),
+            None if mentions_pytest(value) => return None,
+            None => {}
         }
     }
-    forwards
+    Some(out)
+}
+
+/// Whether the command `cmd` of the config, with the words `forwarded` put where it takes them,
+/// selects only some tests: it has a `{posargs}` after pytest, and all its words after pytest
+/// together are read as the arguments of a run (so `pytest tests {posargs}` and `pytest --ignore
+/// {posargs}` do not narrow).
+fn command_narrows(cmd: &[Item], forwarded: &[Tok]) -> bool {
+    let Some(at) = cmd
+        .iter()
+        .position(|i| matches!(i, Item::Word(w) if matches!(w.as_str(), "pytest" | "py.test")))
+    else {
+        return false;
+    };
+    let mut toks: Vec<Tok> = Vec::new();
+    let mut takes = false;
+    for item in &cmd[at + 1..] {
+        match item {
+            Item::Word(w) => toks.push(Tok { v: w, k: Kind::Lit }),
+            Item::Posargs => {
+                takes = true;
+                toks.extend_from_slice(forwarded);
+            }
+        }
+    }
+    takes && selects(&toks, Shape::Python, &[]) == Some(true)
 }
 
 /// After `run` (or its other names), at `w[j..]`: whether it runs the test script.
@@ -710,7 +827,7 @@ fn tox(args: &[Tok]) -> bool {
     match after {
         None => true,
         Some(a) => {
-            full_unless_narrowed(a, Shape::Python, &[]) || moved() || !tox_forwards_posargs(before)
+            full_unless_narrowed(a, Shape::Python, &[]) || moved() || !tox_narrows(before, a)
         }
     }
 }
