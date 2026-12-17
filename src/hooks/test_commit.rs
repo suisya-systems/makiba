@@ -69,14 +69,15 @@ const CUT_NOTE: &str = " Do not modify or remove the line above.";
 const FINAL: &str = "a test commit cannot change once anything past it is pushed";
 
 /// Whether `rel` (a path from the repository's root) is a Cargo test target: `tests/<name>.rs`,
-/// or `tests/<name>/main.rs` for a folder other than `tests/common`.
+/// or `tests/<name>/main.rs`, `tests/common/main.rs` included, as Cargo discovers them and as the
+/// `run` column of `tests/fixtures/test_classes.tsv` says (Issue 2313).
 pub fn is_test_target(rel: &str) -> bool {
     let Some(r) = rel.strip_prefix("tests/") else {
         return false;
     };
     match r.split_once('/') {
         None => r.ends_with(".rs") && r.len() > 3,
-        Some((dir, rest)) => rest == "main.rs" && !dir.is_empty() && dir != "common",
+        Some((dir, rest)) => rest == "main.rs" && !dir.is_empty(),
     }
 }
 
@@ -514,7 +515,7 @@ mod tests {
     fn targets_keys_and_paths_are_read_as_the_gate_reads_them() {
         assert!(is_test_target("tests/a.rs"));
         assert!(is_test_target("tests/a/main.rs"));
-        assert!(!is_test_target("tests/common/main.rs"));
+        assert!(is_test_target("tests/common/main.rs"));
         assert!(!is_test_target("tests/a/b.rs"));
         assert!(!is_test_target("tests/test_a.py"));
         assert!(!is_test_target("src/a.rs"));

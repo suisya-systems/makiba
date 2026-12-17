@@ -244,7 +244,7 @@ fn no_test_target_starts_makibad_outside_the_helpers() {
     }
     targets.sort();
     assert!(targets.len() > 10, "the test targets were found");
-    assert!(!is_test_target("tests/common/main.rs"));
+    assert!(is_test_target("tests/common/main.rs"));
     assert!(!is_test_target("tests/common/makibad.rs"));
     let mut found = Vec::new();
     for t in &targets {
