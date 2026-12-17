@@ -1,0 +1,119 @@
+//! Issue 2306, edges the diff review found: a commented `{posargs}` does not forward anything; a
+//! test script that itself selects every test is not narrowed by the words after `--`; a command
+//! that changes folder, or names one, reads another project's config than the one looked at, so
+//! it is the full suite.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+fn repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hooks = dir.path().join("hooks");
+    std::fs::create_dir_all(&hooks).expect("hooks folder");
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "core.hooksPath", hooks.to_str().unwrap()],
+    ] {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(&args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+    dir
+}
+
+fn code(dir: &Path, command: &str) -> i32 {
+    let payload = serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+        "cwd": dir,
+    })
+    .to_string();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_makiba"))
+        .args(["hook", "full-suite"])
+        .current_dir(dir)
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn makiba");
+    let _ = child.stdin.take().unwrap().write_all(payload.as_bytes());
+    child
+        .wait_with_output()
+        .expect("wait for makiba")
+        .status
+        .code()
+        .unwrap_or(-1)
+}
+
+fn check(dir: &Path, cases: &[&str], want: i32) {
+    let bad: Vec<String> = cases
+        .iter()
+        .filter_map(|c| {
+            let got = code(dir, c);
+            (got != want).then(|| format!("{c:?}: exit {got}, wanted {want}"))
+        })
+        .collect();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn a_commented_posargs_forwards_nothing() {
+    let w = repo();
+    let d = w.path();
+    std::fs::write(
+        d.join("tox.ini"),
+        "[testenv]\n# commands = pytest {posargs}\n; {posargs}\ncommands = pytest\n",
+    )
+    .unwrap();
+    check(d, &["tox -- tests/test_a.py"], 2);
+}
+
+#[test]
+fn a_script_that_selects_every_test_is_not_narrowed_by_the_words_after_the_dashes() {
+    let w = repo();
+    let d = w.path();
+    for (script, want) in [
+        ("vitest run .", 2),
+        ("jest src", 2),
+        ("vitest run --unknown-flag", 2),
+        ("vitest run --reporter=dot", 0),
+        ("vitest run src/b.test.ts", 0),
+    ] {
+        std::fs::write(
+            d.join("package.json"),
+            serde_json::json!({"scripts": {"test": script}}).to_string(),
+        )
+        .unwrap();
+        check(d, &["npm test -- src/a.test.ts"], want);
+    }
+}
+
+#[test]
+fn a_command_that_changes_or_names_a_folder_is_the_full_suite() {
+    let w = repo();
+    let d = w.path();
+    // The root has no config, so the run would pass; the folder it moves to is not read.
+    check(
+        d,
+        &[
+            "cd sub && npm test -- src/a.test.ts",
+            "(cd sub; yarn test src/a.test.ts)",
+            "npm --prefix sub test -- src/a.test.ts",
+            "pnpm --filter a test -- src/a.test.ts",
+            "cd sub && tox -- tests/test_a.py",
+            "tox --workdir sub -- tests/test_a.py",
+        ],
+        2,
+    );
+    check(
+        d,
+        &["npm test -- src/a.test.ts", "tox -- tests/test_a.py"],
+        0,
+    );
+}

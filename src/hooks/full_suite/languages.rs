@@ -22,6 +22,7 @@ const NODE_FLAGS: &[&str] = &[
     "--silent",
     "--verbose",
     "--passWithNoTests",
+    "--ci",
     "--ui",
 ];
 
@@ -208,6 +209,12 @@ fn names_test(v: &str, shape: Shape) -> bool {
 /// to every test, whatever the others name; so may an option this reader does not list, which
 /// may also take the next word, a selector, as its value.
 fn narrowed(args: &[Tok], shape: Shape, narrowing: &[&str]) -> bool {
+    selects(args, shape, narrowing) == Some(true)
+}
+
+/// What the written-out arguments `args` select: none when a selector or an option may widen the
+/// run, else whether they select some tests (each of them named).
+fn selects(args: &[Tok], shape: Shape, narrowing: &[&str]) -> Option<bool> {
     let mut selected = false;
     let mut select = |value: &str| {
         selected = true;
@@ -224,30 +231,30 @@ fn narrowed(args: &[Tok], shape: Shape, narrowing: &[&str]) -> bool {
             if let Some((name, value)) = v.split_once('=') {
                 if narrowing.contains(&name) {
                     if !select(value) {
-                        return false;
+                        return None;
                     }
                 } else if !shape.values().contains(&name) {
-                    return false;
+                    return None;
                 }
                 continue;
             }
             if narrowing.contains(&v) {
                 if !select(args.get(i).map_or("", |x| x.v)) {
-                    return false;
+                    return None;
                 }
                 i += 1;
             } else if shape.values().contains(&v) {
                 i += 1;
             } else if !shape.flags().contains(&v) {
-                return false;
+                return None;
             }
             continue;
         }
         if !select(v) {
-            return false;
+            return None;
         }
     }
-    selected
+    Some(selected)
 }
 
 /// Whether the arguments `args` of a runner leave it the full suite.
@@ -316,12 +323,40 @@ thread_local! {
     /// The folder whose config the readers below look at, set by the hook before it reads a
     /// command. None (the unit tests of the word reader) reads no config.
     static FOLDER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// Whether the command may run in another folder than that one.
+    static MOVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Sets the folder of the project whose config (`package.json`, the tox config) says where the
-/// words after `--` go.
-pub(super) fn set_folder(dir: &Path) {
+/// words after `--` go, and whether the command may run elsewhere: it has a `cd`, `pushd` or
+/// `popd`, or an option that names a folder, a workspace or a package.
+pub(super) fn set_folder(dir: &Path, command: &str) {
+    const MOVING: &[&str] = &[
+        "cd",
+        "pushd",
+        "popd",
+        "--prefix",
+        "--cwd",
+        "--dir",
+        "-C",
+        "-w",
+        "--workspace",
+        "--workspaces",
+        "--filter",
+        "-F",
+        "--root",
+        "--workdir",
+    ];
+    let moved = command.split_whitespace().any(|w| {
+        let w = w.trim_matches(['(', '{', ';', '&', '|', '"', '\'']);
+        MOVING.contains(&w.split_once('=').map_or(w, |(n, _)| n))
+    });
     FOLDER.with(|f| *f.borrow_mut() = Some(dir.to_path_buf()));
+    MOVED.with(|m| m.set(moved));
+}
+
+fn moved() -> bool {
+    folder().is_some() && MOVED.with(|m| m.get())
 }
 
 fn folder() -> Option<PathBuf> {
@@ -354,20 +389,36 @@ fn test_script_is_a_runner() -> bool {
     let [command] = commands.as_slice() else {
         return false;
     };
+    if command.iter().any(|w| w.value.contains(['$', '`'])) {
+        return false;
+    }
     let mut program = command.iter().filter(|w| !words::is_assignment(w));
     let mut name = program.next().map(|w| words::base(&w.value));
     if name.as_deref() == Some("npx") {
         name = program
+            .by_ref()
             .find(|w| !w.value.starts_with('-'))
             .map(|w| words::base(&w.value));
     }
-    matches!(name.as_deref(), Some("vitest" | "jest"))
+    let own: Vec<Tok> = program
+        .map(|w| Tok {
+            v: &w.value,
+            k: Kind::Lit,
+        })
+        .collect();
+    let own = match own.first().map(|t| t.v) {
+        Some("run" | "watch" | "dev") if name.as_deref() == Some("vitest") => &own[1..],
+        _ => &own[..],
+    };
+    // What the script itself selects must name tests too: `vitest run .` runs every test.
+    matches!(name.as_deref(), Some("vitest" | "jest")) && selects(own, Shape::Node, &[]).is_some()
 }
 
 /// A test script's arguments, which its runner (Vitest or Jest) reads where the script is one
-/// command of it.
+/// command of it. A command that changed folder first, or named one, reads another project's
+/// config than the one looked at: it is the full suite.
 fn script(args: &[Tok]) -> bool {
-    full_unless_narrowed(args, Shape::Node, &[]) || !test_script_is_a_runner()
+    full_unless_narrowed(args, Shape::Node, &[]) || moved() || !test_script_is_a_runner()
 }
 
 /// Whether the tox config the run reads forwards `{posargs}` to its commands. Where no config is
@@ -409,9 +460,13 @@ fn tox_forwards_posargs(before: &[Tok]) -> bool {
         }
     }
     configs.is_empty()
-        || configs
-            .iter()
-            .any(|c| c.contains("{posargs") || c.contains("\"posargs\"") || c.contains("'posargs'"))
+        || configs.iter().any(|c| {
+            c.lines()
+                .filter(|l| !l.trim_start().starts_with(['#', ';']))
+                .any(|l| {
+                    l.contains("{posargs") || l.contains("\"posargs\"") || l.contains("'posargs'")
+                })
+        })
 }
 
 /// After `run` (or its other names), at `w[j..]`: whether it runs the test script.
@@ -571,6 +626,8 @@ fn tox(args: &[Tok]) -> bool {
     }
     match after {
         None => true,
-        Some(a) => full_unless_narrowed(a, Shape::Python, &[]) || !tox_forwards_posargs(before),
+        Some(a) => {
+            full_unless_narrowed(a, Shape::Python, &[]) || moved() || !tox_forwards_posargs(before)
+        }
     }
 }
