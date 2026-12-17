@@ -1,11 +1,13 @@
 //! `makiba hook full-suite` (Issue 667, lines S-1 and S-2 of docs/design/lines.md): a worker's
 //! `PreToolUse` hook on Bash that refuses the project's full suite, a `cargo test` or
 //! `cargo nextest run` not narrowed to a target, unless makibad granted the run the full suite,
-//! and while a suite already runs in the run's worktree.
+//! and while a suite already runs in the run's worktree. Other languages' full suites are read too
+//! (Issue 2276, `languages`): `go test ./...`, an npm, pnpm or yarn test script, Vitest, Jest,
+//! pytest and tox, each passing when narrowed to some targets.
 //!
 //! The grant is makibad's marker `<hooks path>/suite-grant/<task>` (`prepare::suite_markers`),
 //! the task being the name of the run's git folder, as the test-commit hook reads its design
-//! marker. A suite that runs is a `cargo` or `cargo-nextest` process whose working folder is in the
+//! marker. A suite that runs is a process of one of those suites whose working folder is in the
 //! worktree (`daemon::suite::running`).
 //!
 //! It reads only the command's own words (Issue 1098, docs/design/text-hook-refusals.md section
@@ -14,6 +16,8 @@
 //! `$NAME`, a substitution) may be any word but a narrowing option: the reader's expansion is a
 //! guess, and a guess must not clear a command. A command the reader cannot cut is read as text,
 //! as before. A spelling it does not read passes.
+
+mod languages;
 
 use super::Refusal;
 use super::words::{self, Word};
@@ -181,11 +185,16 @@ fn suite(w: &[Tok]) -> bool {
     i += 1;
     match program.k {
         Kind::Any => targets(&w[i..]),
-        Kind::Exp | Kind::Guess => cargo(w, i) || nextest(w, i),
+        // Cargo's readers take an expanded program word as any word; another language's reader
+        // only one whose value names its program, so that `$C"" --lib` with `C='cargo test'` is
+        // read by cargo's alone.
+        Kind::Exp | Kind::Guess => {
+            cargo(w, i) || nextest(w, i) || languages::named(program.v, w, i)
+        }
         Kind::Lit => match base(program.v) {
             "cargo" => cargo(w, i),
             "cargo-nextest" => nextest(w, i),
-            _ => false,
+            _ => languages::named(program.v, w, i),
         },
     }
 }
@@ -507,7 +516,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
             ONE,
             matched,
             format!(
-                "a cargo process already runs in {top}; one full suite at a time: wait until it has ended"
+                "a full suite already runs in {top}; one full suite at a time: wait until it has ended"
             ),
         ));
     }
