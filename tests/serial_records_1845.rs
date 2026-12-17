@@ -129,7 +129,14 @@ fn org(name: &str) -> Org {
     let clone = root.join("repos").join(name);
     std::fs::create_dir_all(&clone).unwrap();
     git(&clone, &["init", "-q", "-b", "main"]);
-    commit_in(&clone, "first", &[("src/lib.rs", "pub fn f() {}\n")]);
+    commit_in(
+        &clone,
+        "first",
+        &[
+            ("src/lib.rs", "pub fn f() {}\n"),
+            (".github/serial-folders", "skills/\nroles/\n"),
+        ],
+    );
     git(&clone, &["remote", "add", "origin", &url]);
     git(
         &clone,

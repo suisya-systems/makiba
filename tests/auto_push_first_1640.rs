@@ -169,7 +169,11 @@ fn org(name: &str, mode: &str) -> Org {
     commit_in(
         &clone,
         "first",
-        &[("file.txt", "first\n"), ("src/lib.rs", "pub fn f() {}\n")],
+        &[
+            ("file.txt", "first\n"),
+            ("src/lib.rs", "pub fn f() {}\n"),
+            (".github/serial-folders", "skills/\nroles/\n"),
+        ],
     );
     git(&clone, &["remote", "add", "origin", &url]);
     git(
