@@ -2439,8 +2439,10 @@ fn pass(
                     .map(|r| format!("{fallback_reason}; the fresh session failed: {r}"));
             }
             // Issue 2342: likewise a pass whose codex run was cut, when the fresh session failed
-            // before reading too: the pass was cut, not answered.
-            if other_cut && before_reading && !a.unavailable && !a.cut {
+            // before reading too: the pass was cut, not answered. A fresh session stopped at the
+            // round's bound is not: such a round counts, as `judge` has it.
+            let timed_out = ran.timed_out;
+            if other_cut && before_reading && !timed_out && !a.unavailable && !a.cut {
                 a.cut = true;
                 a.reason = a
                     .reason
