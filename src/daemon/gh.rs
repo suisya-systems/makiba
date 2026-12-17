@@ -78,6 +78,40 @@ pub(crate) fn run_gh_for(
         .map_err(|_| GhError::Failed(Failure::new("gh wrote text that is not UTF-8")))
 }
 
+/// A failed call as one line (Issue 2339: shared by the acceptance approval's steps and the CI
+/// watch): GitHub's own words are on stderr, and the start of them is kept.
+pub(crate) fn error_text(e: GhError) -> String {
+    match e {
+        GhError::Missing => "no gh program".into(),
+        GhError::Cancelled => "the call was cancelled".into(),
+        GhError::Failed(f) => match f.stderr.trim() {
+            "" => f.message,
+            said => format!(
+                "{}: {}",
+                f.message,
+                said.chars().take(300).collect::<String>()
+            ),
+        },
+    }
+}
+
+/// The rerun of the failed jobs of workflow run `run` of `repo` (`repo` as GitHub names it): the
+/// one call that `approved_steps` and the CI watch's rerun of a job GitHub never started make.
+pub(crate) fn rerun_failed_jobs(
+    gh: &str,
+    repo: &str,
+    run: i64,
+    cancel: &AtomicBool,
+) -> Result<(), GhError> {
+    let ep = format!("repos/{repo}/actions/runs/{run}/rerun-failed-jobs");
+    run_gh(
+        gh,
+        &["api", "--method", "POST", &ep, "--hostname", "github.com"],
+        cancel,
+    )
+    .map(|_| ())
+}
+
 /// Run `program args` in `dir` (else the current folder) and give its stdout: `gh`, and the `git`
 /// that finds a project's repository (Issue 355). The child is ended, with what it started, at
 /// `timeout` and when `cancel` is set; `name` is what the errors call it.

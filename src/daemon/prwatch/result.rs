@@ -118,6 +118,27 @@ pub(super) fn record_result(
         retries,
         None,
         None,
+        None,
+    )
+}
+
+/// Issue 2339: the secretary's notice of a failed head whose jobs GitHub never started and that
+/// is not rerun again: it says what happened and that no worker was told.
+fn infra_notice(d: &Done, infra: &InfraEnd) -> String {
+    let names: Vec<&str> = infra.names.iter().map(String::as_str).collect();
+    let why = match &infra.kind {
+        InfraKind::RerunFailed(msg) => format!(
+            "the rerun call reported failure ({}), and it may still have been applied",
+            clip(msg, 200)
+        ),
+        _ => "the head was rerun once and GitHub did not start it again".to_string(),
+    };
+    format!(
+        "GitHub did not start {} of {}#{} at {} (runner capacity): {why}. This is not a failure of the change; makibad told no worker.",
+        name_list(&names),
+        d.repo,
+        d.pr,
+        &d.head[..d.head.len().min(7)]
     )
 }
 
@@ -136,6 +157,7 @@ pub(super) fn record_result_lines(
     retries: i64,
     acceptance_lines: Option<&[String]>,
     class: Option<&str>,
+    infra: Option<&InfraEnd>,
 ) -> Result<()> {
     w.transaction(|w| {
         let (status, conclusion) = match &d.outcome {
@@ -159,6 +181,22 @@ pub(super) fn record_result_lines(
                 |r| r.get(0),
             )
             .optional()?;
+        // Issue 2339: the first time a head's jobs were never started, the rerun is asked and the
+        // head is watched again, in this transaction: no result, no notice, no wake. The row was
+        // just ended above, and `take_up` makes it `watching` as a new activation of a rerun.
+        let infra = infra.filter(|_| task.is_some());
+        let key_payload = |i: &InfraEnd, reason: &str| {
+            json!({"repo": d.repo, "pr": d.pr, "head_oid": d.head, "runs": i.runs,
+                   "names": i.names, "reason": reason})
+        };
+        if let (Some(i), Some(task)) = (infra, &task)
+            && matches!(i.kind, InfraKind::Rerun)
+        {
+            super::register::take_up(w, d.id, task, &d.repo, d.pr, &d.head, i.seen)?;
+            let payload = key_payload(i, "runner_not_acquired");
+            write_event(w, "ci_infra_rerun", "makibad", Some(task), &payload)?;
+            return Ok(());
+        }
         let short = &d.head[..d.head.len().min(7)];
         let (kind, mut payload, body) = match &d.outcome {
             Outcome::Concluded(s, attempts) => (
@@ -229,10 +267,38 @@ pub(super) fn record_result_lines(
             payload["acceptance_check"] = json!(lines);
         }
         write_event(w, kind, "makibad", task.as_deref(), &payload)?;
+        // Issue 2339: a head GitHub never started again, or whose rerun call reported failure,
+        // goes to the secretary only. A rerun call that failed may have been applied, so the head
+        // is marked rerun as well, and no scout or later watch asks it again.
+        if let Some(i) = infra {
+            let reason = match &i.kind {
+                InfraKind::RerunFailed(msg) => {
+                    let reason = format!("rerun_failed: {}", clip(msg, 200));
+                    write_event(
+                        w,
+                        "ci_infra_rerun",
+                        "makibad",
+                        task.as_deref(),
+                        &key_payload(i, "runner_not_acquired"),
+                    )?;
+                    reason
+                }
+                _ => "runner_not_acquired_again".to_string(),
+            };
+            write_event(
+                w,
+                "ci_infra_stop",
+                "makibad",
+                task.as_deref(),
+                &key_payload(i, &reason),
+            )?;
+        }
         // A failed CI brings a parked run back with that reason (Issue 283). A watch that ended
         // without a result does not: it goes to the secretary only.
         let failed_task = match (&d.outcome, &task) {
-            (Outcome::Concluded(s, _), Some(task)) if s.status == "failed" => Some(task),
+            (Outcome::Concluded(s, _), Some(task)) if s.status == "failed" && infra.is_none() => {
+                Some(task)
+            }
             _ => None,
         };
         let woke = match failed_task {
@@ -279,7 +345,9 @@ pub(super) fn record_result_lines(
         } else {
             ""
         };
-        let body = if sentence.is_empty() {
+        let body = if let Some(i) = infra {
+            infra_notice(d, i)
+        } else if sentence.is_empty() {
             body
         } else {
             let excerpt = d.excerpt.as_deref().unwrap_or("");

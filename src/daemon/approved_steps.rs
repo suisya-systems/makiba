@@ -32,7 +32,7 @@
 //! counted in memory: after a restart a step has three more, and the read before every act keeps a
 //! try from acting twice.
 
-use super::gh::{GhError, run_gh};
+use super::gh::{error_text, rerun_failed_jobs, run_gh};
 use crate::db::Result;
 use crate::db::writer::{StateWriter, write_event};
 use crate::spec::AGENT_SECRETARY;
@@ -519,15 +519,11 @@ impl ApprovedSteps {
 
     fn spawn_rerun(&mut self, a: &Approval, run: i64) {
         let gh = self.gh.clone();
-        let ep = format!("repos/{}/actions/runs/{run}/rerun-failed-jobs", a.github);
+        let github = a.github.clone();
         self.spawn(a.id, move || {
             Answer::Rerun(
                 run,
-                call(
-                    &gh,
-                    &["api", "--method", "POST", &ep, "--hostname", "github.com"],
-                )
-                .map(|_| ()),
+                rerun_failed_jobs(&gh.program, &github, run, &gh.cancel).map_err(error_text),
             )
         });
     }
@@ -545,19 +541,7 @@ fn runs_ep(a: &Approval) -> String {
 }
 
 fn call(gh: &Gh, args: &[&str]) -> std::result::Result<String, String> {
-    run_gh(&gh.program, args, &gh.cancel).map_err(|e| match e {
-        GhError::Missing => "no gh program".into(),
-        GhError::Cancelled => "the call was cancelled".into(),
-        // GitHub's own words are on stderr; the start of them is kept.
-        GhError::Failed(f) => match f.stderr.trim() {
-            "" => f.message,
-            said => format!(
-                "{}: {}",
-                f.message,
-                said.chars().take(300).collect::<String>()
-            ),
-        },
-    })
+    run_gh(&gh.program, args, &gh.cancel).map_err(error_text)
 }
 
 /// Every comment's body, one JSON string a line, so a body's own lines keep it whole.

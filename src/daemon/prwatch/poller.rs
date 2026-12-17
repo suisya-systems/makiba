@@ -33,6 +33,65 @@ pub(super) struct Finished {
     /// Issue 1948: the `acceptance` job's checker lines of a failed result whose log holds
     /// `acceptance-check: not approvable` (`not_approvable_lines`).
     pub(super) acceptance_lines: Option<Vec<String>>,
+    /// Issue 2339: a failed result whose failed jobs GitHub never started (`never_started`), and
+    /// what the poller did about it.
+    pub(super) infra: Option<InfraEnd>,
+}
+
+/// What became of a failed result whose jobs GitHub never started (Issue 2339).
+pub(super) enum InfraKind {
+    /// The head's failed jobs were rerun, the first time: the head is watched again.
+    Rerun,
+    /// The head was rerun before and was not started again.
+    Second,
+    /// The rerun call reported failure (it may still have been applied): its text.
+    RerunFailed(String),
+}
+
+pub(super) struct InfraEnd {
+    pub(super) kind: InfraKind,
+    /// The workflow runs of the jobs, and the names of the jobs.
+    pub(super) runs: Vec<i64>,
+    pub(super) names: Vec<String>,
+    /// The first run and the attempt makibad's rerun makes of it (the job read's attempt, plus 1).
+    pub(super) seen: Option<(i64, i64)>,
+}
+
+/// Rerun the failed jobs of `never`, unless the head was rerun this way before (`tried`). `None`:
+/// cancelled. A call cancelled by a shutdown may have been applied: the head is then asked once
+/// more by the watch that starts again, as after a crash between the call and its record.
+pub(super) fn infra_end(
+    gh: &str,
+    repo: &str,
+    never: NeverStarted,
+    tried: bool,
+    cancel: &AtomicBool,
+) -> Option<InfraEnd> {
+    let runs: Vec<i64> = never.runs.iter().map(|r| r.0).collect();
+    let seen = never.runs.first().map(|(run, attempt)| (*run, attempt + 1));
+    let mut kind = if tried {
+        InfraKind::Second
+    } else {
+        InfraKind::Rerun
+    };
+    if !tried {
+        for run in &runs {
+            match super::gh::rerun_failed_jobs(gh, repo, *run, cancel) {
+                Ok(()) => {}
+                Err(GhError::Cancelled) => return None,
+                Err(e) => {
+                    kind = InfraKind::RerunFailed(super::gh::error_text(e));
+                    break;
+                }
+            }
+        }
+    }
+    Some(InfraEnd {
+        kind,
+        runs,
+        names: never.names,
+        seen,
+    })
 }
 
 /// Whether `head` is, in the project's clone `dir`, the only commit of its branch over

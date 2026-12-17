@@ -70,6 +70,8 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "ci_watch_failed",
     "ci_watch_retried",
     "ci_rerun",
+    "ci_infra_rerun",
+    "ci_infra_stop",
     "run_closed",
     "secretary_renewed",
     "curator_started",
