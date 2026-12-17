@@ -347,10 +347,10 @@ pub(super) fn set_folder(dir: &Path, command: &str) {
         "--root",
         "--workdir",
     ];
-    let moved = command.split_whitespace().any(|w| {
-        let w = w.trim_matches(['(', '{', ';', '&', '|', '"', '\'']);
-        MOVING.contains(&w.split_once('=').map_or(w, |(n, _)| n))
-    });
+    let spaced = command.replace(['(', ')', '{', '}', ';', '&', '|', '"', '\'', '\n'], " ");
+    let moved = spaced
+        .split_whitespace()
+        .any(|w| MOVING.contains(&w.split_once('=').map_or(w, |(n, _)| n)));
     FOLDER.with(|f| *f.borrow_mut() = Some(dir.to_path_buf()));
     MOVED.with(|m| m.set(moved));
 }
@@ -383,8 +383,15 @@ fn test_script_is_a_runner() -> Result<Vec<String>, ()> {
     // npm runs `pretest` and `posttest` around `test`, without the forwarded words.
     for hook in ["pretest", "posttest"] {
         if let Some(h) = json.pointer(&format!("/scripts/{hook}")) {
+            // A hook that runs a runner, or another script, may run the suite: it is not
+            // verified.
             let h = h.as_str().unwrap_or("vitest");
-            if h.contains("vitest") || h.contains("jest") {
+            if [
+                "vitest", "jest", "npm", "yarn", "pnpm", "npx", "node", "run",
+            ]
+            .iter()
+            .any(|n| h.contains(n))
+            {
                 return Err(());
             }
         }
@@ -484,6 +491,29 @@ fn tox_forwards_posargs(before: &[Tok]) -> bool {
     configs.is_empty() || configs.iter().all(|c| config_forwards_posargs(c))
 }
 
+/// Whether the words a config line writes after pytest (not the posargs) are options this reader
+/// knows and select no test, or only test files: `pytest tests {posargs}` runs `tests` whatever is
+/// forwarded.
+fn fixed_words_narrow(line: &str) -> bool {
+    let tokens: Vec<&str> = if line.contains('"') {
+        line.split('"').skip(1).step_by(2).collect()
+    } else {
+        line.split_whitespace().collect()
+    };
+    let Some(at) = tokens
+        .iter()
+        .position(|t| matches!(*t, "pytest" | "py.test"))
+    else {
+        return true;
+    };
+    let toks: Vec<Tok> = tokens[at + 1..]
+        .iter()
+        .filter(|t| !t.is_empty() && !t.contains("posargs") && !t.contains(['{', '}', '[', ']']))
+        .map(|v| Tok { v, k: Kind::Lit })
+        .collect();
+    selects(&toks, Shape::Python, &[]).is_some()
+}
+
 /// Whether the config text `text` forwards `posargs` to the commands that run pytest: some
 /// command line holds it, and none that mentions pytest lacks it (a command that runs the suite
 /// beside one that takes the words would run every test). The commands are the lines under a key
@@ -515,7 +545,7 @@ fn config_forwards_posargs(text: &str) -> bool {
             .filter(|t| matches!(*t, "pytest" | "py.test"))
             .count();
         forwards |= takes > 0;
-        if runs > takes {
+        if runs > takes || !fixed_words_narrow(line) {
             return false;
         }
     }

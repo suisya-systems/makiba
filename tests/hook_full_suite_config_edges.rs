@@ -170,6 +170,56 @@ fn the_config_is_read_where_the_command_runs() {
 }
 
 #[test]
+fn a_fixed_selector_in_the_config_is_not_narrowed_by_the_forwarded_words() {
+    let w = repo();
+    let d = w.path();
+    for (ini, want) in [
+        ("[testenv]\ncommands = pytest tests {posargs}\n", 2),
+        ("[testenv]\ncommands = pytest -q --cov=pkg {posargs}\n", 0),
+        (
+            "[testenv]\ncommands = pytest -q tests/test_b.py {posargs}\n",
+            0,
+        ),
+    ] {
+        std::fs::write(d.join("tox.ini"), ini).unwrap();
+        check(d, &["tox -- tests/test_a.py"], want);
+    }
+    std::fs::remove_file(d.join("tox.ini")).unwrap();
+    std::fs::write(
+        d.join("tox.toml"),
+        "[env_run_base]\ncommands = [[\"pytest\", \"tests\", { replace = \"posargs\" }]]\n",
+    )
+    .unwrap();
+    check(d, &["tox -- tests/test_a.py"], 2);
+}
+
+#[test]
+fn a_lifecycle_script_that_calls_another_script_is_not_verified() {
+    let w = repo();
+    let d = w.path();
+    std::fs::write(
+        d.join("package.json"),
+        serde_json::json!({"scripts": {"test": "jest", "pretest": "npm run all", "all": "jest"}})
+            .to_string(),
+    )
+    .unwrap();
+    check(d, &["npm test -- src/a.test.ts"], 2);
+}
+
+#[test]
+fn a_cd_joined_without_blanks_is_seen() {
+    let w = repo();
+    check(
+        w.path(),
+        &[
+            "true;cd sub && npm test -- src/a.test.ts",
+            "true&&cd sub;tox -- tests/test_a.py",
+        ],
+        2,
+    );
+}
+
+#[test]
 fn a_lifecycle_script_that_runs_a_suite_is_not_narrowed() {
     let w = repo();
     let d = w.path();
