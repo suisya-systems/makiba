@@ -328,8 +328,9 @@ thread_local! {
 }
 
 /// Sets the folder of the project whose config (`package.json`, the tox config) says where the
-/// words after `--` go, and whether the command may run elsewhere: it has a `cd`, `pushd` or
-/// `popd`, or an option that names a folder, a workspace or a package.
+/// words after `--` go, and whether the command may run elsewhere: any command line that is not
+/// plainly written out, a `cd`, `pushd` or `popd`, or an option that names a folder, a workspace
+/// or a package.
 pub(super) fn set_folder(dir: &Path, command: &str) {
     const CHANGING: &[&str] = &["cd", "pushd", "popd"];
     const MOVING: &[&str] = &[
@@ -347,34 +348,33 @@ pub(super) fn set_folder(dir: &Path, command: &str) {
         "--chdir",
     ];
     let option = |w: &str| MOVING.contains(&w.split_once('=').map_or(w, |(n, _)| n));
+    // The positive rule: the command line is one simple command or a chain of `&&` of simple
+    // commands with every word written out (no expansion, substitution, subshell, pipe, list
+    // separator, redirection, glob or escape), and none of them runs a program that may run
+    // another command line or change the folder. Any other line may run in another folder.
+    const OTHER_LINES: &[&str] = &[
+        "builtin", "command", "eval", "source", ".", "sh", "bash", "zsh", "dash", "ksh", "xargs",
+        "find", "script", "setsid", "watch", "parallel", "su", "ssh",
+    ];
+    let written_out = !command.replace("&&", " ").contains([
+        '$', '`', '(', ')', '{', '}', ';', '|', '&', '<', '>', '\n', '\\', '*', '?', '[', ']', '~',
+        '!',
+    ]);
+    let plain = |c: &Vec<words::Word>| {
+        let program = c
+            .iter()
+            .find(|w| !words::is_assignment(w))
+            .map(|w| w.value.as_str());
+        let runs_others = program.is_some_and(|p| {
+            CHANGING.contains(&p)
+                || OTHER_LINES.contains(&p)
+                || super::WRAPPERS.iter().any(|(n, _)| *n == p)
+        });
+        !runs_others && !c.iter().any(|w| option(&w.value))
+    };
     let moved = match words::simple_commands(command) {
-        // The program word of a simple command, or the word after `command` or `builtin`, is
-        // read as a `cd`; an option that names a folder is read anywhere in it. A quoted word
-        // that is no program is text.
-        Ok(simple) => simple.iter().any(|c| {
-            let mut program = c
-                .iter()
-                .filter(|w| !words::is_assignment(w))
-                .map(|w| w.value.as_str());
-            // A command that starts with a wrapper may run anything after its options: any
-            // word of it that is a `cd` counts.
-            let changes = match program.next() {
-                Some(first) if super::WRAPPERS.iter().any(|(n, _)| *n == first) => {
-                    c.iter().any(|w| CHANGING.contains(&w.value.as_str()))
-                }
-                Some("builtin" | "command" | "--") => {
-                    c.iter().any(|w| CHANGING.contains(&w.value.as_str()))
-                }
-                Some(first) => CHANGING.contains(&first),
-                None => false,
-            };
-            changes || c.iter().any(|w| option(&w.value))
-        }),
-        // A command the word reader cannot cut: its words as text, any of them.
-        Err(words::Lost) => command
-            .replace(['(', ')', '{', '}', ';', '&', '|', '"', '\'', '\n'], " ")
-            .split_whitespace()
-            .any(|w| CHANGING.contains(&w) || option(w)),
+        Ok(simple) => !written_out || !simple.iter().all(plain),
+        Err(words::Lost) => true,
     };
     FOLDER.with(|f| *f.borrow_mut() = Some(dir.to_path_buf()));
     MOVED.with(|m| m.set(moved));

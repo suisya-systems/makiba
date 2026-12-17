@@ -228,10 +228,30 @@ fn quoted_words_and_comments_are_no_directory_change() {
     check(
         w.path(),
         &[
-            "echo \"cd\"; npm test -- src/a.test.ts",
-            "echo hi # cd sub\nnpm test -- src/a.test.ts",
+            "echo \"cd\" && npm test -- src/a.test.ts",
+            "npm test -- src/a.test.ts",
         ],
         0,
+    );
+}
+
+#[test]
+fn only_a_plainly_written_command_line_is_read_in_this_folder() {
+    let w = repo();
+    // The root has no config, so a line that stays here would pass.
+    check(
+        w.path(),
+        &[
+            "D=cd; $D sub && npm test -- src/a.test.ts",
+            "c{d,} sub && npm test -- src/a.test.ts",
+            "eval 'cd sub' && npm test -- src/a.test.ts",
+            "cd sub && npm test -- src/a.test.ts",
+            "cd sub || npm test -- src/a.test.ts",
+            "cd sub\nnpm test -- src/a.test.ts",
+            "$(echo cd) sub && npm test -- src/a.test.ts",
+            "c* sub && npm test -- src/a.test.ts",
+        ],
+        2,
     );
 }
 
