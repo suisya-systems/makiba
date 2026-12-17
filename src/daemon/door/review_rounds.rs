@@ -17,6 +17,64 @@ const UNCOUNTED: &str = "SELECT json_extract(payload_json, '$.started') FROM eve
 /// program from inside its sandbox).
 pub(super) const CUT_FREE: i64 = 3;
 
+/// Issue 2348: how long one notice of the other program's login trouble holds back the next.
+const LOGIN_NOTICE_WINDOW: &str = "-1 hour";
+
+/// The start of a login-trouble notice; the window's check reads the notices by it.
+const LOGIN_NOTICE_HEAD: &str = "The review tool fell back to a fresh session";
+
+/// Issue 2348: whether a fallback reason names an authentication or token-refresh failure.
+fn is_login_trouble(why: &str) -> bool {
+    let why = why.to_lowercase();
+    [
+        "401",
+        "403",
+        "unauthorized",
+        "token",
+        "login",
+        "log in",
+        "authenticat",
+        "credential",
+    ]
+    .iter()
+    .any(|s| why.contains(s))
+}
+
+/// Issue 2348: tells the secretary, at most once per window, that the other model's program
+/// failed on its login and a fresh session read instead. The window is read from the notices in
+/// the ledger, so a restart of makibad does not tell again. A failure to write the notice is
+/// left: the round's answer does not depend on it.
+fn tell_login_trouble(w: &StateWriter, task: &str, why: &str) {
+    if !is_login_trouble(why) {
+        return;
+    }
+    let told: bool = w
+        .conn()
+        .query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM messages m JOIN events e ON e.id = m.event_id
+                  WHERE m.sender = 'makibad' AND m.recipient = ?1 AND m.kind = 'notice'
+                    AND substr(m.body, 1, length(?2)) = ?2
+                    AND e.occurred_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '{LOGIN_NOTICE_WINDOW}'))"
+            ),
+            rusqlite::params![crate::spec::AGENT_SECRETARY, LOGIN_NOTICE_HEAD],
+            |r| r.get(0),
+        )
+        .unwrap_or(true);
+    if told {
+        return;
+    }
+    let _ = super::super::verify::notify_secretary(
+        w,
+        Some(task),
+        &format!(
+            "{LOGIN_NOTICE_HEAD} of task {task}: the other model's program could not log in ({why}). \
+             Its login needs renewing; until then no round has the second model's reading. \
+             This notice is not sent again within an hour."
+        ),
+    );
+}
+
 /// The rounds of `mode` (`diff` or `design`) a task has started; a row without a mode is `diff`.
 fn rounds_used(w: &StateWriter, task: &str, mode: &str) -> rusqlite::Result<i64> {
     // Issue 2214: a round whose reader was unavailable is not counted; Issue 2342: nor one cut
@@ -1029,6 +1087,10 @@ impl Door {
             answer["extra"] = e["reason"].clone();
         }
         if let Some(f) = a.fallback_reason {
+            // Issue 2348: a fresh session read because the other program failed to log in.
+            if a.reader == super::super::review::FRESH {
+                tell_login_trouble(&w, &task, &f);
+            }
             answer["fallback_reason"] = json!(f);
         }
         // Issue 1427: a passed diff round says whether its reader ran the tests.
