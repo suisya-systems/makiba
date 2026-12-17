@@ -4514,6 +4514,68 @@ pub fn fetch_with(
     }
 }
 
+/// Issue 2351, where GitHub's pull ref lags behind the pull request's head: the tip of the PR's
+/// head branch `head_branch`, fetched through the clone's own `origin` (which must name `repo`)
+/// into a ref of its own under `refs/makiba/gate/<repo>/<n>/`. A failed fetch is tried again and,
+/// if it still fails (a head branch of a fork is not at origin), is a `Reject`.
+pub fn fetch_head_branch(
+    clone: &Path,
+    repo: &str,
+    pr: i64,
+    head_branch: &str,
+) -> Result<String, Reject> {
+    let never = AtomicBool::new(false);
+    with_tries(|| fetch_branch_try(clone, repo, pr, head_branch, &never)).map_err(Reject::from)
+}
+
+/// One try of `fetch_head_branch`, as `fetch_try`.
+fn fetch_branch_try(
+    clone: &Path,
+    repo: &str,
+    pr: i64,
+    head_branch: &str,
+    cancel: &AtomicBool,
+) -> Try<String> {
+    let origin = match origin_of(clone, repo) {
+        Ok(o) => o,
+        Err(e) => return Try::Done(Err(e.into())),
+    };
+    let r = format!("refs/makiba/gate/{repo}/{pr}/branch");
+    let dir = clone.display().to_string();
+    let fetched = gh::run_gh(
+        "git",
+        &[
+            "-C",
+            &dir,
+            "-c",
+            HOOKS_OFF,
+            "fetch",
+            "--no-tags",
+            "--quiet",
+            "--refmap=",
+            "origin",
+            &format!("+refs/heads/{head_branch}:{r}"),
+        ],
+        cancel,
+    );
+    if let Err(e) = fetched {
+        let (why, again) = gh_failure("git", e);
+        let why = format!(
+            "git fetch of the head branch {head_branch} through origin ({origin}) failed: {why}"
+        );
+        return if again {
+            Try::Again(why)
+        } else {
+            Try::Done(Err(Fault::Unavailable(why)))
+        };
+    }
+    Try::Done(
+        git(clone, &["rev-parse", &format!("{r}^{{commit}}")])
+            .map(|s| s.trim().to_string())
+            .map_err(Fault::from),
+    )
+}
+
 /// One try of the fetch: a refusal of the clone's origin, or a failed git fetch, which another try
 /// may change.
 fn fetch_try(
