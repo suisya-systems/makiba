@@ -25,8 +25,9 @@
 //! message stays `pending` for the box.
 //!
 //! A push remembers the launch identity of the connection it went to (`agents.spawn_id` of the
-//! row of that connection's token) and only a `working` of a terminal with that `spawn_id` confirms
-//! it, so a replacement terminal cannot confirm a push made to its predecessor. Messages stay
+//! row of that connection's token). Only a `working` of a terminal with that `spawn_id` confirms a
+//! push to a worker or the curator, and only that launch's conversation is read for evidence of a
+//! push to the secretary, so a replacement terminal cannot confirm a push made to its predecessor. Messages stay
 //! addressed to the logical recipient: mail waiting for the secretary survives its replacement.
 //!
 //! Who a terminal is comes from the record's `role` (`secretary`, `curator`, `worker`) and, for a
