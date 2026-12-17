@@ -380,6 +380,15 @@ fn test_script_is_a_runner() -> bool {
     let Some(line) = json.pointer("/scripts/test") else {
         return true;
     };
+    // npm runs `pretest` and `posttest` around `test`, without the forwarded words.
+    for hook in ["pretest", "posttest"] {
+        if let Some(h) = json.pointer(&format!("/scripts/{hook}")) {
+            let h = h.as_str().unwrap_or("vitest");
+            if h.contains("vitest") || h.contains("jest") {
+                return false;
+            }
+        }
+    }
     let Some(line) = line.as_str() else {
         return false;
     };
@@ -459,14 +468,38 @@ fn tox_forwards_posargs(before: &[Tok]) -> bool {
             }
         }
     }
-    configs.is_empty()
-        || configs.iter().any(|c| {
-            c.lines()
-                .filter(|l| !l.trim_start().starts_with(['#', ';']))
-                .any(|l| {
-                    l.contains("{posargs") || l.contains("\"posargs\"") || l.contains("'posargs'")
-                })
-        })
+    configs.is_empty() || configs.iter().all(|c| config_forwards_posargs(c))
+}
+
+/// Whether the config text `text` forwards `posargs` to the commands that run pytest: some
+/// command line holds it, and none that mentions pytest lacks it (a command that runs the suite
+/// beside one that takes the words would run every test). The commands are the lines under a key
+/// that starts with `commands` (its own line and the indented lines after it, or a TOML array's);
+/// a `deps` entry or a comment is none. A config with several environments or commands is
+/// read whole, so one that cannot be shown to narrow every run of pytest is read as not narrowing.
+fn config_forwards_posargs(text: &str) -> bool {
+    let text = text.replace("\\n", "\n");
+    let mut commands = false;
+    let mut forwards = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with(['#', ';']) {
+            continue;
+        }
+        if trimmed.len() == line.len() {
+            commands = line.starts_with("commands") && line.contains('=');
+        }
+        if !commands {
+            continue;
+        }
+        let has =
+            line.contains("{posargs") || line.contains("\"posargs\"") || line.contains("'posargs'");
+        forwards |= has;
+        if !has && (line.contains("pytest") || line.contains("py.test")) {
+            return false;
+        }
+    }
+    forwards
 }
 
 /// After `run` (or its other names), at `w[j..]`: whether it runs the test script.

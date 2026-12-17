@@ -75,6 +75,55 @@ fn a_commented_posargs_forwards_nothing() {
 }
 
 #[test]
+fn a_command_that_runs_pytest_without_posargs_is_not_narrowed() {
+    let w = repo();
+    let d = w.path();
+    for (ini, want) in [
+        ("[testenv]\ncommands =\n    pytest\n    echo {posargs}\n", 2),
+        (
+            "[testenv]\ncommands = pytest {posargs}\ncommands_post = pytest\n",
+            2,
+        ),
+        (
+            "[testenv:a]\ncommands = pytest\n[testenv:b]\ncommands = pytest {posargs}\n",
+            2,
+        ),
+        (
+            "[testenv]\ndeps =\n    pytest\ncommands = pytest {posargs}\n",
+            0,
+        ),
+        (
+            "[testenv]\ncommands =\n    pip check\n    pytest {posargs}\n",
+            0,
+        ),
+    ] {
+        std::fs::write(d.join("tox.ini"), ini).unwrap();
+        check(d, &["tox -- tests/test_a.py"], want);
+    }
+}
+
+#[test]
+fn a_lifecycle_script_that_runs_a_suite_is_not_narrowed() {
+    let w = repo();
+    let d = w.path();
+    for (scripts, want) in [
+        (serde_json::json!({"test": "jest", "pretest": "jest"}), 2),
+        (
+            serde_json::json!({"test": "jest", "posttest": "vitest run"}),
+            2,
+        ),
+        (serde_json::json!({"test": "jest", "pretest": "tsc"}), 0),
+    ] {
+        std::fs::write(
+            d.join("package.json"),
+            serde_json::json!({ "scripts": scripts }).to_string(),
+        )
+        .unwrap();
+        check(d, &["npm test -- src/a.test.ts"], want);
+    }
+}
+
+#[test]
 fn a_script_that_selects_every_test_is_not_narrowed_by_the_words_after_the_dashes() {
     let w = repo();
     let d = w.path();

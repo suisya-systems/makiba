@@ -457,7 +457,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         return Ok(());
     }
     let dir = folder(payload);
-    languages::set_folder(&dir);
+    languages::set_folder(&dir, &command);
     let suites = match words::simple_commands(&command) {
         Ok(simple) => own_words(&simple),
         Err(words::Lost) => as_text(&command),
