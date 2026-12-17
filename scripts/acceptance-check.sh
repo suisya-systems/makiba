@@ -1086,7 +1086,7 @@ js_run() { # js_run <tree> <path> <package dir>
   choice=$(python3 -I -c '
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as f:
-    p = json.load(f)
+    p = json.load(f, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
 d = {}
 for k in ("dependencies", "devDependencies"):
     if isinstance(p.get(k), dict):
@@ -1132,7 +1132,7 @@ import json, os, sys
 want = os.path.realpath(sys.argv[2])
 try:
     with open(sys.argv[1], encoding="utf-8") as f:
-        r = json.load(f)
+        r = json.load(f, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
 except (OSError, ValueError):
     print("absent")
     sys.exit(0)
