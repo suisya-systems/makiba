@@ -9,20 +9,23 @@
 //! still waiting for delivery, nor taken but not yet seen taken (Issue 332: a typed one until a
 //! turn of the launch later than the turn it was typed at is recorded, any other one until a
 //! terminal record of the launch written after it and that arrived after it reached the
-//! terminal); and the newest `terminal_status` and
+//! terminal; a push the delivery pass never confirmed counts as taken, Issue 2323); and the
+//! newest `terminal_status` and
 //! `terminal_turn` of that launch say `idle` or `done`, written at least `MAKIBA_PARK_AFTER_MS`
 //! ago. The base is read once more before anything is written: the terminal must still show
 //! `idle` or `done` and no later turn. The transaction that parks checks the records again, and a
 //! typed send checks the run in the transaction that records its message (`delivery::send_typed`),
 //! so a text is either typed to a run that is not parked after it or stored for a parked one.
 //!
-//! Parking is one transaction (the run `parked`, its worker's keys revoked, `run_parked`), then the
+//! Parking is one transaction (the run `parked`, its worker's keys revoked, `run_parked`, which
+//! names the unconfirmed pushes in `unconfirmed`), then the
 //! run's terminals of this organization are ended; one that cannot be ended is ended on a later
 //! pass. The workplace, the branch and the launches (so the conversation id) are kept.
 //!
 //! `unpark`, in the caller's transaction, makes the run `suspended` with a relaunch that resumes
 //! the conversation of its newest verified launch (taken at once, so it counts again at once,
-//! belt.md 3.2), and writes `run_unparked` with the reason. `settle` wakes every parked run left
+//! belt.md 3.2), sets its worker's unconfirmed pushes back to be pushed again, and writes
+//! `run_unparked` with the reason. `settle` wakes every parked run left
 //! with no escalated question, whatever took the last one away, save one held after auto mode
 //! refused its step (Issue 1473, `auto_refused::HELD`), which is also parked again when idle.
 //! Issue 2043: a run whose project's read list gained a path it reported refused
@@ -59,6 +62,15 @@ const LAST_SEEN: &str = "(SELECT max(e.id) FROM events e WHERE e.run_id = r.id
     AND e.kind IN ('terminal_status', 'terminal_turn')
     AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id)";
 
+/// True of a typed message, of the events row `m` of its `message_sent`.
+const TYPED: &str = "coalesce(json_extract(m.payload_json, '$.typed'), 0)";
+
+/// The worker's messages pushed by the channel and never confirmed, of the run `task` (`?1`):
+/// `pending` at `attempt` 1 or more, not typed. `d` the delivery, `m` its `message_sent`.
+const UNCONFIRMED: &str = "FROM event_deliveries d JOIN events m ON m.id = d.source_event_id
+    WHERE d.recipient = ?2 || ?1 AND d.status = 'pending' AND d.attempt > 0
+      AND NOT coalesce(json_extract(m.payload_json, '$.typed'), 0)";
+
 /// The newest turn recorded for the terminal of the launch `l`, 0 for none.
 const TURN: &str = "coalesce((SELECT max(json_extract(t.payload_json, '$.turn')) FROM events t
     WHERE t.run_id = r.id AND t.kind = 'terminal_turn'
@@ -75,6 +87,11 @@ const TURN: &str = "coalesce((SELECT max(json_extract(t.payload_json, '$.turn'))
 /// `Base::send` returned (`delivered_at`); a pushed one at its last push (`last_attempt_at`), as
 /// the turn that confirms a push is written before the delivery pass confirms it; one read from
 /// the box when it was read (`delivered_at`).
+///
+/// Issue 2323: a `pending` row holds the run by itself only while it is not pushed yet
+/// (`attempt` 0) or is typed (its `Base::send` may not have returned). A pushed one the delivery
+/// pass never confirmed (a push into a terminal at work is not) holds it as a confirmed one does,
+/// until the terminal is seen past its push: nothing else would ever end its wait.
 fn parkable() -> String {
     format!(
         "r.status = 'in_use'
@@ -88,7 +105,8 @@ fn parkable() -> String {
                          AND json_extract(g.payload_json, '$.spawn_id') = l.spawn_id)
          AND NOT EXISTS (SELECT 1 FROM event_deliveries d JOIN events m ON m.id = d.source_event_id
                          WHERE d.recipient = '{prefix}' || r.task_id
-                           AND (d.status = 'pending'
+                           AND ((d.status = 'pending'
+                                 AND (d.attempt = 0 OR {TYPED}))
                                 OR (json_extract(m.payload_json, '$.turn') IS NOT NULL
                                     AND json_extract(m.payload_json, '$.spawn_id') = l.spawn_id
                                     AND {TURN} <= json_extract(m.payload_json, '$.turn'))
@@ -278,6 +296,16 @@ impl Park {
                 )?
                 .query_map([c.run], |r| r.get(0))?
                 .collect::<std::result::Result<_, _>>()?;
+            // Issue 2323: the pushes the park did not wait for; `unpark` gives them again.
+            let unconfirmed: Vec<i64> = w
+                .conn()
+                .prepare(&format!(
+                    "SELECT d.source_event_id {UNCONFIRMED} ORDER BY d.source_event_id"
+                ))?
+                .query_map(params![c.task, crate::spec::WORKER_AGENT_PREFIX], |r| {
+                    r.get(0)
+                })?
+                .collect::<std::result::Result<_, _>>()?;
             // A run waiting for a landing (Issue 284): the Issues it waits for.
             let landing: bool = w.conn().query_row(
                 &format!(
@@ -300,6 +328,7 @@ impl Park {
                 &json!({
                     "task_id": c.task, "spawn_id": c.spawn, "pending": pending,
                     "idle_since": c.idle_since, "waits_for": waits_for,
+                    "unconfirmed": unconfirmed,
                 }),
             )?;
             Ok(true)
@@ -327,6 +356,15 @@ pub fn unpark(w: &StateWriter, task: &str, reason: &str, detail: Value) -> Resul
              FROM runs r WHERE r.task_id = ?1",
             [task],
             |r| r.try_into(),
+        )?;
+        // Issue 2323: a push the delivery pass never confirmed is given to the relaunched worker
+        // again, under the same message id (as Issue 1728 gives the secretary's); a typed one is
+        // never sent again.
+        w.conn().execute(
+            &format!(
+                "UPDATE event_deliveries SET attempt = 0 WHERE id IN (SELECT d.id {UNCONFIRMED})"
+            ),
+            params![task, crate::spec::WORKER_AGENT_PREFIX],
         )?;
         let spawn = super::launch::add_relaunch(w, from, conversation.as_deref(), "makibad")?;
         write_event(
