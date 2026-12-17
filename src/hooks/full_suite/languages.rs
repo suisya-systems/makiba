@@ -325,6 +325,8 @@ thread_local! {
     static FOLDER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     /// Whether the command may run in another folder than that one.
     static MOVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the command line names a `TOX_` variable, which may replace what tox's config says.
+    static TOX_IN_LINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Sets the folder of the project whose config (`package.json`, the tox config) says where the
@@ -373,8 +375,36 @@ pub(super) fn set_folder(dir: &Path, command: &str) {
         Ok(simple) => !written_out || !simple.iter().all(plain),
         Err(words::Lost) => true,
     };
+    // Any `TOX_` at a word's start: an assignment, `export`, `env`, `declare`, or a mere mention,
+    // which costs a refusal and never a pass.
+    let tox_in_line = command.match_indices("TOX_").any(|(at, _)| {
+        command[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+    });
     FOLDER.with(|f| *f.borrow_mut() = Some(dir.to_path_buf()));
     MOVED.with(|m| m.set(moved));
+    TOX_IN_LINE.with(|t| t.set(tox_in_line));
+}
+
+/// Whether a `TOX_` variable may change what tox runs: one named in the command line, or one in
+/// the hook's own environment, which the command inherits. Read only where a folder was set, as
+/// `moved()` is.
+fn tox_env_set() -> bool {
+    folder().is_some()
+        && (TOX_IN_LINE.with(|t| t.get())
+            || std::env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("TOX_")))
+}
+
+/// Whether the words `before` tox's `--` hold an override, which may replace the commands of
+/// the config: any `-x…` word, or `--override` or a prefix of it from `--o` on (tox's parser takes
+/// an abbreviated long option), with or without `=value`.
+fn tox_overridden(before: &[Tok]) -> bool {
+    before.iter().any(|t| {
+        let name = t.v.split_once('=').map_or(t.v, |(n, _)| n);
+        t.v.starts_with("-x") || (name.len() >= 3 && "--override".starts_with(name))
+    })
 }
 
 /// Whether the shell text `s` is one simple command or a chain of `&&`, every word written out:
@@ -485,9 +515,9 @@ fn script(args: &[Tok]) -> bool {
 /// command of it that runs pytest, read as plain words, takes them and selects only test files
 /// with them. Where no config is there tox runs nothing, so true. The config is the file `-c`
 /// names (a folder holds the same files below), else the tox config of the folder: `tox.ini`,
-/// `tox.toml`, a `setup.cfg` with a `[tox:tox]` section, a `pyproject.toml` with a `[tool.tox`
-/// table. A config with several environments is read whole; one command that cannot be read is
-/// not narrowing.
+/// `tox.toml`, a `setup.cfg` with a `[tox:tox]` section, a `pyproject.toml` that may hold tox's
+/// table. A config with several environments is read whole; one command that cannot be read, or
+/// a TOML table header outside the allowlist of `toml_tables_read`, is not narrowing.
 fn tox_narrows(before: &[Tok], after: &[Tok]) -> bool {
     let Some(dir) = folder() else {
         return true;
@@ -514,9 +544,10 @@ fn tox_narrows(before: &[Tok], after: &[Tok]) -> bool {
         Some(p) => (Vec::new(), p),
         None => (Vec::new(), dir),
     };
-    let mut configs: Vec<String> = files
+    // Each config with the kind its file name gives it.
+    let mut configs: Vec<(String, TomlKind)> = files
         .iter()
-        .filter_map(|f| std::fs::read_to_string(f).ok())
+        .filter_map(|f| Some((std::fs::read_to_string(f).ok()?, toml_kind(f))))
         .collect();
     if files.is_empty() {
         // tox looks in the folder and then in its parents; the first folder with a config wins.
@@ -525,12 +556,26 @@ fn tox_narrows(before: &[Tok], after: &[Tok]) -> bool {
                 ("tox.ini", ""),
                 ("tox.toml", ""),
                 ("setup.cfg", "[tox:tox]"),
-                ("pyproject.toml", "[tool.tox"),
+                ("pyproject.toml", ""),
             ] {
-                if let Ok(text) = std::fs::read_to_string(dir.join(name))
-                    && text.contains(section)
-                {
-                    configs.push(text);
+                let path = dir.join(name);
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let kind = toml_kind(&path);
+                let found = match kind {
+                    // A pyproject.toml may name tox's table in a spelling not read: it is tox's
+                    // config unless it never mentions tox and every header is a plain table of
+                    // another tool.
+                    TomlKind::PyProject => {
+                        text.contains("tox")
+                            || toml_headers(&text)
+                                .is_none_or(|h| !h.iter().all(|h| not_tox_table(&h.0)))
+                    }
+                    _ => text.contains(section),
+                };
+                if found {
+                    configs.push((text, kind));
                 }
             }
             if !configs.is_empty() {
@@ -541,24 +586,157 @@ fn tox_narrows(before: &[Tok], after: &[Tok]) -> bool {
     if configs.is_empty() {
         return true;
     }
-    // An override may replace the commands the config holds.
-    if before
-        .iter()
-        .any(|t| matches!(t.lit(), Some("-x" | "--override")) || t.v.starts_with("--override="))
-    {
-        return false;
-    }
     let forwarded: Vec<Tok> = after
         .iter()
         .filter(|t| t.lit() != Some("--"))
         .copied()
         .collect();
-    configs.iter().all(|c| match pytest_commands(c) {
+    configs.iter().all(|(c, kind)| match pytest_commands(c) {
+        _ if !toml_tables_read(c, *kind) => false,
         Some(commands) => {
             !commands.is_empty() && commands.iter().all(|cmd| command_narrows(cmd, &forwarded))
         }
         None => false,
     })
+}
+
+/// How a tox config file is read for its table headers: by its name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TomlKind {
+    /// Not TOML (tox.ini, setup.cfg, any name not ending in `.toml`): no header check.
+    Ini,
+    /// tox.toml, or another `.toml` file `-c` names.
+    Tox,
+    /// pyproject.toml.
+    PyProject,
+}
+
+fn toml_kind(path: &Path) -> TomlKind {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some("pyproject.toml") => TomlKind::PyProject,
+        Some(n) if n.ends_with(".toml") => TomlKind::Tox,
+        _ => TomlKind::Ini,
+    }
+}
+
+/// The table headers of the TOML text `text`, each as its name written between its brackets
+/// (blanks and quotes kept) and whether it is an array of tables (`[[...]]`). A small lexer finds
+/// them: it carries across lines whether it is inside a string (`"`, `'`, `"""`, `'''`) and the
+/// depth of brackets outside strings and `#` comments, and a line that starts with `[` outside
+/// both is a header. None where the text cannot be placed: a one-line string open at its line's
+/// end, a bracket closed that was not open, a string or bracket still open at the end, or a
+/// header line with more than a comment after its closing bracket.
+fn toml_headers(text: &str) -> Option<Vec<(String, bool)>> {
+    #[derive(PartialEq)]
+    enum S {
+        Normal,
+        Basic,
+        Literal,
+        MultiBasic,
+        MultiLiteral,
+    }
+    let mut s = S::Normal;
+    let mut depth: i64 = 0;
+    let mut headers = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if s == S::Normal && depth == 0 && trimmed.starts_with('[') {
+            let array = trimmed.starts_with("[[");
+            let (open, close) = if array { ("[[", "]]") } else { ("[", "]") };
+            let inner = &trimmed[open.len()..];
+            let end = inner.find(close)?;
+            let rest = inner[end + close.len()..].trim_start();
+            if !(rest.is_empty() || rest.starts_with('#')) {
+                return None;
+            }
+            headers.push((inner[..end].to_string(), array));
+            continue;
+        }
+        let b = line.as_bytes();
+        let at = |i: usize, q: &[u8]| b[i..].starts_with(q);
+        let mut i = 0;
+        while i < b.len() {
+            match s {
+                S::Normal => match b[i] {
+                    b'#' => break,
+                    b'"' if at(i, b"\"\"\"") => {
+                        s = S::MultiBasic;
+                        i += 2;
+                    }
+                    b'\'' if at(i, b"'''") => {
+                        s = S::MultiLiteral;
+                        i += 2;
+                    }
+                    b'"' => s = S::Basic,
+                    b'\'' => s = S::Literal,
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth < 0 {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                },
+                S::Basic | S::MultiBasic if b[i] == b'\\' => i += 1,
+                S::Basic if b[i] == b'"' => s = S::Normal,
+                S::Literal if b[i] == b'\'' => s = S::Normal,
+                S::MultiBasic if at(i, b"\"\"\"") => {
+                    s = S::Normal;
+                    i += 2;
+                }
+                S::MultiLiteral if at(i, b"'''") => {
+                    s = S::Normal;
+                    i += 2;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if matches!(s, S::Basic | S::Literal) {
+            return None;
+        }
+    }
+    (s == S::Normal && depth == 0).then_some(headers)
+}
+
+/// Whether the header name `name` of a pyproject.toml is a plain table of something other than
+/// tox: only bare-key characters, and a first part other than `tool`, or `tool.` with a second
+/// part other than `tox`.
+fn not_tox_table(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('.').collect();
+    let bare = parts.iter().all(|p| {
+        !p.is_empty()
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    });
+    bare && match parts.as_slice() {
+        ["tool"] => false,
+        ["tool", second, ..] => *second != "tox",
+        _ => true,
+    }
+}
+
+/// Whether the table headers of the config text `text` of kind `kind` leave it read: an
+/// allowlist of exact spellings. tox.toml holds only `[env_run_base]`; a pyproject.toml holds
+/// `[tool.tox]` or `[tool.tox.env_run_base]`, at least one of them, and otherwise only plain
+/// tables of other tools. Any other header may hold commands this reader does not see.
+fn toml_tables_read(text: &str, kind: TomlKind) -> bool {
+    if kind == TomlKind::Ini {
+        return true;
+    }
+    let Some(headers) = toml_headers(text) else {
+        return false;
+    };
+    let tox = |(name, array): &(String, bool)| {
+        !*array && matches!(name.as_str(), "tool.tox" | "tool.tox.env_run_base")
+    };
+    match kind {
+        TomlKind::Tox => headers
+            .iter()
+            .all(|(name, array)| !*array && name == "env_run_base"),
+        _ => headers.iter().any(tox) && headers.iter().all(|h| tox(h) || not_tox_table(&h.0)),
+    }
 }
 
 /// One word of a command the tox config writes: a word as it is, or the place where tox puts the
@@ -636,8 +814,11 @@ fn read_toml_lists(v: &str) -> Option<Vec<Vec<Item>>> {
 
 /// The commands of the config text `text` that run pytest, each as its words; None when a
 /// command that mentions pytest cannot be read. The commands are the values of the keys that
-/// start with `commands` (the key's own line and the indented lines after it). A comment, a
-/// `deps` entry or a command that does not mention pytest is none.
+/// start with `commands` at any indent (the key's own line and the indented lines after it). A
+/// comment, a `deps` entry or a command that does not mention pytest is none. An indented
+/// `commands` key inside another `commands` value is None: in INI it continues that value (a
+/// command whose program is `commands`), in TOML it is a key, and neither reading may clear what
+/// the other refuses.
 fn pytest_commands(text: &str) -> Option<Vec<Vec<Item>>> {
     let text = text.replace("\\n", "\n");
     let mut in_commands = false;
@@ -647,11 +828,15 @@ fn pytest_commands(text: &str) -> Option<Vec<Vec<Item>>> {
         if trimmed.starts_with(['#', ';']) {
             continue;
         }
+        let key = trimmed.starts_with("commands") && trimmed.contains('=');
         let mut value = trimmed;
-        if trimmed.len() == line.len() {
-            in_commands = line.starts_with("commands") && line.contains('=');
+        if trimmed.len() == line.len() || key {
+            if key && in_commands && trimmed.len() != line.len() {
+                return None;
+            }
+            in_commands = key;
             if in_commands {
-                value = line.split_once('=').map_or("", |(_, v)| v);
+                value = trimmed.split_once('=').map_or("", |(_, v)| v);
             }
         }
         let value = value.trim();
@@ -857,7 +1042,12 @@ fn tox(args: &[Tok]) -> bool {
     match after {
         None => true,
         Some(a) => {
-            full_unless_narrowed(a, Shape::Python, &[]) || moved() || !tox_narrows(before, a)
+            // An override or a `TOX_` variable may replace the commands, with or without a config.
+            full_unless_narrowed(a, Shape::Python, &[])
+                || moved()
+                || tox_overridden(before)
+                || tox_env_set()
+                || !tox_narrows(before, a)
         }
     }
 }
