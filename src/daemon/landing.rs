@@ -528,8 +528,26 @@ fn scan(clone: &Path, d: &Due, cancel: &AtomicBool) -> Option<Scan> {
             return None;
         }
         let (_, repo, pr, head) = run;
-        let read = gate::fetch_with(clone, repo, *pr, &d.branch, cancel)
-            .and_then(|_| gate::find_manifest(clone, &tip, head));
+        let read = gate::fetch_with(clone, repo, *pr, &d.branch, cancel).and_then(|(_, at)| {
+            // Issue 2360: a pull ref behind the recorded head: the head branch brings the head's
+            // objects when GitHub's API and the branch name it. The head is read as before
+            // either way; a read that fails names what the fallback saw.
+            let lag = if at.eq_ignore_ascii_case(head) {
+                None
+            } else {
+                let program = super::gh::program();
+                gate::past_lagging_pull_ref(clone, &program, repo, *pr, head, &at, Some(cancel))
+                    .err()
+            };
+            gate::find_manifest(clone, &tip, head).map_err(|e| match lag {
+                Some(lag) => gate::Reject(format!(
+                    "{}; {repo}#{pr} has the head {}",
+                    e.0,
+                    lag.names(head)
+                )),
+                None => e,
+            })
+        });
         match read {
             Ok(Some((test_commit, declared))) => s.tasks.push(Named {
                 run: run.clone(),

@@ -860,24 +860,21 @@ pub(in crate::daemon) fn pr_before_ci(
     if fetched != head {
         // Issue 2351: GitHub's pull ref can lag behind the head the API reports. The head is
         // judged when the API names it and the head branch at origin is at it too.
-        let branch = if api_head == head {
-            gate::fetch_head_branch(&clone, repo, pr, &head_branch)
-        } else {
-            Err(gate::Reject(String::from(
-                "not the head GitHub's API names",
-            )))
-        };
-        match branch {
-            Ok(tip) if tip == head => {}
-            other => {
-                let tip = match other {
-                    Ok(tip) => tip,
-                    Err(e) => format!("unread ({})", e.0),
-                };
-                return Err(Before::Ci(format!(
-                    "{repo}#{pr} has the head {fetched} at origin's pull ref, {tip} at its head branch {head_branch}, and {api_head} at GitHub's API, not {head}; record the head the pull request has (once makibad's push notice names it)"
-                )));
-            }
+        let held = gate::branch_holds(
+            &clone,
+            repo,
+            pr,
+            head,
+            &fetched,
+            &api_head,
+            &head_branch,
+            None,
+        );
+        if let Err(lag) = held {
+            return Err(Before::Ci(format!(
+                "{repo}#{pr} has the head {}; record the head the pull request has (once makibad's push notice names it)",
+                lag.names(head)
+            )));
         }
     }
     gate::before_ci(
@@ -1359,11 +1356,16 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
         Err(gate::Fault::Unavailable(why)) => return Found::Unavailable(why),
     };
     if fetched != head {
-        return Found::Before(format!(
-            "the PR head moved while fetching ({} -> {}); ask again",
-            &head[..12],
-            &fetched[..fetched.len().min(12)]
-        ));
+        // Issue 2360: GitHub's pull ref can lag behind the head; the head is judged when GitHub's
+        // API, read again now, names it and the head branch at origin is at it too.
+        if let Err(lag) =
+            gate::past_lagging_pull_ref(&clone, &program, repo, pr, head, &fetched, None)
+        {
+            return Found::Before(format!(
+                "{repo}#{pr} has the head {}; ask again",
+                lag.names(head)
+            ));
+        }
     }
     let mut v = gate::Verdict {
         base: base.clone(),
