@@ -649,6 +649,26 @@ jobs:
         run: |
           cargo clean --locked -p makiba
           rm -rf target/tmp
+  transfer-macos:
+    # Issue 2291: a transfer's no-replace, no-follow write runs on macOS too (renameatx_np with
+    # RENAME_EXCL, through rustix). The rest of the suite runs on Linux only. Not a required check.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-deps-transfer-macos-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-deps-transfer-macos-
+      # rustup installs the toolchain of rust-toolchain.toml on the first cargo call. The glob
+      # selects every test target named transfer_noreplace* (cargo's --test takes Unix globs).
+      - run: cargo test --locked --no-fail-fast --test 'transfer_noreplace*'
   lint:
     runs-on: ubuntu-latest
     steps:
