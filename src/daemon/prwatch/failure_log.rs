@@ -32,7 +32,7 @@ const URL_CHARS: usize = 200;
 const NAMES: usize = 3;
 
 /// `s` cut at `n` characters, with `…` in place of what was cut.
-fn clip(s: &str, n: usize) -> String {
+pub(super) fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         return s.to_string();
     }
@@ -42,7 +42,7 @@ fn clip(s: &str, n: usize) -> String {
 }
 
 /// `names` as `` `a`, `b` `` (each cut, at most `NAMES` of them, then `…`).
-fn name_list(names: &[&str]) -> String {
+pub(super) fn name_list(names: &[&str]) -> String {
     let mut shown: Vec<String> = names
         .iter()
         .take(NAMES)
@@ -120,6 +120,78 @@ pub(super) fn failure_excerpt_within(
         out.push_str(&next);
     }
     Some(out)
+}
+
+/// The words of the annotation GitHub puts on a job it never started (Issue 2339).
+const NOT_ACQUIRED: &str = "not acquired by Runner";
+
+/// The failed jobs of a head that GitHub never started.
+pub(super) struct NeverStarted {
+    /// `(workflow run id, its attempt)` of each, once.
+    pub(super) runs: Vec<(i64, i64)>,
+    pub(super) names: Vec<String>,
+}
+
+/// Issue 2339: `Some` only when every failed check of `entries` is a GitHub Actions job that
+/// GitHub never started: its job read has no runner (missing, null or empty) and no step, and its
+/// check run's annotations say the job was not acquired by a runner. A failed check of another
+/// kind, a job that ran a step, and a read that cannot be made all give `None`: the failure is
+/// then judged as any other, never taken for a capacity stall.
+pub(super) fn never_started(
+    gh: &str,
+    repo: &str,
+    entries: &[Value],
+    cancel: &AtomicBool,
+) -> Option<NeverStarted> {
+    let read = |ep: String, jq: &str| {
+        run_gh(
+            gh,
+            &["api", &ep, "--jq", jq, "--hostname", "github.com"],
+            cancel,
+        )
+        .ok()
+    };
+    let (mut runs, mut names): (Vec<(i64, i64)>, Vec<String>) = (Vec::new(), Vec::new());
+    for e in entries.iter().filter(|e| bucket(e) == "fail") {
+        if e.get("app").and_then(Value::as_str) != Some("github-actions") {
+            return None;
+        }
+        let id = e.get("id").and_then(Value::as_i64)?;
+        // The annotations first: an ordinary failure ends here, with no read of its job added to
+        // the one its notice makes.
+        let annotations = read(
+            format!("repos/{repo}/check-runs/{id}/annotations"),
+            ".[].message",
+        )?;
+        if !annotations.contains(NOT_ACQUIRED) {
+            return None;
+        }
+        let job: Value = serde_json::from_str(
+            read(
+                format!("repos/{repo}/actions/jobs/{id}"),
+                "{run_id, run_attempt, runner_name, steps: [.steps[]? | .name]}",
+            )?
+            .trim(),
+        )
+        .ok()?;
+        let no_runner = job["runner_name"].is_null() || job["runner_name"].as_str() == Some("");
+        if !no_runner || !job["steps"].as_array().is_some_and(Vec::is_empty) {
+            return None;
+        }
+        let run = job["run_id"].as_i64()?;
+        let attempt = job["run_attempt"].as_i64().unwrap_or(1);
+        if !runs.iter().any(|r| r.0 == run) {
+            runs.push((run, attempt));
+        }
+        names.push(
+            e.get("name")
+                .or_else(|| e.get("context"))
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_string(),
+        );
+    }
+    (!runs.is_empty()).then_some(NeverStarted { runs, names })
 }
 
 /// The name of the check the acceptance checker runs in.

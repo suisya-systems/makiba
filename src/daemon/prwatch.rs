@@ -455,6 +455,7 @@ impl PrWatch {
                 self.retries,
                 f.acceptance_lines.as_deref(),
                 class.as_deref(),
+                f.infra.as_ref(),
             ) {
                 Ok(()) => {
                     if let Some(class) = class {
@@ -570,6 +571,18 @@ impl PrWatch {
                 continue;
             }
             let rerun = is_rerun(w, id, &stamp)?;
+            // Issue 2339: whether the watch has a task to tell, and whether this head was rerun
+            // already because GitHub never started its jobs.
+            let (has_task, infra_tried): (bool, bool) = w.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM pr_watches p JOIN runs r ON r.id = p.run_id
+                                 WHERE p.id = ?1),
+                        EXISTS (SELECT 1 FROM events WHERE kind = 'ci_infra_rerun'
+                                 AND lower(json_extract(payload_json, '$.repo')) = lower(?2)
+                                 AND json_extract(payload_json, '$.pr') = ?3
+                                 AND json_extract(payload_json, '$.head_oid') = ?4)",
+                params![id, repo, pr, head],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             let clone = watched_clone(w.conn(), &self.repos, id)?;
             let cancel = Arc::new(AtomicBool::new(false));
             let handle = {
@@ -595,10 +608,28 @@ impl PrWatch {
                         Ok(None) => return,
                         Err(_) => (Outcome::Failed("poller_crashed".into()), None),
                     };
+                    // Issue 2339: a failed head whose jobs GitHub never started is rerun here
+                    // (once; the loop records it), and carries no log to read.
+                    let never = match &outcome {
+                        Outcome::Concluded(s, _) if s.status == "failed" && has_task => {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                never_started(&gh, &repo, &seen, &cancel)
+                            }))
+                            .unwrap_or(None)
+                        }
+                        _ => None,
+                    };
+                    let infra = match never {
+                        Some(n) => match infra_end(&gh, &repo, n, infra_tried, &cancel) {
+                            Some(i) => Some(i),
+                            None => return,
+                        },
+                        None => None,
+                    };
                     // Issue 1948: the acceptance job's lines of a failure not approvable, read
                     // first: the notice's sentence of them takes its room from the excerpt.
                     let acceptance_lines = match &outcome {
-                        Outcome::Concluded(s, _) if s.status == "failed" => {
+                        Outcome::Concluded(s, _) if s.status == "failed" && infra.is_none() => {
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 not_approvable_lines(&gh, &repo, &seen, &cancel)
                             }))
@@ -608,7 +639,7 @@ impl PrWatch {
                     };
                     // The failed jobs' logs, read here and never on the loop's thread (Issue 327).
                     let excerpt = match &outcome {
-                        Outcome::Concluded(s, _) if s.status == "failed" => {
+                        Outcome::Concluded(s, _) if s.status == "failed" && infra.is_none() => {
                             let read =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     match acceptance_lines.as_deref() {
@@ -642,11 +673,11 @@ impl PrWatch {
                         std::panic::catch_unwind(|| lone_test_commit(dir, branch, &head))
                             .unwrap_or(false)
                     });
-                    let acceptance_approvable =
-                        matches!(
-                            &outcome,
-                            Outcome::Concluded(s, _) if s.status == "failed"
-                        ) && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let acceptance_approvable = matches!(
+                        &outcome,
+                        Outcome::Concluded(s, _) if s.status == "failed"
+                    ) && infra.is_none()
+                        && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             only_approvable_acceptance(&gh, &repo, &seen, &cancel)
                         }))
                         .unwrap_or(false);
@@ -664,6 +695,7 @@ impl PrWatch {
                         lone_test_commit,
                         acceptance_approvable,
                         acceptance_lines,
+                        infra,
                     });
                 })
             };
