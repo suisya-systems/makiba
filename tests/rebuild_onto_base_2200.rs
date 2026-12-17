@@ -1,7 +1,8 @@
 //! Issue 2200 (follow-up of Issue 2188, step S-27): a worker rebuilds a branch it never pushed onto
-//! a newer base, test commit first, in the one way its rules name, and the tracked-files hook and
-//! deny-dangerous-git accept every step, also when a call another hook refused holds the hook's
-//! judging back.
+//! a newer base, test commit first, in the way its rules named until Issue 2312, and the
+//! tracked-files hook and deny-dangerous-git accept every step, also when a call another hook
+//! refused holds the hook's judging back. Since Issue 2312 the rules hand the rebuild to makibad
+//! (tests/rebuild_by_makibad_2312.rs), and the installed rules say so.
 //!
 //! The stop of the incident: Claude Code runs a matcher's PreToolUse hooks side by side, so the
 //! tracked-files pre-hook records a call another hook refuses, and that call never posts. Until
@@ -497,7 +498,8 @@ impl Run {
     }
 }
 
-/// The installed rules name the rebuild, each step as a call of its own.
+/// The installed rules name the rebuild: makibad's (Issue 2312), with no git step of the worker's
+/// that moves the branch.
 #[test]
 fn the_installed_rules_name_the_rebuild() {
     root();
@@ -505,16 +507,12 @@ fn the_installed_rules_name_the_rebuild() {
     let installed = std::fs::read_to_string(rules_path(Role::Worker)).unwrap();
     let text = installed.split_whitespace().collect::<Vec<_>>().join(" ");
     for phrase in [
-        "To rebuild a branch that was never pushed onto a newer base",
-        "`git rev-parse HEAD`, and keep the id it prints",
-        "`git diff --name-only --no-renames HEAD...origin/<base>`",
-        "`git diff --binary --no-renames origin/<base>...HEAD -- . ':(top,literal,exclude)<path>' > .makiba-keep/rebuild.patch`",
-        "`git switch -C makiba/<task> origin/<base>`",
-        "when rebuild.patch is not empty, `git apply .makiba-keep/rebuild.patch`",
-        "make your change again with the Edit tool",
-        "with the Write tool where the base removed the file",
-        "For a binary file both sides changed, report blocked",
-        "Make no other branch, and no `git reset --hard` or `git checkout <rev> -- <path>`",
+        "is rebuilt by makibad, never by you",
+        "run no git step that moves the branch",
+        "make no other branch",
+        "naming each path of your head that makibad is to put back",
+        "`.makiba-keep/rebuilt/<id>/`",
+        "Put each file in place with the Read and Write tools",
     ] {
         assert!(
             text.contains(phrase),
