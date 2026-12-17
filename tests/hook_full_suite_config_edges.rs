@@ -103,6 +103,73 @@ fn a_command_that_runs_pytest_without_posargs_is_not_narrowed() {
 }
 
 #[test]
+fn several_commands_on_one_line_each_take_the_words() {
+    let w = repo();
+    let d = w.path();
+    for (toml, want) in [
+        (
+            "[env_run_base]\ncommands = [[\"pytest\"], [\"pytest\", { replace = \"posargs\" }]]\n",
+            2,
+        ),
+        (
+            "[env_run_base]\ncommands = [[\"pytest\", { replace = \"posargs\" }]]\n",
+            0,
+        ),
+    ] {
+        std::fs::write(d.join("tox.toml"), toml).unwrap();
+        check(d, &["tox -- tests/test_a.py"], want);
+    }
+}
+
+#[test]
+fn a_script_ending_in_a_value_option_takes_the_first_forwarded_word() {
+    let w = repo();
+    let d = w.path();
+    std::fs::write(
+        d.join("package.json"),
+        serde_json::json!({"scripts": {"test": "jest --testNamePattern"}}).to_string(),
+    )
+    .unwrap();
+    check(d, &["npm test -- a.test.ts"], 2);
+}
+
+#[test]
+fn the_config_is_read_where_the_command_runs() {
+    let w = repo();
+    let root = w.path();
+    let sub = root.join("pkg");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        "{\"scripts\": {\"test\": \"vitest run\"}}",
+    )
+    .unwrap();
+    std::fs::write(
+        sub.join("package.json"),
+        "{\"scripts\": {\"test\": \"vitest run && eslint .\"}}",
+    )
+    .unwrap();
+    let payload = serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": {"command": "npm test -- src/a.test.ts"},
+        "cwd": sub,
+    })
+    .to_string();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_makiba"))
+        .args(["hook", "full-suite"])
+        .current_dir(root)
+        .env("CLAUDE_PROJECT_DIR", root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn makiba");
+    let _ = child.stdin.take().unwrap().write_all(payload.as_bytes());
+    let got = child.wait_with_output().unwrap().status.code().unwrap();
+    assert_eq!(got, 2, "the package's own script is the one read");
+}
+
+#[test]
 fn a_lifecycle_script_that_runs_a_suite_is_not_narrowed() {
     let w = repo();
     let d = w.path();

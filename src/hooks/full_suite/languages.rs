@@ -367,39 +367,39 @@ fn folder() -> Option<PathBuf> {
 /// `npm test` reach it. Where no `package.json` is there, or it holds no test script, nothing
 /// runs and the words narrow nothing that runs: true. A file that cannot be read as JSON, or a
 /// script of several commands or of another program, is false.
-fn test_script_is_a_runner() -> bool {
+fn test_script_is_a_runner() -> Result<Vec<String>, ()> {
     let Some(dir) = folder() else {
-        return true;
+        return Ok(Vec::new());
     };
     let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else {
-        return true;
+        return Ok(Vec::new());
     };
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
+        return Err(());
     };
     let Some(line) = json.pointer("/scripts/test") else {
-        return true;
+        return Ok(Vec::new());
     };
     // npm runs `pretest` and `posttest` around `test`, without the forwarded words.
     for hook in ["pretest", "posttest"] {
         if let Some(h) = json.pointer(&format!("/scripts/{hook}")) {
             let h = h.as_str().unwrap_or("vitest");
             if h.contains("vitest") || h.contains("jest") {
-                return false;
+                return Err(());
             }
         }
     }
     let Some(line) = line.as_str() else {
-        return false;
+        return Err(());
     };
     let Ok(commands) = words::simple_commands(line) else {
-        return false;
+        return Err(());
     };
     let [command] = commands.as_slice() else {
-        return false;
+        return Err(());
     };
     if command.iter().any(|w| w.value.contains(['$', '`'])) {
-        return false;
+        return Err(());
     }
     let mut program = command.iter().filter(|w| !words::is_assignment(w));
     let mut name = program.next().map(|w| words::base(&w.value));
@@ -409,25 +409,38 @@ fn test_script_is_a_runner() -> bool {
             .find(|w| !w.value.starts_with('-'))
             .map(|w| words::base(&w.value));
     }
-    let own: Vec<Tok> = program
-        .map(|w| Tok {
-            v: &w.value,
-            k: Kind::Lit,
-        })
-        .collect();
-    let own = match own.first().map(|t| t.v) {
-        Some("run" | "watch" | "dev") if name.as_deref() == Some("vitest") => &own[1..],
-        _ => &own[..],
-    };
-    // What the script itself selects must name tests too: `vitest run .` runs every test.
-    matches!(name.as_deref(), Some("vitest" | "jest")) && selects(own, Shape::Node, &[]).is_some()
+    let mut own: Vec<String> = program.map(|w| w.value.clone()).collect();
+    if name.as_deref() == Some("vitest")
+        && matches!(
+            own.first().map(String::as_str),
+            Some("run" | "watch" | "dev")
+        )
+    {
+        own.remove(0);
+    }
+    if matches!(name.as_deref(), Some("vitest" | "jest")) {
+        Ok(own)
+    } else {
+        Err(())
+    }
 }
 
-/// A test script's arguments, which its runner (Vitest or Jest) reads where the script is one
-/// command of it. A command that changed folder first, or named one, reads another project's
-/// config than the one looked at: it is the full suite.
+/// A test script's arguments, which its runner (Vitest or Jest) reads after the words the script
+/// itself holds, where the script is one command of it: both are read as one list, so that a
+/// script ending in an option that takes a value takes the first forwarded word. A command that
+/// changed folder first, or named one, reads another project's config than the one looked at: it
+/// is the full suite.
 fn script(args: &[Tok]) -> bool {
-    full_unless_narrowed(args, Shape::Node, &[]) || moved() || !test_script_is_a_runner()
+    let Ok(own) = test_script_is_a_runner() else {
+        return !help(args);
+    };
+    if moved() {
+        return !help(args);
+    }
+    let mut all: Vec<Tok> = own.iter().map(|v| Tok { v, k: Kind::Lit }).collect();
+    // The package manager drops the `--`: the script's runner never sees it.
+    all.extend(args.iter().filter(|t| t.lit() != Some("--")));
+    full_unless_narrowed(&all, Shape::Node, &[])
 }
 
 /// Whether the tox config the run reads forwards `{posargs}` to its commands. Where no config is
@@ -492,10 +505,17 @@ fn config_forwards_posargs(text: &str) -> bool {
         if !commands {
             continue;
         }
-        let has =
-            line.contains("{posargs") || line.contains("\"posargs\"") || line.contains("'posargs'");
-        forwards |= has;
-        if !has && (line.contains("pytest") || line.contains("py.test")) {
+        // Each run of pytest on the line takes the words: a line may hold several commands.
+        let takes = ["{posargs", "\"posargs\"", "'posargs'"]
+            .iter()
+            .map(|p| line.matches(p).count())
+            .sum::<usize>();
+        let runs = line
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .filter(|t| matches!(*t, "pytest" | "py.test"))
+            .count();
+        forwards |= takes > 0;
+        if runs > takes {
             return false;
         }
     }
