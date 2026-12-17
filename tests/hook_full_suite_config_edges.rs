@@ -236,6 +236,19 @@ fn quoted_words_and_comments_are_no_directory_change() {
 }
 
 #[test]
+fn a_script_with_a_comment_or_a_redirection_is_not_read() {
+    let w = repo();
+    for script in ["jest # run tests", "jest > out.txt", "jest 2>&1", "jest;"] {
+        std::fs::write(
+            w.path().join("package.json"),
+            serde_json::json!({"scripts": {"test": script}}).to_string(),
+        )
+        .unwrap();
+        check(w.path(), &["npm test -- src/a.test.ts"], 2);
+    }
+}
+
+#[test]
 fn only_a_plainly_written_command_line_is_read_in_this_folder() {
     let w = repo();
     // The root has no config, so a line that stays here would pass.

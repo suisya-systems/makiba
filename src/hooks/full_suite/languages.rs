@@ -356,10 +356,7 @@ pub(super) fn set_folder(dir: &Path, command: &str) {
         "builtin", "command", "eval", "source", ".", "sh", "bash", "zsh", "dash", "ksh", "xargs",
         "find", "script", "setsid", "watch", "parallel", "su", "ssh",
     ];
-    let written_out = !command.replace("&&", " ").contains([
-        '$', '`', '(', ')', '{', '}', ';', '|', '&', '<', '>', '\n', '\\', '*', '?', '[', ']', '~',
-        '!',
-    ]);
+    let written_out = written_out(command);
     let plain = |c: &Vec<words::Word>| {
         let program = c
             .iter()
@@ -378,6 +375,16 @@ pub(super) fn set_folder(dir: &Path, command: &str) {
     };
     FOLDER.with(|f| *f.borrow_mut() = Some(dir.to_path_buf()));
     MOVED.with(|m| m.set(moved));
+}
+
+/// Whether the shell text `s` is one simple command or a chain of `&&`, every word written out:
+/// no expansion, substitution, subshell, pipe, list separator, redirection, glob, escape or
+/// comment (a comment would swallow the words a package manager appends).
+fn written_out(s: &str) -> bool {
+    !s.replace("&&", " ").contains([
+        '$', '`', '(', ')', '{', '}', ';', '|', '&', '<', '>', '\n', '\\', '*', '?', '[', ']', '~',
+        '!', '#',
+    ])
 }
 
 fn moved() -> bool {
@@ -419,6 +426,9 @@ fn test_script_is_a_runner() -> Result<Vec<String>, ()> {
     let Some(line) = line.as_str() else {
         return Err(());
     };
+    if !written_out(line) {
+        return Err(());
+    }
     let Ok(commands) = words::simple_commands(line) else {
         return Err(());
     };
