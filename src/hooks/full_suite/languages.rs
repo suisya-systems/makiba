@@ -573,14 +573,12 @@ fn tox_narrows(before: &[Tok], after: &[Tok]) -> bool {
                     // pyproject.toml is read only where it names tox's table, as before.
                     TomlKind::PyProject if ini => text.contains("[tool.tox"),
                     // Alone, a pyproject.toml may name tox's table in a spelling not read: it is
-                    // tox's config unless it never mentions tox, every header is a plain table of
-                    // another tool and its root holds only plain keys other than `tool`.
-                    TomlKind::PyProject => {
-                        text.contains("tox")
-                            || toml_scan(&text).is_none_or(|s| {
-                                !s.headers.iter().all(|h| not_tox_table(&h.0)) || !plain_root(&s)
-                            })
-                    }
+                    // tox's config unless every header is a plain table of another tool and its
+                    // root holds only plain keys other than `tool`. A mention of tox elsewhere
+                    // (a dependency) sets no table of tox.
+                    TomlKind::PyProject => toml_scan(&text).is_none_or(|s| {
+                        !s.headers.iter().all(|h| not_tox_table(&h.0)) || !plain_root(&s)
+                    }),
                     _ => text.contains(section),
                 };
                 if found {
@@ -880,8 +878,9 @@ fn read_toml_lists(v: &str) -> Option<Vec<Vec<Item>>> {
 
 /// The commands of the config text `text` that run pytest, each as its words; None when a
 /// command that mentions pytest cannot be read. The commands are the values of the keys that
-/// start with `commands`, quoted or not, at any indent (the key's own line and the indented lines after it). A
-/// comment, a `deps` entry or a command that does not mention pytest is none. An indented
+/// start with `commands`, quoted or not (indented: `commands`, `commands_pre` or `commands_post`),
+/// the key's own line and the indented lines after it. A comment, a `deps` entry or a command
+/// that does not mention pytest is none. An indented
 /// `commands` key inside another `commands` value is None: in INI it continues that value (a
 /// command whose program is `commands`), in TOML it is a key, and neither reading may clear what
 /// the other refuses.
@@ -894,14 +893,23 @@ fn pytest_commands(text: &str) -> Option<Vec<Vec<Item>>> {
         if trimmed.starts_with(['#', ';']) {
             continue;
         }
-        // A TOML key may be quoted (`"commands_pre" = ...`).
-        let key = trimmed
-            .trim_start_matches(['"', '\''])
-            .starts_with("commands")
-            && trimmed.contains('=');
+        // A TOML key may be quoted (`"commands_pre" = ...`). Indented, only tox's own command
+        // keys count, so that an INI continuation such as `commands-lib==1.0` under `deps` starts
+        // no command value.
+        let name = trimmed
+            .split_once('=')
+            .map(|(k, _)| k.trim().trim_matches(['"', '\'']));
+        let indented = trimmed.len() != line.len();
+        let key = name.is_some_and(|n| {
+            if indented {
+                matches!(n, "commands" | "commands_pre" | "commands_post")
+            } else {
+                n.starts_with("commands")
+            }
+        });
         let mut value = trimmed;
-        if trimmed.len() == line.len() || key {
-            if key && in_commands && trimmed.len() != line.len() {
+        if !indented || key {
+            if key && in_commands && indented {
                 return None;
             }
             in_commands = key;
