@@ -512,6 +512,13 @@ asking.type	Type 1, 2 or 3 (Enter: decide later):
 asking.set	Set.
 asking.later	makiba sets this when it has copied the repository.
 asking.unset	Not chosen. Nothing about this changed, and the next setup asks again.
+repomode.question	Can you change this repository's settings (rulesets, required checks, CI) if makiba asks?
+repomode.adapt	Adapt the repository: makiba proposes rulesets and CI, you add them; strongest guard.
+repomode.limits	Work within its limits: makiba changes no repository setting, covers what it can on this machine, and lists what is lost.
+repomode.type	Type 1 or 2 (Enter: decide later):
+repomode.set	Set.
+repomode.later	makiba sets this when it has copied the repository.
+repomode.unset	Not chosen. Nothing about this changed, and the next setup asks again. Until you choose, makiba shows this choice as missing.
 settings.open	Settings
 settings.close	Close
 settings.main	Settings you may want to change
@@ -540,6 +547,10 @@ setting.asking	How much you are asked
 setting.asking.does	It decides which changes wait for your yes.
 setting.asking.flagged.confirm	Changes that pass CI and makiba's checks can then land without asking you.
 setting.asking.fewest.confirm	Changes that pass CI and makiba's checks can then land without asking you, and so can more changes to everyday tests.
+setting.repository_mode	Repository settings
+setting.repository_mode.does	Whether makiba proposes changes to this repository's settings, or works within what they are.
+setting.repository_mode.adapt	Adapt the repository
+setting.repository_mode.limits	Work within its limits
 setting.triage_lane	Triage lane
 setting.triage_lane.does	One more worker takes this project's Issues that serve its goals, in the goals' order, without asking you first.
 setting.triage_lane.on	On

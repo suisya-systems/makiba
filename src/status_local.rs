@@ -367,6 +367,8 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
                 "network_hosts": hosts.join(","), "read_paths": reads.join(","),
                 "goal_ledger": goal, "required_checks": checks,
                 "merge_approval_mode": effective, "merge_approval_mode_set": set,
+                "repository_mode": crate::daemon::language::get(
+                    &conn, &slug, crate::daemon::settings::REPOSITORY_MODE_KEY).unwrap_or_default(),
                 "phase": crate::daemon::door::project_phase(&conn, &slug).unwrap_or_default()});
             // Issue 1545: absent when there is nothing the person has not looked at.
             let unseen = crate::daemon::door::phase_unseen(&conn, &slug).unwrap_or_default();
@@ -2194,6 +2196,19 @@ fn projects_text(conn: &Connection) -> String {
             text.push_str(&format!(
                 "    merge approval mode: {m} (the project's setting)\n"
             ));
+        }
+        // Issue 2327: always; unset says the choice is missing (G12 is not met until it is made).
+        match crate::daemon::language::get(
+            conn,
+            &slug,
+            crate::daemon::settings::REPOSITORY_MODE_KEY,
+        )
+        .unwrap_or_default()
+        {
+            Some(m) => text.push_str(&format!("    repository mode: {m}\n")),
+            None => text.push_str(
+                "    repository mode: unset (adapt or limits; not chosen, so makiba setup asks; set with makiba config set repository_mode --project <slug>)\n",
+            ),
         }
         // Issue 621: only when the branch's required checks differ from the expected set.
         let checks = crate::daemon::required_checks::surface(conn, &slug);

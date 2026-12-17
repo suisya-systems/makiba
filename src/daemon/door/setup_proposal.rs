@@ -574,7 +574,9 @@ pub(super) fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response
             // Issue 1726: this door takes `asking` at `apply`. A command asks only a door that does.
             // Issue 1868: its `required_checks` set compares `expect`; a command proposes the
             // checks only to a door that does.
-            Ok(json!({"read": read, "asking": true, "checks_expect": true}))
+            // Issue 2327: and `repository_mode`, likewise.
+            Ok(json!({"read": read, "asking": true, "checks_expect": true,
+                      "repository_mode": true}))
         }
         "show" => setup_asked_read(w, args),
         "apply" => {
@@ -587,6 +589,24 @@ pub(super) fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response
                 Value::Null => None,
                 v => Some(asking_of(v).ok_or_else(|| usage("no such asking"))?),
             };
+            // Issue 2327: asked once; one set since this setup began is not replaced.
+            let mode = match &args["repository_mode"] {
+                Value::Null => None,
+                v => Some(
+                    super::settings::REPOSITORY_MODES
+                        .into_iter()
+                        .find(|m| *v == json!(m))
+                        .ok_or_else(|| usage("no such repository_mode"))?,
+                ),
+            };
+            if mode.is_some()
+                && super::language::get(w.conn(), slug, super::settings::REPOSITORY_MODE_KEY)
+                    .map_err(internal)?
+                    .is_some()
+            {
+                let why = "the repository mode was set since this setup began; nothing set";
+                return Err(refuse(ErrorKind::Conflict, why, ""));
+            }
             if asking.is_some()
                 && asking_changed(w.conn(), slug, &record["read"]).map_err(internal)?
             {
@@ -598,7 +618,7 @@ pub(super) fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response
             // is applied here with nothing set.
             if super::setup::item_lines(&record).is_empty()
                 && super::setup::after_lines(&record).is_empty()
-                && (asking.is_none() || slug.is_empty())
+                && ((asking.is_none() && mode.is_none()) || slug.is_empty())
             {
                 return Err(refuse(ErrorKind::Conflict, "nothing to apply", ""));
             }
@@ -639,6 +659,12 @@ pub(super) fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response
                     .ok_or_else(|| internal("the project command was not recorded"))?;
             } else if let Some((_, mode, phase)) = asking {
                 let settings = [(super::gate::MODE_KEY, mode), (PHASE_KEY, phase)];
+                set_asking(w, actor, slug, &settings).map_err(internal)?;
+            }
+            if let Some(m) = mode {
+                // Stored by slug, as the person's `config set` does, also before the project is
+                // fetched: the setting is read by name.
+                let settings = [(super::settings::REPOSITORY_MODE_KEY, m)];
                 set_asking(w, actor, slug, &settings).map_err(internal)?;
             }
             let new = super::setup::new_hosts(&record);
