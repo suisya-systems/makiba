@@ -28,7 +28,9 @@
 //! and this one's, exactly one child runs. With none seen, this process launches with a new key and
 //! settles the keys by the outcome: a launch that returns revokes the keys the dead process left; a
 //! refusal while a terminal carries the `makiba.spawn` tag adopts that terminal: it may carry this
-//! attempt's key (only the reply was lost) or a left one.
+//! attempt's key (only the reply was lost) or a left one. A refusal with none listed fails the
+//! launch; the request the dead process left may still be carried out afterwards, so for
+//! `SWEEP_FOR` the passes end any terminal that carries a failed launch's tag (Issue 2297).
 //!
 //! Every terminal carries the hash of its key in the `makiba.key` tag (Issue 131), so an adoption
 //! keeps that key and revokes every other key of the launch. A terminal without the tag (started
@@ -199,7 +201,14 @@ pub struct Launch {
     priority: WorkerPriority,
     /// Launches this process started whose record is not written yet, by spawn id.
     pending: Mutex<BTreeMap<String, Pending>>,
+    /// Launches this process failed after the base refused them, by spawn id, with when they
+    /// stop being watched (Issue 2297): a request a stopped process left in flight may still be
+    /// carried out, and its terminal is ended by the passes of `SWEEP_FOR`.
+    failed: Mutex<BTreeMap<String, std::time::Instant>>,
 }
+
+/// How long the terminals of a launch this process failed are looked for and ended.
+const SWEEP_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// A launch this process asked the base for and has not recorded.
 #[derive(Clone)]
@@ -256,6 +265,7 @@ impl Launch {
             door,
             priority: WorkerPriority::default(),
             pending: Mutex::new(BTreeMap::new()),
+            failed: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -312,6 +322,17 @@ impl Launch {
                 self.lock().remove(&spawn);
             }
         }
+        // A terminal that appears for a launch this process failed (Issue 2297): ended, for a
+        // while after the failure.
+        let watched: Vec<String> = {
+            let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            failed.retain(|_, until| *until > now);
+            failed.keys().cloned().collect()
+        };
+        for spawn in watched {
+            super::resume::end_terminals(base, &spawn);
+        }
         let mut launched = Vec::new();
         for mut row in rows {
             // The language sentences are read at each first launch, so a change reaches the next
@@ -358,6 +379,10 @@ impl Launch {
                 }
                 Outcome::Down(why) => {
                     self.lock().remove(&row.spawn);
+                    self.failed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(row.spawn.clone(), std::time::Instant::now() + SWEEP_FOR);
                     let task = row.task.as_deref();
                     super::resume::fail(w, base, row.id, task, &row.spawn, "settings_ready", &why)?;
                 }
