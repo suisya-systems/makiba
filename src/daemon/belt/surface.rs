@@ -448,6 +448,34 @@ pub(super) fn run_item(c: &Connection, issue: i64, task: &str) -> rusqlite::Resu
                         |r| r.get(0),
                     )
                     .optional()?;
+                // Issue 2340: a run closed while its pull request's landing is not read yet (the
+                // PR watch follows a completed run of a range for that) has the landing its merge
+                // act recorded: `merge_done`, or `merge_unknown` that observed `merged`.
+                let merged = match merged {
+                    Some(m) => Some(m),
+                    None => c
+                        .query_row(
+                            &format!(
+                                "SELECT a.payload_json FROM events a JOIN runs r ON r.id = ?1
+                                 WHERE a.kind = 'merge_attempted' AND {}
+                                   AND EXISTS (SELECT 1 FROM events o
+                                     WHERE json_extract(o.payload_json, '$.attempt') = a.id
+                                       AND (o.kind = 'merge_done'
+                                            OR (o.kind = 'merge_unknown'
+                                                AND json_extract(o.payload_json, '$.observed')
+                                                    = 'merged')))
+                                 ORDER BY a.id DESC LIMIT 1",
+                                is_current_pr_sql(
+                                    "r",
+                                    "json_extract(a.payload_json, '$.repo')",
+                                    "json_extract(a.payload_json, '$.pr')"
+                                )
+                            ),
+                            [run],
+                            |r| r.get(0),
+                        )
+                        .optional()?,
+                };
                 it["since"] = json!(completed);
                 match merged.and_then(|p| serde_json::from_str::<Value>(&p).ok()) {
                     Some(m) => {
