@@ -35,6 +35,17 @@ pub(super) fn push(w: &StateWriter, args: &Value) -> Response {
             format!("task {task:?} has no code worktree to push"),
             "",
         )),
+        // Issue 2312: makibad is remaking the branch; what it would send is not there yet.
+        Some(Some(_)) if crate::daemon::rebuild::open(w.conn(), task).map_err(internal)? => {
+            Err(refuse(
+                ErrorKind::Conflict,
+                format!(
+                    "a rebuild of task {task:?} is open: nothing is pushed until makibad has \
+                     rebuilt its branch and the worker has committed again"
+                ),
+                "",
+            ))
+        }
         Some(Some(_)) => Ok(json!({"task": task, "status": "accepted"})),
     }
 }

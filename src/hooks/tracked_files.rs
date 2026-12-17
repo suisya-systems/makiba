@@ -246,6 +246,21 @@ pub fn lock(dir: &Path, wait: Duration) -> Result<Lock, String> {
     }
 }
 
+/// Issue 2312: the saved state of `dir` removed (`STATE`, `BLOBS`, `INFLIGHT`, `DONE`), so the
+/// next call takes the worktree's state fresh, in a new generation; `CERTIFIED` and `STOPS` stay.
+/// The caller holds the lock.
+pub fn reset_state(dir: &Path) -> Result<(), String> {
+    let gone = |r: std::io::Result<()>, what: &str| match r {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{what}: {e}")),
+        _ => Ok(()),
+    };
+    gone(std::fs::remove_file(dir.join(STATE)), STATE)?;
+    for sub in [BLOBS, INFLIGHT, DONE] {
+        gone(std::fs::remove_dir_all(dir.join(sub)), sub)?;
+    }
+    Ok(())
+}
+
 fn c_path(p: &Path) -> Result<CString, String> {
     CString::new(p.as_os_str().as_bytes()).map_err(|_| format!("{} holds a NUL", p.display()))
 }

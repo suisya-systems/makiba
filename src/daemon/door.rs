@@ -526,6 +526,36 @@ fn admit(w: &StateWriter, args: &Value) -> Response {
     }
 }
 
+/// `rebuild` (Issue 2312), the secretary's: `rebuild::ask`, in the door's transaction.
+fn rebuild(w: &StateWriter, args: &Value) -> Response {
+    let task = str_arg(args, "task")?;
+    let reason = str_arg(args, "reason")?;
+    if reason.trim().is_empty() {
+        return Err(usage(
+            "the reason is not empty: the worker and the person read it",
+        ));
+    }
+    let keep: Vec<String> = match args.get("keep") {
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(String::from)
+                    .ok_or_else(|| usage("keep lists paths, each a string"))
+            })
+            .collect::<std::result::Result<_, _>>()?,
+        _ => return Err(usage("keep is a list of paths (it may be empty)")),
+    };
+    match super::rebuild::ask(w, task, &keep, reason).map_err(internal)? {
+        Ok(v) => Ok(v),
+        Err(why) => Err(refuse(
+            ErrorKind::Conflict,
+            format!("the rebuild is refused: {why}; nothing was asked"),
+            "",
+        )),
+    }
+}
+
 /// Issue 1754: why `role` may not answer the entry `args` names, the question of a hold for the
 /// person, or `None`: only the person's own answer (the person or the operator) lifts that hold,
 /// so an answer the secretary relays is refused. Its withdrawal is not refused: it lifts the hold
@@ -1919,6 +1949,7 @@ fn run(
         Verb::Suite => suite(w, actor, role, args),
         Verb::Transfer => transfer(w, args, undo),
         Verb::Admit => admit(w, args),
+        Verb::Rebuild => rebuild(w, args),
         Verb::Close => close(w, actor, role, args),
         Verb::Show => show(w, actor, args),
         Verb::Inbox => {

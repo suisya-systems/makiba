@@ -80,7 +80,7 @@ fn parkable() -> String {
         "r.status = 'in_use'
          AND (EXISTS (SELECT 1 FROM pending p WHERE p.run_id = r.id
                       AND p.status = 'escalated' AND p.kind = 'question')
-              OR {landing} OR {held} OR {relaunch})
+              OR {landing} OR {held} OR {relaunch} OR {rebuild})
          AND NOT EXISTS (SELECT 1 FROM pending p WHERE p.run_id = r.id
                          AND (p.status = 'open' OR (p.status = 'escalated' AND p.kind = 'prompt')))
          AND l.stage = 'verified' AND l.conversation_id IS NOT NULL
@@ -113,7 +113,8 @@ fn parkable() -> String {
         prefix = crate::spec::WORKER_AGENT_PREFIX,
         landing = super::belt::LANDING_WAIT,
         held = super::auto_refused::HELD,
-        relaunch = super::read_extend::RELAUNCH
+        relaunch = super::read_extend::RELAUNCH,
+        rebuild = super::rebuild::OPEN
     )
 }
 
@@ -309,12 +310,35 @@ impl Park {
 
 /// Bring the parked run `task` back, in the caller's transaction: `suspended`, a relaunch resuming
 /// its newest verified conversation, `run_unparked` with `reason` and `detail`. `false`, and
-/// nothing written, when the run is not parked.
+/// nothing written, when the run is not parked. Issue 2312: nor while a rebuild of the run is open
+/// (`rebuild::OPEN`): what would wake it waits in the worker's box, and the rebuild's outcome
+/// wakes it (`unpark_rebuilt`).
 pub fn unpark(w: &StateWriter, task: &str, reason: &str, detail: Value) -> Result<bool> {
+    unpark_when(w, task, reason, detail, false)
+}
+
+/// `unpark` for the outcome of a rebuild (Issue 2312), in the transaction that ends it; called by
+/// `rebuild` alone.
+pub(super) fn unpark_rebuilt(w: &StateWriter, task: &str, detail: Value) -> Result<bool> {
+    unpark_when(w, task, "rebuild", detail, true)
+}
+
+fn unpark_when(
+    w: &StateWriter,
+    task: &str,
+    reason: &str,
+    detail: Value,
+    rebuilt: bool,
+) -> Result<bool> {
     w.transaction(|w| {
         let n = w.conn().execute(
-            "UPDATE runs SET status = 'suspended' WHERE task_id = ?1 AND status = 'parked'",
-            [task],
+            &format!(
+                "UPDATE runs SET status = 'suspended' WHERE id IN (
+                   SELECT r.id FROM runs r WHERE r.task_id = ?1 AND r.status = 'parked'
+                     AND (?2 OR NOT {}))",
+                super::rebuild::OPEN
+            ),
+            params![task, rebuilt],
         )?;
         if n == 0 {
             return Ok(false);

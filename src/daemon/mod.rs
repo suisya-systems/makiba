@@ -49,6 +49,7 @@ mod push;
 pub mod range_words;
 pub mod read_extend;
 pub mod ready;
+pub mod rebuild;
 mod recover;
 mod release;
 pub mod required_checks;
@@ -587,7 +588,11 @@ fn serve_until(
     let mut projects = project::Projects::from_env(Places::from_env(dir).repos);
     // Issue 1569: the words of Issues in the person's language, written off the tick.
     let mut translate = translate::Translate::from_env(dir);
-    let close = close::Close::new(Places::from_env(dir), org.to_string_lossy().into_owned());
+    // Issue 2312: the rebuild of a branch; the close waits for a job of its run.
+    let mut rebuild =
+        rebuild::Rebuild::new(Places::from_env(dir), org.to_string_lossy().into_owned());
+    let close = close::Close::new(Places::from_env(dir), org.to_string_lossy().into_owned())
+        .waiting_for(rebuild.running());
     let mut push = push::Push::new(Places::from_env(dir));
     // Issues 2010 and 2051: the known private strings, the machine's derived once per start and
     // the private repositories' names kept up to date, in the hooks folder; the push keeps how the
@@ -928,6 +933,12 @@ fn serve_until(
                 clock.time("park", || {
                     if let Err(e) = park.pass(&w, &*events_base) {
                         eprintln!("makibad: park: {e}");
+                    }
+                });
+                // After the park: a run it parked and whose terminal it ended is rebuilt.
+                clock.time("rebuild", || {
+                    if let Err(e) = rebuild.pass(&w, &*events_base) {
+                        eprintln!("makibad: rebuild: {e}");
                     }
                 });
             }
