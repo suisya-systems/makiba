@@ -213,11 +213,15 @@ pub(super) fn tool(v: Verb) -> Value {
             &["task", "topic", "text"],
         ),
         Verb::Project => (
-            "Register a project and have makibad clone its GitHub repository, or fetch it and fast-forward its default branch when the clone exists (slug and repo). repo is OWNER/NAME only. Answers accepted; a notice says when it is done or why it failed. Dispatch into the project after that notice. With prepare true instead: have makibad read the repository, of any owner, and put up a proposal for the person to approve on the screen; slug is then optional (a name the person chose). It sets, copies and registers nothing, and only the person approves it; a notice says when it is ready or why it failed. Use it whenever the person asks to set up or prepare a repository.",
+            "Register a project and have makibad clone its GitHub repository, or fetch it and fast-forward its default branch when the clone exists (slug and repo). repo is OWNER/NAME only. Answers accepted; a notice says when it is done or why it failed. Dispatch into the project after that notice. With prepare true instead: have makibad read the repository, of any owner, and put up a proposal for the person to approve on the screen; slug is then optional (a name the person chose). It sets, copies and registers nothing, and only the person approves it; a notice says when it is ready or why it failed. Use it whenever the person asks to set up or prepare a repository. groups (optional, with a registration): names of tool groups (rust, node, pnpm, yarn, bun, python, go, deno, pre-commit) whose fixed folders under home its workers may read; send it when the repository has no manifest yet that shows its language (a new, empty one), so its first worker has the toolchain. makibad stores each group's own folders in the project's read_paths; nothing else can be named.",
             Map::from_iter([
                 ("slug".into(), text.clone()),
                 ("repo".into(), text.clone()),
                 ("prepare".into(), json!({"type": "boolean"})),
+                (
+                    "groups".into(),
+                    json!({"type": "array", "items": {"type": "string", "enum": crate::agents::tool_groups::GROUPS.iter().map(|(g, _)| *g).collect::<Vec<_>>()}}),
+                ),
             ]),
             &["repo"],
         ),

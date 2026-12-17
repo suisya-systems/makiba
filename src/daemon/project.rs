@@ -155,8 +155,9 @@ pub fn reads_of(c: &rusqlite::Connection, project: &str) -> rusqlite::Result<Vec
         .collect())
 }
 
-/// Store `value` as the `read_paths` of `project`, in the caller's transaction (Issue 1996): only
-/// the door's `setup apply` calls it, with the paths of the reviewed tool groups.
+/// Store `value` as the `read_paths` of `project`, in the caller's transaction (Issue 1996): the
+/// door's `setup apply` calls it with the paths of the reviewed tool groups, and `accept` with
+/// those of the groups a registration names (Issue 2324).
 pub(super) fn set_reads(
     w: &StateWriter,
     actor: &str,
@@ -197,6 +198,7 @@ pub(super) fn accept(
     slug: &str,
     repo: &str,
     hosts: Option<&str>,
+    groups: &[String],
 ) -> Response {
     let Some((owner, name)) = parse_repo(repo) else {
         return Err(refuse(
@@ -257,6 +259,9 @@ pub(super) fn accept(
             "wait for the notice that it is done",
         ));
     }
+    // Issue 2324: the tool groups named at registration, each a key of the fixed table; their
+    // folders are checked as `setup apply` checks them and stored after those already kept.
+    let reads = reads_named(w, slug, groups)?;
     if let Some(value) = &hosts {
         write_event(
             w,
@@ -267,7 +272,59 @@ pub(super) fn accept(
         )
         .map_err(|e| refuse(ErrorKind::Internal, e.to_string(), ""))?;
     }
+    if let Some(value) = &reads {
+        set_reads(w, actor, slug, value)
+            .map_err(|e| refuse(ErrorKind::Internal, e.to_string(), ""))?;
+    }
     Ok(json!({"slug": slug, "repo": repo, "status": "accepted"}))
+}
+
+/// Issue 2324: the `read_paths` value of `slug` once the groups `groups` are added, `None` when
+/// they add nothing. An unknown group, a folder `read_scope::crossing` refuses in makibad's home,
+/// or no home refuses the call, as `setup apply` does.
+fn reads_named(
+    w: &StateWriter,
+    slug: &str,
+    groups: &[String],
+) -> std::result::Result<Option<String>, DoorError> {
+    use crate::agents::read_scope;
+    if groups.is_empty() {
+        return Ok(None);
+    }
+    let mut entries = Vec::new();
+    for g in groups {
+        let paths = read_scope::paths_of(g).ok_or_else(|| {
+            refuse(
+                ErrorKind::Usage,
+                format!("{g:?} is no tool group; nothing registered"),
+                "",
+            )
+        })?;
+        entries.extend(paths.iter().map(|e| read_scope::spelled(e)));
+    }
+    let home = read_scope::home().ok_or_else(|| {
+        refuse(
+            ErrorKind::Unavailable,
+            "no home folder is known: the tool groups' folders are read in it; nothing registered",
+            "",
+        )
+    })?;
+    let mut value =
+        reads_of(w.conn(), slug).map_err(|e| refuse(ErrorKind::Internal, e.to_string(), ""))?;
+    let before = value.len();
+    for s in entries {
+        if let Some(why) = read_scope::crossing(&s, &home) {
+            return Err(refuse(
+                ErrorKind::Conflict,
+                format!("{why}; nothing registered"),
+                "",
+            ));
+        }
+        if !value.contains(&s) {
+            value.push(s);
+        }
+    }
+    Ok((value.len() > before).then(|| value.join(",")))
 }
 
 // ---- the pass ---------------------------------------------------------------------------------
@@ -645,7 +702,7 @@ pub(super) fn base_stale(
     };
     // The checks of the secretary's own `project`: an owner the person has not allowed, a slug
     // that is another repository and a fetch under way leave the send as it is.
-    if accept(w, role, actor, &slug, &repo, None).is_err() {
+    if accept(w, role, actor, &slug, &repo, None, &[]).is_err() {
         return Ok(None);
     }
     let args = json!({"slug": slug, "repo": repo, "task": task, "stale_for": task,

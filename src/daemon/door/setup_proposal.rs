@@ -625,6 +625,7 @@ pub(super) fn setup_verb(w: &StateWriter, actor: &str, args: &Value) -> Response
                     slug,
                     repo,
                     None,
+                    &[],
                 )?);
                 // The `project` command `makibad`'s fetch pass carries out.
                 let ci_reported = record["ci_reported"] == json!(true);

@@ -709,6 +709,10 @@ pub enum Command {
         /// github.com). Unset: the list stays as it is.
         #[arg(long)]
         hosts: Option<String>,
+        /// A tool group (rust, node, ...) whose folders under home its workers may read, so a
+        /// repository with no manifest yet still has its toolchain; repeatable.
+        #[arg(long = "group")]
+        groups: Vec<String>,
     },
     /// Organization and project settings (`notify_command`: the absolute path of the person's command
     /// that calls the person back when something waits for them; empty is off).
@@ -1141,10 +1145,18 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
             "suite",
             json!({"state": "release", "task": task_id, "reason": reason}),
         ),
-        Command::Project { slug, repo, hosts } => {
+        Command::Project {
+            slug,
+            repo,
+            hosts,
+            groups,
+        } => {
             let mut args = json!({"slug": slug, "repo": repo});
             if let Some(h) = hosts {
                 args["hosts"] = h.into();
+            }
+            if !groups.is_empty() {
+                args["groups"] = json!(groups);
             }
             ("project", args)
         }

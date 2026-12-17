@@ -1644,7 +1644,7 @@ pub const VERBS: &[VerbSpec] = &[
     },
     VerbSpec {
         verb: Verb::Project,
-        forms: &["<slug> <repo> [--hosts <hosts>]"],
+        forms: &["<slug> <repo> [--hosts <hosts>] [--group <name>]"],
         roles: ONLY_SECRETARY,
         tool: true,
         meaning: "Register a project and have makibad clone it.",
