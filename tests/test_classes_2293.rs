@@ -8,6 +8,9 @@
 //! outside it the run is `no`; `gate::is_native_test_name` of the file name is the `native` column;
 //! and `gate::is_support_file` (the checker's `is_test_file && ! is_native`) holds exactly for a
 //! row under `tests/` whose run is `no` and whose name is not native.
+//!
+//! Issue 2313: the commit-msg hook's `is_test_target` (the Cargo targets it scans) holds for the
+//! run `cargo` alone, so the hook's copy of the rule follows the same table.
 
 use makiba::daemon::gate;
 use std::collections::BTreeSet;
@@ -114,6 +117,28 @@ fn the_gate_classes_every_row_of_the_table_as_it_says() {
     assert!(
         wrong.is_empty(),
         "rows the gate classes otherwise:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn the_commit_msg_hook_takes_as_cargo_targets_the_rows_the_table_runs_with_cargo() {
+    use makiba::hooks::test_commit::is_test_target;
+    let wrong: Vec<String> = rows()
+        .into_iter()
+        .filter(|r| is_test_target(&r.path) != (r.run == "cargo"))
+        .map(|r| {
+            format!(
+                "{}: run {}, is_test_target {}",
+                r.path,
+                r.run,
+                is_test_target(&r.path)
+            )
+        })
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "rows the commit-msg hook takes otherwise:\n{}",
         wrong.join("\n")
     );
 }
