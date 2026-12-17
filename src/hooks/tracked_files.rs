@@ -600,7 +600,37 @@ fn read_index(p: &Places) -> Result<Index, String> {
 /// Issue 2364: the files git does not track and does not ignore (the run's own excludes, which
 /// hide the sandbox's stubs, included), as git lists them.
 fn read_others(p: &Places) -> Result<BTreeSet<String>, String> {
-    let out = git_ok(p, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    list_others(p, &["ls-files", "--others", "--exclude-standard", "-z"])
+}
+
+/// Issue 2364: the files git ignores, a folder it ignores whole as one entry ending in `/`, so
+/// that what was there before a change of the ignore rules is not taken for a new file.
+fn read_ignored(p: &Places) -> Result<BTreeSet<String>, String> {
+    list_others(
+        p,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ],
+    )
+}
+
+/// A saved list of strings, `None` when the state holds none.
+fn strings(v: &Value) -> Option<BTreeSet<String>> {
+    v.as_array().map(|a| {
+        a.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+fn list_others(p: &Places, args: &[&str]) -> Result<BTreeSet<String>, String> {
+    let out = git_ok(p, args)?;
     Ok(out
         .split(|b| *b == 0)
         .filter(|r| !r.is_empty())
@@ -941,6 +971,9 @@ struct State {
     /// Issue 2364: the files git neither tracked nor ignored at this state; `None` in a state an
     /// older binary saved, whose next batch only records them.
     others: Option<BTreeSet<String>>,
+    /// Issue 2364: the files and whole folders git ignored at this state (`read_ignored`); `None`
+    /// as `others`.
+    ignored: Option<BTreeSet<String>>,
 }
 
 impl State {
@@ -984,12 +1017,8 @@ impl State {
                 .filter_map(Value::as_str)
                 .map(str::to_string)
                 .collect(),
-            others: v["others"].as_array().map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            }),
+            others: strings(&v["others"]),
+            ignored: strings(&v["ignored"]),
         }))
     }
 
@@ -1007,6 +1036,7 @@ impl State {
         let v = json!({
             "gen": self.generation, "head": self.head, "index": index, "files": files,
             "keep_missing": self.keep_missing, "added": self.added, "others": self.others,
+            "ignored": self.ignored,
         });
         let part = dir.join(format!("{STATE}.part"));
         std::fs::write(&part, v.to_string()).map_err(|e| format!("{}: {e}", part.display()))?;
@@ -1024,6 +1054,7 @@ impl State {
         let head = read_head(p)?;
         let index = read_index(p)?;
         let others = read_others(p)?;
+        let ignored = read_ignored(p)?;
         let root = Dir::open_root(&p.tree)?;
         let mut files = BTreeMap::new();
         let mut paths: BTreeSet<String> = index
@@ -1055,6 +1086,7 @@ impl State {
             keep_missing,
             added: BTreeSet::new(),
             others: Some(others),
+            ignored: Some(ignored),
         })
     }
 
@@ -2205,9 +2237,10 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
 }
 
 /// Issue 2364: the paths new since E, by the untracked files git lists and the index, that no
-/// file-tool call of the batch wrote: not in E's files, index or untracked files (an older state
-/// with no list of untracked files judges only the index's), not the keep folder or under it,
-/// not a gitlink nor under one.
+/// file-tool call of the batch wrote: not in E's files, index or untracked files, not what git
+/// ignored at E (a file, or under a folder it ignored whole: there before a change of the ignore
+/// rules), not the keep folder or under it, not a gitlink nor under one. An older state with no
+/// lists of untracked and ignored files judges only the index's.
 fn new_paths(e: &State, c: &State, last: &BTreeMap<String, &Rec>) -> Vec<String> {
     let keep = super::tracked_write::KEEP;
     let gitlinks: Vec<&String> = c
@@ -2217,15 +2250,24 @@ fn new_paths(e: &State, c: &State, last: &BTreeMap<String, &Rec>) -> Vec<String>
         .filter(|(_, es)| es.iter().any(|(m, ..)| m == "160000"))
         .map(|(k, _)| k)
         .collect();
-    let untracked = match (&e.others, &c.others) {
-        (Some(_), Some(now)) => now.iter().collect(),
+    let untracked = match (&e.others, &e.ignored, &c.others) {
+        (Some(_), Some(_), Some(now)) => now.iter().collect(),
         _ => Vec::new(),
+    };
+    let was_ignored = |rel: &str| {
+        e.ignored.as_ref().is_some_and(|ig| {
+            ig.contains(rel)
+                || ig
+                    .iter()
+                    .any(|d| d.ends_with('/') && rel.starts_with(d.as_str()))
+        })
     };
     let mut out: Vec<String> = untracked
         .into_iter()
         .chain(c.index.keys())
         .filter(|rel| !e.files.contains_key(*rel) && !e.index.contains_key(*rel))
         .filter(|rel| e.others.as_ref().is_none_or(|o| !o.contains(*rel)))
+        .filter(|rel| !was_ignored(rel))
         .filter(|rel| !last.contains_key(*rel))
         .filter(|rel| rel.split('/').next() != Some(keep))
         .filter(|rel| {
