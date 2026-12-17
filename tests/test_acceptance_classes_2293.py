@@ -1,10 +1,10 @@
 """Acceptance test for Issue 2293, the checker side.
 
 scripts/acceptance-check.sh --classify classes every path of the one table
-tests/fixtures/test_classes.tsv as the table says, by the checker's limited contract: for a row under
-tests/ or a setup row its class is the table's; for every other row it prints plain, since the
-checker classes nothing outside tests/ but test setup by name. Its run and native columns are the
-table's for every row. tests/test_classes_2293.rs holds the merge gate to the same table."""
+tests/fixtures/test_classes.tsv as the table says: its class, run and native columns are the
+table's for every row, outside tests/ too (Issue 2308: the checker classes every path by the gate's
+rule, which is the one it uses for a declared path). tests/test_classes_2293.rs holds the merge gate
+to the same table."""
 
 import os
 import subprocess
@@ -55,9 +55,8 @@ def test_the_checker_classes_every_row_of_the_table_as_it_says(tmp_path):
     wrong = []
     for (path, cls, _test, run, native), g in zip(table, got):
         assert len(g) == 4, g
-        want_cls = cls if path.startswith("tests/") or cls == "setup" else "plain"
         for what, want, have in (
-            ("class", want_cls, g[1]),
+            ("class", cls, g[1]),
             ("run", run, g[2]),
             ("native", native, g[3]),
         ):
