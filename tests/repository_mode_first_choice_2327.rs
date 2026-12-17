@@ -121,6 +121,25 @@ fn limits_chosen_in_the_run_that_proposed_changes_applies_none() {
     assert!(!out.contains("Applied 1."), "{out}");
 }
 
+/// Every word of the question has its row in both languages, and an unanswered question says so.
+#[test]
+fn a_question_left_unanswered_says_so_in_words() {
+    for lang in ["en", "ja"] {
+        let words = makiba::words::Words::new(lang);
+        for key in [
+            "question", "adapt", "limits", "type", "set", "later", "skipped", "unset",
+        ] {
+            let key = format!("repomode.{key}");
+            assert_ne!(words.get(&key), key, "no words for {key} in {lang}");
+        }
+    }
+    let shop = Shop::new();
+    let out = shop.setup("y\n\n");
+    let unset = makiba::words::Words::new("en").get("repomode.unset");
+    assert!(out.contains(&unset), "{out}");
+    assert_eq!(shop.get("repository_mode"), Value::Null);
+}
+
 #[test]
 fn adapt_chosen_in_the_same_run_applies_them() {
     let shop = Shop::new();

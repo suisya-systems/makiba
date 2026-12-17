@@ -517,7 +517,7 @@ repomode.type	1 か 2 を入力してください(Enter なら後で決める):
 repomode.set	設定しました。
 repomode.later	リポジトリの複製が終わると設定されます。
 repomode.skipped	今の制約の中で作業する方を選んだので、上で提案した必須チェックとルールセットは適用しません。
-repomode.unset選ばれませんでした。この設定は変わっていません。次の setup でもう一度聞きます。選ぶまでは、この選択は未設定と表示されます。
+repomode.unset	選ばれませんでした。この設定は変わっていません。次の setup でもう一度聞きます。選ぶまでは、この選択は未設定と表示されます。
 settings.open	設定
 settings.close	閉じる
 settings.main	よく変える設定
