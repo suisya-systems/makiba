@@ -10,7 +10,7 @@ warning.acceptance_ask	acceptance fails by construction: {records}
 warning.acceptance_approved	acceptance failed by construction, approved in pending {id}: {records}
 warning.no_ci	this repository has no CI: nothing but the worker has run this change
 warning.no_ci_publish	nothing checked this change before landing: only the worker has run it. Approving also says that this repository's automation only publishes ({files})
-warning.order	{pr} changes {paths} (it may add or tighten a check over tests/); open pull requests have test commits whose declared tests cannot change
+warning.order	{pr} changes {paths}, the project's check paths (it may add or tighten a check over its tests); open pull requests have test commits whose declared tests cannot change
 warning.order.waits	#{n} (task {task}, test commit {commit}: {files})
 warning.order.unread	#{n} (task {task}: {why})
 warning.order.unread_lead	not read, so held as if waiting

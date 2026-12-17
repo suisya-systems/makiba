@@ -1,0 +1,2 @@
+# The pinned MCP clients npm ci installs (Issue 2295, docs/mcp-official-clients.md).
+node_modules/

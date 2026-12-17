@@ -203,6 +203,8 @@ impl Case {
                 ("calc.py", Some(BUGGY)),
                 ("pyproject.toml", Some("[project]\nname = 'x'\n")),
                 (".github/workflows/ci.yml", Some("on: push\n")),
+                // makiba's own check paths (Issue 2275).
+                (".github/check-paths", Some("tools/\n")),
                 // A test that was there before the test commit (`edits_a_test`).
                 ("tests/test_other.py", Some(OTHER)),
             ],

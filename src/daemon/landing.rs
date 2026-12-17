@@ -11,8 +11,9 @@
 //! - On a thread (one at a time, its result written by the loop's thread in one transaction):
 //!   the default branch fetched into the clone and P's merge seen in it (`belt::in_clone`, the
 //!   tip T); the paths changed from the tip scanned last (with none, from the common ancestor
-//!   of the first parents of every merge not scanned yet) to T; with one
-//!   under `tools/`, `.github/` or `tests/common/`, each open run of the project other than P's,
+//!   of the first parents of every merge not scanned yet) to T; with one of the project's check
+//!   paths at T (`CheckPaths::watched`, Issue 2275: `.github/`, `tests/common/`, test setup by
+//!   name, and the entries of its `.github/check-paths`), each open run of the project other than P's,
 //!   with a current pull request, is read: its pull request fetched as the gate does
 //!   (`gate::fetch_with`, killed at makibad's stop) and its test commit found
 //!   (`gate::find_manifest`).
@@ -41,17 +42,119 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// The folders whose change may bring a check over `tests/` (the person's list, Issue 461).
-pub const WATCHED: [&str; 3] = ["tools/", ".github/", "tests/common/"];
-/// The paths whose change in a pull request may add or tighten a check that test targets must
-/// pass (Issue 331, docs/design/merge-order.md): `WATCHED`'s folders and the acceptance checker,
-/// which CI takes from the base. A folder ends with `/`; any other entry is one file. The merge
-/// gate holds such a pull request while another open one has a test commit, unless its only check
-/// path is `CHECKER` (`holds_open_tests`, Issue 1419).
-pub const CHECKS: [&str; 4] = ["tools/", ".github/", "tests/common/", CHECKER];
+/// The check paths of every project, whatever its own list says (Issue 2275): the paths whose
+/// change in a pull request may add or tighten a check that test targets must pass (Issue 331,
+/// docs/design/merge-order.md): `.github/`, the shared test helpers and the acceptance checker,
+/// which CI takes from the base. A folder ends with `/`; any other entry is one file. Test setup
+/// by name (`gate::is_infra`) is a check path too, and a project adds its own in `CHECK_FILE`
+/// (`CheckPaths`). The merge gate holds such a pull request while another open one has a test
+/// commit, unless its only check path is `CHECKER` (`holds_open_tests`, Issue 1419).
+pub const CHECKS: [&str; 3] = [".github/", "tests/common/", CHECKER];
 
 /// The acceptance checker, one of `CHECKS`.
 pub const CHECKER: &str = "scripts/acceptance-check.sh";
+
+/// The project's own check paths, read at a base (Issue 2275): one path, or folder ending in `/`,
+/// per line; blank lines and lines starting with `#` say nothing. makiba lists `tools/` there.
+pub const CHECK_FILE: &str = ".github/check-paths";
+
+/// A project's check paths at one base commit: `CHECKS`, test setup by name, and the entries of
+/// its `CHECK_FILE` there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckPaths {
+    /// The file's entries; `None` when the file is there but cannot be read (a line that is not
+    /// a plain path, no UTF-8, not a regular file, or git failed): then every path counts, so
+    /// nothing is let through on a list makibad could not read.
+    own: Option<Vec<String>>,
+}
+
+impl CheckPaths {
+    /// The list of a project with no `CHECK_FILE`.
+    pub fn built_in() -> CheckPaths {
+        CheckPaths {
+            own: Some(Vec::new()),
+        }
+    }
+
+    /// The list of the file's `text`, as `at` reads it.
+    pub fn parse(text: &[u8]) -> CheckPaths {
+        let read = || {
+            let text = std::str::from_utf8(text).ok()?;
+            let mut out = Vec::new();
+            for line in text.lines() {
+                if line.trim().is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if !super::design_approval::plain(line) {
+                    return None;
+                }
+                out.push(line.to_string());
+            }
+            Some(out)
+        };
+        CheckPaths { own: read() }
+    }
+
+    /// The list at `rev` in the repository `repo`, git only (no hook, no prompt). A file that is
+    /// absent at `rev` is the built-in list; one that cannot be read counts every path.
+    pub fn at(repo: &Path, rev: &str) -> CheckPaths {
+        let git = |args: &[&str]| -> Option<Vec<u8>> {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["-c", super::run_repo::HOOKS_OFF])
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_NO_REPLACE_OBJECTS", "1")
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()?;
+            out.status.success().then_some(out.stdout)
+        };
+        let unread = CheckPaths { own: None };
+        let Some(entry) = git(&["ls-tree", "-z", rev, "--", CHECK_FILE]) else {
+            return unread;
+        };
+        if entry.is_empty() {
+            return CheckPaths::built_in();
+        }
+        if !entry.starts_with(b"100644 ") && !entry.starts_with(b"100755 ") {
+            return unread;
+        }
+        match git(&["cat-file", "blob", &format!("{rev}:{CHECK_FILE}")]) {
+            Some(text) => CheckPaths::parse(&text),
+            None => unread,
+        }
+    }
+
+    /// Whether the file could not be read (every path counts).
+    pub fn unreadable(&self) -> bool {
+        self.own.is_none()
+    }
+
+    /// Whether `path` is a check path: under or one of `CHECKS` or the project's entries, or
+    /// test setup by name; with an unreadable file, every path.
+    pub fn covers(&self, path: &str) -> bool {
+        let Some(own) = &self.own else {
+            return true;
+        };
+        let hit = |c: &str| {
+            if c.ends_with('/') {
+                path.starts_with(c)
+            } else {
+                path == c
+            }
+        };
+        CHECKS.iter().any(|c| hit(c)) || own.iter().any(|c| hit(c)) || super::gate::is_infra(path)
+    }
+
+    /// Whether the landing scan names the open test commits for a change of `path`: a check path
+    /// other than the acceptance checker, which the scan has never watched.
+    pub fn watched(&self, path: &str) -> bool {
+        path != CHECKER && self.covers(path)
+    }
+}
 
 /// Whether a pull request whose check paths (each one of `CHECKS` or under it) are `paths` waits
 /// for the other open pull requests' test commits at the merge (Issue 331): when some path is not
@@ -61,16 +164,6 @@ pub fn holds_open_tests(paths: &[String]) -> bool {
     paths.iter().any(|p| p != CHECKER)
 }
 
-/// Whether `path` is one of `CHECKS` or under one of its folders.
-pub fn is_check_path(path: &str) -> bool {
-    CHECKS.iter().any(|c| {
-        if c.ends_with('/') {
-            path.starts_with(c)
-        } else {
-            path == *c
-        }
-    })
-}
 /// How long a merge recorded but not yet in the fetched tip holds the scan.
 const MERGE_WAIT: Duration = Duration::from_secs(60 * 60);
 /// At most this many changed paths are recorded.
@@ -330,6 +423,48 @@ pub(super) fn candidates_in(
         .collect())
 }
 
+/// The paths changed from `from` to `tip` in `clone` that the landing scan watches: those the
+/// project's check paths at `tip` count (`CheckPaths::watched`, Issue 2275). `None` when git
+/// fails or is stopped.
+pub fn watched_changes(
+    clone: &Path,
+    from: &str,
+    tip: &str,
+    cancel: &AtomicBool,
+) -> Option<Vec<String>> {
+    let dir = clone.display().to_string();
+    let list = CheckPaths::at(clone, tip);
+    // Paths git quotes (a tab, a newline, any byte past ASCII, so also one that is no UTF-8) come
+    // C-quoted and ASCII: the output is always text, and each path is unquoted to be matched.
+    let changed = run_gh(
+        "git",
+        &[
+            "-C",
+            dir.as_str(),
+            "-c",
+            super::run_repo::HOOKS_OFF,
+            "-c",
+            "core.quotePath=true",
+            "diff",
+            "--name-only",
+            "--no-renames",
+            from,
+            tip,
+        ],
+        cancel,
+    )
+    .ok()?;
+    Some(
+        changed
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(unquote)
+            .map(|p| String::from_utf8_lossy(&p).into_owned())
+            .filter(|p| list.watched(p))
+            .collect(),
+    )
+}
+
 /// The scan on its thread; `None`: nothing to write yet (tried again later).
 fn scan(clone: &Path, d: &Due, cancel: &AtomicBool) -> Option<Scan> {
     // P's merge in the fetched tip. Once P was recorded longer ago than `MERGE_WAIT` and is still
@@ -377,24 +512,7 @@ fn scan(clone: &Path, d: &Due, cancel: &AtomicBool) -> Option<Scan> {
         .or_else(|| parent(&d.merge).filter(in_tip))
         // Nothing not scanned is in the tip (only P, which never landed there): nothing changed.
         .unwrap_or_else(|| tip.clone());
-    // Paths git quotes (a tab, a newline, any byte past ASCII, so also one that is no UTF-8) come
-    // C-quoted and ASCII: the output is always text, and each path is unquoted to be matched.
-    let changed = git(&[
-        "-c",
-        "core.quotePath=true",
-        "diff",
-        "--name-only",
-        "--no-renames",
-        &from,
-        &tip,
-    ])?;
-    let matched: Vec<String> = changed
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(unquote)
-        .filter(|p| WATCHED.iter().any(|w| p.starts_with(w.as_bytes())))
-        .map(|p| String::from_utf8_lossy(&p).into_owned())
-        .collect();
+    let matched = watched_changes(clone, &from, &tip, cancel)?;
     let mut s = Scan {
         tip: tip.clone(),
         from,
@@ -577,7 +695,7 @@ fn write(w: &StateWriter, d: &Due, s: &Scan) -> Result<()> {
         super::door::notice(w, AGENT_SECRETARY, &d.task, &body)?;
         for t in &tasks {
             let body = format!(
-                "{landed}; origin/{base} is now {tip}, and it changed {paths}. Your test commit {m} declares {declared}, which cannot change after it. Before you write or push your fix: git fetch origin, and in your sandbox run, at origin/{base} with your declared files as your test commit has them, the repository's checks that read tests/ (the commands of the CI jobs, such as python3 tools/check_test_executables.py). If one fails on your declared files, report blocked naming the check and the lines; else report done in one line: \"checked at {tip}: the declared tests pass the checks\".",
+                "{landed}; origin/{base} is now {tip}, and it changed {paths}. Your test commit {m} declares {declared}, which cannot change after it. Before you write or push your fix: git fetch origin, and in your sandbox run, at origin/{base} with your declared files as your test commit has them, the repository's checks that read its tests (the commands of its CI jobs that the changed paths above hold or set up). If one fails on your declared files, report blocked naming the check and the lines; else report done in one line: \"checked at {tip}: the declared tests pass the checks\".",
                 base = d.branch,
                 tip = short(&s.tip),
                 m = short(&t.test_commit),
@@ -638,7 +756,11 @@ mod tests {
         let work = root.join("work");
         std::fs::create_dir_all(&work).unwrap();
         g(&work, &["init", "-q", "-b", "main"]);
-        g(&work, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        // makiba's own list (Issue 2275): `tools/` in its `.github/check-paths`.
+        std::fs::create_dir_all(work.join(".github")).unwrap();
+        std::fs::write(work.join(CHECK_FILE), "tools/\n").unwrap();
+        g(&work, &["add", "--", CHECK_FILE]);
+        g(&work, &["commit", "-q", "-m", "base"]);
         let origin = root.join("origin.git");
         g(root, &["init", "-q", "--bare", &origin.to_string_lossy()]);
         g(
