@@ -3051,7 +3051,7 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
                        AND c.status IN ('accepted', 'done', 'failed')
                        AND {} IS NULL
                      ORDER BY c.id DESC LIMIT 1),
-                    r.status = 'in_use'
+                    r.status IN ('queued', 'in_use', 'parked', 'suspended')
              FROM runs r WHERE r.task_id = ?1",
                 close_command::VERB,
                 close_command::task_id("c"),
@@ -3119,7 +3119,8 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
         ));
     }
     // Issue 2296: a done report moves the run into review and a send-back moves it to `in_use`,
-    // so a run with a done report that is `in_use` has not reported since it was sent back.
+    // so a run with a done report that is at work (`in_use`, or parked or suspended from it, or
+    // queued again) has not reported since it was sent back.
     if !closed && done && at_work && !abandon && limit.is_none() {
         return Err(refuse(
             ErrorKind::Conflict,
