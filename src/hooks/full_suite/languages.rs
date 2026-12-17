@@ -398,12 +398,15 @@ fn tox_env_set() -> bool {
 }
 
 /// Whether the words `before` tox's `--` hold an override, which may replace the commands of
-/// the config: any `-x…` word, or `--override` or a prefix of it from `--o` on (tox's parser takes
-/// an abbreviated long option), with or without `=value`.
+/// the config: a word of short options that holds `x` anywhere (`-x…`, or `-rx…` where tox's
+/// parser takes `-x` after the flag `-r`), or `--override` or a prefix of it from `--o` on (tox's
+/// parser takes an abbreviated long option), with or without `=value`.
 fn tox_overridden(before: &[Tok]) -> bool {
     before.iter().any(|t| {
         let name = t.v.split_once('=').map_or(t.v, |(n, _)| n);
-        t.v.starts_with("-x") || (name.len() >= 3 && "--override".starts_with(name))
+        let short = t.v.strip_prefix('-').filter(|s| !s.starts_with('-'));
+        short.is_some_and(|s| s.contains('x'))
+            || (name.len() >= 3 && "--override".starts_with(name))
     })
 }
 
@@ -552,6 +555,8 @@ fn tox_narrows(before: &[Tok], after: &[Tok]) -> bool {
     if files.is_empty() {
         // tox looks in the folder and then in its parents; the first folder with a config wins.
         for dir in dir.ancestors() {
+            // tox reads tox.ini, and a setup.cfg with `[tox:tox]`, before pyproject.toml.
+            let mut ini = false;
             for (name, section) in [
                 ("tox.ini", ""),
                 ("tox.toml", ""),
@@ -564,9 +569,12 @@ fn tox_narrows(before: &[Tok], after: &[Tok]) -> bool {
                 };
                 let kind = toml_kind(&path);
                 let found = match kind {
-                    // A pyproject.toml may name tox's table in a spelling not read: it is tox's
-                    // config unless it never mentions tox and every header is a plain table of
-                    // another tool.
+                    // Beside a tox.ini or a setup.cfg of tox, which tox reads first, a
+                    // pyproject.toml is read only where it names tox's table, as before.
+                    TomlKind::PyProject if ini => text.contains("[tool.tox"),
+                    // Alone, a pyproject.toml may name tox's table in a spelling not read: it is
+                    // tox's config unless it never mentions tox and every header is a plain table
+                    // of another tool.
                     TomlKind::PyProject => {
                         text.contains("tox")
                             || toml_headers(&text)
@@ -575,6 +583,7 @@ fn tox_narrows(before: &[Tok], after: &[Tok]) -> bool {
                     _ => text.contains(section),
                 };
                 if found {
+                    ini |= matches!(name, "tox.ini" | "setup.cfg");
                     configs.push((text, kind));
                 }
             }
@@ -814,7 +823,7 @@ fn read_toml_lists(v: &str) -> Option<Vec<Vec<Item>>> {
 
 /// The commands of the config text `text` that run pytest, each as its words; None when a
 /// command that mentions pytest cannot be read. The commands are the values of the keys that
-/// start with `commands` at any indent (the key's own line and the indented lines after it). A
+/// start with `commands`, quoted or not, at any indent (the key's own line and the indented lines after it). A
 /// comment, a `deps` entry or a command that does not mention pytest is none. An indented
 /// `commands` key inside another `commands` value is None: in INI it continues that value (a
 /// command whose program is `commands`), in TOML it is a key, and neither reading may clear what
@@ -828,7 +837,11 @@ fn pytest_commands(text: &str) -> Option<Vec<Vec<Item>>> {
         if trimmed.starts_with(['#', ';']) {
             continue;
         }
-        let key = trimmed.starts_with("commands") && trimmed.contains('=');
+        // A TOML key may be quoted (`"commands_pre" = ...`).
+        let key = trimmed
+            .trim_start_matches(['"', '\''])
+            .starts_with("commands")
+            && trimmed.contains('=');
         let mut value = trimmed;
         if trimmed.len() == line.len() || key {
             if key && in_commands && trimmed.len() != line.len() {
