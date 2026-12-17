@@ -756,8 +756,8 @@ fn a_kept_patch_goes_out_and_back() {
 
 // --- Formatters and generators ----------------------------------------------------------------
 
-/// A formatter rewriting a tracked file is undone, and one rewriting a new file is refused at the
-/// push; its check form passes, and the change it shows is made with Edit.
+/// A formatter rewriting a tracked file, or a new file a file tool wrote (Issue 2343), is undone;
+/// its check form passes, and the change it shows is made with Edit.
 #[test]
 fn a_formatter_runs_in_its_check_form() {
     let r = run("f1");
@@ -777,12 +777,14 @@ fn a_formatter_runs_in_its_check_form() {
 
     let n = run("f2");
     assert!(n.write("g.rs", FMT).passed());
-    assert!(n.bash("rustfmt --edition 2024 g.rs").passed());
-    assert_eq!(n.read("g.rs"), "fn main() {}\n");
+    let out = n.bash("rustfmt --edition 2024 g.rs");
+    assert!(out.refused(), "{out:?}");
+    assert!(out.err.contains("g.rs"), "{}", out.err);
+    assert_eq!(n.read("g.rs"), FMT);
+    assert!(n.edit("g.rs", "fn  main ( ) { }", "fn main() {}").passed());
     assert!(n.bash("git add g.rs").passed());
     assert!(n.bash("git commit -qm g").passed());
-    let why = n.push_check().expect("a formatter's bytes are refused");
-    assert!(why.contains("g.rs"), "{why}");
+    assert_eq!(n.push_check(), None);
 }
 
 /// A generator writing a tracked file is undone; its output goes to $TMPDIR and into place with

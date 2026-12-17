@@ -922,6 +922,9 @@ struct State {
     index: Index,
     files: BTreeMap<String, Info>,
     keep_missing: bool,
+    /// Issue 2343: the paths of `files` that git did not track when a file tool wrote them, kept
+    /// until the file is gone and not in the index.
+    added: BTreeSet<String>,
 }
 
 impl State {
@@ -958,6 +961,13 @@ impl State {
             index,
             files,
             keep_missing: v["keep_missing"].as_bool().unwrap_or(false),
+            added: v["added"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
         }))
     }
 
@@ -974,7 +984,7 @@ impl State {
             .collect();
         let v = json!({
             "gen": self.generation, "head": self.head, "index": index, "files": files,
-            "keep_missing": self.keep_missing,
+            "keep_missing": self.keep_missing, "added": self.added,
         });
         let part = dir.join(format!("{STATE}.part"));
         std::fs::write(&part, v.to_string()).map_err(|e| format!("{}: {e}", part.display()))?;
@@ -1020,8 +1030,79 @@ impl State {
             index,
             files,
             keep_missing,
+            added: BTreeSet::new(),
         })
     }
+
+    /// Issue 2343: `added` kept as this state's own, less each path now gone from the disk and
+    /// not in the index, which also leaves `files`: a later Bash call that makes it again is a
+    /// new file, as before a file tool wrote it.
+    fn keep_added(&mut self, added: &BTreeSet<String>) {
+        self.added = added
+            .iter()
+            .filter(|rel| {
+                let gone = !self.index.contains_key(*rel)
+                    && self.files.get(*rel).is_none_or(|i| i.kind == Kind::Absent);
+                if gone {
+                    self.files.remove(*rel);
+                }
+                !gone
+            })
+            .cloned()
+            .collect();
+    }
+}
+
+/// Issue 2343: E's `added` with the paths the batch's file-tool calls left a file at that git
+/// did not track: not in E or its index, not the keep folder or under it, under no gitlink, and
+/// not ignored by git. When git cannot tell what it ignores, none is added: the push still judges
+/// their bytes, as it did before.
+fn added_paths(p: &Places, e: &State, last: &BTreeMap<String, &Rec>) -> BTreeSet<String> {
+    let keep = super::tracked_write::KEEP;
+    let gitlinks: Vec<&String> = e
+        .index
+        .iter()
+        .filter(|(_, es)| es.iter().any(|(m, ..)| m == "160000"))
+        .map(|(k, _)| k)
+        .collect();
+    let new: Vec<&String> = last
+        .iter()
+        .filter(|(_, r)| r.v["after"].is_string())
+        .map(|(rel, _)| rel)
+        .filter(|rel| !e.files.contains_key(*rel) && !e.index.contains_key(*rel))
+        .filter(|rel| rel.split('/').next() != Some(keep))
+        .filter(|rel| {
+            !gitlinks.iter().any(|g| {
+                rel.strip_prefix(g.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+            })
+        })
+        .collect();
+    let mut out = e.added.clone();
+    if new.is_empty() {
+        return out;
+    }
+    let mut input = Vec::new();
+    for rel in &new {
+        input.extend_from_slice(rel.as_bytes());
+        input.push(0);
+    }
+    let ignored: BTreeSet<Vec<u8>> =
+        match git(p, &["check-ignore", "-z", "--stdin"], Some(&input), false) {
+            Ok((0, listed)) => listed
+                .split(|b| *b == 0)
+                .filter(|s| !s.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect(),
+            Ok((1, _)) => BTreeSet::new(),
+            _ => return out,
+        };
+    out.extend(
+        new.into_iter()
+            .filter(|rel| !ignored.contains(rel.as_bytes()))
+            .cloned(),
+    );
+    out
 }
 
 fn keep_blob(dir: &Path, raw: &str, bytes: &[u8]) -> Result<(), String> {
@@ -1870,9 +1951,6 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
         .filter(|r| r.b("stale") && !r.b("judged") && !refused(&p.dir, &r.name))
         .collect();
     let batch: Vec<&Rec> = done.iter().chain(stale.iter()).collect();
-    let e_paths: Vec<String> = e.files.keys().cloned().collect();
-    let c = State::take(p, Some(e), &e.generation, &e_paths)?;
-    let root = Dir::open_root(&p.tree)?;
     // The last file-tool call of the batch per path, by when its post-hook ran.
     let mut last: BTreeMap<String, &Rec> = BTreeMap::new();
     for r in batch
@@ -1888,6 +1966,14 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
             }
         }
     }
+    // Issue 2343: a new file a file tool wrote is taken into the next E, so that a later Bash
+    // change of it is judged as one of a tracked file; it is judged only from the next batch on.
+    let added = added_paths(p, e, &last);
+    let mut e_paths: Vec<String> = e.files.keys().cloned().collect();
+    e_paths.extend(added.iter().filter(|a| !e.files.contains_key(*a)).cloned());
+    let mut c = State::take(p, Some(e), &e.generation, &e_paths)?;
+    c.keep_added(&added);
+    let root = Dir::open_root(&p.tree)?;
     let git_recs: Vec<&&Rec> = batch.iter().filter(|r| r.b("git_only")).collect();
     let git_recs_flat: Vec<&Rec> = git_recs.iter().map(|r| **r).collect();
     // Every Bash call that may still run counts beside a git step too: an unposted record an
@@ -1981,7 +2067,8 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
         }
     }
     let past = past_worktree(p, e, &c, &forbidden)?;
-    let after = State::take(p, Some(&c), &e.generation, &e_paths)?;
+    let mut after = State::take(p, Some(&c), &e.generation, &e_paths)?;
+    after.keep_added(&added);
     finish(p, after, &done, &stale)?;
     if past {
         return Err(Fail::Stop {
@@ -1997,7 +2084,7 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
     Err(Fail::Refuse(refusal(
         &calls.join("; "),
         format!(
-            "this Bash call changed {}, which git tracks; the change is undone; change a tracked file only with the Edit or Write tool",
+            "this Bash call changed {}, which git tracks or a file tool wrote; the change is undone; change such a file only with the Edit or Write tool",
             paths.join(", ")
         ),
     )))
