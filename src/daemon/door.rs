@@ -3039,7 +3039,7 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
         ));
     }
     // The newest close of the run that was accepted (an `already` answer is not one).
-    let row: Option<(i64, bool, bool, Option<String>)> = w
+    let row: Option<(i64, bool, bool, Option<String>, bool)> = w
         .conn()
         .query_row(
             &format!(
@@ -3050,18 +3050,19 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
                        AND {} = r.task_id
                        AND c.status IN ('accepted', 'done', 'failed')
                        AND {} IS NULL
-                     ORDER BY c.id DESC LIMIT 1)
+                     ORDER BY c.id DESC LIMIT 1),
+                    r.status IN ('queued', 'in_use', 'parked', 'suspended')
              FROM runs r WHERE r.task_id = ?1",
                 close_command::VERB,
                 close_command::task_id("c"),
                 close_command::closed("c"),
             ),
             [task],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .map_err(internal)?;
-    let Some((run, closed, done, last)) = row else {
+    let Some((run, closed, done, last, at_work)) = row else {
         return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
     };
     // A close whose teardown failed is accepted again (Issue 37); any other close of a closed
@@ -3114,6 +3115,17 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             ErrorKind::Conflict,
             format!("task {task:?} has no done report"),
             "wait for the worker's report done, or close with --abandon (and a --reason); a \
+             merged run with a limit the person accepted closes with --limit",
+        ));
+    }
+    // Issue 2296: a done report moves the run into review and a send-back moves it to `in_use`,
+    // so a run with a done report that is at work (`in_use`, or parked or suspended from it, or
+    // queued again) has not reported since it was sent back.
+    if !closed && done && at_work && !abandon && limit.is_none() {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!("task {task:?} was sent back to work after its done report"),
+            "wait for the worker's next report done, or close with --abandon (and a --reason); a \
              merged run with a limit the person accepted closes with --limit",
         ));
     }
