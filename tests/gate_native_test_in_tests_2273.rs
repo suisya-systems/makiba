@@ -145,8 +145,8 @@ fn an_existing_typescript_test_edited_after_the_test_commit_is_an_edited_test() 
         "helper_changes: {changed:?} {based:?}"
     );
 
-    assert!(!gate::is_helper("tests/b.test.ts"));
-    assert!(gate::is_helper("tests/common/util.ts"));
+    assert!(!gate::is_support_file("tests/b.test.ts"));
+    assert!(gate::is_support_file("tests/common/util.ts"));
 }
 
 /// Every native name under `tests/` is approvable after the test commit; a helper by place is
@@ -186,7 +186,7 @@ fn every_native_test_name_under_tests_is_approvable_and_the_rest_is_as_before() 
             edited.iter().any(|e| e == p),
             "{p} in edited_tests: {edited:?}"
         );
-        assert!(!gate::is_helper(p), "{p}");
+        assert!(!gate::is_support_file(p), "{p}");
     }
     let (changed, _) = gate::helper_changes(dir, &base, &head, &msha, &manifest).unwrap();
     let helpers: Vec<&str> = changed.iter().map(|c| c.path.as_str()).collect();

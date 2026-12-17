@@ -335,7 +335,7 @@ fn git_ok(repo: &Path, args: &[&str]) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-pub(crate) fn is_infra(path: &str) -> bool {
+pub fn is_infra(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     INFRA_NAMES.contains(&name)
         || INFRA_PREFIXES.iter().any(|p| name.starts_with(p))
@@ -1893,20 +1893,22 @@ fn entry_id(e: Option<&(String, String)>) -> String {
     }
 }
 
-/// A test helper by the acceptance checker's classification (`is_test_file` of
-/// `scripts/acceptance-check.sh`, less its `is_native`): under `tests/`, neither
-/// `tests/<name>.rs`, `tests/<name>/main.rs` nor (Issue 2273) a file whose name is a
-/// language-native test name (`is_native_test_name`, which holds `test_*.py`): `tests/b.test.ts`
-/// and `tests/a_test.go` are tests, not helpers.
-pub fn is_helper(path: &str) -> bool {
+/// A support file of the tests: the acceptance checker's `is_test_file && ! is_native` in
+/// `scripts/acceptance-check.sh`: under `tests/`, neither `tests/<name>.rs`, `tests/<name>/main.rs`
+/// nor (Issue 2273) a file whose name is a language-native test name (`is_native_test_name`, which
+/// holds `test_*.py`): `tests/b.test.ts` and `tests/a_test.go` are tests, not support files. A
+/// helper (the class of `tests/fixtures/test_classes.tsv`, the checker's `is_helper`) is such a
+/// file under `tests/common/` or `tests/fixtures/` (Issue 2293: this was named `is_helper`, which
+/// the checker names only those).
+pub fn is_support_file(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    not_run_test_file(path) && !is_native_test_name(name)
+    is_test_file(path) && !is_native_test_name(name)
 }
 
-/// A file under `tests/` the acceptance checker runs as no test (its `is_test_file`): neither
-/// `tests/<name>.rs`, `tests/<name>/main.rs` nor a `test_*.py`. A test of another language
-/// (`tests/b.test.ts`) is one; so is every helper.
-fn not_run_test_file(path: &str) -> bool {
+/// A file under `tests/` the acceptance checker runs as no test (its `is_test_file`, the same
+/// name, Issue 2293): neither `tests/<name>.rs`, `tests/<name>/main.rs` nor a `test_*.py`. A test
+/// of another language (`tests/b.test.ts`) is one; so is every helper.
+pub fn is_test_file(path: &str) -> bool {
     let Some(r) = path.strip_prefix("tests/") else {
         return false;
     };
@@ -1922,13 +1924,13 @@ fn not_run_test_file(path: &str) -> bool {
 
 /// A test helper the route of Issue 513 covers: a helper that is not test infrastructure.
 fn route_helper(path: &str) -> bool {
-    is_helper(path) && !is_infra(path)
+    is_support_file(path) && !is_infra(path)
 }
 
 /// Issue 513: the helpers the pull request changed after its test commit `msha`
 /// (`helpers_changed`) and the test files the base changed after the test commit's parent
 /// (`base_helpers`). `base_helpers` counts every file under `tests/` that the checker runs as no
-/// test (`not_run_test_file`): the declared test may load a test of another language
+/// test (`is_test_file`): the declared test may load a test of another language
 /// (`tests/a.test.js`) as it loads a helper, so Issue 2273, which makes such a file a test and
 /// not a helper, leaves it in. Left out: infrastructure and paths the test commit changed; for
 /// `helpers_changed` also declared paths, a helper head holds as the base does and (Issue 1609)
@@ -1975,10 +1977,7 @@ pub fn helper_changes(
     let based: Vec<Change> = keys
         .into_iter()
         .filter(|p| {
-            not_run_test_file(p)
-                && !is_infra(p)
-                && !touched.contains(*p)
-                && tp.get(*p) != tb.get(*p)
+            is_test_file(p) && !is_infra(p) && !touched.contains(*p) && tp.get(*p) != tb.get(*p)
         })
         .map(|p| Change {
             path: p.clone(),
@@ -2033,9 +2032,12 @@ const TEST_SOURCE_EXTS: &[&str] = &[
 
 /// Whether `path` is a test file: what the gate reports when a pull request edits it without
 /// declaring it, what a test-only change touches (`test_only`), and what design approval
-/// (`existing_test`, `held_test`) and the review's held mark count as a test. The one rule, with
-/// no copy elsewhere: a file under a folder `tests`, or (Issue 2259) one kept where its language
-/// keeps tests, anywhere in the tree: under a folder `__tests__`, or named `*_test.go`,
+/// (`existing_test`, `held_test`) and the review's held mark count as a test. The gate's one rule,
+/// checked row by row against `tests/fixtures/test_classes.tsv` by tests/test_classes_2293.rs
+/// (Issue 2293; the acceptance checker, which classes only `tests/` and test setup, is held to the
+/// same table by tests/test_acceptance_classes_2293.py): a file under a folder `tests`, or (Issue
+/// 2259) one kept where its language keeps tests, anywhere in the tree: under a folder `__tests__`,
+/// or named `*_test.go`,
 /// `<stem>.test.<ext>` or `<stem>.spec.<ext>` (`ext` one of `NATIVE_TEST_EXTS`, the name's last
 /// `.` part), `test_*.py` or `*_test.py`. Issue 2278: also a source file (`ext` one of
 /// `TEST_SOURCE_EXTS`) under the top-level folder `test` (Mocha's place), at any depth below it,
@@ -2043,7 +2045,7 @@ const TEST_SOURCE_EXTS: &[&str] = &[
 /// folder `test` or `spec` is plain: product code in a nested `cmd/test/`, data and config files,
 /// a `spec/a.js`. Case is matched exactly. Unit tests in a Rust source file are read by
 /// `unit_tests_edited` (Issue 694).
-pub(crate) fn is_test(path: &str) -> bool {
+pub fn is_test(path: &str) -> bool {
     if path.starts_with("tests/") || path.contains("/tests/") {
         return true;
     }
@@ -2067,9 +2069,10 @@ pub(crate) fn is_test(path: &str) -> bool {
 
 /// Whether the file name `name` (no folder) is a language-native test name (Issue 2259): `*_test.go`,
 /// `<stem>.test.<ext>` or `<stem>.spec.<ext>` (`ext` one of `NATIVE_TEST_EXTS`, the name's last
-/// `.` part), `test_*.py` or `*_test.py`. Case is matched exactly. `is_test` and `is_helper` read
-/// it; `is_native` of `scripts/acceptance-check.sh` holds the same rule (Issue 2273).
-pub(crate) fn is_native_test_name(name: &str) -> bool {
+/// `.` part), `test_*.py` or `*_test.py`. Case is matched exactly. `is_test` and `is_support_file`
+/// read it; `is_native` of `scripts/acceptance-check.sh` holds the same rule (Issue 2273), and both
+/// are checked against the `native` column of `tests/fixtures/test_classes.tsv` (Issue 2293).
+pub fn is_native_test_name(name: &str) -> bool {
     let js = name.rsplit_once('.').is_some_and(|(stem, ext)| {
         NATIVE_TEST_EXTS.contains(&ext) && (stem.ends_with(".test") || stem.ends_with(".spec"))
     });

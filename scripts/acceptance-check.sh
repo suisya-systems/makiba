@@ -74,6 +74,13 @@
 # tests/e2e_test.go), left to CI and named on the line before the last; helpers by place alone are
 # still refused. makibad runs this mode before it pushes a head of a branch with a test commit; the
 # main mode is unchanged.
+#   bash scripts/acceptance-check.sh --classify
+# reads NUL-delimited paths on stdin and prints, for each, "<path>\t<class>\t<run>\t<native>"
+# (Issue 2293): the class setup (is_infra), helper (is_helper), test (any other file under tests/)
+# or plain; the run cargo (rs_name), pytest (is_py) or no; native yes or no (is_native). It classes
+# only test setup by name, anywhere, and files under tests/: any other path is plain. It reads no
+# git. tests/fixtures/test_classes.tsv is the table it and the merge gate are both checked against.
+# Exit 0, 2 on usage.
 set -u
 # The declared paths, each trimmed and with empty and "." segments dropped, as the merge gate reads
 # them (src/daemon/gate.rs, find_manifest): "./tests/a.rs" and "tests//a.rs" declare tests/a.rs.
@@ -257,6 +264,20 @@ is_infra() { # by file name at any depth, as gate.rs is_infra
   for x in $INFRA_PREFIXES; do case $n in "$x"*) return 0 ;; esac; done
   return 1
 }
+if [ "${1:-}" = --classify ]; then
+  [ $# -eq 1 ] || { echo "usage: acceptance-check.sh --classify < NUL-delimited paths" >&2; exit 2; }
+  while IFS= read -r -d '' p; do
+    if is_infra "$p"; then c=setup
+    elif is_helper "$p"; then c=helper
+    elif case $p in tests/*) true ;; *) false ;; esac; then c=test
+    else c=plain
+    fi
+    if rs_name "$p" >/dev/null; then r=cargo; elif is_py "$p"; then r=pytest; else r=no; fi
+    if is_native "$p"; then n=yes; else n=no; fi
+    printf '%s\t%s\t%s\t%s\n' "$p" "$c" "$r" "$n"
+  done
+  exit 0
+fi
 # merge_own <commit> <p1> <p2>: the paths a two-parent merge made itself, NUL-delimited. Against T,
 # the tree `git merge-tree --write-tree` makes of the parents (as the gate's clean merge, Issue
 # 344): a path it merged cleanly counts when the commit holds it otherwise than T (an own edit, or
@@ -384,7 +405,7 @@ if [ -z "$side" ] && [ "${1:-}" = --approvals ]; then
   approvals=$(cd -P "$2" && pwd -P) || exit 2
   shift 2
 fi
-[ $# -eq 2 ] || { echo "usage: acceptance-check.sh [--approvals DIR] BASE_SHA HEAD_SHA | --side test-commit|head BASE_SHA HEAD_SHA | --test-commit SHA | --scope BASE_SHA HEAD_SHA | --after-test-commit BASE_SHA HEAD_SHA" >&2; exit 2; }
+[ $# -eq 2 ] || { echo "usage: acceptance-check.sh [--approvals DIR] BASE_SHA HEAD_SHA | --side test-commit|head BASE_SHA HEAD_SHA | --test-commit SHA | --scope BASE_SHA HEAD_SHA | --after-test-commit BASE_SHA HEAD_SHA | --classify" >&2; exit 2; }
 git rev-parse --git-dir >/dev/null 2>&1 || { echo "acceptance-check: not in a git repository" >&2; exit 2; }
 head=$(git rev-parse --verify "$2^{commit}" 2>/dev/null) || { echo "acceptance-check: unknown head $2" >&2; exit 2; }
 mb=$(git merge-base "$1" "$head" 2>/dev/null) || { echo "acceptance-check: no merge base of $1 and $2" >&2; exit 2; }

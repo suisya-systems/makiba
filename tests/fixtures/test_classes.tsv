@@ -1,0 +1,70 @@
+# The classes of a test file (Issue 2293): one table that the merge gate (src/daemon/gate.rs) and the
+# acceptance checker (scripts/acceptance-check.sh) are both checked against, by
+# tests/test_classes_2293.rs and tests/test_acceptance_classes_2293.py. A rule of either side that
+# classes a row otherwise fails its test.
+#
+# Columns, tab-separated:
+#   path    a repository-relative file path (no row under .github/: both sides protect it by place
+#           before any class is read)
+#   class   test, helper, setup or plain, the first that holds:
+#             setup   test setup by file name, at any depth (gate is_infra, checker is_infra);
+#             helper  a file under tests/common/ or tests/fixtures/ that the checker runs as no test
+#                     and whose name is no native test name (checker is_helper);
+#             test    any other path the gate takes as a test (gate is_test);
+#             plain   the rest: not a test.
+#   test    yes or no: recognised as a test (gate is_test)
+#   run     cargo, pytest or no: the checker can run it locally (checker rs_name or is_py; gate
+#           is_test_file is its opposite under tests/)
+#   native  yes or no: a language-native test name, by the file name alone (gate
+#           is_native_test_name, checker is_native)
+#
+# The checker's limited contract: it classes only test setup by name, anywhere, and files under
+# tests/. For a row outside tests/ that is not setup, its --classify prints the class plain, whatever
+# the gate makes of it.
+path	class	test	run	native
+tests/a.rs	test	yes	cargo	no
+tests/a/main.rs	test	yes	cargo	no
+tests/common/main.rs	test	yes	cargo	no
+tests/a/b.rs	test	yes	no	no
+tests/a/b/main.rs	test	yes	no	no
+tests/test_a.py	test	yes	pytest	yes
+tests/sub/test_a.py	test	yes	pytest	yes
+tests/common/test_a.py	test	yes	pytest	yes
+tests/a_test.py	test	yes	no	yes
+tests/test_a.txt	test	yes	no	no
+tests/b.test.ts	test	yes	no	yes
+tests/common/a.test.ts	test	yes	no	yes
+tests/sub/g.spec.cts	test	yes	no	yes
+tests/fixtures/h.spec.mjs	test	yes	no	yes
+tests/a_test.go	test	yes	no	yes
+tests/e2e/util.ts	test	yes	no	no
+tests/data.json	test	yes	no	no
+tests/A.TEST.TS	test	yes	no	no
+tests/common/util.ts	helper	yes	no	no
+tests/common/mod.rs	helper	yes	no	no
+tests/fixtures/data.json	helper	yes	no	no
+tests/fixtures/deep/x.txt	helper	yes	no	no
+tests/conftest.py	setup	yes	no	no
+tests/common/conftest.py	setup	yes	no	no
+tests/fixtures/package.json	setup	yes	no	no
+conftest.py	setup	no	no	no
+package.json	setup	no	no	no
+pyproject.toml	setup	no	no	no
+web/vitest.config.ts	setup	no	no	no
+src/a.test.ts	test	yes	no	yes
+pkg/a_test.go	test	yes	no	yes
+app/test_b.py	test	yes	no	yes
+src/__tests__/a.js	test	yes	no	no
+__tests__/b.js	test	yes	no	no
+test/a.js	test	yes	no	no
+test/sub/a.py	test	yes	no	no
+spec/a_spec.rb	test	yes	no	no
+lib/spec/b_spec.rb	test	yes	no	no
+test/data.json	plain	no	no	no
+cmd/test/a.go	plain	no	no	no
+spec/a.js	plain	no	no	no
+src/A.test.TS	plain	no	no	no
+src/lib.rs	plain	no	no	no
+docs/a.md	plain	no	no	no
+testsuite/a.rs	plain	no	no	no
+tests.rs	plain	no	no	no
