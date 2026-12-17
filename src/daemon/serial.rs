@@ -163,9 +163,63 @@ fn may_wait(c: &Connection, task: &str) -> rusqlite::Result<bool> {
     )
 }
 
-/// Whether `path` is of a folder whose tasks go one at a time.
-fn of_shared_folder(path: &str) -> bool {
-    path.starts_with("skills/") || path.starts_with("roles/")
+/// Issue 2277: the project's list of folders whose tasks go one at a time, read at a base.
+pub(crate) const FOLDERS_FILE: &str = ".github/serial-folders";
+
+/// The folders of a project whose tasks go one at a time.
+pub(crate) enum Folders {
+    /// The base's `FOLDERS_FILE` entries; none where the file is absent.
+    Listed(Vec<String>),
+    /// The file is there but cannot be read, or holds a line that is neither a plain path or
+    /// folder (a folder ends in `/`), a `#` line nor blank: every changed path counts as shared.
+    Closed,
+}
+
+impl Folders {
+    /// The list at `base`. A file the tree does not hold is no list; one that is not a regular
+    /// file, whose bytes git cannot give or that is not text, or that holds another kind of line,
+    /// closes it.
+    pub(crate) fn at(repo: &Path, base: &str) -> Folders {
+        let git = super::design_approval::git;
+        let Some(entry) = git(repo, &["ls-tree", "-z", base, "--", FOLDERS_FILE]) else {
+            return Folders::Closed;
+        };
+        if entry.is_empty() {
+            return Folders::Listed(Vec::new());
+        }
+        if !entry.starts_with(b"100") {
+            return Folders::Closed;
+        }
+        let Some(text) = git(
+            repo,
+            &["cat-file", "blob", &format!("{base}:{FOLDERS_FILE}")],
+        )
+        .and_then(|t| String::from_utf8(t).ok()) else {
+            return Folders::Closed;
+        };
+        let mut list = Vec::new();
+        for line in text.lines() {
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if !super::design_approval::plain(line) {
+                return Folders::Closed;
+            }
+            list.push(line.to_string());
+        }
+        Folders::Listed(list)
+    }
+
+    /// Whether `path` (a file, or a design's folder ending in `/`) is of a folder whose tasks go
+    /// one at a time.
+    pub(crate) fn covers(&self, path: &str) -> bool {
+        match self {
+            Folders::Closed => true,
+            Folders::Listed(list) => list
+                .iter()
+                .any(|e| super::design_approval::overlaps(e, path)),
+        }
+    }
 }
 
 /// The `Files:` list of the task's newest design review note, empty where there is none: the
@@ -186,8 +240,9 @@ pub(crate) fn design_files(c: &Connection, task: &str) -> rusqlite::Result<Vec<S
     Ok(note.as_deref().and_then(files_of).unwrap_or_default())
 }
 
-/// Whether `head` is shared: its own changes against `base` touch `skills/` or `roles/`, or they
-/// are only tests and the design's files (`design`) name one of the two.
+/// Whether `head` is shared: its own changes against `base` touch a folder the project's
+/// `FOLDERS_FILE` at `base` names, or they are only tests and the design's files (`design`) name
+/// one.
 pub(crate) fn shared(
     repo: &Path,
     base: &str,
@@ -196,8 +251,9 @@ pub(crate) fn shared(
 ) -> Result<bool, String> {
     let own = gate::own_paths(repo, base, head)
         .map_err(|e| format!("its changed files cannot be read ({})", e.0))?;
-    Ok(own.iter().any(|p| of_shared_folder(p))
-        || (design.iter().any(|p| of_shared_folder(p)) && gate::test_only(repo, base, head)))
+    let folders = Folders::at(repo, base);
+    Ok(own.iter().any(|p| folders.covers(p))
+        || (design.iter().any(|p| folders.covers(p)) && gate::test_only(repo, base, head)))
 }
 
 /// One branch of a project, as its records say.

@@ -42,7 +42,7 @@ pub(crate) const BUILT_IN: &[&str] = &[".github/", ".claude/", ".mcp.json"];
 pub const BY: &str = "makibad";
 
 /// `git -C <repo> <args>` with no hook and no prompt: its output, or `None` when it fails.
-fn git(repo: &Path, args: &[&str]) -> Option<Vec<u8>> {
+pub(crate) fn git(repo: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo)
