@@ -376,9 +376,12 @@ pub(super) fn set_folder(dir: &Path, command: &str) {
         Err(words::Lost) => true,
     };
     // Any `TOX_` at a word's start: an assignment, `export`, `env`, `declare`, or a mere mention,
-    // which costs a refusal and never a pass.
-    let tox_in_line = command.match_indices("TOX_").any(|(at, _)| {
-        command[..at]
+    // which costs a refusal and never a pass. It is looked for with the quotes taken out, as the
+    // shell takes them out (`"TOX"_X=`, `TOX''_X=`); a backslash or `$` already makes the line not
+    // written out, so moved.
+    let unquoted = command.replace(['"', '\''], "");
+    let tox_in_line = unquoted.match_indices("TOX_").any(|(at, _)| {
+        unquoted[..at]
             .chars()
             .next_back()
             .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
