@@ -18,7 +18,15 @@
 //!    names the remedy (`git reset --soft HEAD~1`, then commit again);
 //! 4. a declared Rust test target, as the index holds it, starts makibad directly, as on pull
 //!    requests 315 and 316. Only a test that names makiba (its crate or binary) is scanned: the
-//!    rule is makiba's own, and another project's test may well say "daemon".
+//!    rule is makiba's own, and another project's test may well say "daemon";
+//! 5. the acceptance checker's `--test-commit` mode refuses it (Issue 2318): a path the commit
+//!    changes that it neither declares (`Acceptance-Test`, `Acceptance-Kept`) nor may change as a
+//!    test helper, such as an existing test it deletes. The push refuses such a commit (Issue
+//!    1490), and by then it is made; so the hook runs the push's own runner
+//!    (`gate::test_commit_refusals`) on a throwaway commit object of the index's tree, with HEAD
+//!    as parent and the trailers git reads from the message. Known limit: git tells the hook
+//!    nothing of `--amend`, so an amend is judged with the commit it amends as parent, and a path
+//!    that commit already changed is not seen here; the push still refuses it.
 //!
 //! Lines below git's own scissors block (its scissors line followed by its comment "Do not modify
 //! or remove the line above.", written when git opens the editor itself) are not counted, since
@@ -181,16 +189,27 @@ fn kept(message: &str) -> Vec<&str> {
     lines[..end].to_vec()
 }
 
-/// The values git reads under the key in the message file `file` (`--no-divider`: a commit's
-/// trailers read none), with the repository's own separators.
-fn read_values(file: &str) -> Result<Vec<String>, String> {
-    let parsed = text(git(&[
+/// The trailer lines git reads in the message file `file` (`--no-divider`: a commit's trailers
+/// read none), as `git interpret-trailers --parse` prints them: in the repository's own separator,
+/// so git reads them back under the same configuration.
+fn parsed_trailers(file: &str) -> Result<String, String> {
+    Ok(text(git(&[
         "interpret-trailers",
         "--parse",
         "--no-divider",
         file,
-    ])?);
-    Ok(parsed
+    ])?))
+}
+
+/// The values git reads under the key in the message file `file`, with the repository's own
+/// separators.
+fn read_values(file: &str) -> Result<Vec<String>, String> {
+    Ok(values(&parsed_trailers(file)?))
+}
+
+/// The values under the key in `parsed`, the output of `parsed_trailers`.
+fn values(parsed: &str) -> Vec<String> {
+    parsed
         .lines()
         .filter_map(|l| {
             let end = l
@@ -202,7 +221,7 @@ fn read_values(file: &str) -> Result<Vec<String>, String> {
                 .eq_ignore_ascii_case(KEY)
                 .then(|| rest[sep.len_utf8()..].trim().to_string())
         })
-        .collect())
+        .collect()
 }
 
 /// The line the design check holds (Issue 337).
@@ -279,7 +298,8 @@ pub fn check(file: &str, message: &[u8]) -> Result<(), Refusal> {
         .enumerate()
         .filter_map(|(i, l)| key_value(l).map(|v| (i + 1, l.trim(), v)))
         .collect();
-    let read = read_values(file).map_err(cannot)?;
+    let parsed = parsed_trailers(file).map_err(cannot)?;
+    let read = values(&parsed);
     if written.is_empty() && read.is_empty() {
         return Ok(());
     }
@@ -391,7 +411,65 @@ pub fn check(file: &str, message: &[u8]) -> Result<(), Refusal> {
             ));
         }
     }
+
+    // 5. The commit changes nothing the acceptance checker's `--test-commit` mode refuses, judged
+    // by the push's own runner on a throwaway commit of what is about to be made (Issue 2318).
+    let sha = throwaway_commit(&parsed).map_err(cannot)?;
+    let refused =
+        crate::daemon::gate::test_commit_refusals(Path::new("."), &sha).map_err(|e| cannot(e.0))?;
+    if !refused.is_empty() {
+        let paths = refused.join(", ");
+        return Err(Refusal::new(
+            LINE,
+            paths.clone(),
+            format!(
+                "the test commit changes {paths}, which it neither declares ({KEY}, {}) nor may change as a test helper (a file under tests/common/ or tests/fixtures/ that is not a test target), so the push, CI and the merge gate would refuse it (Issue 1490): leave each such path out of this commit (git reset -q -- <path> puts a deleted or changed file back in the index as HEAD holds it) or declare it, then commit again; {FINAL}",
+                crate::daemon::gate::KEPT_TRAILER
+            ),
+        ));
+    }
     Ok(())
+}
+
+/// A commit object of the commit about to be made, referenced by no ref: the index's tree, HEAD as
+/// its parent, and a message whose trailers are `parsed` (git's own `--parse` lines, so the
+/// checker reads the declarations the commit will hold), given on standard input. Its id.
+fn throwaway_commit(parsed: &str) -> Result<String, String> {
+    let tree = text(git(&["write-tree"])?).trim().to_string();
+    let head = text(git(&["rev-parse", "--verify", "HEAD^{commit}"])?)
+        .trim()
+        .to_string();
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    // The message goes on standard input, which `git commit-tree` reads with no -m or -F.
+    let mut child = Command::new("git")
+        .args(["commit-tree", &tree, "-p", &head, "--no-gpg-sign"])
+        .env("GIT_AUTHOR_NAME", "makiba")
+        .env("GIT_AUTHOR_EMAIL", "makiba@example.com")
+        .env("GIT_COMMITTER_NAME", "makiba")
+        .env("GIT_COMMITTER_EMAIL", "makiba@example.com")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    let message = format!("throwaway test commit\n\n{parsed}");
+    let wrote = child
+        .stdin
+        .take()
+        .ok_or("git commit-tree has no standard input")?
+        .write_all(message.as_bytes());
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git commit-tree failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    wrote.map_err(|e| format!("cannot write the message to git commit-tree: {e}"))?;
+    Ok(text(out.stdout).trim().to_string())
 }
 
 fn is_executable(path: &Path) -> bool {
