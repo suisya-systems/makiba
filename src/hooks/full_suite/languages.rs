@@ -146,9 +146,16 @@ fn names_test(v: &str, shape: Shape) -> bool {
     }
 }
 
-/// Whether the written-out arguments `args` narrow the run: a word that names a test and is not
-/// an option's value, or the value of an option of `narrowing` that names a test.
+/// Whether the written-out arguments `args` narrow the run: they select some tests (a word that
+/// is not an option's value, or the value of an option of `narrowing`), and every one of those
+/// selectors names a test. A selector that does not (`.`, a folder, a pattern) may widen the run
+/// to every test, whatever the others name.
 fn narrowed(args: &[Tok], shape: Shape, narrowing: &[&str]) -> bool {
+    let mut selected = false;
+    let mut select = |value: &str| {
+        selected = true;
+        names_test(value, shape)
+    };
     let mut i = 0;
     while let Some(t) = args.get(i) {
         let v = t.v;
@@ -158,13 +165,17 @@ fn narrowed(args: &[Tok], shape: Shape, narrowing: &[&str]) -> bool {
         }
         if v.starts_with('-') && v.len() > 1 {
             if let Some((name, value)) = v.split_once('=') {
-                if narrowing.contains(&name) && names_test(value, shape) {
-                    return true;
+                if narrowing.contains(&name) && !select(value) {
+                    return false;
                 }
                 continue;
             }
-            if narrowing.contains(&v) && args.get(i).is_some_and(|x| names_test(x.v, shape)) {
-                return true;
+            if narrowing.contains(&v) {
+                if !select(args.get(i).map_or("", |x| x.v)) {
+                    return false;
+                }
+                i += 1;
+                continue;
             }
             if !shape.flags().contains(&v) {
                 // The option's value, or a word an option this reader does not know may take.
@@ -172,11 +183,11 @@ fn narrowed(args: &[Tok], shape: Shape, narrowing: &[&str]) -> bool {
             }
             continue;
         }
-        if names_test(v, shape) {
-            return true;
+        if !select(v) {
+            return false;
         }
     }
-    false
+    selected
 }
 
 /// Whether the arguments `args` of a runner leave it the full suite.
