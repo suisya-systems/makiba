@@ -1,0 +1,9 @@
+{
+  "name": "makiba-mcp-official",
+  "private": true,
+  "description": "The official MCP clients that check makiba's MCP servers in CI (Issue 2295, docs/mcp-official-clients.md). Exact versions; package-lock.json pins the rest.",
+  "devDependencies": {
+    "@modelcontextprotocol/conformance": "0.1.16",
+    "@modelcontextprotocol/inspector": "2.19.0"
+  }
+}
