@@ -3585,10 +3585,17 @@ pub fn merge_order(
             }
             let (b, mut h) = fetch_read(clone, repo, *pr, &branch)?;
             // Issue 2360: a pull ref behind the head GitHub's API names is read at that head when
-            // the head branch is at it too; otherwise at the pull ref, as before.
-            if h != api_head
-                && past_lagging_pull_ref(clone, program, repo, *pr, &api_head, &h, None).is_ok()
-            {
+            // the head branch is at it too. Issue 2363: otherwise the pull ref is stale and is not
+            // read; the pull request is recorded as not read, which holds the order.
+            if h != api_head {
+                if let Err(lag) =
+                    past_lagging_pull_ref(clone, program, repo, *pr, &api_head, &h, None)
+                {
+                    return Err(Fault::Refused(format!(
+                        "its pull ref is not at the head GitHub's API names: {}",
+                        lag.names(&api_head)
+                    )));
+                }
                 h = api_head;
             }
             Ok(Some((find_manifest(clone, &b, &h)?, b, h)))
