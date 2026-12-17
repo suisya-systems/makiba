@@ -2049,15 +2049,15 @@ fn not_ready(
         Ok(p) => p,
         Err(e) => return Ok(Some(format!("its changed files cannot be read ({})", e.0))),
     };
-    Ok(paths
-        .iter()
-        .find(|p| p.starts_with("skills/") || p.starts_with("roles/"))
-        .map(|p| {
-            format!(
-                "it changes {p}: tasks that edit skills/ or roles/ go one at a time (Issue \
-                 1845), and makibad pushes no such first head by itself"
-            )
-        }))
+    // Issue 2277: the folders the project names at the base, not makiba's own two.
+    let folders = serial::Folders::at(dir, base);
+    Ok(paths.iter().find(|p| folders.covers(p)).map(|p| {
+        format!(
+            "it changes {p}: tasks that edit the folders the project's {} names go one at a \
+             time (Issue 1845), and makibad pushes no such first head by itself",
+            serial::FOLDERS_FILE
+        )
+    }))
 }
 
 /// The commit first, so no branch name can read as a force (`+`). Scanned first (Issue 231; the
