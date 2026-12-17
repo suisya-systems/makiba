@@ -414,7 +414,8 @@ fn the_formatter_check_form_then_edit_is_pushable() {
     assert!(stops(&r.dir).is_empty());
 }
 
-/// A formatter run through Bash is undone in a tracked file and refused at the push in a new one.
+/// A formatter run through Bash is undone in a tracked file and in a new one a file tool wrote
+/// (Issue 2343); what is left is the file tools' bytes, which the push lets through.
 #[test]
 fn a_formatter_run_through_bash_is_undone_or_refused() {
     let r = run("t4");
@@ -423,14 +424,13 @@ fn a_formatter_run_through_bash_is_undone_or_refused() {
     let out = r.bash("cargo fmt --all");
     assert!(out.refused(), "{out:?}");
     assert!(out.err.contains("src/lib.rs"), "{}", out.err);
+    assert!(out.err.contains("src/new.rs"), "{}", out.err);
     assert_eq!(r.read("src/lib.rs"), lib);
-    assert_eq!(r.read("src/new.rs"), "pub fn f() {}\n");
+    assert_eq!(r.read("src/new.rs"), "pub fn  f( ){}\n");
     assert!(
-        r.bash("git add src/new.rs && git commit -qm formatted")
+        r.bash("git add src/new.rs && git commit -qm unformatted")
             .passed()
     );
-    let why = r
-        .push_check()
-        .expect("the formatter's bytes of a new file are refused");
-    assert!(why.contains("src/new.rs"), "{why}");
+    assert_eq!(r.push_check(), None);
+    assert!(stops(&r.dir).is_empty());
 }
