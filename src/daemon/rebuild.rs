@@ -675,6 +675,20 @@ struct Checked {
     blobs: Vec<(String, String, bool)>,
 }
 
+/// Why the kept folder of the work tree `wt` cannot be carried into the fresh workplace, if it
+/// cannot: git ignores it, so only a real folder (or none) is moved, and anything else at its name
+/// would be taken out with the old workplace.
+fn kept_folder_refused(wt: &Path) -> Option<String> {
+    match wt.join(run_repo::KEEP).symlink_metadata() {
+        Ok(m) if !m.file_type().is_dir() => Some(format!(
+            "{} in the worktree is not a folder (a link or a file): move it into a folder of that \
+             name, or remove it, so the rebuild keeps it",
+            run_repo::KEEP
+        )),
+        _ => None,
+    }
+}
+
 /// Step 1: nothing moves. `Err`: why the rebuild is refused.
 fn check(places: &Places, j: &Job) -> std::result::Result<Checked, String> {
     let wt = j
@@ -714,6 +728,9 @@ fn check(places: &Places, j: &Job) -> std::result::Result<Checked, String> {
         }
     }
     if let Some(why) = super::close::uncommitted(&gitdir, &real) {
+        return Err(why);
+    }
+    if let Some(why) = kept_folder_refused(&real) {
         return Err(why);
     }
     let repo = places.repos.join(&j.project);
@@ -861,11 +878,14 @@ fn work(places: &Places, state: &Path, j: &Job) -> Outcome {
                     .map_err(|e| format!("the old kept folder cannot be moved: {e}"))?;
                 Ok(moved)
             }
-            Ok(_) => Err(
-                "the old kept folder was not a folder (a link or a file) and was left with the old \
-                 workplace"
-                    .to_string(),
-            ),
+            // The check refused this; met here, the old workplace is kept (stuck), not taken out.
+            Ok(_) => {
+                return Err(
+                    "the old kept folder became a link or a file after the check; it is in the old \
+                     workplace"
+                        .to_string(),
+                );
+            }
             Err(_) => Err("there was no old kept folder".to_string()),
         };
         // Step 5: the check after the worker's calls reads the fresh work tree.
@@ -892,7 +912,31 @@ fn work(places: &Places, state: &Path, j: &Job) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::refused_path;
+    use super::{kept_folder_refused, refused_path};
+
+    #[test]
+    fn a_kept_folder_that_is_not_a_folder_is_refused_before_anything_moves() {
+        let root = std::env::temp_dir().join(format!("rebuild-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (none, dir, file, link) = (
+            root.join("none"),
+            root.join("dir"),
+            root.join("file"),
+            root.join("link"),
+        );
+        for wt in [&none, &dir, &file, &link] {
+            std::fs::create_dir_all(wt).unwrap();
+        }
+        let keep = super::run_repo::KEEP;
+        std::fs::create_dir(dir.join(keep)).unwrap();
+        std::fs::write(file.join(keep), b"notes").unwrap();
+        std::os::unix::fs::symlink(dir.join(keep), link.join(keep)).unwrap();
+        assert_eq!(kept_folder_refused(&none), None);
+        assert_eq!(kept_folder_refused(&dir), None);
+        assert!(kept_folder_refused(&file).is_some());
+        assert!(kept_folder_refused(&link).is_some());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn a_kept_path_is_a_plain_path_of_the_work_tree() {
