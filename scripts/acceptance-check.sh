@@ -15,7 +15,13 @@
 #     not a target: protected, not run); at least one is a test target; every target fails at that commit and passes at HEAD. A Cargo
 #     target is tests/<name>.rs or tests/<name>/ holding main.rs (or that main.rs), run as
 #     `cargo test --locked --test <name>`; a Python test is tests/**/test_*.py (a directory: every
-#     test_*.py under it), run as `python3 -m pytest <path>`. A declared path with a `..` segment,
+#     test_*.py under it), run as `python3 -m pytest <path>`. Issue 2308: a Go test (*_test.go) in
+#     a module (the nearest go.mod in the tree) runs as `go test -json` of its own test functions;
+#     a JS/TS test (a <stem>.test.<ext> or <stem>.spec.<ext>, or a JS/TS file under __tests__) in a
+#     package (the nearest package.json) runs with the Vitest or Jest its package names; each is
+#     judged on the runner's JSON result for that file alone. Any other path the gate's rule takes
+#     for a test (is_test) is a test this checker cannot run: refused, not approvably, in this mode,
+#     left to CI under --side. A declared path with a `..` segment,
 #     or one that leads outside the tree through a symbolic link (at the test commit or at HEAD; at
 #     HEAD also a Python test that is no longer a file), fails, not approvably, and is not run
 #     (Issue 995). See docs/acceptance-check.md;
@@ -69,17 +75,17 @@
 # no "error: could not compile", a pytest run that exited 3 or 4, a work folder, worktree or pytest
 # question that fails) is printed as the main mode prints it and makes the last line
 # "ACCEPTANCE: unjudged", exit 3, unless another failure was found. So does a declared or kept path
-# in a place this checker cannot classify (Issue 2272): not a Cargo or pytest target, or a file under
-# tests/ outside tests/common/ and tests/fixtures/ that is no target (a Go pkg/a_test.go or
-# tests/e2e_test.go), left to CI and named on the line before the last; helpers by place alone are
-# still refused. makibad runs this mode before it pushes a head of a branch with a test commit; the
+# in a place this checker cannot classify (Issue 2272): no test target it can run (since Issue 2308
+# a Go or Vitest/Jest test runs; a Ruby spec/a_spec.rb does not), or a file under tests/ outside
+# tests/common/ and tests/fixtures/ that is no target, left to CI and named on the line before the
+# last; helpers by place alone are still refused. A Go or JS run that could not start (no go or
+# node on PATH, no runner installed) is unjudged too. makibad runs this mode before it pushes a head of a branch with a test commit; the
 # main mode is unchanged.
 #   bash scripts/acceptance-check.sh --classify
 # reads NUL-delimited paths on stdin and prints, for each, "<path>\t<class>\t<run>\t<native>"
-# (Issue 2293): the class setup (is_infra), helper (is_helper), test (any other file under tests/)
-# or plain; the run cargo (rs_name), pytest (is_py) or no; native yes or no (is_native). It classes
-# only test setup by name, anywhere, and files under tests/: any other path is plain. It reads no
-# git. tests/fixtures/test_classes.tsv is the table it and the merge gate are both checked against.
+# (Issue 2293): the class setup (is_infra), helper (is_helper), test (is_test, the gate's rule:
+# Issue 2308) or plain; the run cargo (rs_name), pytest (is_py) or no; native yes or no
+# (is_native). It reads no git. tests/fixtures/test_classes.tsv is the table it and the merge gate are both checked against.
 # Exit 0, 2 on usage.
 set -u
 # The declared paths, each trimmed and with empty and "." segments dropped, as the merge gate reads
@@ -121,6 +127,60 @@ is_native() {
 # A test helper by place (Issue 372), which a test commit may change without declaring it; a
 # language-native test there is none (Issue 2273).
 is_helper() { case $1 in tests/common/* | tests/fixtures/*) is_test_file "$1" && ! is_native "$1" ;; *) false ;; esac; }
+# Whether a path is a test file, the merge gate's one rule (src/daemon/gate.rs is_test, Issues 2259,
+# 2278; Issue 2308 made it the checker's too): a file under a folder `tests` or `__tests__`
+# anywhere; a source file (TEST_SOURCE_EXTS) under the top-level folder `test`; a `*_spec.rb` under
+# a folder `spec`; or a language-native test name. tests/fixtures/test_classes.tsv holds both.
+TEST_SOURCE_EXTS='js jsx ts tsx mjs cjs mts cts py go rb'
+is_test() {
+  case $1 in tests/* | */tests/* | __tests__/* | */__tests__/*) return 0 ;; esac
+  local name=${1##*/}
+  case $name in
+    *.*)
+      case " $TEST_SOURCE_EXTS " in *" ${name##*.} "*) case $1 in test/*) return 0 ;; esac ;; esac ;;
+  esac
+  case $name in *_spec.rb) case /${1%/*}/ in */spec/*) [ "${1%/*}" != "$1" ] && return 0 ;; esac ;; esac
+  is_native "$1"
+}
+# A JavaScript or TypeScript file by its extension (NATIVE_TEST_EXTS of gate.rs).
+is_js_ext() {
+  case ${1##*/} in *.*) ;; *) return 1 ;; esac
+  case ${1##*.} in js | jsx | ts | tsx | mjs | cjs | mts | cts) true ;; *) false ;; esac
+}
+dir_of() { case $1 in */*) printf '%s\n' "${1%/*}" ;; *) echo . ;; esac; }
+# nearest <root> <dir> <name>: the nearest folder, <dir> or one above it inside the tree <root>,
+# that holds a regular file <name> (not a link); printed relative to <root> ("." for the root).
+nearest() {
+  local d=$2
+  while :; do
+    if [ -f "$1/$d/$3" ] && [ ! -L "$1/$d/$3" ]; then printf '%s\n' "$d"; return 0; fi
+    [ "$d" != . ] || return 1
+    d=$(dir_of "$d")
+  done
+}
+NO_RUNNER='no runner of this checker takes it (Cargo tests/<name>.rs or tests/<name>/main.rs, pytest tests/**/test_*.py, go test *_test.go in a module, Vitest or Jest *.test.<ext>, *.spec.<ext> or __tests__/ in a package)'
+# run_class <root> <file>: how rule 3 runs a test file that is no Cargo or pytest target (Issue
+# 2308), as one line: "go <module dir>" (a *_test.go in a module: the nearest go.mod),
+# "js <package dir>" (a native JS/TS test name, or a JS/TS file under __tests__, in a package: the
+# nearest package.json), "cannot <why>" (a test the gate's rule takes that this checker cannot
+# run: a native name of another kind, or any test outside tests/), or nothing (no test of its own:
+# a helper or data file under tests/, or no test at all).
+run_class() {
+  local d m
+  d=$(dir_of "$2")
+  case ${2##*/} in
+    *_test.go)
+      if m=$(nearest "$1" "$d" go.mod); then echo "go $m"; else echo "cannot no go.mod holds it in the tree"; fi
+      return 0 ;;
+  esac
+  if is_js_ext "$2" && { is_native "$2" || case /$2 in */__tests__/*) true ;; *) false ;; esac; }; then
+    if m=$(nearest "$1" "$d" package.json); then echo "js $m"; else echo "cannot no package.json holds it in the tree"; fi
+    return 0
+  fi
+  if is_test "$2" && { is_native "$2" || case $2 in tests/*) false ;; *) true ;; esac; }; then
+    echo "cannot $NO_RUNNER"
+  fi
+}
 is_declared() { local p; while IFS= read -r p; do under "$1" "$p" && return 0; done <<<"$paths"; return 1; }
 # A path declared Acceptance-Kept ($kept, Issue 1794): rule 4 protects it whether or not the test
 # commit changed it.
@@ -171,11 +231,13 @@ inside() {
   under "$d" "$r"
 }
 # Rule 3's classification of the declared paths ($paths) as they are in the tree <root>, one line
-# per result: "rs <path> <target name>", "py <path>", "helper <path>" or "bad <reason>". The main
-# mode (in the test commit's tree) and --scope (in HEAD's) both read it, so they cannot disagree on
-# what a test target is.
+# per result: "rs <path> <target name>", "py <path>", "go <path> <module dir>", "js <path> <package
+# dir>" (Issue 2308), "cannot <declared path> <why>" (a test this checker cannot run: refused in the
+# main mode, left to CI under --side; for a declared folder the declared path is the folder, and
+# the why names the file), "helper <path>" or "bad <reason>". The main mode (in the test commit's
+# tree) and --scope (in HEAD's) both read it, so they cannot disagree on what a test target is.
 classify() { # classify <root>
-  local p n found
+  local p n r found
   while IFS= read -r p; do
     p=${p%/}
     if case /$p/ in */../*) true ;; *) false ;; esac; then
@@ -185,6 +247,8 @@ classify() { # classify <root>
     elif [ -f "$1/$p" ]; then
       if n=$(rs_name "$p"); then echo "rs $p $n"
       elif is_py "$p"; then echo "py $p"
+      elif r=$(run_class "$1" "$p") && [ -n "$r" ]; then
+        case $r in "cannot "*) echo "cannot $p ${r#cannot }" ;; *) echo "${r%% *} $p ${r#* }" ;; esac
       elif is_test_file "$p"; then echo "helper $p"
       else echo "bad declared path $p is not a test target"
       fi
@@ -195,6 +259,17 @@ classify() { # classify <root>
         found+="rs $p $n"$'\n'
       fi
       found+=$(cd "$1" && find "$p" -type f -name 'test_*.py' | sort | while IFS= read -r f; do is_py "$f" && echo "py $f"; done)
+      # Issue 2308: every other test file under the folder that rule 3 runs or cannot run (find
+      # does not follow links, so each is a regular file inside the tree).
+      found+=$'\n'$(cd "$1" && find "$p" -type f | LC_ALL=C sort | while IFS= read -r f; do
+        { rs_name "$f" >/dev/null || is_py "$f"; } && continue
+        r=$(run_class "$1" "$f")
+        case $r in
+          '') ;;
+          "cannot "*) echo "cannot $p $f: ${r#cannot }" ;;
+          *) echo "${r%% *} $f ${r#* }" ;;
+        esac
+      done)
       if [ -n "$(printf '%s' "$found" | sed '/^$/d')" ]; then printf '%s\n' "$found" | sed '/^$/d'
       elif is_test_file "$p"; then echo "helper $p"
       else echo "bad declared path $p is not a test target"
@@ -232,6 +307,9 @@ if [ "${1:-}" = --scope ]; then
       rs) out+="rs ${rest##* }"$'\n' ;;
       py) out+="py $rest"$'\n' ;;
       bad) full "$rest" ;;
+      # Issue 2308: CI's narrowed run knows only Cargo and pytest.
+      go | js) full "declared path ${rest%% *} is a $kind test, which only the full run judges" ;;
+      cannot) full "declared path ${rest%% *} is not a test target this checker can run" ;;
     esac
   done < <(classify "$work/h")
   [ -n "$out" ] || full "no declared path is a test target"
@@ -269,7 +347,7 @@ if [ "${1:-}" = --classify ]; then
   while IFS= read -r -d '' p; do
     if is_infra "$p"; then c=setup
     elif is_helper "$p"; then c=helper
-    elif case $p in tests/*) true ;; *) false ;; esac; then c=test
+    elif is_test "$p"; then c=test
     else c=plain
     fi
     if rs_name "$p" >/dev/null; then r=cargo; elif is_py "$p"; then r=pytest; else r=no; fi
@@ -426,9 +504,18 @@ envfail() { if [ -n "$side" ]; then echo "acceptance-check: $*"; unjudged=1; els
 # language; finish names them all on the line before "ACCEPTANCE: unjudged". In the main mode
 # nothing is gathered here and such a path fails as before.
 unclassified=()
-WHERE='a test place this checker knows (Cargo tests/<name>.rs or tests/<name>/main.rs, Python tests/**/test_*.py); CI judges it'
-left_to_ci() { # left_to_ci <what> <path>: under --side only
-  unclassified+=("$2"); envfail "$1 $2 is not $WHERE"
+WHERE='a test place this checker knows (Cargo tests/<name>.rs or tests/<name>/main.rs, Python tests/**/test_*.py, Go *_test.go in a module, Vitest or Jest *.test.<ext>, *.spec.<ext> or __tests__/ in a package); CI judges it'
+left_to_ci() { # left_to_ci <what> <path> [why]: under --side only; each path is named once
+  local u
+  for u in "${unclassified[@]}"; do [ "$u" != "$2" ] || { unjudged=1; return 0; }; done
+  unclassified+=("$2"); envfail "$1 $2 is not $WHERE${3:+ ($3)}"
+}
+# cannot_run <declared path> <why> (Issue 2308): a declared test this checker cannot run is
+# refused in the main mode, not approvably, and left to CI under --side.
+cannot_run() {
+  if [ -n "$side" ]; then left_to_ci "declared path" "$1" "$2"
+  else no "declared path $1 is not a test target this checker can run: $2"
+  fi
 }
 # by_place <path>: the path is a test helper by place, or a folder at the test commit ($work/t)
 # whose every file is one (tests/common, or tests holding only tests/fixtures/...): such a path is
@@ -652,7 +739,8 @@ tests=
 while IFS= read -r line; do
   kind=${line%% *} rest=${line#* }
   case $kind in
-    rs | py) tests+="$line"$'\n' ;;
+    rs | py | go | js) tests+="$line"$'\n' ;;
+    cannot) cannot_run "${rest%% *}" "${rest#* }" ;;
     helper)
       # Issue 2272: under --side, a file under tests/ that is no target and not a helper by place
       # (a Go tests/e2e_test.go) is a test this checker cannot run.
@@ -695,6 +783,8 @@ while IFS= read -r p; do
   if [ -n "$side" ]; then
     case $line in
       "bad declared path $p is not a test target" | "helper $p") by_place "$p" || other_place=1 ;;
+      # Issue 2308: a test this checker cannot run (one line: a file).
+      "cannot $p "*) [ "$(printf '%s\n' "$line" | wc -l)" -ne 1 ] || other_place=1 ;;
     esac
   fi
   if [ -n "$other_place" ]; then
@@ -707,7 +797,10 @@ while IFS= read -r p; do
     fi
   elif [ "$kind" = bad ]; then
     no "kept $rest"
-  elif { [ "$kind" != rs ] && [ "$kind" != py ]; } || [ "$(printf '%s\n' "$line" | wc -l)" -ne 1 ] ||
+  elif [ "$kind" = cannot ] && [ "$(printf '%s\n' "$line" | wc -l)" -eq 1 ]; then
+    no "kept path $p is not a test target this checker can run: ${rest#* }"
+  elif { [ "$kind" != rs ] && [ "$kind" != py ] && [ "$kind" != go ] && [ "$kind" != js ]; } ||
+    [ "$(printf '%s\n' "$line" | wc -l)" -ne 1 ] ||
     [ ! -f "$work/t/$p" ] || [ -L "$work/t/$p" ]; then
     no "kept path $p is not a test target file at the test commit $first"
   elif ! git cat-file -e "$first^:$p" 2>/dev/null; then
@@ -770,6 +863,326 @@ run_py() { # run_py <tree> <test path> <config file or empty>: output in $work/o
   fi
 }
 cannot_ask() { envfail "cannot ask pytest which config file $1 uses at $2: $(tail -1 "$work/py-err")"; }
+tail_out() { sed 's/^/  /' "$work/out" | tail -20; }
+# Go and JS/TS tests (Issue 2308). lang_run <tree> <go|js> <path> <dir> runs the declared test
+# <path> of <tree> from its module or package folder <dir> and judges it on the runner's structured
+# result for that file alone, never on its exit status or on another file it ran. It sets res to
+# "env <why>" (the runner could not start), "cannot <why>" (the project names no runner this
+# checker knows), "absent" (none of the file's tests ran), "broken" (a demonstrated build or load
+# failure), "notrun <test>" (one of its tests did not run while others did) or
+# "counts <passed> <failed> <skipped>"; rc to the runner's exit status, runner to its name, and
+# puts its output in $work/out.
+lang_run() { if [ "$2" = go ]; then go_run "$1" "$3" "$4"; else js_run "$1" "$3" "$4"; fi; }
+# The Go test lister, built once per run (go_lister): `golist tests <file>` prints the file's test
+# functions by go test's own rule (cmd/go/internal/load/test.go: no receiver, a name Test or Test
+# and a rune that is not lower case, no type parameters, no results, one parameter of type *T or
+# *X.T), read with go/parser; `golist events <name>...` reads `go test -json` events on stdin and
+# prints "build failed" (a build-fail event, a FailedBuild field, or package output saying
+# "[build failed]" or "[setup failed]") or one line "<name> <pass|fail|skip|notrun>" per name
+# (a test that started with no final action failed). It builds in its own module in the work
+# folder, so no go.mod of the checkout above it is read; every go call has GOWORK=off.
+golist=
+go_lister() {
+  [ -z "$golist" ] || return 0
+  mkdir -p "$work/golist-src" && printf 'module golist\n\ngo 1.18\n' >"$work/golist-src/go.mod" || return 1
+  cat >"$work/golist-src/main.go" <<'GO' || return 1
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+func isTestName(name string) bool {
+	if !strings.HasPrefix(name, "Test") {
+		return false
+	}
+	if len(name) == len("Test") {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(name[len("Test"):])
+	return !unicode.IsLower(r)
+}
+
+func isTestFunc(fn *ast.FuncDecl) bool {
+	t := fn.Type
+	if t.Results != nil && len(t.Results.List) > 0 {
+		return false
+	}
+	if t.TypeParams != nil && len(t.TypeParams.List) > 0 {
+		return false
+	}
+	if t.Params == nil || len(t.Params.List) != 1 || len(t.Params.List[0].Names) > 1 {
+		return false
+	}
+	ptr, ok := t.Params.List[0].Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	switch x := ptr.X.(type) {
+	case *ast.Ident:
+		return x.Name == "T"
+	case *ast.SelectorExpr:
+		return x.Sel.Name == "T"
+	}
+	return false
+}
+
+func tests(path string) int {
+	f, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	for _, d := range f.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if !ok || fn.Recv != nil || !isTestName(fn.Name.Name) || !isTestFunc(fn) {
+			continue
+		}
+		fmt.Println(fn.Name.Name)
+	}
+	return 0
+}
+
+type event struct {
+	Action      string
+	Test        string
+	Output      string
+	FailedBuild string
+}
+
+func events(names []string) int {
+	ran := map[string]bool{}
+	final := map[string]string{}
+	broken := false
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 1024*1024), 64*1024*1024)
+	for sc.Scan() {
+		var e event
+		if json.Unmarshal(sc.Bytes(), &e) != nil {
+			continue
+		}
+		if e.Action == "build-fail" || e.FailedBuild != "" {
+			broken = true
+		}
+		if e.Test == "" && e.Action == "output" &&
+			(strings.Contains(e.Output, "[build failed]") || strings.Contains(e.Output, "[setup failed]")) {
+			broken = true
+		}
+		if e.Test == "" || strings.Contains(e.Test, "/") {
+			continue
+		}
+		switch e.Action {
+		case "run":
+			ran[e.Test] = true
+		case "pass", "fail", "skip":
+			final[e.Test] = e.Action
+		}
+	}
+	if err := sc.Err(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if broken {
+		fmt.Println("build failed")
+		return 0
+	}
+	for _, n := range names {
+		a := "notrun"
+		if ran[n] {
+			a = "fail"
+			if f, ok := final[n]; ok {
+				a = f
+			}
+		}
+		fmt.Println(n, a)
+	}
+	return 0
+}
+
+func main() {
+	if len(os.Args) == 3 && os.Args[1] == "tests" {
+		os.Exit(tests(os.Args[2]))
+	}
+	if len(os.Args) >= 2 && os.Args[1] == "events" {
+		os.Exit(events(os.Args[2:]))
+	}
+	fmt.Fprintln(os.Stderr, "usage: golist tests FILE | golist events NAME...")
+	os.Exit(2)
+}
+GO
+  (cd "$work/golist-src" && GOWORK=off go build -o "$work/golist" .) >"$work/golist-build" 2>&1 || return 1
+  golist=$work/golist
+}
+go_run() { # go_run <tree> <path> <module dir>
+  local names st n a p=0 f=0 s=0 nr=0 total=0 first_nr= rel pkg
+  local -a nl
+  runner="go test"; rc=0; : >"$work/out"
+  command -v go >/dev/null 2>&1 || { res="env go is not on PATH"; return; }
+  go_lister || { res="env the checker's Go test lister did not build: $(tail -1 "$work/golist-build" 2>/dev/null)"; return; }
+  # A file go/parser cannot read does not build either.
+  names=$("$golist" tests "$1/$2" 2>"$work/out") || { res=broken; return; }
+  mapfile -t nl < <(printf '%s\n' "$names" | sed '/^$/d')
+  [ "${#nl[@]}" -gt 0 ] || { res="counts 0 0 0"; return; }
+  rel=$(dir_of "$2")
+  if [ "$rel" = "$3" ]; then pkg=.; elif [ "$3" = . ]; then pkg=./$rel; else pkg=./${rel#"$3"/}; fi
+  (cd "$1/$3" && GOWORK=off go test -json -count=1 -run "^($(IFS='|'; echo "${nl[*]}"))\$" "$pkg") \
+    >"$work/go-events" 2>"$work/out"; rc=$?
+  st=$("$golist" events "${nl[@]}" <"$work/go-events" 2>>"$work/out") || { res="env the checker's Go test lister could not read go test's events"; return; }
+  cat "$work/go-events" >>"$work/out"
+  [ "$st" != "build failed" ] || { res=broken; return; }
+  while read -r n a; do
+    [ -n "$n" ] || continue
+    total=$((total + 1))
+    case $a in
+      pass) p=$((p + 1)) ;;
+      fail) f=$((f + 1)) ;;
+      skip) s=$((s + 1)) ;;
+      *) nr=$((nr + 1)); [ -n "$first_nr" ] || first_nr=$n ;;
+    esac
+  done <<<"$st"
+  if [ "$total" -eq 0 ] || [ "$nr" -eq "$total" ]; then res=absent
+  elif [ "$nr" -gt 0 ]; then res="notrun $first_nr"
+  else res="counts $p $f $s"
+  fi
+}
+# js_bin <tree> <dir> <runner>: node_modules/.bin/<runner> in <dir> or the nearest folder above it
+# inside the tree.
+js_bin() {
+  local d=$2
+  while :; do
+    if [ -x "$1/$d/node_modules/.bin/$3" ]; then printf '%s\n' "$1/$d/node_modules/.bin/$3"; return 0; fi
+    [ "$d" != . ] || return 1
+    d=$(dir_of "$d")
+  done
+}
+declare -A npm_done=()
+js_run() { # js_run <tree> <path> <package dir>
+  local choice bin lock rel v= j= report=$work/js-report.json
+  runner=js; rc=0; : >"$work/out"
+  command -v node >/dev/null 2>&1 || { res="env node is not on PATH"; return; }
+  # The runner the package names among its dependencies, read with node's own JSON.parse.
+  choice=$(node -e '
+    const p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    const d = Object.assign({}, p.dependencies || {}, p.devDependencies || {});
+    const v = Object.prototype.hasOwnProperty.call(d, "vitest");
+    const j = Object.prototype.hasOwnProperty.call(d, "jest");
+    console.log(v && j ? "both" : v ? "vitest" : j ? "jest" : "neither");
+  ' "$1/$3/package.json" 2>>"$work/out") || { res="cannot its package.json ($3/package.json) cannot be read"; return; }
+  if [ "$choice" = neither ]; then
+    compgen -G "$1/$3/vitest.config.*" >/dev/null && v=1
+    compgen -G "$1/$3/jest.config.*" >/dev/null && j=1
+    if [ -n "$v" ] && [ -n "$j" ]; then choice=both
+    elif [ -n "$v" ]; then choice=vitest
+    elif [ -n "$j" ]; then choice=jest
+    fi
+  fi
+  case $choice in
+    vitest | jest) runner=$choice ;;
+    both) res="cannot package.json names both vitest and jest"; return ;;
+    *) res="cannot package.json names neither vitest nor jest"; return ;;
+  esac
+  if ! bin=$(js_bin "$1" "$3" "$runner"); then
+    lock=$(nearest "$1" "$3" package-lock.json) ||
+      { res="env no node_modules/.bin/$runner and no package-lock.json to install it from"; return; }
+    if [ -z "${npm_done[$1/$lock]+x}" ]; then
+      npm_done[$1/$lock]=1
+      (cd "$1/$lock" && npm ci) >>"$work/out" 2>&1 || { res="env no node_modules/.bin/$runner and npm ci failed in $lock"; return; }
+    fi
+    bin=$(js_bin "$1" "$3" "$runner") || { res="env no node_modules/.bin/$runner after npm ci in $lock"; return; }
+  fi
+  if [ "$3" = . ]; then rel=$2; else rel=${2#"$3"/}; fi
+  rm -f "$report"
+  if [ "$runner" = vitest ]; then
+    (cd "$1/$3" && CI=1 NO_COLOR=1 FORCE_COLOR=0 "$bin" run --reporter=json --outputFile="$report" "$rel") >>"$work/out" 2>&1; rc=$?
+  else
+    (cd "$1/$3" && CI=1 NO_COLOR=1 FORCE_COLOR=0 "$bin" --ci --json --outputFile="$report" --runTestsByPath "$rel") >>"$work/out" 2>&1; rc=$?
+  fi
+  [ -f "$report" ] || { res=absent; return; }
+  # Only the report's entry for the declared file counts; any other entry is ignored.
+  res=$(node -e '
+    const fs = require("fs"), path = require("path");
+    const real = (p) => { try { return fs.realpathSync(p); } catch (e) { return path.resolve(p); } };
+    const want = real(process.argv[2]);
+    let r;
+    try { r = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch (e) { console.log("absent"); process.exit(0); }
+    const all = r && Array.isArray(r.testResults) ? r.testResults : [];
+    const e = all.find((x) => x && typeof x.name === "string" && real(x.name) === want);
+    if (!e) { console.log("absent"); process.exit(0); }
+    const a = Array.isArray(e.assertionResults) ? e.assertionResults : [];
+    let p = 0, f = 0, s = 0;
+    for (const x of a) {
+      if (x && x.status === "passed") p++;
+      else if (x && x.status === "failed") f++;
+      else s++;
+    }
+    if (e.status === "failed" && f === 0) { console.log("broken"); process.exit(0); }
+    console.log(`counts ${p} ${f} ${s}`);
+  ' "$report" "$1/$2" 2>>"$work/out") || res=absent
+}
+# judge_tc <path>: judges $res at the test commit; returns 1 when the path cannot be run here at
+# all (nothing is then run at head).
+judge_tc() {
+  local t=$1 w="the test commit $first" p f s
+  case $res in
+    "env "*) envfail "could not run $t at $w: ${res#env }"; tail_out ;;
+    "cannot "*) cannot_run "$t" "${res#cannot }"; return 1 ;;
+    absent)
+      if [ -n "$side" ] && [ "$rc" -ne 0 ]; then
+        envfail "could not run $t at $w: $runner exited $rc and reported nothing for it"; tail_out
+      else
+        no "$t was not run by $runner at $w; it must fail before the fix"; tail_out
+      fi ;;
+    "notrun "*) no "${res#notrun } of $t was not run by $runner at $w" ;;
+    broken) echo "acceptance-check: $t fails at the test commit (expected)" ;;
+    *)
+      read -r _ p f s <<<"$res"
+      if [ "$f" -gt 0 ]; then echo "acceptance-check: $t fails at the test commit (expected)"
+      elif [ $((p + s)) -eq 0 ]; then no "$t runs no test at $w; it must fail before the fix"
+      elif [ "$s" -gt 0 ]; then no "$t skips a test at $w; it must fail before the fix"
+      else no "$t passes at $w; it must fail before the fix"
+      fi ;;
+  esac
+  return 0
+}
+# judge_head <path>: judges $res at head.
+judge_head() {
+  local t=$1 w="head $head" p f s
+  case $res in
+    "env "*) envfail "could not run $t at $w: ${res#env }"; tail_out ;;
+    "cannot "*) cannot_run "$t" "${res#cannot }" ;;
+    absent)
+      if [ -n "$side" ] && [ "$rc" -ne 0 ]; then
+        envfail "could not run $t at $w: $runner exited $rc and reported nothing for it"; tail_out
+      else
+        no "$t was not run by $runner at $w"; tail_out
+      fi ;;
+    "notrun "*) no "${res#notrun } of $t was not run by $runner at $w" ;;
+    broken) no "$t fails at $w: it does not build or load:"; tail_out ;;
+    *)
+      read -r _ p f s <<<"$res"
+      if [ "$f" -gt 0 ]; then no "$t fails at $w:"; tail_out
+      elif [ $((p + s)) -eq 0 ]; then no "$t runs no test at $w"
+      elif [ "$s" -gt 0 ]; then no "$t skips a test at $w"
+      else echo "acceptance-check: $t passes at head"
+      fi ;;
+  esac
+}
+# kept_passes: $res is a kept test's pass at the test commit (at least one test, all passed).
+kept_passes() {
+  local p f s
+  case $res in "counts "*) ;; *) return 1 ;; esac
+  read -r _ p f s <<<"$res"
+  [ "$p" -gt 0 ] && [ "$f" -eq 0 ] && [ "$s" -eq 0 ]
+}
 # leaves <tree>: each declared test of $tests (classified at the test commit) that, in <tree>, is
 # handed to its runner from outside the tree, one line "<path> <reason>": a Python test that leads
 # outside it or is no longer a regular file (pytest would collect a folder through its links), a
@@ -779,7 +1192,7 @@ leaves() {
   local kind t n f
   while read -r kind t n; do
     [ -n "$kind" ] || continue
-    if [ "$kind" = py ]; then
+    if [ "$kind" = py ] || [ "$kind" = go ] || [ "$kind" = js ]; then
       if [ -e "$1/$t" ] && ! inside "$1" "$t"; then echo "$t leads outside the tree"
       elif [ -e "$1/$t" ] && [ ! -f "$1/$t" ]; then echo "$t is not a file"
       fi
@@ -803,6 +1216,11 @@ ran() { sed -n 's/^running \([0-9][0-9]*\) tests\{0,1\}$/\1/p' "$work/out" | hea
 at_head() {
   local kind=$1 t=$2 n=$3 rc res
   [ "$side" != test-commit ] || return 0
+  if [ "$kind" = go ] || [ "$kind" = js ]; then # Issue 2308
+    lang_run "$work/h" "$kind" "$t" "$n"
+    judge_head "$t"
+    return 0
+  fi
   if [ "$kind" = py ]; then
     if ! cfg_h=$(py_found "$work/h" "$t"); then
       cannot_ask "$t" "head $head"
@@ -845,6 +1263,11 @@ while read -r kind t n; do
   # Under --side head nothing is run at the test commit (Issue 2001).
   if [ "$side" = head ]; then
     at_head "$kind" "$t" "$n"
+    continue
+  fi
+  if [ "$kind" = go ] || [ "$kind" = js ]; then # Issue 2308
+    lang_run "$work/t" "$kind" "$t" "$n"
+    judge_tc "$t" && at_head "$kind" "$t" "$n"
     continue
   fi
   if [ "$kind" = py ]; then
@@ -891,6 +1314,22 @@ while read -r kind t n; do
     continue
   fi
   passed=
+  if [ "$kind" = go ] || [ "$kind" = js ]; then # Issue 2308
+    lang_run "$work/t" "$kind" "$t" "$n"
+    case $res in
+      "env "*) envfail "could not run $t (kept) at the test commit $first: ${res#env }"; tail_out ;;
+      "cannot "*) cannot_run "$t" "${res#cannot }"; continue ;;
+      *)
+        if kept_passes; then
+          echo "acceptance-check: $t (kept) passes at the test commit (expected)"
+        else
+          no "$t is declared Acceptance-Kept but does not pass at the test commit $first ($res); a kept test must pass there (one that proves the change is declared Acceptance-Test):"
+          tail_out
+        fi ;;
+    esac
+    at_head "$kind" "$t" "$n"
+    continue
+  fi
   if [ "$kind" = py ]; then
     if ! cfg_t=$(py_found "$work/t" "$t"); then
       cannot_ask "$t" "the test commit $first"; at_head "$kind" "$t" "$n"; continue
