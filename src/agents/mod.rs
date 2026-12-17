@@ -834,6 +834,20 @@ pub trait Agent: Send + Sync {
     fn person_input(&self, _folder: &Path, _session: &str) -> PersonInput {
         PersonInput::Unreadable
     }
+    /// The message ids that the channel notices in the newest lines of the conversation `session`
+    /// that runs in `folder` open, each with its notice's time (Issue 2298): the evidence that a
+    /// pushed message reached that conversation. `None` when it cannot be read: no evidence.
+    fn message_ids_seen(&self, _folder: &Path, _session: &str) -> Option<Vec<Seen>> {
+        None
+    }
+}
+
+/// A message id a channel notice of a conversation opened, and when the notice was written, as the
+/// program wrote it (Issue 2298).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    pub id: i64,
+    pub at: String,
 }
 
 /// The person's last typed prompt in a conversation (Issue 1978): the newest line, in the order

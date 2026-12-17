@@ -182,6 +182,92 @@ impl Agent for ClaudeCode {
             None => super::PersonInput::Unreadable,
         }
     }
+
+    /// From the conversation's transcript, its last `TRANSCRIPT_TAIL` bytes (Issue 2298).
+    fn message_ids_seen(&self, folder: &Path, session: &str) -> Option<Vec<super::Seen>> {
+        message_ids_at(&transcript_path(folder, session)?)
+    }
+}
+
+/// The message ids the channel notices of the last `TRANSCRIPT_TAIL` bytes of the transcript at
+/// `path` open, each with its line's time, oldest first (Issue 2298); `None` when it cannot be
+/// read. A channel notice is a main-chain `user` line with `isMeta` true and `origin.kind`
+/// `channel`: a typed line, a tool's result, a side chain or another meta line is not one. In its
+/// text only the leading run of message wrappers counts, after one `<channel ...>` opening tag: a
+/// body cannot close its wrapper or open another (`delivery::wrap`), and the open duties that come
+/// after a push's messages (Issue 1782) are a wrapper with no id, which ends the run.
+pub fn message_ids_at(path: &Path) -> Option<Vec<super::Seen>> {
+    let text = tail(path, TRANSCRIPT_TAIL).ok()?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v["type"] != "user"
+            || v["isSidechain"] == true
+            || v["isMeta"] != true
+            || v.pointer("/origin/kind").and_then(|k| k.as_str()) != Some("channel")
+        {
+            continue;
+        }
+        let Some(at) = v["timestamp"].as_str() else {
+            continue;
+        };
+        let content = &v["message"]["content"];
+        let words = match content {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Array(blocks) => {
+                if blocks.iter().any(|b| b["type"] == "tool_result") {
+                    continue;
+                }
+                blocks
+                    .iter()
+                    .filter(|b| b["type"] == "text")
+                    .filter_map(|b| b["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            _ => continue,
+        };
+        out.extend(notice_ids(&words).into_iter().map(|id| super::Seen {
+            id,
+            at: at.to_string(),
+        }));
+    }
+    Some(out)
+}
+
+/// The ids of the leading run of message wrappers of a channel notice's text.
+fn notice_ids(text: &str) -> Vec<i64> {
+    static OPEN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let open = OPEN.get_or_init(|| {
+        regex::Regex::new(r#"^<makiba from="[^"]*" kind="[^"]*" id="(\d+)">"#).unwrap()
+    });
+    let mut rest = text;
+    if rest.starts_with("<channel ") {
+        let Some(end) = rest.find('>') else {
+            return Vec::new();
+        };
+        rest = &rest[end + 1..];
+        rest = rest.strip_prefix('\n').unwrap_or(rest);
+    }
+    let mut ids = Vec::new();
+    while let Some(c) = open.captures(rest) {
+        let Ok(id) = c[1].parse() else {
+            break;
+        };
+        ids.push(id);
+        let after = &rest[c[0].len()..];
+        let Some(close) = after.find("</makiba>") else {
+            break;
+        };
+        rest = &after[close + "</makiba>".len()..];
+        match rest.strip_prefix('\n') {
+            Some(next) => rest = next,
+            None => break,
+        }
+    }
+    ids
 }
 
 /// How much of the end of a transcript is read for the person's last typed prompt (Issue 1978).

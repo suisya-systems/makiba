@@ -5,10 +5,12 @@
 //! No daemon and no base: the records are written into a fresh database, the anomaly pass is
 //! called at an explicit time, and delivery gets a channel that accepts every push.
 
+use makiba::agents::Seen;
 use makiba::daemon::anomalies::Anomalies;
 use makiba::daemon::delivery::{Channel, Delivery};
 use makiba::db::writer::{NewEvent, StateWriter};
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 
 struct Accepting;
 
@@ -118,10 +120,25 @@ fn a_push_to_an_idle_recipient_is_not_confirmed_by_a_turn_start_of_another_launc
             [sent],
         )
         .unwrap();
-    let mut d = Delivery::new(Box::new(Accepting));
+    // Issue 2298: what the secretary's conversations show, of the old launch only.
+    let shown: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let reader = Arc::clone(&shown);
+    let mut d = Delivery::new(Box::new(Accepting)).with_seen(Box::new(move |spawn| {
+        (spawn == Some("old")).then(|| reader.lock().unwrap().clone())
+    }));
     d.pass(&w).unwrap();
-    // A terminal of another launch starts a turn inside the window.
+    // A terminal of another launch starts a turn inside the window, and its conversation shows
+    // the message.
     secretary_record(&w, "terminal_status", None, "old", "working");
+    let (id, at): (i64, String) = w
+        .conn()
+        .query_row(
+            "SELECT id, strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM messages WHERE event_id = ?1",
+            [sent],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    shown.lock().unwrap().push(Seen { id, at });
     d.pass(&w).unwrap();
     let status: String = w
         .conn()

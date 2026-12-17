@@ -14,6 +14,7 @@
 
 mod common;
 
+use makiba::agents::Seen;
 use makiba::agents::fake::Fake;
 use makiba::base::stub::Stub;
 use makiba::base::{Base, LaunchSpec, State, TerminalRef};
@@ -136,6 +137,8 @@ struct Org {
     secretary: String,
     worker: String,
     pushes: Arc<Mutex<Vec<(String, String)>>>,
+    /// Issue 2298: what the secretary's conversation shows.
+    shown: Arc<Mutex<Vec<Seen>>>,
 }
 
 impl Org {
@@ -174,16 +177,22 @@ impl Org {
             secretary,
             worker,
             pushes: Arc::default(),
+            shown: Arc::default(),
         }
     }
 
     /// A delivery that reaches `reaches`, whose clock is `ahead` of the real one.
     fn delivery(&self, reaches: &[&'static str], ahead: Duration) -> Delivery {
+        let shown = Arc::clone(&self.shown);
         Delivery::new(Box::new(Recording {
             reaches: reaches.to_vec(),
             pushes: Arc::clone(&self.pushes),
         }))
         .with_clock(Box::new(move || SystemTime::now() + ahead))
+        // Issue 2298: the secretary's conversation (its key row has no launch identity).
+        .with_seen(Box::new(move |spawn| {
+            spawn.is_none().then(|| shown.lock().unwrap().clone())
+        }))
         .with_agent(Box::new(Fake::new(
             Path::new("agent"),
             Path::new("record"),
@@ -267,6 +276,18 @@ impl Org {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap()
+    }
+
+    /// Issue 2298: the secretary's conversation shows message `id`, written now.
+    fn show(&self, id: i64) {
+        let at: String = self
+            .w
+            .conn()
+            .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        self.shown.lock().unwrap().push(Seen { id, at });
     }
 
     /// The secretary's terminal as the monitor records it.
@@ -370,8 +391,11 @@ fn the_next_message_carries_the_held_one_in_one_push() {
     assert_eq!(org.pushed_now(&mut d), [want]);
     assert_eq!(org.row(start), ("pending".to_string(), 1));
     assert_eq!(org.row(blocked), ("pending".to_string(), 1));
-    // One turn start confirms every message of the push.
+    // One turn start on the push confirms every message of it: its conversation shows both
+    // (Issue 2298).
     org.secretary_is("working");
+    org.show(start);
+    org.show(blocked);
     assert_eq!(org.pushed_now(&mut d), Vec::<String>::new());
     assert_eq!(org.row(start).0, "delivered");
     assert_eq!(org.row(blocked).0, "delivered");

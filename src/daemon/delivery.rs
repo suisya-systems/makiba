@@ -1,19 +1,28 @@
 //! Delivering stored messages (spec section 8): each pass pushes every `pending` message not yet
-//! pushed (`attempt` 0) through its recipient's channel, then confirms the pushes whose recipient
-//! showed a turn start in time.
+//! pushed (`attempt` 0) through its recipient's channel, then confirms the pushes it has evidence
+//! of.
 //!
 //! Order of events, which is the whole protocol: push first, then one transaction that counts the
 //! attempt. A crash in between leaves the row at `attempt` 0, so the same message (same id) is
 //! pushed again after a restart: at least once. After the attempt is recorded the message is not
-//! pushed again, whether or not it was confirmed; what is left is for the box (M2-7).
+//! pushed again, whether or not it was confirmed, but for the one push again of a message to the
+//! secretary below; what is left is for the box (M2-7).
 //!
-//! Confirmation reads only what the monitor committed (`terminal_status` records), never the
-//! base: a push to a recipient that was `idle` or `done` is confirmed by a later `terminal_status`
-//! of the same recipient that says `working`, committed within the window after the push. That is
-//! a heuristic: a turn that starts for another cause also confirms. A push made while the
-//! recipient was `working`, `blocked` or in error, or while an earlier push to it is still
-//! waiting for its confirmation, is never confirmed here. The waiting is kept in memory only, so
-//! after a restart a pushed message stays `pending` for the box.
+//! A push to the secretary (Issue 2298) is confirmed only by evidence of that message: a channel
+//! notice of the secretary's conversation of the launch the push went to that opens the message's
+//! id, written at or after the push (`Agent::message_ids_seen`, read through `with_seen`). A turn
+//! start confirms nothing. Every push to the secretary is watched for that evidence for
+//! `EVIDENCE_FOR`; a message still without it then is pushed again once, by the same rules as any
+//! due message, and after that is left for the box.
+//!
+//! A push to a worker or the curator is confirmed by what the monitor committed
+//! (`terminal_status` records), never the base: a push to a recipient that was `idle` or `done` is
+//! confirmed by a later `terminal_status` of the same recipient that says `working`, committed
+//! within the window after the push. That is a heuristic: a turn that starts for another cause
+//! also confirms. A push made while the recipient was `working`, `blocked` or in error, or while
+//! an earlier push to it is still waiting for its confirmation, is never confirmed here. The
+//! waiting, the watch and the push again are kept in memory only, so after a restart a pushed
+//! message stays `pending` for the box.
 //!
 //! A push remembers the launch identity of the connection it went to (`agents.spawn_id` of the
 //! row of that connection's token) and only a `working` of a terminal with that `spawn_id` confirms
@@ -23,7 +32,7 @@
 //! Who a terminal is comes from the record's `role` (`secretary`, `curator`, `worker`) and, for a
 //! worker, its `task_id`; a record with no role and a task id is taken as that worker's.
 
-use crate::agents::{Agent, Composer};
+use crate::agents::{Agent, Composer, Seen};
 use crate::base::{Base, BaseError, State, Terminal};
 use crate::db::writer::{StateWriter, write_event};
 use crate::spec::{AGENT_SECRETARY, BODY_LIMIT, CUT_AT, WAKE_LINE};
@@ -59,6 +68,26 @@ const HELD: &str = "COALESCE(json_extract(e.payload_json, '$.held'), 0)";
 const WRITTEN: &str = "(julianday(e.occurred_at) - 2440587.5) * 86400.0";
 /// How long past the window a push is still looked at, for a monitor that is a little behind.
 const SETTLE_GRACE: Duration = Duration::from_secs(1);
+/// How long after a push to the secretary its evidence is looked for (Issue 2298), by `clock`.
+/// Well past the window, so a notice the program writes only after a tool call of a running turn
+/// still counts; a value too short costs one push again, never a loss. A constant.
+const EVIDENCE_FOR: Duration = Duration::from_secs(120);
+/// The secretary's conversation is read at most this often per launch, by `clock`, in ms.
+const READ_EVERY_MS: i64 = 1000;
+
+/// Reads the evidence of the secretary's conversation of a launch (`agents.spawn_id`, `None` for a
+/// terminal launched before tags): the message ids its channel notices opened, with their times.
+pub type SeenReader = Box<dyn Fn(Option<&str>) -> Option<Vec<Seen>> + Send>;
+
+/// A push to the secretary whose evidence is looked for (Issue 2298).
+struct Watch {
+    /// The launch identity of the connection the push went to.
+    spawn: Option<String>,
+    /// The clock when the push was made, in whole ms: evidence written earlier does not count.
+    pushed_ms: i64,
+    /// Each message of the push not yet confirmed: its message id and its event id.
+    messages: Vec<(i64, i64)>,
+}
 
 /// The seam to the channel servers (M2-8 supplies the real one).
 pub trait Channel {
@@ -114,6 +143,15 @@ pub struct Delivery {
     woken: HashMap<String, f64>,
     /// The recipient the base was last asked about, for rotating through a backlog.
     last_checked: Option<String>,
+    /// The reader of the secretary's conversation (Issue 2298); with none, no push to the
+    /// secretary is confirmed here.
+    seen: Option<SeenReader>,
+    /// The pushes to the secretary whose evidence is looked for.
+    watching: Vec<Watch>,
+    /// The last read of each launch's conversation: when, by `clock` in ms, and what it showed.
+    reads: HashMap<Option<String>, (i64, Vec<Seen>)>,
+    /// Messages to the secretary to push again once: their message ids.
+    again: HashSet<i64>,
 }
 
 struct Due {
@@ -157,7 +195,18 @@ impl Delivery {
             agent: None,
             woken: HashMap::new(),
             last_checked: None,
+            seen: None,
+            watching: Vec::new(),
+            reads: HashMap::new(),
+            again: HashSet::new(),
         }
+    }
+
+    /// The reader of the secretary's conversation: the evidence that confirms a push to it
+    /// (Issue 2298). With none, no push to the secretary is confirmed here.
+    pub fn with_seen(mut self, reader: SeenReader) -> Delivery {
+        self.seen = Some(reader);
+        self
     }
 
     /// The clock the wake rules (10 s, 60 s) read; a test sets its own.
@@ -188,25 +237,28 @@ impl Delivery {
     /// recipient takes its held messages along (Issue 1555), in one text.
     pub fn pass(&mut self, w: &StateWriter) -> crate::db::Result<()> {
         self.settle(w)?;
-        // Only addressed messages with a ledger row that was never attempted.
+        // Only addressed messages with a ledger row that was never attempted, and the messages to
+        // the secretary put back for their one push again (Issue 2298).
         let mut q = w.conn().prepare(&format!(
             "SELECT m.id, m.event_id, m.sender, m.recipient, m.kind, {HELD},
                     {HELD} AND {WRITTEN} > ?1,
                     m.sender = 'person' AND m.recipient = ?2,
-                    m.sender = 'person' AND m.recipient = ?2 AND {WRITTEN} > ?3
+                    m.sender = 'person' AND m.recipient = ?2 AND {WRITTEN} > ?3,
+                    d.attempt
              FROM messages m JOIN event_deliveries d
                ON d.source_event_id = m.event_id AND d.recipient = m.recipient
              JOIN events e ON e.id = m.event_id
-             WHERE d.status = 'pending' AND d.attempt = 0
+             WHERE d.status = 'pending' AND (d.attempt = 0 OR (m.recipient = ?2 AND d.attempt = 1))
                AND COALESCE(json_extract(e.payload_json, '$.typed'), 0) = 0
              ORDER BY m.id",
         ))?;
         let at = unix(&(self.clock)());
         let since = at - HOLD_FOR.as_secs_f64();
         let person_since = at - PERSON_WAIT.as_secs_f64();
-        let mut due = q
-            .query_map(params![since, AGENT_SECRETARY, person_since], |r| {
-                Ok(Due {
+        let mut due = Vec::new();
+        for row in q.query_map(params![since, AGENT_SECRETARY, person_since], |r| {
+            Ok((
+                Due {
                     id: r.get(0)?,
                     event_id: r.get(1)?,
                     sender: r.get(2)?,
@@ -216,9 +268,20 @@ impl Delivery {
                     waits: r.get(6)?,
                     persons: r.get(7)?,
                     between_turns: r.get(8)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+                },
+                r.get::<_, i64>(9)?,
+            ))
+        })? {
+            let (mut m, attempt) = row?;
+            if attempt > 0 {
+                if !self.again.contains(&m.id) {
+                    continue;
+                }
+                // Its hold was over when it went the first time.
+                m.waits = false;
+            }
+            due.push(m);
+        }
         drop(q);
         due.sort_by_key(|m| !m.persons); // stable: each part stays oldest first
         let now = Instant::now();
@@ -271,6 +334,9 @@ impl Delivery {
                     Err(e) => eprintln!("makibad: cannot read the secretary's duties: {e}"),
                 }
             }
+            // Read before the push (Issue 2298): a notice written while the push is still being
+            // recorded is evidence of it.
+            let pushed_ms = (unix(&(self.clock)()) * 1000.0).floor() as i64;
             let result = self
                 .channel
                 .push_keyed(&m.recipient, &text)
@@ -299,8 +365,23 @@ impl Delivery {
             };
             gone.extend(batch.iter().map(|(b, _)| b.id));
             let pushed = Instant::now(); // the push is accepted: the window runs from here
+            let to_secretary = m.recipient == AGENT_SECRETARY;
+            let mut spawn = None;
+            if to_secretary || eligible && !self.waiting.contains_key(&m.recipient) {
+                spawn = Some(launch_identity(w, key, &m.recipient)?);
+            }
+            if to_secretary {
+                for (b, _) in &batch {
+                    self.again.remove(&b.id);
+                }
+                self.watching.push(Watch {
+                    spawn: spawn.clone().flatten(),
+                    pushed_ms,
+                    messages: batch.iter().map(|(b, _)| (b.id, b.event_id)).collect(),
+                });
+            }
             if eligible && !self.waiting.contains_key(&m.recipient) {
-                let spawn = launch_identity(w, key, &m.recipient)?;
+                let spawn = spawn.flatten();
                 let others = batch.iter().filter(|(b, _)| b.id != m.id);
                 self.carried.insert(
                     m.recipient.clone(),
@@ -423,14 +504,22 @@ impl Delivery {
     }
 
     fn settle(&mut self, w: &StateWriter) -> crate::db::Result<()> {
+        self.settle_watched(w)?;
         let mut done = Vec::new();
         for (recipient, f) in &self.waiting {
+            let secretary = recipient == AGENT_SECRETARY;
             if given_again(w, f.event_id, recipient)? {
                 done.push(recipient.clone());
+            } else if secretary && delivered(w, f.event_id, recipient)? {
+                // Confirmed by its evidence (Issue 2298): the next push need not wait.
+                done.push(recipient.clone());
             } else if turn_started(w, recipient, f, self.window)? {
-                let others = self.carried.get(recipient).into_iter().flatten();
-                for event in std::iter::once(&f.event_id).chain(others) {
-                    w.confirm_push(*event, recipient)?;
+                // For the secretary the turn start only ends the wait: it confirms nothing.
+                if !secretary {
+                    let others = self.carried.get(recipient).into_iter().flatten();
+                    for event in std::iter::once(&f.event_id).chain(others) {
+                        w.confirm_push(*event, recipient)?;
+                    }
                 }
                 done.push(recipient.clone());
             } else if f.pushed.elapsed() > self.window + SETTLE_GRACE {
@@ -443,6 +532,101 @@ impl Delivery {
         }
         Ok(())
     }
+
+    /// Confirm each watched message to the secretary that its conversation shows, written at or
+    /// after its push (Issue 2298). A push whose row a renewal set back is forgotten (Issue 1728),
+    /// before its evidence is read. A message still without evidence `EVIDENCE_FOR` after its first
+    /// push is put back for one push again.
+    fn settle_watched(&mut self, w: &StateWriter) -> crate::db::Result<()> {
+        if self.watching.is_empty() {
+            self.reads.clear();
+            return Ok(());
+        }
+        let now_ms = (unix(&(self.clock)()) * 1000.0).floor() as i64;
+        let limit = EVIDENCE_FOR.as_millis() as i64;
+        let mut kept = Vec::new();
+        for mut watch in std::mem::take(&mut self.watching) {
+            let mut forgotten = false;
+            for (_, event) in &watch.messages {
+                if given_again(w, *event, AGENT_SECRETARY)? {
+                    forgotten = true;
+                    break;
+                }
+            }
+            if forgotten {
+                continue;
+            }
+            let seen = self.read_seen(watch.spawn.as_deref(), now_ms);
+            let mut left = Vec::new();
+            for (id, event) in watch.messages {
+                let shown = seen.iter().any(|s| {
+                    s.id == id
+                        && super::prwatch::parse_time(&s.at).is_some_and(|t| t >= watch.pushed_ms)
+                });
+                if shown {
+                    w.confirm_push(event, AGENT_SECRETARY)?;
+                } else {
+                    left.push((id, event));
+                }
+            }
+            if left.is_empty() {
+                continue;
+            }
+            if now_ms - watch.pushed_ms > limit {
+                for (id, event) in left {
+                    if pushed_once(w, event)? {
+                        self.again.insert(id);
+                    }
+                }
+                continue;
+            }
+            watch.messages = left;
+            kept.push(watch);
+        }
+        self.watching = kept;
+        let spawns: HashSet<Option<String>> =
+            self.watching.iter().map(|x| x.spawn.clone()).collect();
+        self.reads.retain(|k, _| spawns.contains(k));
+        Ok(())
+    }
+
+    /// What the secretary's conversation of launch `spawn` shows, read at most once per
+    /// `READ_EVERY_MS`; nothing with no reader or when it cannot be read.
+    fn read_seen(&mut self, spawn: Option<&str>, now_ms: i64) -> Vec<Seen> {
+        let Some(reader) = self.seen.as_ref() else {
+            return Vec::new();
+        };
+        let key = spawn.map(str::to_string);
+        if let Some((at, seen)) = self.reads.get(&key)
+            && now_ms - at < READ_EVERY_MS
+        {
+            return seen.clone();
+        }
+        let seen = reader(spawn).unwrap_or_default();
+        self.reads.insert(key, (now_ms, seen.clone()));
+        seen
+    }
+}
+
+/// Whether the secretary's row of event `event` is `pending` after one push: it may be pushed
+/// again once (Issue 2298).
+fn pushed_once(w: &StateWriter, event: i64) -> crate::db::Result<bool> {
+    Ok(w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM event_deliveries WHERE source_event_id = ?1
+                        AND recipient = ?2 AND status = 'pending' AND attempt = 1)",
+        params![event, AGENT_SECRETARY],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether the row of event `event` to `recipient` is `delivered`.
+fn delivered(w: &StateWriter, event: i64, recipient: &str) -> crate::db::Result<bool> {
+    Ok(w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM event_deliveries WHERE source_event_id = ?1
+                        AND recipient = ?2 AND status = 'delivered')",
+        params![event, recipient],
+        |r| r.get(0),
+    )?)
 }
 
 /// Whether the monitor last saw the recipient in a turn.
