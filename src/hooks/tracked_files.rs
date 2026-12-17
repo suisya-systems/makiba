@@ -599,8 +599,19 @@ fn read_index(p: &Places) -> Result<Index, String> {
 
 /// Issue 2364: the files git does not track and does not ignore (the run's own excludes, which
 /// hide the sandbox's stubs, included), as git lists them.
-fn read_others(p: &Places) -> Result<BTreeSet<String>, String> {
-    list_others(p, &["ls-files", "--others", "--exclude-standard", "-z"])
+fn read_others(p: &Places) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+    let out = git_ok(p, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let mut all = BTreeSet::new();
+    let mut odd = BTreeSet::new();
+    for name in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let shown = String::from_utf8_lossy(name).into_owned();
+        // A name that is not UTF-8 cannot be probed or removed by its shown form.
+        if std::str::from_utf8(name).is_err() {
+            odd.insert(shown.clone());
+        }
+        all.insert(shown);
+    }
+    Ok((all, odd))
 }
 
 /// Issue 2364: the files git ignores, a folder it ignores whole as one entry ending in `/`, so
@@ -974,6 +985,8 @@ struct State {
     /// Issue 2364: the files and whole folders git ignored at this state (`read_ignored`); `None`
     /// as `others`.
     ignored: Option<BTreeSet<String>>,
+    /// Issue 2364: the names of `others` that are not UTF-8, as shown there; not saved.
+    odd: BTreeSet<String>,
 }
 
 impl State {
@@ -1019,6 +1032,7 @@ impl State {
                 .collect(),
             others: strings(&v["others"]),
             ignored: strings(&v["ignored"]),
+            odd: BTreeSet::new(),
         }))
     }
 
@@ -1053,7 +1067,7 @@ impl State {
     ) -> Result<State, String> {
         let head = read_head(p)?;
         let index = read_index(p)?;
-        let others = read_others(p)?;
+        let (others, odd) = read_others(p)?;
         let ignored = read_ignored(p)?;
         let root = Dir::open_root(&p.tree)?;
         let mut files = BTreeMap::new();
@@ -1087,6 +1101,7 @@ impl State {
             added: BTreeSet::new(),
             others: Some(others),
             ignored: Some(ignored),
+            odd,
         })
     }
 
@@ -2144,10 +2159,15 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
     let mut made: Vec<String> = Vec::new();
     let mut kept_new: Vec<String> = Vec::new();
     // A path under a folder git ignored whole at E is older than the batch unless a Bash call
-    // other than a git-only step may have written it; then it cannot be told, and the run stops.
+    // other than a git-only step may have written it; then it cannot be told, and the run stops,
+    // as for a new name that is not UTF-8, which cannot be probed or removed.
     let any_writer = bash_recs.iter().any(|r| !r.b("git_only"));
     let mut untold: Vec<String> = Vec::new();
     for (rel, under_ignored) in new_paths(e, &c, &last) {
+        if c.odd.contains(&rel) {
+            untold.push(rel);
+            continue;
+        }
         let cf = match c.files.get(&rel) {
             Some(i) => i.clone(),
             None => probe(&root, &rel, None)?.0,
@@ -2178,7 +2198,7 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
     if !untold.is_empty() {
         return Err(Fail::Stop {
             cause: format!(
-                "the ignore rules changed in a batch with a Bash call, and {} under a folder git ignored before may be older or the call's",
+                "a new file the check cannot judge: {} (a name that is not UTF-8, or a file under a folder git ignored before, while a Bash call ran and the ignore rules changed)",
                 untold.join(", ")
             ),
             paths: untold,

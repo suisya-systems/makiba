@@ -1,6 +1,7 @@
 //! Issue 2364 (diff review): files git ignored before a file tool removed their ignore rule were
 //! there before the batch, not made by it: the check after the call (`makiba hook tracked-files`)
-//! leaves them in place, and still removes a file a Bash call makes afterwards.
+//! leaves them in place, and still removes a file a Bash call makes afterwards; what it cannot
+//! tell (such a folder beside a Bash call, a new name that is not UTF-8) stops the run.
 //!
 //! The harness is a short copy of tests/bash_new_file_apply_2364.rs's: the built hook driven with
 //! the payloads Claude Code sends, around a Bash line run by `bash -c` in the worktree, or the
@@ -165,6 +166,16 @@ impl Run {
     fn stopped(&self) -> bool {
         !makiba::hooks::tracked_files::stops(&self.dir).is_empty()
     }
+}
+
+/// A new file whose name is not UTF-8 cannot be probed or removed by its name: the run stops.
+#[test]
+fn a_new_file_named_in_other_bytes_stops_the_run() {
+    let r = run("oddname");
+    assert_eq!(r.bash("true").code, 0);
+    let out = r.bash("printf 'x\\n' > $'odd\\xff.txt'");
+    assert_eq!(out.code, 2, "{out:?}");
+    assert!(r.stopped(), "the run stops");
 }
 
 /// A Write that removes an ignore rule while a Bash call runs beside it: a file under the folder
