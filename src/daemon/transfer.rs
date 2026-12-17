@@ -18,9 +18,9 @@
 //! - `granted` (the person's yes, from the door's `answer`): the run is open and its newest launch
 //!   is still the one asked for; the staged bytes still have the kept sha256; they are written
 //!   into `<worktree>/<KEEP>/transferred/<name>` through no link the worker may have planted, to a
-//!   temporary name first and then renamed without replacing anything (`RENAME_NOREPLACE` on Linux, `RENAME_EXCL` on macOS); a
-//!   failed write leaves nothing under either name and keeps the staged copy. A file already
-//!   there with the kept sha256 is a yes given again after a commit that failed: it is recorded,
+//!   temporary name first and then renamed without replacing anything (rustix's `renameat_with`
+//!   with `NOREPLACE`: `renameat2` on Linux, `renameatx_np` on macOS, Issue 2291); a failed write
+//!   leaves nothing under either name and keeps the staged copy. A file already there with the kept sha256 is a yes given again after a commit that failed: it is recorded,
 //!   nothing is copied. makibad tells the worker itself and wakes it if parked, since the answer of
 //!   a belt stop goes to the secretary, and a run in review is in use again. Issue 2187:
 //!   `file_transferred` records the entry's blob id, and the push then lets exactly those bytes
@@ -36,13 +36,13 @@
 use crate::db::Result;
 use crate::db::writer::{StateWriter, write_event};
 use rusqlite::{Connection, OptionalExtension, params};
+use rustix::fs::{self, AtFlags, Mode, OFlags, RawMode, RenameFlags};
+use rustix::io::Errno;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 
 /// The line of a transfer's pending entry (`context_json` `stop_line`), and its context key.
@@ -79,19 +79,22 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// The OS error number of `e`, for a match against rustix's `Errno` (Issue 2291).
+fn errno(e: &io::Error) -> Option<Errno> {
+    e.raw_os_error().map(Errno::from_raw_os_error)
+}
+
 /// `openat(dir, name, flags | O_CLOEXEC, mode)`; `dir` `None` is the current folder (an absolute
 /// `name`).
-fn open_at(dir: Option<&OwnedFd>, name: &Path, flags: i32, mode: u32) -> io::Result<OwnedFd> {
-    let c = CString::new(name.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a name holds a NUL"))?;
-    let at = dir.map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
-    // SAFETY: `c` is a valid C string for the call; the descriptor returned is owned here.
-    let fd = unsafe { libc::openat(at, c.as_ptr(), flags | libc::O_CLOEXEC, mode) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` was just returned by openat and is owned by no one else.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+fn open_at(dir: Option<&OwnedFd>, name: &Path, flags: OFlags, mode: u32) -> io::Result<OwnedFd> {
+    let (flags, mode) = (
+        flags | OFlags::CLOEXEC,
+        Mode::from_raw_mode(mode as RawMode),
+    );
+    Ok(match dir {
+        Some(d) => fs::openat(d, name, flags, mode),
+        None => fs::openat(fs::CWD, name, flags, mode),
+    }?)
 }
 
 /// The folder `name` of `dir` (or the absolute folder `name`), opened without following a link
@@ -100,17 +103,17 @@ fn open_dir(dir: Option<&OwnedFd>, name: &Path) -> io::Result<OwnedFd> {
     open_at(
         dir,
         name,
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
         0,
     )
 }
 
 /// Why opening a part failed, in words that name no absolute path.
 fn open_error(what: &str, e: &io::Error) -> String {
-    match e.raw_os_error() {
-        Some(libc::ELOOP) => format!("{what} is a symbolic link, which a transfer never follows"),
-        Some(libc::ENOTDIR) => format!("{what} is not a folder"),
-        Some(libc::ENOENT) => format!("{what} is not there"),
+    match errno(e) {
+        Some(Errno::LOOP) => format!("{what} is a symbolic link, which a transfer never follows"),
+        Some(Errno::NOTDIR) => format!("{what} is not a folder"),
+        Some(Errno::NOENT) => format!("{what} is not there"),
         _ => format!("{what} cannot be opened: {}", e.kind()),
     }
 }
@@ -183,11 +186,11 @@ fn read_regular(
     let fd = match open_at(
         Some(dir),
         Path::new(name),
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
         0,
     ) {
         Ok(fd) => fd,
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+        Err(e) if errno(&e) == Some(Errno::NOENT) => return Ok(None),
         Err(e) => return Err(open_error(what, &e)),
     };
     let file = File::from(fd);
@@ -403,20 +406,6 @@ pub enum Placed {
     Recovered,
 }
 
-/// Rename `old` to `new` inside the open folder `dir`, failing with `EEXIST` where `new` exists.
-#[cfg(target_os = "linux")]
-fn rename_noreplace(dir: RawFd, old: &CStr, new: &CStr) -> libc::c_int {
-    // SAFETY: both names are valid C strings and `dir` is an open folder descriptor.
-    unsafe { libc::renameat2(dir, old.as_ptr(), dir, new.as_ptr(), libc::RENAME_NOREPLACE) }
-}
-
-/// The same on macOS, where `renameat2` does not exist: `renameatx_np` with `RENAME_EXCL`.
-#[cfg(target_os = "macos")]
-fn rename_noreplace(dir: RawFd, old: &CStr, new: &CStr) -> libc::c_int {
-    // SAFETY: both names are valid C strings and `dir` is an open folder descriptor.
-    unsafe { libc::renameatx_np(dir, old.as_ptr(), dir, new.as_ptr(), libc::RENAME_EXCL) }
-}
-
 /// Write `bytes` as `name` into the folder `dir`: to the temporary name `tmp` first, through
 /// `write`, then renamed without replacing anything. On a failure after the temporary file is
 /// made, it is removed; nothing is then under either name.
@@ -430,44 +419,42 @@ pub fn place_in(
     let fd = open_at(
         Some(dir),
         Path::new(tmp),
-        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW,
         0o600,
     )
     .map_err(|e| open_error("the temporary file in the kept folder", &e))?;
     let mut file = File::from(fd);
     let unlink = || {
-        if let Ok(c) = CString::new(tmp) {
-            // SAFETY: `c` is a valid C string; `dir` is an open folder descriptor.
-            unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), 0) };
-        }
+        let _ = fs::unlinkat(dir, tmp, AtFlags::empty());
     };
     if let Err(e) = write(&mut file, bytes).and_then(|_| file.sync_all()) {
         unlink();
         return Err(format!("the copy cannot be written: {}", e.kind()));
     }
     drop(file);
-    let (old, new) = match (CString::new(tmp), CString::new(name)) {
-        (Ok(o), Ok(n)) => (o, n),
-        _ => {
-            unlink();
-            return Err("a name holds a NUL".into());
-        }
-    };
-    let r = rename_noreplace(dir.as_raw_fd(), &old, &new);
-    if r != 0 {
-        let e = io::Error::last_os_error();
+    if name.as_bytes().contains(&0) {
         unlink();
-        return Err(match e.raw_os_error() {
-            Some(libc::EEXIST) => format!("{name} is in the kept folder already"),
-            _ => format!("the copy cannot be put in place: {}", e.kind()),
+        return Err("a name holds a NUL".into());
+    }
+    // Issue 2291: rustix calls renameat2 with RENAME_NOREPLACE on Linux and renameatx_np with
+    // RENAME_EXCL on macOS; either fails with EEXIST where `name` exists, a link included.
+    if let Err(e) = fs::renameat_with(dir, tmp, dir, name, RenameFlags::NOREPLACE) {
+        unlink();
+        return Err(match e {
+            Errno::EXIST => format!("{name} is in the kept folder already"),
+            _ => format!(
+                "the copy cannot be put in place: {}",
+                io::Error::from(e).kind()
+            ),
         });
     }
     Ok(())
 }
 
 /// Put `bytes` (sha256 `sha`), or none when nothing is staged, as `name` into the kept folder of
-/// `worktree`, entry `id`, through no link.
-fn place(
+/// `worktree`, entry `id`, through no link. Public for tests/transfer_noreplace_2291.rs, which
+/// runs on Linux and macOS.
+pub fn place(
     worktree: &Path,
     name: &str,
     id: i64,
@@ -475,18 +462,18 @@ fn place(
     sha: &str,
 ) -> std::result::Result<Placed, String> {
     let root = open_dir(None, worktree).map_err(|e| open_error("the run's worktree", &e))?;
-    let keep = open_dir(Some(&root), Path::new(super::run_repo::KEEP)).map_err(|e| {
-        match e.raw_os_error() {
-            Some(libc::ENOENT) => "the run has no kept folder".to_string(),
+    let keep =
+        open_dir(Some(&root), Path::new(super::run_repo::KEEP)).map_err(|e| match errno(&e) {
+            Some(Errno::NOENT) => "the run has no kept folder".to_string(),
             _ => open_error("the run's kept folder", &e),
-        }
-    })?;
-    let folder = CString::new(FOLDER).expect("no NUL");
-    // SAFETY: `folder` is a valid C string and `keep` an open folder descriptor.
-    if unsafe { libc::mkdirat(keep.as_raw_fd(), folder.as_ptr(), 0o700) } != 0 {
-        let e = io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::EEXIST) {
-            return Err(format!("the folder {FOLDER} cannot be made: {}", e.kind()));
+        })?;
+    match fs::mkdirat(&keep, FOLDER, Mode::from_raw_mode(0o700)) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(e) => {
+            return Err(format!(
+                "the folder {FOLDER} cannot be made: {}",
+                io::Error::from(e).kind()
+            ));
         }
     }
     let dir = open_dir(Some(&keep), Path::new(FOLDER))
@@ -504,14 +491,12 @@ fn place(
     // a yes that stopped before its rename is removed first: unlinkat follows no link, and only
     // this entry's yes, under the door's lock, writes that name.
     let tmp = format!("{TMP_PREFIX}{id}");
-    let c_tmp = CString::new(tmp.as_str()).expect("no NUL");
-    // SAFETY: `c_tmp` is a valid C string and `dir` an open folder descriptor.
-    if unsafe { libc::unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) } != 0 {
-        let e = io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::ENOENT) {
+    match fs::unlinkat(&dir, tmp.as_str(), AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => {}
+        Err(e) => {
             return Err(format!(
                 "a temporary file left in {FOLDER} cannot be removed: {}",
-                e.kind()
+                io::Error::from(e).kind()
             ));
         }
     }
