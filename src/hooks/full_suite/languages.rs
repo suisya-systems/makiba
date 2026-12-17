@@ -1,0 +1,408 @@
+//! The full suite of languages other than Rust (Issue 2276): `go test`, npm, pnpm and yarn test
+//! scripts, Vitest and Jest (also through `npx`, `exec`, `dlx` and `node <entry point>`), pytest
+//! and tox. Each reader takes the words after the program word and says whether they run the full
+//! suite; a run narrowed to some targets is not.
+//!
+//! A word that is not written out may widen a run by its value, so a run with one among its
+//! arguments is full. `--help`, `-h` and `--version` run nothing. Vitest, Jest, pytest and the test
+//! scripts are narrowed only by a written-out word that names a test file or test id, holds no
+//! wildcard and is not the value of an option: the word right after any option this reader does
+//! not know as a flag is read as that option's value, so an option it does not list costs an ask,
+//! never a pass.
+
+use super::{Kind, Tok};
+use crate::daemon::suite::{PACKAGE_MANAGER_VALUE, program_name};
+
+/// The options of Vitest and Jest that take no value, so the word after them may narrow the run.
+const NODE_FLAGS: &[&str] = &[
+    "--run",
+    "--watch",
+    "--no-watch",
+    "--silent",
+    "--verbose",
+    "--passWithNoTests",
+    "--ui",
+];
+
+/// The options of pytest that take no value.
+const PY_FLAGS: &[&str] = &[
+    "-q",
+    "-qq",
+    "-v",
+    "-vv",
+    "-x",
+    "-s",
+    "-l",
+    "--lf",
+    "--ff",
+    "--nf",
+    "--sw",
+    "--last-failed",
+    "--failed-first",
+    "--new-first",
+    "--stepwise",
+    "--exitfirst",
+    "--verbose",
+    "--quiet",
+    "--strict-markers",
+    "--no-header",
+    "--disable-warnings",
+    "--showlocals",
+    "--pdb",
+    "--co",
+    "--collect-only",
+];
+
+/// The options of Jest whose value narrows the run when it names a test file.
+const JEST_NARROW: &[&str] = &[
+    "--testPathPattern",
+    "--testPathPatterns",
+    "--findRelatedTests",
+];
+
+/// The options of tox before its command or `--` that take a value.
+const TOX_VALUE: &[&str] = &[
+    "-e",
+    "-c",
+    "-m",
+    "-f",
+    "-x",
+    "--override",
+    "--root",
+    "--workdir",
+    "--installpkg",
+    "--hashseed",
+    "--result-json",
+    "--discover",
+];
+
+/// The options of Node that take a value.
+const NODE_VALUE: &[&str] = &[
+    "-r",
+    "--require",
+    "--import",
+    "--loader",
+    "--experimental-loader",
+];
+
+/// The source endings of a test file of Vitest or Jest.
+const NODE_ENDINGS: &[&str] = &[".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"];
+
+/// How a test file or test id of a runner is written.
+#[derive(Debug, Clone, Copy)]
+enum Shape {
+    /// Vitest, Jest and the scripts that run them: a source file.
+    Node,
+    /// pytest and tox's arguments to it: a `.py` file or a node id with `::`.
+    Python,
+}
+
+impl Shape {
+    fn flags(self) -> &'static [&'static str] {
+        match self {
+            Shape::Node => NODE_FLAGS,
+            Shape::Python => PY_FLAGS,
+        }
+    }
+}
+
+/// The words of `w` from `i` on, none when `i` is past the end.
+fn rest<'t, 'a>(w: &'t [Tok<'a>], i: usize) -> &'t [Tok<'a>] {
+    w.get(i..).unwrap_or(&[])
+}
+
+/// `i` past the options written out at `w[i..]`, and the values of those in `takes`.
+fn skip_options(w: &[Tok], mut i: usize, takes: &[&str]) -> usize {
+    while let Some(o) = w.get(i).and_then(Tok::lit).filter(|o| o.starts_with('-')) {
+        i += if takes.contains(&o) { 2 } else { 1 };
+    }
+    i
+}
+
+/// Whether the words ask for help or the version, so that nothing runs.
+fn help(args: &[Tok]) -> bool {
+    args.iter()
+        .any(|t| matches!(t.lit(), Some("--help" | "-h" | "--version")))
+}
+
+/// Whether `v` names a test file or test id written as `shape` writes it, with no wildcard: a
+/// pattern such as `.*`, `.` or a folder may match every test.
+fn names_test(v: &str, shape: Shape) -> bool {
+    if v.is_empty()
+        || v.contains([
+            '*', '?', '[', ']', '|', '^', '$', '+', '(', ')', '{', '}', '\\',
+        ])
+    {
+        return false;
+    }
+    match shape {
+        Shape::Node => {
+            let base = v.rsplit('/').next().unwrap_or(v);
+            NODE_ENDINGS
+                .iter()
+                .any(|e| base.len() > e.len() && base.ends_with(e))
+        }
+        Shape::Python => v.ends_with(".py") || v.contains("::"),
+    }
+}
+
+/// Whether the written-out arguments `args` narrow the run: a word that names a test and is not
+/// an option's value, or the value of an option of `narrowing` that names a test.
+fn narrowed(args: &[Tok], shape: Shape, narrowing: &[&str]) -> bool {
+    let mut i = 0;
+    while let Some(t) = args.get(i) {
+        let v = t.v;
+        i += 1;
+        if v == "--" {
+            continue;
+        }
+        if v.starts_with('-') && v.len() > 1 {
+            if let Some((name, value)) = v.split_once('=') {
+                if narrowing.contains(&name) && names_test(value, shape) {
+                    return true;
+                }
+                continue;
+            }
+            if narrowing.contains(&v) && args.get(i).is_some_and(|x| names_test(x.v, shape)) {
+                return true;
+            }
+            if !shape.flags().contains(&v) {
+                // The option's value, or a word an option this reader does not know may take.
+                i += 1;
+            }
+            continue;
+        }
+        if names_test(v, shape) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the arguments `args` of a runner leave it the full suite.
+fn full_unless_narrowed(args: &[Tok], shape: Shape, narrowing: &[&str]) -> bool {
+    if help(args) {
+        return false;
+    }
+    if args.iter().any(|t| t.k != Kind::Lit) {
+        return true;
+    }
+    !narrowed(args, shape, narrowing)
+}
+
+fn python_name(name: &str) -> bool {
+    matches!(name, "python" | "python3" | "pypy3")
+        || name
+            .strip_prefix("python")
+            .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// After the program word `name`, at `w[i..]`: whether a program of another language runs its
+/// full suite. A program it does not know runs none.
+pub(super) fn named(name: &str, w: &[Tok], i: usize) -> bool {
+    match program_name(name) {
+        "go" => go(w, i),
+        "npm" => npm(w, i),
+        "pnpm" => pnpm(w, i),
+        "yarn" => yarn(w, i),
+        "npx" => exec(w, i),
+        "node" | "nodejs" => node(w, i),
+        "vitest" => vitest(rest(w, i)),
+        "jest" => full_unless_narrowed(rest(w, i), Shape::Node, JEST_NARROW),
+        "pytest" | "py.test" => full_unless_narrowed(rest(w, i), Shape::Python, &[]),
+        "tox" => tox(rest(w, i)),
+        p if python_name(p) => python(w, i),
+        _ => false,
+    }
+}
+
+/// `go`: its command `test` runs the full suite on a package pattern that may hold every package
+/// (`...`, `all`, `std`, `cmd`, or a word not written out); named packages, or none (the current
+/// folder's), narrow it. `-run` and the like filter tests, as a cargo test name does: they do not
+/// narrow.
+fn go(w: &[Tok], i: usize) -> bool {
+    let j = skip_options(w, i, &["-C"]);
+    let Some(sub) = w.get(j) else {
+        return false;
+    };
+    if sub.k == Kind::Lit && sub.v != "test" {
+        return false;
+    }
+    let args = rest(w, j + 1);
+    let end = args
+        .iter()
+        .position(|t| t.lit() == Some("-args"))
+        .unwrap_or(args.len());
+    let args = &args[..end];
+    if help(args) {
+        return false;
+    }
+    args.iter()
+        .any(|t| t.k != Kind::Lit || matches!(t.v, "all" | "std" | "cmd") || t.v.contains("..."))
+}
+
+/// A test script's arguments, which its runner (Vitest or Jest) reads.
+fn script(args: &[Tok]) -> bool {
+    full_unless_narrowed(args, Shape::Node, &[])
+}
+
+/// After `run` (or its other names), at `w[j..]`: whether it runs the test script.
+fn run_test(w: &[Tok], j: usize) -> bool {
+    let k = skip_options(w, j, &[]);
+    match w.get(k) {
+        Some(t) if t.k != Kind::Lit || t.v == "test" => script(rest(w, k + 1)),
+        _ => false,
+    }
+}
+
+/// After `npx`, `exec` or `dlx`, at `w[j..]`: the command it runs, read again.
+fn exec(w: &[Tok], j: usize) -> bool {
+    let mut k = j;
+    while let Some(o) = w.get(k).and_then(Tok::lit).filter(|o| o.starts_with('-')) {
+        k += 1;
+        match o {
+            // A call string is not the command's own words.
+            "-c" | "--call" => return false,
+            "-p" | "--package" => k += 1,
+            "--" => break,
+            _ => {}
+        }
+    }
+    super::suite(rest(w, k))
+}
+
+fn npm(w: &[Tok], i: usize) -> bool {
+    let j = skip_options(w, i, PACKAGE_MANAGER_VALUE);
+    let Some(sub) = w.get(j) else {
+        return false;
+    };
+    if sub.k != Kind::Lit {
+        return script(rest(w, j + 1));
+    }
+    match sub.v {
+        "test" | "t" | "tst" => script(rest(w, j + 1)),
+        "run" | "run-script" | "rum" | "urn" => run_test(w, j + 1),
+        "exec" | "x" => exec(w, j + 1),
+        _ => false,
+    }
+}
+
+fn pnpm(w: &[Tok], i: usize) -> bool {
+    let j = skip_options(w, i, PACKAGE_MANAGER_VALUE);
+    let Some(sub) = w.get(j) else {
+        return false;
+    };
+    if sub.k != Kind::Lit {
+        return script(rest(w, j + 1));
+    }
+    match sub.v {
+        "test" | "t" => script(rest(w, j + 1)),
+        "run" | "run-script" => run_test(w, j + 1),
+        "exec" | "dlx" => exec(w, j + 1),
+        // `pnpm <bin>` runs a package's program.
+        _ => super::suite(rest(w, j)),
+    }
+}
+
+fn yarn(w: &[Tok], i: usize) -> bool {
+    let j = skip_options(w, i, PACKAGE_MANAGER_VALUE);
+    let Some(sub) = w.get(j) else {
+        return false;
+    };
+    if sub.k != Kind::Lit {
+        return script(rest(w, j + 1));
+    }
+    match sub.v {
+        "test" => script(rest(w, j + 1)),
+        "run" => run_test(w, j + 1),
+        "exec" | "dlx" => exec(w, j + 1),
+        // `yarn <bin>` runs a package's program.
+        _ => super::suite(rest(w, j)),
+    }
+}
+
+/// `node`: the script word after its options is the program (`node .../vitest.mjs run`).
+fn node(w: &[Tok], i: usize) -> bool {
+    let mut k = i;
+    while let Some(o) = w.get(k).and_then(Tok::lit).filter(|o| o.starts_with('-')) {
+        k += 1;
+        match o {
+            // Code given on the command line is not read.
+            "-e" | "--eval" | "-p" | "--print" | "-c" | "--check" => return false,
+            o if NODE_VALUE.contains(&o) => k += 1,
+            _ => {}
+        }
+    }
+    match w.get(k).and_then(Tok::lit) {
+        Some(script) => named(script, w, k + 1),
+        None => false,
+    }
+}
+
+/// `python`: `-m pytest` or `-m tox`, or a script word that is one of the programs here.
+fn python(w: &[Tok], i: usize) -> bool {
+    let mut k = i;
+    while let Some(o) = w.get(k).and_then(Tok::lit).filter(|o| o.starts_with('-')) {
+        k += 1;
+        match o {
+            "-m" => {
+                return match w.get(k).and_then(Tok::lit) {
+                    Some("pytest") => full_unless_narrowed(rest(w, k + 1), Shape::Python, &[]),
+                    Some("tox") => tox(rest(w, k + 1)),
+                    _ => false,
+                };
+            }
+            "-c" => return false,
+            "-X" | "-W" => k += 1,
+            _ => {}
+        }
+    }
+    match w.get(k).and_then(Tok::lit) {
+        Some(script) => named(script, w, k + 1),
+        None => false,
+    }
+}
+
+/// Vitest: a first word `run`, `watch` or `dev` is its mode; `list`, `init`, `bench` and
+/// `typecheck` run no tests.
+fn vitest(args: &[Tok]) -> bool {
+    let args = match args.first().and_then(Tok::lit) {
+        Some("run" | "watch" | "dev") => &args[1..],
+        Some("list" | "init" | "bench" | "typecheck") => return false,
+        _ => args,
+    };
+    full_unless_narrowed(args, Shape::Node, &[])
+}
+
+/// tox: every environment's suite, unless the words after `--` (pytest's arguments) narrow it.
+/// Its listing and configuring commands run nothing; `exec` runs the command after `--`.
+fn tox(args: &[Tok]) -> bool {
+    let end = args.iter().position(|t| t.lit() == Some("--"));
+    let before = &args[..end.unwrap_or(args.len())];
+    let after = end.map(|e| &args[e + 1..]);
+    if help(before)
+        || before.iter().any(|t| {
+            matches!(
+                t.lit(),
+                Some("-l" | "--listenvs" | "-a" | "--listenvs-all" | "--showconfig")
+            )
+        })
+    {
+        return false;
+    }
+    if before.iter().any(|t| t.k != Kind::Lit) {
+        return true;
+    }
+    let k = skip_options(before, 0, TOX_VALUE);
+    match before.get(k).map(|t| t.v) {
+        Some(
+            "list" | "l" | "config" | "c" | "quickstart" | "q" | "devenv" | "d" | "depends" | "de",
+        ) => return false,
+        Some("exec" | "e") => return after.is_some_and(super::suite),
+        _ => {}
+    }
+    match after {
+        None => true,
+        Some(a) => full_unless_narrowed(a, Shape::Python, &[]),
+    }
+}

@@ -7,8 +7,9 @@
 //! - (a) from the ledger: its newest `suite_granted`, until its worker's next `done` or `blocked`
 //!   report, a `suite_released`, or the run turning `completed`, `abandoned` or `failed` (a
 //!   failed run's worker is gone);
-//! - (b) while a `cargo` or `cargo-nextest` process lives in its worktree, read from `/proc`,
-//!   whatever the run's status (a closed run's terminal is torn down after its status changes): a
+//! - (b) while a suite's process lives in its worktree, read from `/proc` (a `cargo` or
+//!   `cargo-nextest` process, or by its command line `go test`, an npm, pnpm or yarn test script,
+//!   Vitest, Jest, pytest or tox: `cmdline_is_suite`, Issue 2276), whatever the run's status (a closed run's terminal is torn down after its status changes): a
 //!   suite started under a grant holds it until the suite ends.
 //!
 //! The grant of (a) is what the door and makibad's pass write as a marker
@@ -121,8 +122,141 @@ fn markers_agree_locked(conn: &Connection, task: &str) -> Result<(), String> {
     }
 }
 
-/// The programs whose process in a worktree is a suite that runs there.
+/// The programs whose process in a worktree is a suite that runs there, by its command name
+/// (`/proc/<pid>/comm`). A process of another language is read from its command line
+/// (`cmdline_is_suite`).
 pub const SUITE_PROGRAMS: &[&str] = &["cargo", "cargo-nextest"];
+
+/// The programs that run the program word after them, read past to find the program of a command
+/// line: shells, `env`, and the interpreters of Node and Python.
+const INTERPRETERS: &[&str] = &[
+    "sh", "bash", "dash", "zsh", "env", "node", "nodejs", "bun", "python", "python3", "pypy3",
+];
+
+/// The options of those interpreters that take the word after them as their value.
+const INTERPRETER_VALUE: &[&str] = &["-X", "-W", "-r", "--require", "--import"];
+
+/// The options of npm, pnpm and yarn before their command that take a value.
+pub const PACKAGE_MANAGER_VALUE: &[&str] = &[
+    "--prefix",
+    "-w",
+    "--workspace",
+    "-C",
+    "--dir",
+    "--filter",
+    "-F",
+    "--cwd",
+];
+
+/// The name a command word runs as: its last path part, with a `.js`, `.mjs` or `.cjs` ending
+/// dropped (a Node entry point such as `vitest.mjs` or `jest.js`), and npm's own entry points
+/// `npm-cli` and `npx-cli` read as `npm` and `npx`.
+pub fn program_name(word: &str) -> &str {
+    let base = word.rsplit('/').next().unwrap_or(word);
+    let base = [".mjs", ".cjs", ".js"]
+        .iter()
+        .find_map(|e| base.strip_suffix(e).filter(|b| !b.is_empty()))
+        .unwrap_or(base);
+    match base {
+        "npm-cli" => "npm",
+        "npx-cli" => "npx",
+        other => other,
+    }
+}
+
+/// Whether `name` (a `program_name`) is an interpreter or `env`, read past to the program.
+fn interpreter(name: &str) -> bool {
+    INTERPRETERS.contains(&name)
+        || name
+            .strip_prefix("python")
+            .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// Whether the words of a command line run a suite: past its interpreters, their options and
+/// `NAME=value` words, the program is `cargo`, `cargo-nextest`, `vitest`, `jest`, `pytest`,
+/// `py.test` or `tox`; or `go` whose command is `test`; or `npm`, `pnpm` or `yarn` whose command
+/// is `test` (`t`, `tst`) or `run test`. The command is parsed, not searched for, so that
+/// `npm install test` is no suite.
+pub fn argv_is_suite(words: &[&str]) -> bool {
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        if w.starts_with('-') {
+            if *w == "-m" {
+                i += 1;
+                break;
+            }
+            i += if INTERPRETER_VALUE.contains(w) { 2 } else { 1 };
+            continue;
+        }
+        let assignment = w
+            .split_once('=')
+            .is_some_and(|(n, _)| !n.is_empty() && !n.contains('/'));
+        if assignment || interpreter(program_name(w)) {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(program) = words.get(i) else {
+        return false;
+    };
+    let rest = &words[i + 1..];
+    match program_name(program) {
+        "cargo" | "cargo-nextest" | "vitest" | "jest" | "pytest" | "py.test" | "tox" => true,
+        "go" => command(rest, &["-C"]).is_some_and(|j| rest[j] == "test"),
+        "npm" | "pnpm" | "yarn" => {
+            command(rest, PACKAGE_MANAGER_VALUE).is_some_and(|j| match rest[j] {
+                "test" | "t" | "tst" => true,
+                "run" | "run-script" | "rum" | "urn" => rest.get(j + 1) == Some(&"test"),
+                _ => false,
+            })
+        }
+        _ => false,
+    }
+}
+
+/// The place in `words` of the first word that is not an option, past the options in `takes`
+/// and their values.
+fn command(words: &[&str], takes: &[&str]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        if !w.starts_with('-') {
+            return Some(i);
+        }
+        i += if takes.contains(w) { 2 } else { 1 };
+    }
+    None
+}
+
+/// Whether a process whose `/proc/<pid>/cmdline` is `cmdline` runs a suite (`argv_is_suite`).
+/// The words are split at NUL only, so that a path with blanks stays one word; trailing empty
+/// words are dropped. A process that set its title (Node: `node (vitest 1)`, `npm test`) has it
+/// written over its arguments as one word: such a single word with a blank is also read split at
+/// blanks, its parentheses trimmed. An empty command line (a zombie's) is no suite.
+pub fn cmdline_is_suite(cmdline: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(cmdline);
+    let mut words: Vec<&str> = text.split('\0').collect();
+    while words.last().is_some_and(|w| w.is_empty()) {
+        words.pop();
+    }
+    if words.is_empty() {
+        return false;
+    }
+    if argv_is_suite(&words) {
+        return true;
+    }
+    match words.as_slice() {
+        [title] if title.contains(' ') => {
+            let split: Vec<&str> = title
+                .split_whitespace()
+                .map(|w| w.trim_matches(['(', ')']))
+                .filter(|w| !w.is_empty())
+                .collect();
+            argv_is_suite(&split)
+        }
+        _ => false,
+    }
+}
 
 /// A run that holds the grant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,9 +345,9 @@ pub fn holders(conn: &Connection) -> rusqlite::Result<Vec<Holder>> {
     Ok(all)
 }
 
-/// Whether a process of `SUITE_PROGRAMS` has its working folder in `folder` (or below it), read
-/// from `/proc`. An entry that cannot be read is skipped; no `/proc`, or a folder that does not
-/// exist, gives false.
+/// Whether a suite runs with its working folder in `folder` (or below it), read from `/proc`: a
+/// process of `SUITE_PROGRAMS`, or one whose command line runs a suite (`cmdline_is_suite`). An
+/// entry that cannot be read is skipped; no `/proc`, or a folder that does not exist, gives false.
 pub fn running(folder: &Path) -> bool {
     runs_in(&suite_cwds(), folder)
 }
@@ -223,8 +357,9 @@ fn runs_in(cwds: &[PathBuf], folder: &Path) -> bool {
     std::fs::canonicalize(folder).is_ok_and(|f| cwds.iter().any(|c| c.starts_with(&f)))
 }
 
-/// The working folders of the processes of `SUITE_PROGRAMS`, read from `/proc` once. An entry
-/// that cannot be read is skipped; no `/proc` gives none.
+/// The working folders of the processes that run a suite (a command name of `SUITE_PROGRAMS`, or
+/// a command line of `cmdline_is_suite`), read from `/proc` once. An entry that cannot be read is
+/// skipped; no `/proc` gives none.
 fn suite_cwds() -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
@@ -240,9 +375,9 @@ fn suite_cwds() -> Vec<PathBuf> {
         .filter_map(|e| {
             let dir = e.path();
             let comm = std::fs::read_to_string(dir.join("comm")).ok()?;
-            SUITE_PROGRAMS
-                .contains(&comm.trim())
-                .then(|| std::fs::read_link(dir.join("cwd")).ok())?
+            let suite = SUITE_PROGRAMS.contains(&comm.trim())
+                || std::fs::read(dir.join("cmdline")).is_ok_and(|c| cmdline_is_suite(&c));
+            suite.then(|| std::fs::read_link(dir.join("cwd")).ok())?
         })
         .collect()
 }
