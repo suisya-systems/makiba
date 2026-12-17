@@ -1638,14 +1638,14 @@ const SETUP_BRANCH: &str = "makiba-setup";
 /// The signers file of the acceptance check (`docs/acceptance-check.md`).
 const SIGNERS_FILE: &str = ".github/acceptance-approvers";
 use super::design_approval::TRUST_FILE;
-/// The names of a folder that holds tests.
-const TEST_FOLDER_NAMES: &[&str] = &["tests", "test", "spec", "__tests__"];
+/// The names of a folder that holds tests: the merge gate's one list (Issue 2278).
+use super::gate::TEST_FOLDERS;
 /// The lines a proposed trust list starts with.
 const TRUST_HEADER: &str = "# makiba always asks the person about a design that changes a path listed here.\n\
                             # One path on each line; a folder ends with /\n";
 
 /// The top-most folders of `files` (each ending `/`) whose last name is one of
-/// [`TEST_FOLDER_NAMES`], sorted, none inside another, each a plain path that the trust list
+/// [`TEST_FOLDERS`], sorted, none inside another, each a plain path that the trust list
 /// reads as a path: one starting with `#` would read as a comment and protect nothing.
 fn test_folders(files: &[&str]) -> Vec<String> {
     let mut found = BTreeSet::new();
@@ -1654,7 +1654,7 @@ fn test_folders(files: &[&str]) -> Vec<String> {
         // The last part is the file's own name.
         if let Some(i) = parts[..parts.len() - 1]
             .iter()
-            .position(|p| TEST_FOLDER_NAMES.contains(p))
+            .position(|p| TEST_FOLDERS.contains(p))
         {
             found.insert(format!("{}/", parts[..=i].join("/")));
         }
