@@ -124,6 +124,9 @@ struct Before {
     /// Issue 2266: for a reported first push, the kept hold of the task that stands when the job
     /// starts (`auto_merge::kept_hold`), which stops the push of a test commit alone too.
     held: Option<i64>,
+    /// Issue 2312: a rebuild of the run is open (`rebuild::open`) when the job starts: nothing goes,
+    /// whoever asked (the door refuses the secretary's; this stops makibad's own on a report).
+    rebuilding: bool,
     /// Issue 1845: another task's branch holds a shared push back (`serial::holder`), and the
     /// design's files that tell a test commit of a shared task; read when the job starts.
     held_back: bool,
@@ -293,6 +296,7 @@ impl Before {
             fix: false,
             fix_judged: None,
             held: None,
+            rebuilding: super::rebuild::open(c, task)?,
             held_back: serial::holder(c, task)?.is_some(),
             design_files: serial::design_files(c, task)?,
             overlap: super::overlap::others(c, task)?,
@@ -483,9 +487,11 @@ fn before_ci(dir: &Path, j: &Job, base: &str, sent: &str) -> std::result::Result
             return Err(format!(
                 "the test commit {} changes {}, which it neither declares ({}) nor may change as \
                  a test helper (a file under tests/common/ or tests/fixtures/ that is not a test \
-                 target), so CI and the merge gate would refuse the branch: the worker makes the \
-                 test commit again, with each such path declared or left out. Issue 1490; nothing \
-                 was pushed",
+                 target), so CI and the merge gate would refuse the branch: the test commit is \
+                 made again, with each such path declared or left out, on a branch makibad \
+                 rebuilds (Issue 2312): the worker reports blocked naming the paths of the test \
+                 commit to keep, and the secretary asks makibad to rebuild the branch (rebuild); \
+                 the worker moves no branch itself. Issue 1490; nothing was pushed",
                 &sent[..sent.len().min(12)],
                 refused.join(", "),
                 gate::TRAILER
@@ -744,6 +750,25 @@ fn on_pull_request(text: &str) -> bool {
 /// Whether `branch` is already where `push_head` sends it.
 fn at_origin(dir: &Path, branch: &str) -> std::result::Result<bool, String> {
     Ok(destination::head(dir, branch)?.is_some())
+}
+
+/// Issue 2312: whether the clone `repo`'s push would find `branch` at origin already.
+pub(super) fn branch_at_origin(repo: &Path, branch: &str) -> std::result::Result<bool, String> {
+    at_origin(repo, branch)
+}
+
+/// Issue 2312: the base `branch` fetched from origin into the clone `repo`, as the check before
+/// CI judges it; its id.
+pub(super) fn fetched_base(repo: &Path, branch: &str) -> std::result::Result<String, String> {
+    destination::base(repo, branch)?;
+    git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/remotes/origin/{branch}^{{commit}}"),
+        ],
+    )
 }
 
 /// What a thread did.
@@ -1208,6 +1233,13 @@ fn known(j: &Job) -> std::result::Result<Vec<Known>, String> {
 }
 
 fn work(places: &Places, j: &Job) -> Outcome {
+    if j.before.rebuilding {
+        return Err(
+            "a rebuild of the run's branch is open: nothing is pushed until makibad has rebuilt \
+             it and the worker has committed again (Issue 2312); nothing was pushed"
+                .into(),
+        );
+    }
     // Issue 2010: before any step that could name the branch in its error.
     let private = known(j)?;
     if let Some((kind, _)) = private_strings::first(j.branch.as_bytes(), &private) {

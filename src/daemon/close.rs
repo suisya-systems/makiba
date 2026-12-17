@@ -90,6 +90,12 @@ fn mask_leftover(path: &Path, line: &str) -> bool {
 /// which hides them from `git status` (Issue 1428): a real file at one is still work. The run's
 /// repository is only read (`run_repo`).
 pub(super) fn unsaved(gitdir: &Path, path: &Path, repo: &Path, branch: &str) -> Option<String> {
+    uncommitted(gitdir, path).or_else(|| unpushed(gitdir, path, repo, branch))
+}
+
+/// `unsaved` but for the commits: what of the work tree at `path` is not in a commit (Issue 2312:
+/// what a rebuild of the branch would lose).
+pub(super) fn uncommitted(gitdir: &Path, path: &Path) -> Option<String> {
     let shown = path.display();
     if !run_repo::is_run(gitdir, path) {
         return Some(format!(
@@ -125,7 +131,7 @@ pub(super) fn unsaved(gitdir: &Path, path: &Path, repo: &Path, branch: &str) -> 
         }
         Ok(_) => {}
     }
-    unpushed(gitdir, path, repo, branch)
+    None
 }
 
 /// Whether the landing of `repo`'s pull request `pr` leaves nothing of `task` to the secretary
@@ -199,6 +205,9 @@ pub struct Close {
     places: Places,
     /// This organization's `makiba.org` tag.
     org: String,
+    /// Issue 2312: the tasks whose rebuild job runs (`rebuild::Rebuild::running`); their close
+    /// waits for a later tick, so its removal never runs beside the job.
+    rebuilding: Option<super::rebuild::Running>,
 }
 
 struct Job {
@@ -212,7 +221,17 @@ struct Job {
 
 impl Close {
     pub fn new(places: Places, org: String) -> Close {
-        Close { places, org }
+        Close {
+            places,
+            org,
+            rebuilding: None,
+        }
+    }
+
+    /// Issue 2312: wait for the rebuild jobs `running` names.
+    pub fn waiting_for(mut self, running: super::rebuild::Running) -> Close {
+        self.rebuilding = Some(running);
+        self
     }
 
     /// One pass over the `accepted` closes, oldest first.
@@ -241,16 +260,25 @@ impl Close {
             .collect::<std::result::Result<_, _>>()?
         };
         for j in jobs {
+            if self
+                .rebuilding
+                .as_ref()
+                .is_some_and(|r| super::rebuild::is_running(r, &j.task))
+            {
+                continue;
+            }
             match self.finish(w, base, &j) {
                 Ok(true) => {
-                    w.write(|| {
+                    w.transaction(|w| {
                         w.conn().execute(
                             &format!(
                                 "UPDATE commands SET status = 'done', finished_at = {NOW}
                                  WHERE id = ?1 AND status = 'accepted'"
                             ),
                             [j.command],
-                        )
+                        )?;
+                        // Issue 2312: a rebuild still open ends with the run.
+                        super::rebuild::end_closed(w, &j.task)
                     })?;
                 }
                 Ok(false) => {}

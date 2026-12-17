@@ -158,6 +158,10 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "file_transferred",
     "push_content_refused",
     "files_admitted",
+    "rebuild_asked",
+    "branch_rebuilt",
+    "rebuild_failed",
+    "rebuild_stuck",
     "triage_lane_held",
     "pending_explain_asked",
     "pending_explained",
@@ -279,6 +283,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.activation",
     "$.allow",
     "$.allowed",
+    "$.answer",
     "$.approval",
     "$.approval_mode",
     "$.approved_in",
@@ -1369,6 +1374,7 @@ pub enum Verb {
     Doctor,
     Transfer,
     Admit,
+    Rebuild,
 }
 
 impl Verb {
@@ -1413,6 +1419,7 @@ impl Verb {
         Verb::Doctor,
         Verb::Transfer,
         Verb::Admit,
+        Verb::Rebuild,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1457,6 +1464,7 @@ impl Verb {
             Verb::Doctor => "doctor",
             Verb::Transfer => "transfer",
             Verb::Admit => "admit",
+            Verb::Rebuild => "rebuild",
         }
     }
 }
@@ -1779,6 +1787,13 @@ pub const VERBS: &[VerbSpec] = &[
         roles: ONLY_SECRETARY,
         tool: true,
         meaning: "Ask the person to let the push send the files it refused for one task, by their bytes.",
+    },
+    VerbSpec {
+        verb: Verb::Rebuild,
+        forms: &[],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Have makibad rebuild a task's never-pushed branch from its base, keeping the files the worker names.",
     },
 ];
 
