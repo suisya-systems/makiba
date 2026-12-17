@@ -761,6 +761,9 @@ fn a_parallel_edit_and_bash_are_judged_as_one_batch() {
 #[test]
 fn edits_whose_bytes_are_not_their_inputs_are_certified_with_no_bash_call() {
     let r = run("t14");
+    // Issue 2364: a file no file tool wrote, there (untracked) before the run's first call; a
+    // Bash call that made it would be refused.
+    std::fs::write(r.path("made.txt"), "made\n").unwrap();
     let edit = r.edit_input("a.txt", "alpha", "alpha x");
     let (e, _) = r.pre("Edit", &edit);
     std::fs::write(r.path("a.txt"), "alpha y\n").unwrap();
@@ -768,8 +771,7 @@ fn edits_whose_bytes_are_not_their_inputs_are_certified_with_no_bash_call() {
     assert_eq!(r.read("a.txt"), "alpha y\n");
     assert_eq!(r.certified_raw(), vec![blob_id(b"alpha y\n")]);
 
-    // A file Bash made (untracked), then an Edit that fails.
-    assert!(r.bash("printf 'made\\n' > made.txt").passed());
+    // The file no file tool wrote (untracked), then an Edit that fails.
     let edit = r.edit_input("made.txt", "made", "made e");
     let (e, _) = r.pre("Edit", &edit);
     r.apply_edit("made.txt", "made", "made e");
@@ -944,14 +946,14 @@ fn filters_run_no_program() {
 #[test]
 fn the_push_check_of_content() {
     let r = run("t22");
+    // Issue 2364: bytes no file tool wrote, there (untracked) before the run's first call; a
+    // Bash call that made them would be refused.
+    std::fs::write(r.path("made.txt"), "made\n").unwrap();
     assert!(r.bash("true").passed());
     assert!(r.certified_raw().is_empty());
     assert_eq!(r.push_check(), None);
-    // A file Bash made, committed, then changed by an Edit, committed again.
-    assert!(
-        r.bash("printf 'made\\n' > made.txt && git add made.txt && git commit -qm m")
-            .passed()
-    );
+    // That file committed, then changed by an Edit, committed again.
+    assert!(r.bash("git add made.txt && git commit -qm m").passed());
     let m = r.head();
     assert!(r.edit("made.txt", "made", "made two").passed());
     assert!(r.bash("git commit -qam two").passed());
@@ -969,10 +971,8 @@ fn the_push_check_of_content() {
     assert_eq!(r.push_check(), None);
 
     let s = run("t22b");
-    assert!(
-        s.bash("printf 'made\\n' > made.txt && git add made.txt && git commit -qm m")
-            .passed()
-    );
+    std::fs::write(s.path("made.txt"), "made\n").unwrap();
+    assert!(s.bash("git add made.txt && git commit -qm m").passed());
     std::fs::remove_dir_all(&s.dir).unwrap();
     assert_eq!(s.push_check(), None);
 }
@@ -983,9 +983,10 @@ fn the_push_check_of_content() {
 fn a_bash_written_blob_in_an_earlier_commit_is_refused() {
     for (task, then) in [("t22c", "removed"), ("t22d", "rewritten")] {
         let r = run(task);
+        // Issue 2364: there before the run's first call; a Bash call that made it is refused.
+        std::fs::write(r.path("leak.txt"), "secret\n").unwrap();
         assert!(
-            r.bash("printf 'secret\\n' > leak.txt && git add leak.txt && git commit -qm leak")
-                .passed(),
+            r.bash("git add leak.txt && git commit -qm leak").passed(),
             "{task}"
         );
         let leak = r.head();
@@ -1154,11 +1155,10 @@ fn a_range_runs_stop_is_asked_alike() {
 #[test]
 fn the_persons_no_lifts_the_stop() {
     let r = run("t25");
+    // Issue 2364: there before the run's first call; a Bash call that made it is refused.
+    std::fs::write(r.path("made.txt"), "made\n").unwrap();
     assert!(r.write("w.txt", "w\n").passed());
-    assert!(
-        r.bash("printf 'made\\n' > made.txt && git add made.txt && git commit -qm m")
-            .passed()
-    );
+    assert!(r.bash("git add made.txt && git commit -qm m").passed());
     let write = r.write_input("late.txt", "late\n");
     let (late, _) = r.pre("Write", &write);
     let edit = r.edit_input("b.txt", "beta", "beta late");
