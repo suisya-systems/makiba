@@ -2165,7 +2165,17 @@ pub fn run_offering(
     let mut k = n;
     // Issue 2327: `limits` chosen just now ends what was proposed under the question before it:
     // makiba changes no repository setting.
-    let limits_now = mode == Some("limits");
+    // A mode set to `limits` meanwhile (the person's `config set` in another shell, while the
+    // question stood) counts the same: it is read again here, not taken from the first read.
+    let stored_limits = match &project {
+        Some(p) if mode.is_none() && (checks.is_some() || history) => door(
+            "config",
+            json!({"action": "get", "key": "repository_mode", "project": p}),
+        )
+        .is_ok_and(|v| v["value"] == json!("limits")),
+        _ => false,
+    };
+    let limits_now = mode == Some("limits") || stored_limits;
     if limits_now && (checks.is_some() || history) {
         let _ = writeln!(out, "{}", words.get("repomode.skipped"));
     }

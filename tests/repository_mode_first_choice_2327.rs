@@ -140,6 +140,48 @@ fn a_question_left_unanswered_says_so_in_words() {
     assert_eq!(shop.get("repository_mode"), Value::Null);
 }
 
+/// A terminal that, when first read, has the person set `limits` in another shell, then says yes.
+struct Meddle<'a> {
+    shop: &'a Shop,
+    answer: &'static [u8],
+}
+
+impl std::io::Read for Meddle<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.answer.is_empty() {
+            return Ok(0);
+        }
+        self.shop.set("repository_mode", "limits", Some("shop"));
+        let n = self.answer.len();
+        buf[..n].copy_from_slice(self.answer);
+        self.answer = b"";
+        Ok(n)
+    }
+}
+
+/// The mode set to `limits` while the proposal waits for its yes is honoured when it is applied.
+#[test]
+fn limits_set_while_the_proposal_waits_applies_none_of_it() {
+    let shop = Shop::new();
+    let mut door = |verb: &str, args: Value| {
+        shop.door
+            .handle(Some(&shop.person), verb, args, None, false)
+            .map_err(|e| (e.kind, e.message))
+    };
+    let mut input = std::io::BufReader::new(Meddle {
+        shop: &shop,
+        answer: b"y\n",
+    });
+    let mut out = Vec::new();
+    let gh = shop.gh.display().to_string();
+    let r = setup::run("acme/shop", None, &gh, &mut door, &mut input, &mut out);
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(r, Ok(()), "{out}");
+    assert_eq!(shop.get("repository_mode"), json!("limits"), "{out}");
+    assert!(shop.posts().is_empty(), "{:?}\n{out}", shop.posts());
+    assert_eq!(shop.get("required_checks"), Value::Null, "{out}");
+}
+
 #[test]
 fn adapt_chosen_in_the_same_run_applies_them() {
     let shop = Shop::new();
