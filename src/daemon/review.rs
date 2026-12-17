@@ -770,6 +770,10 @@ pub struct Answer {
     pub unavailable: bool,
     /// Issue 2214: how many passes over the readers the round ran.
     pub attempts: u32,
+    /// Issue 2342: the reader's run was cut short with no answer: its program ended by a signal, or
+    /// its own last error names a lost connection, with no FINDINGS line. Never set on an
+    /// established round, nor on one that is `unavailable` or stopped at the bound.
+    pub cut: bool,
 }
 
 /// What a reader's event stream showed.
@@ -2190,6 +2194,32 @@ fn unavailable(why: &str) -> bool {
         .any(|m| why.contains(m))
 }
 
+/// Issue 2342: whether a reader program's own error says its connection was lost.
+fn connection_lost(why: &str) -> bool {
+    let why = why.to_lowercase();
+    [
+        "stream disconnected",
+        "connection reset",
+        "connection closed",
+        "connection refused",
+        "connection error",
+        "error sending request",
+        "broken pipe",
+        "econnreset",
+        "socket hang up",
+        "unexpected eof",
+    ]
+    .iter()
+    .any(|m| why.contains(m))
+}
+
+/// Issue 2342: whether a reader's run ended by a signal. The reader runs under bubblewrap, which
+/// as the sandbox's pid 1 reports a program killed by signal N as exit status 128 + N; no status at
+/// all is bubblewrap itself ended by one.
+fn signalled(code: Option<i32>) -> bool {
+    code.is_none_or(|c| (129..=192).contains(&c))
+}
+
 /// Judge one reader's run.
 fn judge(reader: String, ran: &Ran, read: Stream) -> Answer {
     // The findings are the final message's: an earlier message's line does not stand for it.
@@ -2198,14 +2228,13 @@ fn judge(reader: String, ran: &Ran, read: Stream) -> Answer {
     // last error: the last of its error events or its error result, else the last line of its
     // stderr; never the model's messages or its commands. A reconnect the reader got past is not
     // the failure it ended on.
-    let unavailable_said = || {
+    let last_said = || {
         read.diagnostics
             .last()
             .map(|d| d.trim())
             .or_else(|| ran.err.lines().map(str::trim).rfind(|l| !l.is_empty()))
-            .filter(|l| unavailable(l))
-            .map(String::from)
     };
+    let unavailable_said = || last_said().filter(|l| unavailable(l)).map(String::from);
     let mut unavailable_at = None;
     let reason = if ran.timed_out {
         Some(format!(
@@ -2235,6 +2264,15 @@ fn judge(reader: String, ran: &Ran, read: Stream) -> Answer {
     } else {
         None
     };
+    // Issue 2342: a run cut short with no answer. A run that exited 0 is cut only when its own
+    // last error (a failed turn) names a lost connection; a failed run also when it was ended by a
+    // signal. Read only from the program's own error output, as `unavailable` is.
+    let cut = reason.is_some()
+        && !ran.timed_out
+        && unavailable_at.is_none()
+        && found.is_none()
+        && (last_said().is_some_and(connection_lost) && (!ran.ok || read.error.is_some())
+            || !ran.ok && signalled(ran.code));
     Answer {
         established: reason.is_none(),
         reader,
@@ -2250,6 +2288,7 @@ fn judge(reader: String, ran: &Ran, read: Stream) -> Answer {
         text: read.messages.join("\n\n"),
         unavailable: reason.is_some() && unavailable_at.is_some(),
         attempts: 1,
+        cut,
         reason,
     }
 }
@@ -2269,7 +2308,9 @@ fn asked_only(mut a: Answer, asks: bool, design: bool) -> Answer {
 /// Run one round with the readers of `plan` on `snap`; `question` is a diff round's note.
 /// Both readers share one deadline: the round never runs past `BOUND`, which the tool call's own
 /// timeout is above. Issue 2214: while a pass finds its reader unavailable, the round waits the
-/// next of `waits` and runs another pass, when that wait still ends before the deadline.
+/// next of `waits` and runs another pass, when that wait still ends before the deadline. Issue
+/// 2342: a pass whose reader's run was cut short is run once more at once, before the deadline;
+/// that retry spends no wait of `waits`.
 pub fn run(
     plan: &Plan,
     places: &Places,
@@ -2280,16 +2321,25 @@ pub fn run(
 ) -> Answer {
     let until = Instant::now() + BOUND;
     let mut attempt: u32 = 1;
+    let mut waited: usize = 0;
+    let mut cut_retried = false;
     loop {
         let mut a = pass(plan, places, snap, design, question, until, attempt);
         a.attempts = attempt;
-        match waits.get(attempt as usize - 1) {
-            Some(wait) if a.unavailable && Instant::now() + *wait < until => {
-                std::thread::sleep(*wait);
-                attempt += 1;
+        if a.unavailable {
+            match waits.get(waited) {
+                Some(wait) if Instant::now() + *wait < until => {
+                    std::thread::sleep(*wait);
+                    waited += 1;
+                }
+                _ => return a,
             }
-            _ => return a,
+        } else if a.cut && !cut_retried && Instant::now() < until {
+            cut_retried = true;
+        } else {
+            return a;
         }
+        attempt += 1;
     }
 }
 
@@ -2320,11 +2370,14 @@ fn pass(
                 adds_words: None,
                 unavailable: false,
                 attempts: 1,
+                cut: false,
             });
         }
     };
     // Issue 2214: whether the other model's program fell back because its model was unavailable.
     let mut other_unavailable = false;
+    // Issue 2342: whether it fell back because its run was cut short before it read anything.
+    let mut other_cut = false;
     let fallback_reason = match &plan.other {
         Ok(program) => match run_other(
             &boundary, program, places, snap, design, question, until, attempt,
@@ -2343,6 +2396,7 @@ fn pass(
                     return withheld(asked_only(a, asks, design));
                 }
                 other_unavailable = a.unavailable;
+                other_cut = a.cut;
                 let why = match (a.unavailable, a.reason) {
                     (true, Some(r)) => r,
                     _ => why,
@@ -2366,6 +2420,7 @@ fn pass(
             adds_words: None,
             unavailable: false,
             attempts: 1,
+            cut: false,
         });
     };
     // A fresh session that could not review either (it could not start, or failed before it read
@@ -2383,13 +2438,23 @@ fn pass(
                     .reason
                     .map(|r| format!("{fallback_reason}; the fresh session failed: {r}"));
             }
+            // Issue 2342: likewise a pass whose codex run was cut, when the fresh session failed
+            // before reading too: the pass was cut, not answered. A fresh session stopped at the
+            // round's bound is not: such a round counts, as `judge` has it.
+            let timed_out = ran.timed_out;
+            if other_cut && before_reading && !timed_out && !a.unavailable && !a.cut {
+                a.cut = true;
+                a.reason = a
+                    .reason
+                    .map(|r| format!("{fallback_reason}; the fresh session failed: {r}"));
+            }
             a
         }
         Err(e) => Answer {
             established: false,
             reader: FRESH.into(),
             fallback_reason: None,
-            reason: Some(if other_unavailable {
+            reason: Some(if other_unavailable || other_cut {
                 format!("{fallback_reason}; the fresh session could not start: {e}")
             } else {
                 format!("the fresh session could not start: {e}")
@@ -2401,6 +2466,7 @@ fn pass(
             adds_words: None,
             unavailable: other_unavailable,
             attempts: 1,
+            cut: other_cut && !other_unavailable,
         },
     };
     a.fallback_reason = Some(fallback_reason);
@@ -2444,6 +2510,7 @@ fn withheld(mut a: Answer) -> Answer {
     if let Some(shape) = secret_in(&a.text) {
         a.established = false;
         a.unavailable = false;
+        a.cut = false;
         a.reason = Some(format!("the answer was withheld: it carried {shape}"));
         a.findings = None;
         a.tests = None;

@@ -301,7 +301,13 @@ pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<
     let result: Value = serde_json::from_str(&result).unwrap_or(Value::Null);
     let r = &result["result"];
     let zero = |k: &str| r["findings"][k].as_i64() == Some(0);
-    if r["verdict"] != json!("passed") || !zero("blocker") || !zero("major") {
+    // Issue 2342: an answer the ledger did not count (a cut round, or the late answer of a round
+    // makibad's stop had already ended) is no round to approve on: the person is asked.
+    if r["verdict"] != json!("passed")
+        || r["counted"] == json!(false)
+        || !zero("blocker")
+        || !zero("major")
+    {
         return Ok(None);
     }
     // Issue 1651: the newest round is the one judged. A round started after the one answered, still
@@ -437,13 +443,15 @@ pub fn extra_round(
         return Ok(None);
     }
     // Issue 2214: a round whose reader was unavailable was not counted; the round before it is
-    // the one judged.
+    // the one judged. Issue 2342: so is any other round answered as not counted (cut short, or
+    // ended by makibad's stop before its late answer).
     let round: Option<(i64, String)> = c
         .query_row(
             "SELECT id, result_json FROM commands
              WHERE verb = 'review' AND actor = ?1 AND status = 'done'
                AND json_extract(result_json, '$.result.kind') = 'design'
                AND COALESCE(json_extract(result_json, '$.result.verdict'), '') != 'unavailable'
+               AND COALESCE(json_extract(result_json, '$.result.counted'), 1) != 0
              ORDER BY id DESC LIMIT 1",
             [crate::spec::worker_agent_id(task)],
             |r| r.try_into(),
