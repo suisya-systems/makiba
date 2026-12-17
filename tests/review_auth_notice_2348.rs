@@ -167,8 +167,8 @@ fn diff(door: &Door, worker: &str) -> Response {
 
 /// The bodies of the notices makibad sent the secretary.
 fn notices(task: &str) -> Vec<String> {
-    let c = rusqlite::Connection::open(root().join(format!("state-{task}")).join("state.db"))
-        .unwrap();
+    let c =
+        rusqlite::Connection::open(root().join(format!("state-{task}")).join("state.db")).unwrap();
     let mut q = c
         .prepare(
             "SELECT body FROM messages WHERE sender = 'makibad' AND recipient = 'secretary'
