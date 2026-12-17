@@ -327,6 +327,8 @@ thread_local! {
     static MOVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether the command line names a `TOX_` variable, which may replace what tox's config says.
     static TOX_IN_LINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the command line names `HOME` or `XDG_CONFIG_HOME`, which move tox's user config.
+    static USER_CONFIG_IN_LINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Sets the folder of the project whose config (`package.json`, the tox config) says where the
@@ -386,9 +388,62 @@ pub(super) fn set_folder(dir: &Path, command: &str) {
             .next_back()
             .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
     });
+    // `HOME` or `XDG_CONFIG_HOME` as a whole word, in any use, as `TOX_` above.
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let user_config_in_line = ["HOME", "XDG_CONFIG_HOME"].iter().any(|name| {
+        unquoted.match_indices(name).any(|(at, _)| {
+            unquoted[..at].chars().next_back().is_none_or(|c| !ident(c))
+                && unquoted[at + name.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !ident(c))
+        })
+    });
     FOLDER.with(|f| *f.borrow_mut() = Some(dir.to_path_buf()));
     MOVED.with(|m| m.set(moved));
     TOX_IN_LINE.with(|t| t.set(tox_in_line));
+    USER_CONFIG_IN_LINE.with(|t| t.set(user_config_in_line));
+}
+
+/// Whether tox's per-user config may set the defaults of its options (an override, another
+/// config file): the command line names `HOME` or `XDG_CONFIG_HOME`, or a file is, or may be, at a
+/// place tox reads it from. The places are a superset of platformdirs' user config folder on Linux
+/// and macOS, `<folder>/tox/config.ini` under `$XDG_CONFIG_HOME`, `~/.config` and
+/// `~/Library/Application Support`; an entry that cannot be judged absent counts, and so does an
+/// unknown home. `TOX_USER_CONFIG_FILE` is a `TOX_` variable, read by `tox_env_set`. Read only
+/// where a folder was set, as `moved()` is. The homes are the hook's own: a value the Bash tool's
+/// shell sets from its profile is not seen, as for `TOX_` variables, nor a file the same command
+/// line writes before tox runs.
+fn tox_user_config() -> bool {
+    let Some(dir) = folder() else {
+        return false;
+    };
+    if USER_CONFIG_IN_LINE.with(|t| t.get()) {
+        return true;
+    }
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.to_string_lossy().trim().is_empty())
+    else {
+        return true;
+    };
+    let home = PathBuf::from(home);
+    let mut places = vec![
+        home.join(".config"),
+        home.join("Library/Application Support"),
+    ];
+    if let Some(xdg) =
+        std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.to_string_lossy().trim().is_empty())
+    {
+        places.push(dir.join(xdg));
+    }
+    places.iter().any(
+        |p| match std::fs::symlink_metadata(p.join("tox").join("config.ini")) {
+            Ok(_) => true,
+            Err(e) => !matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+        },
+    )
 }
 
 /// Whether a `TOX_` variable may change what tox runs: one named in the command line, or one in
@@ -1123,11 +1178,13 @@ fn tox(args: &[Tok]) -> bool {
     match after {
         None => true,
         Some(a) => {
-            // An override or a `TOX_` variable may replace the commands, with or without a config.
+            // An override, a `TOX_` variable or the user config may replace the commands, with
+            // or without a config.
             full_unless_narrowed(a, Shape::Python, &[])
                 || moved()
                 || tox_overridden(before)
                 || tox_env_set()
+                || tox_user_config()
                 || !tox_narrows(before, a)
         }
     }

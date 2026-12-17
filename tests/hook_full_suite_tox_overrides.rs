@@ -39,10 +39,14 @@ fn code(dir: &Path, command: &str, env: &[(&str, &str)]) -> i32 {
         "cwd": dir,
     })
     .to_string();
+    // No user config of tox from this machine (Issue 2336).
+    let home = tempfile::tempdir().expect("home");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_makiba"));
     cmd.args(["hook", "full-suite"])
         .current_dir(dir)
-        .env_remove("CLAUDE_PROJECT_DIR");
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .env("HOME", home.path())
+        .env_remove("XDG_CONFIG_HOME");
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("TOX_") {
             cmd.env_remove(name);

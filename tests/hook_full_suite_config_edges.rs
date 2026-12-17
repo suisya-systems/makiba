@@ -33,10 +33,14 @@ fn code(dir: &Path, command: &str) -> i32 {
         "cwd": dir,
     })
     .to_string();
+    // No user config of tox from this machine (Issue 2336).
+    let home = tempfile::tempdir().expect("home");
     let mut child = Command::new(env!("CARGO_BIN_EXE_makiba"))
         .args(["hook", "full-suite"])
         .current_dir(dir)
         .env_remove("CLAUDE_PROJECT_DIR")
+        .env("HOME", home.path())
+        .env_remove("XDG_CONFIG_HOME")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -164,10 +168,14 @@ fn the_config_is_read_where_the_command_runs() {
         "cwd": sub,
     })
     .to_string();
+    // No user config of tox from this machine (Issue 2336).
+    let home = tempfile::tempdir().expect("home");
     let mut child = Command::new(env!("CARGO_BIN_EXE_makiba"))
         .args(["hook", "full-suite"])
         .current_dir(root)
         .env("CLAUDE_PROJECT_DIR", root)
+        .env("HOME", home.path())
+        .env_remove("XDG_CONFIG_HOME")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -320,10 +328,14 @@ fn a_config_in_a_parent_folder_is_read() {
             "cwd": sub,
         })
         .to_string();
+        // No user config of tox from this machine (Issue 2336).
+        let home = tempfile::tempdir().expect("home");
         let mut child = Command::new(env!("CARGO_BIN_EXE_makiba"))
             .args(["hook", "full-suite"])
             .current_dir(&sub)
             .env_remove("CLAUDE_PROJECT_DIR")
+            .env("HOME", home.path())
+            .env_remove("XDG_CONFIG_HOME")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
