@@ -5,10 +5,9 @@
 //!
 //! A word that is not written out may widen a run by its value, so a run with one among its
 //! arguments is full. `--help`, `-h` and `--version` run nothing. Vitest, Jest, pytest and the test
-//! scripts are narrowed only by a written-out word that names a test file or test id, holds no
-//! wildcard and is not the value of an option: the word right after any option this reader does
-//! not know as a flag is read as that option's value, so an option it does not list costs an ask,
-//! never a pass.
+//! scripts are narrowed only when every word that selects tests names a test file or test id with
+//! no wildcard, and every option is one this reader lists: an option it does not know may take the
+//! next word as its value or widen the run itself, so it costs an ask, never a pass.
 
 use super::{Kind, Tok};
 use crate::daemon::suite::{PACKAGE_MANAGER_VALUE, program_name};
@@ -51,6 +50,54 @@ const PY_FLAGS: &[&str] = &[
     "--pdb",
     "--co",
     "--collect-only",
+];
+
+/// The options of Vitest and Jest that take a value and do not widen the run.
+const NODE_VALUES: &[&str] = &[
+    "-t",
+    "--testNamePattern",
+    "-c",
+    "--config",
+    "--project",
+    "--reporter",
+    "--shard",
+    "-w",
+    "--maxWorkers",
+    "--outputFile",
+    "--environment",
+    "--pool",
+    "--root",
+    "--dir",
+    "--testTimeout",
+];
+
+/// The options of pytest that take a value and do not widen the run. `-c`, `-o` and `-p` are left
+/// out: a config file, an ini override or a plugin may add test paths.
+const PY_VALUES: &[&str] = &[
+    "-k",
+    "-m",
+    "-n",
+    "-r",
+    "-W",
+    "--rootdir",
+    "--maxfail",
+    "--tb",
+    "--junitxml",
+    "--junit-xml",
+    "--basetemp",
+    "--deselect",
+    "--ignore",
+    "--ignore-glob",
+    "--confcutdir",
+    "--durations",
+    "--log-level",
+    "--import-mode",
+    "--cov",
+    "--cov-report",
+    "--cov-config",
+    "--dist",
+    "--numprocesses",
+    "--timeout",
 ];
 
 /// The options of Jest whose value narrows the run when it names a test file.
@@ -104,6 +151,13 @@ impl Shape {
             Shape::Python => PY_FLAGS,
         }
     }
+
+    fn values(self) -> &'static [&'static str] {
+        match self {
+            Shape::Node => NODE_VALUES,
+            Shape::Python => PY_VALUES,
+        }
+    }
 }
 
 /// The words of `w` from `i` on, none when `i` is past the end.
@@ -149,7 +203,8 @@ fn names_test(v: &str, shape: Shape) -> bool {
 /// Whether the written-out arguments `args` narrow the run: they select some tests (a word that
 /// is not an option's value, or the value of an option of `narrowing`), and every one of those
 /// selectors names a test. A selector that does not (`.`, a folder, a pattern) may widen the run
-/// to every test, whatever the others name.
+/// to every test, whatever the others name; so may an option this reader does not list, which
+/// may also take the next word, a selector, as its value.
 fn narrowed(args: &[Tok], shape: Shape, narrowing: &[&str]) -> bool {
     let mut selected = false;
     let mut select = |value: &str| {
@@ -165,7 +220,11 @@ fn narrowed(args: &[Tok], shape: Shape, narrowing: &[&str]) -> bool {
         }
         if v.starts_with('-') && v.len() > 1 {
             if let Some((name, value)) = v.split_once('=') {
-                if narrowing.contains(&name) && !select(value) {
+                if narrowing.contains(&name) {
+                    if !select(value) {
+                        return false;
+                    }
+                } else if !shape.values().contains(&name) {
                     return false;
                 }
                 continue;
@@ -175,11 +234,10 @@ fn narrowed(args: &[Tok], shape: Shape, narrowing: &[&str]) -> bool {
                     return false;
                 }
                 i += 1;
-                continue;
-            }
-            if !shape.flags().contains(&v) {
-                // The option's value, or a word an option this reader does not know may take.
+            } else if shape.values().contains(&v) {
                 i += 1;
+            } else if !shape.flags().contains(&v) {
+                return false;
             }
             continue;
         }
