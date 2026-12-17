@@ -962,6 +962,7 @@ type event struct {
 func events(names []string) int {
 	ran := map[string]bool{}
 	final := map[string]string{}
+	subSkip := map[string]bool{}
 	broken := false
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 1024*1024), 64*1024*1024)
@@ -977,7 +978,15 @@ func events(names []string) int {
 			(strings.Contains(e.Output, "[build failed]") || strings.Contains(e.Output, "[setup failed]")) {
 			broken = true
 		}
-		if e.Test == "" || strings.Contains(e.Test, "/") {
+		if e.Test == "" {
+			continue
+		}
+		// A subtest counts under its top-level test: one skipped is a skipped test of it, even
+		// when the test itself passes.
+		if i := strings.Index(e.Test, "/"); i >= 0 {
+			if e.Action == "skip" {
+				subSkip[e.Test[:i]] = true
+			}
 			continue
 		}
 		switch e.Action {
@@ -1001,6 +1010,9 @@ func events(names []string) int {
 			a = "fail"
 			if f, ok := final[n]; ok {
 				a = f
+			}
+			if a == "pass" && subSkip[n] {
+				a = "skip"
 			}
 		}
 		fmt.Println(n, a)
@@ -1107,7 +1119,8 @@ js_run() { # js_run <tree> <path> <package dir>
     (cd "$1/$3" && CI=1 NO_COLOR=1 FORCE_COLOR=0 "$bin" --ci --json --outputFile="$report" --runTestsByPath "$rel") >>"$work/out" 2>&1; rc=$?
   fi
   [ -f "$report" ] || { res=absent; return; }
-  # Only the report's entry for the declared file counts; any other entry is ignored.
+  # Only the report's entries for the declared file count, every one of them (a runner of several
+  # projects reports a file once per project that takes it); any other entry is ignored.
   res=$(node -e '
     const fs = require("fs"), path = require("path");
     const real = (p) => { try { return fs.realpathSync(p); } catch (e) { return path.resolve(p); } };
@@ -1115,17 +1128,20 @@ js_run() { # js_run <tree> <path> <package dir>
     let r;
     try { r = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch (e) { console.log("absent"); process.exit(0); }
     const all = r && Array.isArray(r.testResults) ? r.testResults : [];
-    const e = all.find((x) => x && typeof x.name === "string" && real(x.name) === want);
-    if (!e) { console.log("absent"); process.exit(0); }
-    const a = Array.isArray(e.assertionResults) ? e.assertionResults : [];
-    let p = 0, f = 0, s = 0;
-    for (const x of a) {
-      if (x && x.status === "passed") p++;
-      else if (x && x.status === "failed") f++;
-      else s++;
+    const mine = all.filter((x) => x && typeof x.name === "string" && real(x.name) === want);
+    if (mine.length === 0) { console.log("absent"); process.exit(0); }
+    let p = 0, f = 0, s = 0, broken = false;
+    for (const e of mine) {
+      const a = Array.isArray(e.assertionResults) ? e.assertionResults : [];
+      let ef = 0;
+      for (const x of a) {
+        if (x && x.status === "passed") p++;
+        else if (x && x.status === "failed") { f++; ef++; }
+        else s++;
+      }
+      if (e.status === "failed" && ef === 0) broken = true;
     }
-    if (e.status === "failed" && f === 0) { console.log("broken"); process.exit(0); }
-    console.log(`counts ${p} ${f} ${s}`);
+    console.log(broken ? "broken" : `counts ${p} ${f} ${s}`);
   ' "$report" "$1/$2" 2>>"$work/out") || res=absent
 }
 # judge_tc <path>: judges $res at the test commit; returns 1 when the path cannot be run here at
