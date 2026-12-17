@@ -83,9 +83,13 @@ fn hook(dir: &Path, command: &str) -> (i32, String) {
         "cwd": dir,
     })
     .to_string();
+    // No user config of tox from this machine (Issue 2336).
+    let home = tempfile::tempdir().expect("home");
     let mut child = Command::new(env!("CARGO_BIN_EXE_makiba"))
         .args(["hook", "full-suite"])
         .env("CLAUDE_PROJECT_DIR", dir)
+        .env("HOME", home.path())
+        .env_remove("XDG_CONFIG_HOME")
         .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

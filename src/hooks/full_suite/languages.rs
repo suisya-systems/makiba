@@ -411,7 +411,9 @@ pub(super) fn set_folder(dir: &Path, command: &str) {
 /// and macOS, `<folder>/tox/config.ini` under `$XDG_CONFIG_HOME`, `~/.config` and
 /// `~/Library/Application Support`; an entry that cannot be judged absent counts, and so does an
 /// unknown home. `TOX_USER_CONFIG_FILE` is a `TOX_` variable, read by `tox_env_set`. Read only
-/// where a folder was set, as `moved()` is.
+/// where a folder was set, as `moved()` is. The homes are the hook's own: a value the Bash tool's
+/// shell sets from its profile is not seen, as for `TOX_` variables, nor a file the same command
+/// line writes before tox runs.
 fn tox_user_config() -> bool {
     let Some(dir) = folder() else {
         return false;
