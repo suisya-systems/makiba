@@ -344,6 +344,7 @@ pub(super) fn set_folder(dir: &Path, command: &str) {
         "-F",
         "--root",
         "--workdir",
+        "--chdir",
     ];
     let option = |w: &str| MOVING.contains(&w.split_once('=').map_or(w, |(n, _)| n));
     let moved = match words::simple_commands(command) {
@@ -389,7 +390,11 @@ fn test_script_is_a_runner() -> Result<Vec<String>, ()> {
     let Some(dir) = folder() else {
         return Ok(Vec::new());
     };
-    let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else {
+    // npm reads the nearest package.json of the folder or its parents.
+    let Some(text) = dir
+        .ancestors()
+        .find_map(|d| std::fs::read_to_string(d.join("package.json")).ok())
+    else {
         return Ok(Vec::new());
     };
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -399,24 +404,10 @@ fn test_script_is_a_runner() -> Result<Vec<String>, ()> {
         return Ok(Vec::new());
     };
     // npm runs `pretest` and `posttest` around `test`, without the forwarded words.
+    // A hook may run any suite or another script, and none is read: one is the full suite.
     for hook in ["pretest", "posttest"] {
-        if let Some(h) = json.pointer(&format!("/scripts/{hook}")) {
-            // A hook may run any suite, or another script: only one command of a program known
-            // to run no tests is verified.
-            let harmless = h.as_str().is_some_and(|h| {
-                words::simple_commands(h).is_ok_and(|cs| {
-                    matches!(cs.as_slice(), [c] if !c.iter().any(|w| w.value.contains(['$', '`']))
-                    && c.iter().find(|w| !words::is_assignment(w)).is_some_and(|w| {
-                        matches!(
-                            words::base(&w.value).as_str(),
-                            "tsc" | "eslint" | "prettier" | "rimraf" | "echo" | "true"
-                        )
-                    }))
-                })
-            });
-            if !harmless {
-                return Err(());
-            }
+        if json.pointer(&format!("/scripts/{hook}")).is_some() {
+            return Err(());
         }
     }
     let Some(line) = line.as_str() else {
@@ -501,16 +492,22 @@ fn tox_narrows(before: &[Tok], after: &[Tok]) -> bool {
         .filter_map(|f| std::fs::read_to_string(f).ok())
         .collect();
     if files.is_empty() {
-        for (name, section) in [
-            ("tox.ini", ""),
-            ("tox.toml", ""),
-            ("setup.cfg", "[tox:tox]"),
-            ("pyproject.toml", "[tool.tox"),
-        ] {
-            if let Ok(text) = std::fs::read_to_string(dir.join(name))
-                && text.contains(section)
-            {
-                configs.push(text);
+        // tox looks in the folder and then in its parents; the first folder with a config wins.
+        for dir in dir.ancestors() {
+            for (name, section) in [
+                ("tox.ini", ""),
+                ("tox.toml", ""),
+                ("setup.cfg", "[tox:tox]"),
+                ("pyproject.toml", "[tool.tox"),
+            ] {
+                if let Ok(text) = std::fs::read_to_string(dir.join(name))
+                    && text.contains(section)
+                {
+                    configs.push(text);
+                }
+            }
+            if !configs.is_empty() {
+                break;
             }
         }
     }
@@ -543,12 +540,6 @@ fn tox_narrows(before: &[Tok], after: &[Tok]) -> bool {
 enum Item {
     Word(String),
     Posargs,
-}
-
-/// Whether `s` names pytest as a word.
-fn mentions_pytest(s: &str) -> bool {
-    s.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-        .any(|t| matches!(t, "pytest" | "py.test"))
 }
 
 /// A command of an INI config (`pytest -q {posargs}`): only plain words and `{posargs}` (or
@@ -637,7 +628,8 @@ fn pytest_commands(text: &str) -> Option<Vec<Vec<Item>>> {
             }
         }
         let value = value.trim();
-        if !in_commands || value.is_empty() {
+        // A line of only the brackets and commas of a TOML array holds no command.
+        if !in_commands || value.chars().all(|c| matches!(c, '[' | ']' | ',' | ' ')) {
             continue;
         }
         let read = if value.starts_with('[') {
@@ -645,14 +637,8 @@ fn pytest_commands(text: &str) -> Option<Vec<Vec<Item>>> {
         } else {
             read_ini_command(value).map(|c| vec![c])
         };
-        match read {
-            Some(commands) => out.extend(commands.into_iter().filter(|c| {
-                c.iter()
-                    .any(|i| matches!(i, Item::Word(w) if mentions_pytest(w)))
-            })),
-            None if mentions_pytest(value) => return None,
-            None => {}
-        }
+        // A command that is not read, or is not one of the known forms of pytest, is not narrow.
+        out.extend(read?);
     }
     Some(out)
 }
@@ -662,11 +648,15 @@ fn pytest_commands(text: &str) -> Option<Vec<Vec<Item>>> {
 /// together are read as the arguments of a run (so `pytest tests {posargs}` and `pytest --ignore
 /// {posargs}` do not narrow).
 fn command_narrows(cmd: &[Item], forwarded: &[Tok]) -> bool {
-    let Some(at) = cmd
-        .iter()
-        .position(|i| matches!(i, Item::Word(w) if matches!(w.as_str(), "pytest" | "py.test")))
-    else {
-        return false;
+    // The known forms: `pytest ...`, `py.test ...` and `python -m pytest ...`.
+    let word = |n: usize| match cmd.get(n) {
+        Some(Item::Word(w)) => w.as_str(),
+        _ => "",
+    };
+    let at = match (word(0), word(1), word(2)) {
+        ("pytest" | "py.test", _, _) => 0,
+        ("python" | "python3", "-m", "pytest") => 2,
+        _ => return false,
     };
     let mut toks: Vec<Tok> = Vec::new();
     let mut takes = false;

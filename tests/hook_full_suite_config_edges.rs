@@ -94,8 +94,17 @@ fn a_command_that_runs_pytest_without_posargs_is_not_narrowed() {
         ),
         (
             "[testenv]\ncommands =\n    pip check\n    pytest {posargs}\n",
-            0,
+            2,
         ),
+        (
+            "[testenv]\ncommands = pytest {posargs}\ncommands_post = cargo test\n",
+            2,
+        ),
+        (
+            "[testenv]\ncommands =\n    pytest {posargs}\n    cargo test\n",
+            2,
+        ),
+        ("[testenv]\ncommands = python -m pytest -q {posargs}\n", 0),
     ] {
         std::fs::write(d.join("tox.ini"), ini).unwrap();
         check(d, &["tox -- tests/test_a.py"], want);
@@ -267,6 +276,53 @@ fn a_tox_override_may_replace_the_commands() {
 }
 
 #[test]
+fn a_config_in_a_parent_folder_is_read() {
+    let w = repo();
+    let sub = w.path().join("pkg");
+    std::fs::create_dir_all(&sub).unwrap();
+    let run = |command: &str| {
+        let payload = serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+            "cwd": sub,
+        })
+        .to_string();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_makiba"))
+            .args(["hook", "full-suite"])
+            .current_dir(&sub)
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn makiba");
+        let _ = child.stdin.take().unwrap().write_all(payload.as_bytes());
+        child.wait_with_output().unwrap().status.code().unwrap()
+    };
+    std::fs::write(
+        w.path().join("package.json"),
+        "{\"scripts\": {\"test\": \"vitest run && eslint .\"}}",
+    )
+    .unwrap();
+    std::fs::write(w.path().join("tox.ini"), "[testenv]\ncommands = pytest\n").unwrap();
+    assert_eq!(run("npm test -- src/a.test.ts"), 2);
+    assert_eq!(run("tox -- tests/test_a.py"), 2);
+}
+
+#[test]
+fn a_wrapper_that_changes_folder_is_seen() {
+    let w = repo();
+    check(
+        w.path(),
+        &[
+            "env --chdir sub npm test -- src/a.test.ts",
+            "env --chdir=sub tox -- tests/test_a.py",
+        ],
+        2,
+    );
+}
+
+#[test]
 fn a_lifecycle_script_that_calls_another_script_is_not_verified() {
     let w = repo();
     let d = w.path();
@@ -302,7 +358,11 @@ fn a_lifecycle_script_that_runs_a_suite_is_not_narrowed() {
             serde_json::json!({"test": "jest", "posttest": "vitest run"}),
             2,
         ),
-        (serde_json::json!({"test": "jest", "pretest": "tsc"}), 0),
+        (serde_json::json!({"test": "jest", "pretest": "tsc"}), 2),
+        (
+            serde_json::json!({"test": "jest", "pretest": "cargo test"}),
+            2,
+        ),
     ] {
         std::fs::write(
             d.join("package.json"),
