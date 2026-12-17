@@ -411,6 +411,7 @@ fn a_ruleset_alone_is_made_without_the_doors_apply() {
     org.registered();
     org.set("required_checks", "lint,tests", Some("alone"));
     org.set("merge_approval_mode", "human", Some("alone"));
+    org.set("repository_mode", "adapt", Some("alone"));
     let out = org.setup("y\n");
     has_line(&out, &format!("1. {RULESET}"));
     // The answer is not echoed, so the result follows the question on its line.
