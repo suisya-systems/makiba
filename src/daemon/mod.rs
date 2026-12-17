@@ -157,6 +157,24 @@ pub(crate) fn connect_base(state: &Path) -> Box<dyn Base> {
     crate::base::connect_session_as(&session, Duration::from_secs(10), &org.to_string_lossy())
 }
 
+/// The reader of the secretary's conversation that confirms a push to it (Issue 2298): the launch
+/// agent's `message_ids_seen` of the conversation of a launch, run in `<state>/secretary` as
+/// `unasked::SecretaryTurns` reads it. A launch with no identity has no conversation to read.
+fn secretary_seen(state: &Path) -> delivery::SeenReader {
+    let agent = crate::agents::by_name(
+        &std::env::var(door::LAUNCH_AGENT_ENV)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "claude_code".into()),
+    );
+    let folder = state.join("secretary");
+    Box::new(move |spawn| {
+        agent
+            .as_ref()?
+            .message_ids_seen(&folder, &crate::agents::session_id(spawn?))
+    })
+}
+
 pub fn main() -> ExitCode {
     let dir = state_dir();
     let door = match door::Config::from_env() {
@@ -172,7 +190,7 @@ pub fn main() -> ExitCode {
     // Issue 563: the secretary's channel server watches makibad by the heartbeat's age.
     let hub = crate::channel::Hub::new(move |token| door::agent_of(&db, token))
         .with_beat(move || crate::status_local::heartbeat_age_at(&beat_db));
-    let delivery = Delivery::new(Box::new(hub.clone()));
+    let delivery = Delivery::new(Box::new(hub.clone())).with_seen(secretary_seen(&dir));
     match serve(&dir, &|| connect_base(&dir), delivery, Some((door, hub))) {
         Ok(Stopped::Signal) => ExitCode::SUCCESS,
         Ok(Stopped::Restart) => restart_exec(),

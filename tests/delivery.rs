@@ -16,8 +16,8 @@
 mod common;
 
 use common::makibad;
-use makiba::agents::Agent;
 use makiba::agents::fake::Fake;
+use makiba::agents::{Agent, Seen};
 use makiba::base::stub::Stub;
 use makiba::base::{
     Base, BaseDenies, BaseError, BaseInfo, EventStream, LaunchSpec, Terminal, TerminalRef,
@@ -160,8 +160,25 @@ fn child_daemon() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(10_000);
     let typed = dir.join("typed.log");
-    let delivery =
-        Delivery::new(Box::new(TestChannel::from_env())).with_window(Duration::from_millis(window));
+    // Issue 2298: what the secretary's conversation shows, as the parent writes it (`show`).
+    let seen = std::env::var_os("MAKIBA_DELIVERY_SEEN").map(PathBuf::from);
+    let delivery = Delivery::new(Box::new(TestChannel::from_env()))
+        .with_window(Duration::from_millis(window))
+        .with_seen(Box::new(move |spawn| {
+            let text = std::fs::read_to_string(seen.as_ref()?).unwrap_or_default();
+            Some(
+                text.lines()
+                    .filter_map(|l| {
+                        let mut f = l.split(' ');
+                        let (s, id, at) = (f.next()?, f.next()?, f.next()?);
+                        (s == spawn.unwrap_or("-")).then(|| Seen {
+                            id: id.parse().unwrap(),
+                            at: at.to_string(),
+                        })
+                    })
+                    .collect(),
+            )
+        }));
     let _ = makibad::run_with(
         &dir,
         &|| {
@@ -254,6 +271,7 @@ impl Scenario {
             .env("MAKIBA_DELIVERY_CHANNELS", channels)
             .env("MAKIBA_DELIVERY_WINDOW_MS", window_ms.to_string())
             .env("MAKIBA_DELIVERY_RECEIPTS", &self.receipts)
+            .env("MAKIBA_DELIVERY_SEEN", self.dir.join("seen.txt"))
             .env_remove("MAKIBA_DELIVERY_CRASH")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -276,6 +294,24 @@ impl Scenario {
                 ..Default::default()
             })
             .unwrap();
+    }
+
+    /// Issue 2298: the secretary's conversation of launch `spawn` (`None`: a launch with no
+    /// identity) shows message `id`, written now.
+    fn show(&self, spawn: Option<&str>, id: i64) {
+        let at: String = self
+            .w
+            .conn()
+            .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("seen.txt"))
+            .unwrap();
+        writeln!(f, "{} {id} {at}", spawn.unwrap_or("-")).unwrap();
     }
 
     /// A stored message and its `pending` ledger row, as `send` leaves them (spec section 5.4).
@@ -388,8 +424,9 @@ fn a_message_to_an_idle_recipient_is_pushed_once_and_confirmed_by_a_turn_start()
     assert_eq!((before.status.as_str(), before.attempt), ("pending", 1));
     assert!(before.last_attempt_at.is_some() && before.delivered_at.is_none());
 
-    // The agent starts a turn.
+    // The agent starts a turn on the message: its conversation shows it (Issue 2298).
     s.status("secretary", None, "working");
+    s.show(None, id);
     let after = wait("the row to be delivered", || {
         let l = s.ledger(id);
         (l.status == "delivered").then_some(l)
@@ -436,9 +473,11 @@ fn a_message_pushed_while_the_recipient_is_working_stays_pending() {
     // The channel reaches a working recipient at once.
     s.wait_pushed(1);
     s.wait_attempt(id, 1);
-    // Its turn ends and another starts: that does not say the push was read.
+    // Its turn ends and another starts: that does not say the push was read. The conversation
+    // shows another message only (Issue 2298).
     s.status("secretary", None, "idle");
     s.status("secretary", None, "working");
+    s.show(None, id + 1000);
     pause(900);
 
     let l = s.ledger(id);

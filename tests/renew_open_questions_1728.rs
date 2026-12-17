@@ -4,8 +4,9 @@
 //! them into a channel that records what it was handed, and the renewal is its `renew` row with
 //! a verified launch, stepped by one `Secretary::pass`. The new secretary reads with `inbox`.
 
+use makiba::agents::Seen;
 use makiba::base::stub::Stub;
-use makiba::daemon::delivery::{Channel, Delivery};
+use makiba::daemon::delivery::{Channel, Delivery, SeenReader};
 use makiba::daemon::door::{Door, issue_key};
 use makiba::daemon::inbox::inbox;
 use makiba::daemon::secretary::Secretary;
@@ -34,6 +35,8 @@ struct Org {
     w: StateWriter,
     door: Door,
     secretary: String,
+    /// Issue 2298: what the old secretary's conversation shows.
+    shown: Arc<Mutex<Vec<Seen>>>,
 }
 
 impl Org {
@@ -59,7 +62,29 @@ impl Org {
             w,
             door,
             secretary,
+            shown: Arc::default(),
         }
+    }
+
+    /// Issue 2298: the reader of the secretary's conversation, which shows what `show` wrote for
+    /// the old secretary's launch only.
+    fn seen(&self) -> SeenReader {
+        let shown = Arc::clone(&self.shown);
+        Box::new(move |spawn| {
+            (spawn == Some("old-secretary")).then(|| shown.lock().unwrap().clone())
+        })
+    }
+
+    /// Issue 2298: the old secretary's conversation shows message `id`, written now.
+    fn show(&self, id: i64) {
+        let at: String = self
+            .w
+            .conn()
+            .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        self.shown.lock().unwrap().push(Seen { id, at });
     }
 
     /// A run at work, and its worker's key.
@@ -254,9 +279,11 @@ fn a_question_the_replaced_secretarys_turn_confirmed_is_pushed_again() {
     org.old_secretary_is("done");
     let question = org.report(&worker, "t1", "blocked");
     let taken = Taken::default();
-    let mut delivery = Delivery::new(Box::new(taken.clone()));
+    let mut delivery = Delivery::new(Box::new(taken.clone())).with_seen(org.seen());
     delivery.pass(&org.w).unwrap();
     org.old_secretary_is("working");
+    // Issue 2298: its conversation shows the question.
+    org.show(question);
     delivery.pass(&org.w).unwrap();
     assert!(org.new_box().is_empty(), "the push was not confirmed");
 
@@ -279,9 +306,11 @@ fn a_late_confirmation_of_the_replaced_secretary_does_not_take_the_question() {
     org.old_secretary_is("done");
     let question = org.report(&worker, "t1", "blocked");
     let taken = Taken::default();
-    let mut delivery = Delivery::new(Box::new(taken.clone()));
+    let mut delivery = Delivery::new(Box::new(taken.clone())).with_seen(org.seen());
     delivery.pass(&org.w).unwrap();
     org.old_secretary_is("working");
+    // Issue 2298: its conversation shows the question.
+    org.show(question);
 
     org.renew();
     delivery.pass(&org.w).unwrap();
