@@ -1061,6 +1061,7 @@ fn more_args(v: Verb) -> &'static [&'static str] {
             "commit",
             "read",
             "asking",
+            "repository_mode",
         ],
         _ => &[],
     }
@@ -4995,6 +4996,48 @@ fn asking_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> R
         set_asking(w, actor, project, &settings).map_err(internal)?;
         level
     };
+    Ok(json!({"key": key, "project": project, "value": value}))
+}
+
+/// `config get|set repository_mode --project <slug>` (Issue 2327): `adapt` or `limits`, null while
+/// the person has not chosen; never inferred. Only the person's own key sets it (as `triage_lane`:
+/// the operator, who has the person's role with a key of its own, is refused too). A set is a
+/// `config_set` event, which every read takes the newest of.
+fn repository_mode_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = super::settings::REPOSITORY_MODE_KEY;
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    if action == "get" {
+        let value = super::language::get(w.conn(), project, key).map_err(internal)?;
+        return Ok(json!({"key": key, "project": project, "value": value}));
+    }
+    if actor != crate::spec::AGENT_PERSON {
+        return Err(refuse(
+            ErrorKind::Denied,
+            format!("only the person sets {key}, with the person key"),
+            format!("the person runs makiba config set {key} in their own shell"),
+        ));
+    }
+    let value = str_arg(args, "value")?;
+    if !super::settings::REPOSITORY_MODES.contains(&value) {
+        return Err(usage(format!(
+            "{key} is one of {}, not {value:?}",
+            super::settings::REPOSITORY_MODES.join(", ")
+        )));
+    }
+    active_project(w, project)?;
+    write_event(
+        w,
+        "config_set",
+        actor,
+        None,
+        &json!({"project": project, "key": key, "value": value}),
+    )
+    .map_err(internal)?;
     Ok(json!({"key": key, "project": project, "value": value}))
 }
 

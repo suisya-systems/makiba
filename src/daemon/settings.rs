@@ -23,6 +23,13 @@ pub const TRIAGE_LANE_KEY: &str = "triage_lane";
 /// Its value when never set.
 pub const TRIAGE_LANE_DEFAULT: &str = "off";
 
+/// Issue 2327: whether makiba proposes changes to a project's repository settings (`adapt`) or
+/// works within what they are (`limits`). Never inferred: unset until the person chooses.
+pub const REPOSITORY_MODE_KEY: &str = "repository_mode";
+
+/// The values of [`REPOSITORY_MODE_KEY`], in the order setup asks them.
+pub const REPOSITORY_MODES: [&str; 2] = ["adapt", "limits"];
+
 pub enum Kind {
     /// One of these values; the words of a value are the row of this prefix and the value.
     Choice(fn() -> Vec<&'static str>, &'static str),
@@ -83,6 +90,10 @@ fn asking() -> Vec<&'static str> {
         .collect()
 }
 
+fn repository_modes() -> Vec<&'static str> {
+    REPOSITORY_MODES.to_vec()
+}
+
 fn on_off() -> Vec<&'static str> {
     vec!["on", "off"]
 }
@@ -90,7 +101,7 @@ fn on_off() -> Vec<&'static str> {
 const LANG: &str = "settings.lang.";
 
 /// Every setting `config` knows (spec section 12).
-pub static SETTINGS: [Setting; 14] = [
+pub static SETTINGS: [Setting; 15] = [
     setting(
         CAPACITY_KEY,
         false,
@@ -156,6 +167,12 @@ pub static SETTINGS: [Setting; 14] = [
     loosening(
         setting(ASKING_KEY, true, Kind::Choice(asking, "asking."), true),
         Loosens::Values(&["flagged", "fewest"]),
+    ),
+    setting(
+        REPOSITORY_MODE_KEY,
+        true,
+        Kind::Choice(repository_modes, "setting.repository_mode."),
+        true,
     ),
     // Issue 2151: `on` starts work with no range approval of the person's.
     loosening(

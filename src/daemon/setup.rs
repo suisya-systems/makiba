@@ -873,13 +873,16 @@ fn apply(
     slug: Option<&str>,
     read: i64,
     count: usize,
-    asking: Option<&str>,
+    (asking, mode): (Option<&str>, Option<&str>),
     door: &mut dyn FnMut(&str, Value) -> Result<Value, Failure>,
     out: &mut dyn Write,
 ) -> Result<(), Failure> {
     let mut args = json!({"action": "apply", "repo": repo, "read": read});
     if let Some(a) = asking {
         args["asking"] = a.into();
+    }
+    if let Some(m) = mode {
+        args["repository_mode"] = m.into();
     }
     if let Some(s) = slug {
         args["slug"] = s.into();
@@ -921,7 +924,7 @@ pub fn apply_read(
     } else if !asked(report, items.len(), input, out)? {
         return Ok(());
     }
-    apply(repo, Some(slug), read, items.len(), None, door, out)
+    apply(repo, Some(slug), read, items.len(), (None, None), door, out)
 }
 
 /// What [`read_proposal`] read: the proposal as it is kept, and what only the report says.
@@ -935,6 +938,8 @@ pub(super) struct Reading {
     /// 1726).
     lang: String,
     choose: bool,
+    /// Issue 2327: whether the project's `repository_mode` is still to be chosen.
+    choose_mode: bool,
     trust_list: bool,
     /// What the pull request of Issue 1869 needs from the read: the file list is whole, its test
     /// folders, and the signers file's object id.
@@ -1098,8 +1103,24 @@ pub(super) fn read_proposal(
     let whole = ready.whole;
     let test_folders = ready.test_folders.clone();
     let signers = ready.signers.clone();
-    let history = matches!(&ready.branch.rules, Ok((_, missing)) if !missing.is_empty());
-    let required = required_read(&ready.branch);
+    // Issue 2327: the project's `repository_mode` as the status read shows it (null: not chosen).
+    let repository_mode = chosen.as_ref().and_then(|(s, _)| {
+        status["projects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["slug"] == json!(s))
+            .and_then(|p| p["repository_mode"].as_str())
+    });
+    // `limits`: makiba changes no repository setting, so it proposes no ruleset and no checks.
+    let limits = repository_mode == Some("limits");
+    let history = !limits && matches!(&ready.branch.rules, Ok((_, missing)) if !missing.is_empty());
+    let required = if limits {
+        None
+    } else {
+        required_read(&ready.branch)
+    };
+    let choose_mode = chosen.is_some() && repository_mode.is_none();
     // Issue 1996: each tool group the files show with an entry the kept list lacks.
     let reads_read = stored_reads.clone().unwrap_or_default();
     let reads: Vec<Value> = match &stored_reads {
@@ -1173,6 +1194,7 @@ pub(super) fn read_proposal(
                 .flatten()
                 .any(|p| p["slug"] == json!(s) && p["merge_approval_mode_set"].is_string())
         }),
+        choose_mode,
         trust_list,
         whole,
         test_folders,
@@ -1361,7 +1383,7 @@ pub fn apply_read_offering(
     } else if !asked(report, all.len(), input, out)? {
         return Ok(());
     }
-    apply(repo, Some(slug), read, items.len(), None, door, out)?;
+    apply(repo, Some(slug), read, items.len(), (None, None), door, out)?;
     apply_after(&record, gh, offer, door, out, first)
 }
 
@@ -1436,14 +1458,29 @@ fn apply_after(
     }
     let mut k = first - 1;
     let checks = &record["checks"];
-    if checks.is_object() {
-        k += 1;
-        let (value, had) = (text(checks, "value"), text(checks, "had"));
-        apply_checks(k, text(record, "slug"), value, had, door, out);
-    }
-    if record["ruleset"] == json!(true) {
-        k += 1;
-        apply_ruleset(k, gh, repo, out);
+    let ruleset = record["ruleset"] == json!(true);
+    // Issue 2327: a project set to `limits` since this read was kept changes no repository
+    // setting; the mode is read again here, and a read that fails applies nothing.
+    let slug = text(record, "slug");
+    if (checks.is_object() || ruleset) && !slug.is_empty() && mode_is_limits(slug, door)? {
+        let status = door("status", json!({}))?;
+        let lang = status["conversation_language"].as_str().unwrap_or("en");
+        let _ = writeln!(
+            out,
+            "{}",
+            crate::words::Words::new(lang).get("repomode.skipped")
+        );
+        k += usize::from(checks.is_object()) + usize::from(ruleset);
+    } else {
+        if checks.is_object() {
+            k += 1;
+            let (value, had) = (text(checks, "value"), text(checks, "had"));
+            apply_checks(k, slug, value, had, door, out);
+        }
+        if ruleset {
+            k += 1;
+            apply_ruleset(k, gh, repo, out);
+        }
     }
     if pull_adds(record).is_none() {
         return Ok(());
@@ -2002,6 +2039,7 @@ pub fn run_offering(
         branch,
         lang,
         choose,
+        choose_mode,
         trust_list,
         whole,
         test_folders,
@@ -2046,6 +2084,8 @@ pub fn run_offering(
     }
     // A door of an older makibad takes no answer, so it is not asked for.
     let choose = choose && kept["asking"] == json!(true);
+    // Issue 2327: a door of an older makibad takes no repository mode, so it is not asked for.
+    let choose_mode = choose_mode && kept["repository_mode"] == json!(true);
     let read = kept["read"]
         .as_i64()
         .ok_or_else(|| (ErrorKind::Internal, "the door gave no read number".into()))?;
@@ -2129,15 +2169,32 @@ pub fn run_offering(
     } else {
         None
     };
-    if n > 0 || asking.is_some() {
-        apply(repo, None, read, n, asking, door, out)?;
+    let mode = if choose_mode {
+        ask_repository_mode(&words, input, out)?
+    } else {
+        None
+    };
+    if n > 0 || asking.is_some() || mode.is_some() {
+        apply(repo, None, read, n, (asking, mode), door, out)?;
     }
     let mut k = n;
-    if let Some((p, value, had)) = &checks {
+    // Issue 2327: `limits` chosen just now ends what was proposed under the question before it:
+    // makiba changes no repository setting.
+    // A mode set to `limits` meanwhile (the person's `config set` in another shell, while the
+    // question stood) counts the same: it is read again here, not taken from the first read.
+    let stored_limits = match &project {
+        Some(p) if mode.is_none() && (checks.is_some() || history) => mode_is_limits(p, door)?,
+        _ => false,
+    };
+    let limits_now = mode == Some("limits") || stored_limits;
+    if limits_now && (checks.is_some() || history) {
+        let _ = writeln!(out, "{}", words.get("repomode.skipped"));
+    }
+    if let Some((p, value, had)) = checks.as_ref().filter(|_| !limits_now) {
         k += 1;
         apply_checks(k, p, value, had, door, out);
     }
-    if history {
+    if history && !limits_now {
         k += 1;
         apply_ruleset(k, gh, repo, out);
     }
@@ -2146,6 +2203,14 @@ pub fn run_offering(
             "asking.later"
         } else {
             "asking.set"
+        };
+        let _ = writeln!(out, "{}", words.get(when));
+    }
+    if mode.is_some() {
+        let when = if register {
+            "repomode.later"
+        } else {
+            "repomode.set"
         };
         let _ = writeln!(out, "{}", words.get(when));
     }
@@ -2401,6 +2466,53 @@ fn ask_asking(
     Ok(name)
 }
 
+/// Issue 2327: whether the stored `repository_mode` of `project` is `limits`, read now. A read
+/// that fails is the caller's error, so nothing is changed on a mode that cannot be told.
+fn mode_is_limits(
+    project: &str,
+    door: &mut dyn FnMut(&str, Value) -> Result<Value, Failure>,
+) -> Result<bool, Failure> {
+    let got = door(
+        "config",
+        json!({"action": "get", "key": "repository_mode", "project": project}),
+    )?;
+    Ok(got["value"] == json!("limits"))
+}
+
+/// Issue 2327: ask whether makiba may propose changes to the repository's settings: the name of
+/// the answer in `settings::REPOSITORY_MODES`, None for any other answer.
+fn ask_repository_mode(
+    words: &crate::words::Words,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<Option<&'static str>, Failure> {
+    let modes = super::settings::REPOSITORY_MODES;
+    let mut text = format!("\n{}\n", words.get("repomode.question"));
+    for (i, name) in modes.iter().enumerate() {
+        text.push_str(&format!(
+            "{}. {}\n",
+            i + 1,
+            words.get(&format!("repomode.{name}"))
+        ));
+    }
+    text.push_str(&format!("{} ", words.get("repomode.type")));
+    show(&text, out)?;
+    let mut answer = String::new();
+    let typed = match input.read_line(&mut answer) {
+        Ok(_) => answer.trim(),
+        Err(_) => "",
+    };
+    let name = modes
+        .iter()
+        .enumerate()
+        .find(|(i, _)| typed == (i + 1).to_string())
+        .map(|(_, name)| *name);
+    if name.is_none() {
+        let _ = writeln!(out, "\n{}", words.get("repomode.unset"));
+    }
+    Ok(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2435,6 +2547,53 @@ mod tests {
         }
         assert_eq!(repo_named(""), "");
         assert_eq!(repo_named("/srv/git/Shop"), "/srv/git/shop");
+    }
+
+    /// Issue 2327: a kept read applied after the project was set to `limits` applies neither its
+    /// checks nor its ruleset, and one whose mode cannot be read applies nothing.
+    #[test]
+    fn a_kept_read_applied_under_limits_changes_no_repository_setting() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("posts");
+        let gh = dir.path().join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *' -X '*) echo \"$*\" >> '{}'; exit 0;; esac\necho '{{\"default_branch\": \"main\"}}'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let record = json!({"repo": "acme/shop", "slug": "shop", "branch": "main",
+            "checks": {"value": "tests", "had": ""}, "ruleset": true});
+        let offer = Offer {
+            signer: Err("none".into()),
+        };
+        let gh = gh.display().to_string();
+        for (mode, outcome) in [(Some("limits"), "ok"), (None, "err")] {
+            let mut sets = 0;
+            let mut door = |verb: &str, args: Value| -> Result<Value, Failure> {
+                match (verb, args["action"].as_str()) {
+                    ("config", Some("get")) if outcome == "err" => {
+                        Err((ErrorKind::Internal, "cannot read".into()))
+                    }
+                    ("config", Some("get")) => Ok(json!({"value": mode})),
+                    ("status", _) => Ok(json!({"conversation_language": "en"})),
+                    _ => {
+                        sets += 1;
+                        Ok(json!({}))
+                    }
+                }
+            };
+            let mut out = Vec::new();
+            let r = apply_after(&record, &gh, &offer, &mut door, &mut out, 1);
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!(r.is_ok(), outcome == "ok", "{mode:?}: {r:?} {out}");
+            assert_eq!(sets, 0, "{mode:?}: {out}");
+            assert!(!log.exists(), "{mode:?}: a write was made: {out}");
+        }
     }
 
     #[test]

@@ -108,6 +108,9 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if key == super::gate::MODE_KEY {
         return mode_setting(w, actor, action, args);
     }
+    if key == super::settings::REPOSITORY_MODE_KEY {
+        return repository_mode_setting(w, actor, action, args);
+    }
     if key == super::settings::TRIAGE_LANE_KEY {
         return triage_lane_setting(w, actor, action, args);
     }
