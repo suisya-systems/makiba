@@ -2376,6 +2376,8 @@ fn pass(
     };
     // Issue 2214: whether the other model's program fell back because its model was unavailable.
     let mut other_unavailable = false;
+    // Issue 2342: whether it fell back because its run was cut short before it read anything.
+    let mut other_cut = false;
     let fallback_reason = match &plan.other {
         Ok(program) => match run_other(
             &boundary, program, places, snap, design, question, until, attempt,
@@ -2394,6 +2396,7 @@ fn pass(
                     return withheld(asked_only(a, asks, design));
                 }
                 other_unavailable = a.unavailable;
+                other_cut = a.cut;
                 let why = match (a.unavailable, a.reason) {
                     (true, Some(r)) => r,
                     _ => why,
@@ -2435,13 +2438,21 @@ fn pass(
                     .reason
                     .map(|r| format!("{fallback_reason}; the fresh session failed: {r}"));
             }
+            // Issue 2342: likewise a pass whose codex run was cut, when the fresh session failed
+            // before reading too: the pass was cut, not answered.
+            if other_cut && before_reading && !a.unavailable && !a.cut {
+                a.cut = true;
+                a.reason = a
+                    .reason
+                    .map(|r| format!("{fallback_reason}; the fresh session failed: {r}"));
+            }
             a
         }
         Err(e) => Answer {
             established: false,
             reader: FRESH.into(),
             fallback_reason: None,
-            reason: Some(if other_unavailable {
+            reason: Some(if other_unavailable || other_cut {
                 format!("{fallback_reason}; the fresh session could not start: {e}")
             } else {
                 format!("the fresh session could not start: {e}")
@@ -2453,7 +2464,7 @@ fn pass(
             adds_words: None,
             unavailable: other_unavailable,
             attempts: 1,
-            cut: false,
+            cut: other_cut && !other_unavailable,
         },
     };
     a.fallback_reason = Some(fallback_reason);
