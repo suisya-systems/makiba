@@ -103,6 +103,7 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "secretary_turn_read",
     "crosscheck_ended",
     "codex_round_unavailable",
+    "codex_round_ended",
 ];
 
 /// Event kinds spec section 10 names in its prose and keeps out of the folder `spec/events/`
@@ -302,13 +303,16 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.can_upgrade",
     "$.candidate_refs",
     "$.case_sum",
+    "$.cause",
     "$.command",
     "$.command_id",
     "$.complete",
+    "$.counted",
     "$.design_first",
     "$.design_only",
     "$.design_waits",
     "$.diagnostics",
+    "$.ended_recorded",
     "$.error",
     "$.event_id",
     "$.fast_forward_only",
@@ -486,6 +490,7 @@ pub const COMMAND_RESULT_PATHS: &[&str] = &[
     "$.outcome",
     "$.result",
     "$.result.closed",
+    "$.result.counted",
     "$.result.findings.blocker",
     "$.result.head",
     "$.result.kind",

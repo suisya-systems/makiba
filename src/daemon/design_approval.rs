@@ -437,13 +437,15 @@ pub fn extra_round(
         return Ok(None);
     }
     // Issue 2214: a round whose reader was unavailable was not counted; the round before it is
-    // the one judged.
+    // the one judged. Issue 2342: so is any other round answered as not counted (cut short, or
+    // ended by makibad's stop before its late answer).
     let round: Option<(i64, String)> = c
         .query_row(
             "SELECT id, result_json FROM commands
              WHERE verb = 'review' AND actor = ?1 AND status = 'done'
                AND json_extract(result_json, '$.result.kind') = 'design'
                AND COALESCE(json_extract(result_json, '$.result.verdict'), '') != 'unavailable'
+               AND COALESCE(json_extract(result_json, '$.result.counted'), 1) != 0
              ORDER BY id DESC LIMIT 1",
             [crate::spec::worker_agent_id(task)],
             |r| r.try_into(),

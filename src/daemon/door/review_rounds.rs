@@ -4,19 +4,128 @@ use super::*;
 
 // ---- review (Issue 135) -------------------------------------------------------------------------
 
+/// The starts of the rounds that are not counted: those an Issue 2214 `codex_round_unavailable`
+/// names, and those an Issue 2342 `codex_round_ended` names as not counted (a cut round, or one
+/// makibad's stop left with no answer). `rounds_used` and `head_read` both leave them out.
+const UNCOUNTED: &str = "SELECT json_extract(payload_json, '$.started') FROM events
+    WHERE (kind = 'codex_round_unavailable'
+           OR (kind = 'codex_round_ended' AND COALESCE(json_extract(payload_json, '$.counted'), 1) = 0))
+      AND json_extract(payload_json, '$.started') IS NOT NULL";
+
+/// Issue 2342: how many cut or stopped rounds of `mode` a task may have left uncounted; past
+/// that, a cut round counts (line L_K10: a bounded number of times, since a reader can end its own
+/// program from inside its sandbox).
+pub(super) const CUT_FREE: i64 = 3;
+
 /// The rounds of `mode` (`diff` or `design`) a task has started; a row without a mode is `diff`.
 fn rounds_used(w: &StateWriter, task: &str, mode: &str) -> rusqlite::Result<i64> {
-    // Issue 2214: a round whose reader was unavailable is not counted.
+    // Issue 2214: a round whose reader was unavailable is not counted; Issue 2342: nor one cut
+    // short with no answer.
     w.conn().query_row(
-        "SELECT COUNT(*) FROM events WHERE kind = 'codex_round_started'
-           AND json_extract(payload_json, '$.task') = ?1
-           AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = ?2
-           AND id NOT IN (SELECT json_extract(payload_json, '$.started') FROM events
-                          WHERE kind = 'codex_round_unavailable'
-                            AND json_extract(payload_json, '$.started') IS NOT NULL)",
+        &format!(
+            "SELECT COUNT(*) FROM events WHERE kind = 'codex_round_started'
+               AND json_extract(payload_json, '$.task') = ?1
+               AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = ?2
+               AND id NOT IN ({UNCOUNTED})"
+        ),
         params![task, mode],
         |r| r.get(0),
     )
+}
+
+/// Issue 2342: the cut or stopped rounds of `mode` the task has had left uncounted.
+fn free_cuts(w: &StateWriter, task: &str, mode: &str) -> rusqlite::Result<i64> {
+    w.conn().query_row(
+        "SELECT COUNT(*) FROM events WHERE kind = 'codex_round_ended'
+           AND json_extract(payload_json, '$.task') = ?1
+           AND json_extract(payload_json, '$.mode') = ?2
+           AND COALESCE(json_extract(payload_json, '$.counted'), 1) = 0
+           AND json_extract(payload_json, '$.cause') IN ('cut', 'stopped')",
+        params![task, mode],
+        |r| r.get(0),
+    )
+}
+
+/// Issue 2342: the end of the round whose start is `started`, written in the caller's transaction
+/// unless one is there already: the first end wins. `cause` is `cut` or `stopped` for a round that
+/// ended with no answer, which is not counted while the task has had fewer than `CUT_FREE` such
+/// rounds of its mode; else the round is counted as `counted` says. Returns the end the ledger
+/// holds: whether it counted the round, and its cause.
+#[allow(clippy::too_many_arguments)]
+fn end_round(
+    w: &StateWriter,
+    actor: &str,
+    task: &str,
+    mode: &str,
+    started: i64,
+    mut payload: Value,
+    cause: Option<&str>,
+    counted: bool,
+) -> crate::db::Result<(bool, Option<String>)> {
+    let first: Option<String> = w
+        .conn()
+        .query_row(
+            "SELECT payload_json FROM events WHERE kind = 'codex_round_ended'
+               AND json_extract(payload_json, '$.started') = ?1 ORDER BY id LIMIT 1",
+            [started],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(p) = first {
+        let p: Value = serde_json::from_str(&p).unwrap_or(Value::Null);
+        return Ok((
+            p["counted"] != json!(false),
+            p["cause"].as_str().map(String::from),
+        ));
+    }
+    let counted = match cause {
+        Some(_) => free_cuts(w, task, mode)? >= CUT_FREE,
+        None => counted,
+    };
+    payload["task"] = json!(task);
+    payload["mode"] = json!(mode);
+    payload["started"] = json!(started);
+    payload["counted"] = json!(counted);
+    if let Some(c) = cause {
+        payload["cause"] = json!(c);
+    }
+    write_event(w, "codex_round_ended", actor, Some(task), &payload)?;
+    Ok((counted, cause.map(String::from)))
+}
+
+/// Issue 2342: ends each round of `task` that a start of this code opened and nothing ended: the
+/// makibad that ran it stopped before its answer. Run in the admission's transaction, while the
+/// door holds the task in `reviewing`, so no round of the task is running.
+fn end_stopped(w: &StateWriter, actor: &str, task: &str) -> crate::db::Result<()> {
+    let open: Vec<(i64, String)> = {
+        let mut q = w.conn().prepare(
+            "SELECT id, payload_json FROM events WHERE kind = 'codex_round_started'
+               AND json_extract(payload_json, '$.task') = ?1
+               AND COALESCE(json_extract(payload_json, '$.ended_recorded'), 0) = 1
+               AND id NOT IN (SELECT json_extract(payload_json, '$.started') FROM events
+                              WHERE kind = 'codex_round_ended'
+                                AND json_extract(payload_json, '$.started') IS NOT NULL)
+             ORDER BY id",
+        )?;
+        q.query_map([task], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (started, p) in open {
+        let p: Value = serde_json::from_str(&p).unwrap_or(Value::Null);
+        let mode = p["mode"].as_str().unwrap_or("diff");
+        end_round(
+            w,
+            actor,
+            task,
+            mode,
+            started,
+            json!({"round": p["round"], "head": p["head"],
+                   "reason": "the round ended with no answer: makibad stopped while it ran"}),
+            Some("stopped"),
+            true,
+        )?;
+    }
+    Ok(())
 }
 
 /// Issue 1936: when a head no diff round has read gets its round past the allowance, as the
@@ -35,13 +144,13 @@ pub(super) fn unread_round_rule() -> String {
 /// head no round has read still gets one round.
 fn head_read(w: &StateWriter, task: &str, head: &str) -> rusqlite::Result<bool> {
     w.conn().query_row(
-        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'codex_round_started'
-           AND json_extract(payload_json, '$.task') = ?1
-           AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = 'diff'
-           AND json_extract(payload_json, '$.head') = ?2
-           AND id NOT IN (SELECT json_extract(payload_json, '$.started') FROM events
-                          WHERE kind = 'codex_round_unavailable'
-                            AND json_extract(payload_json, '$.started') IS NOT NULL))",
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'codex_round_started'
+               AND json_extract(payload_json, '$.task') = ?1
+               AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = 'diff'
+               AND json_extract(payload_json, '$.head') = ?2
+               AND id NOT IN ({UNCOUNTED}))"
+        ),
         params![task, head],
         |r| r.get(0),
     )
@@ -727,6 +836,11 @@ impl Door {
             if let Err(e) = begin_as(&w, "door review") {
                 return Err(internal(e));
             }
+            // Issue 2342: a round makibad's stop left with no answer is ended first.
+            if let Err(e) = end_stopped(&w, actor, &task) {
+                let _ = w.rollback();
+                return Err(internal(e));
+            }
             let counted = (|| -> rusqlite::Result<(i64, Option<i64>, bool)> {
                 let used = rounds_used(&w, &task, mode)?;
                 let allowed = rounds_allowed(&w, &task, mode)?;
@@ -772,6 +886,9 @@ impl Door {
                 payload["used"] = json!(used);
             } else {
                 payload["round"] = json!(used + 1);
+                // Issue 2342: this round writes a `codex_round_ended`; one with none is a round
+                // makibad's stop cut off.
+                payload["ended_recorded"] = json!(true);
             }
             if let Some(e) = &extra {
                 payload["extra"] = e["reason"].clone();
@@ -833,22 +950,54 @@ impl Door {
         // `unavailable` and is not counted: its `codex_round_unavailable` names its start, which
         // `rounds_used` and `head_read` then leave out. Should that record fail, the round stays
         // counted and is answered not established, as before.
+        // Issue 2342: every round of this code then writes its `codex_round_ended`, in one
+        // transaction with the call's record: a round cut short with no answer (`a.cut`) is not
+        // counted while the task has had fewer than `CUT_FREE` such rounds of its kind; a round
+        // makibad's stop already ended keeps that end.
         let w = self.writer();
-        let uncounted = a.unavailable
-            && !a.established
-            && started.is_some_and(|started| {
-                write_event(
-                    &w,
-                    "codex_round_unavailable",
-                    actor,
-                    Some(&task),
-                    &json!({
-                        "task": task, "mode": mode, "round": round, "head": snap.head,
-                        "started": started, "reason": a.reason,
-                    }),
-                )
-                .is_ok()
-            });
+        let in_tx = begin_as(&w, "door review answer").is_ok();
+        let write_ends = |w: &StateWriter| -> (bool, (bool, Option<String>)) {
+            let uncounted = a.unavailable
+                && !a.established
+                && started.is_some_and(|started| {
+                    write_event(
+                        w,
+                        "codex_round_unavailable",
+                        actor,
+                        Some(&task),
+                        &json!({
+                            "task": task, "mode": mode, "round": round, "head": snap.head,
+                            "started": started, "reason": a.reason,
+                        }),
+                    )
+                    .is_ok()
+                });
+            let verdict = if a.established {
+                "passed"
+            } else if uncounted {
+                "unavailable"
+            } else {
+                "not-established"
+            };
+            let end = started
+                .and_then(|started| {
+                    end_round(
+                        w,
+                        actor,
+                        &task,
+                        mode,
+                        started,
+                        json!({"round": round, "head": snap.head, "verdict": verdict,
+                               "reason": a.reason}),
+                        a.cut.then_some("cut"),
+                        !uncounted,
+                    )
+                    .ok()
+                })
+                .unwrap_or((!uncounted, None));
+            (uncounted, end)
+        };
+        let (uncounted, (counted, _cause)) = write_ends(&w);
         let findings = a
             .findings
             .map(|[b, ma, mi]| json!({"blocker": b, "major": ma, "minor": mi}));
@@ -870,8 +1019,11 @@ impl Door {
             "text": a.text,
             "attempts": a.attempts,
         });
-        if uncounted {
+        if uncounted || !counted {
             answer["counted"] = json!(false);
+        }
+        if a.cut {
+            answer["cut"] = json!(true);
         }
         if let Some(e) = extra {
             answer["extra"] = e["reason"].clone();
@@ -895,9 +1047,17 @@ impl Door {
         if !design && snap.refactor.is_some() {
             answer["refactor_claimed"] = json!(true);
         }
-        if let Some(r) = a.reason {
+        if let Some(r) = &a.reason {
             answer["reason"] = json!(r);
         }
-        fail(&w, Ok(answer))
+        let r: Response = Ok(answer);
+        let recorded = record(&w, actor, "review", args, idem, &r);
+        if in_tx && (!recorded || w.commit().is_err()) {
+            // The end and the record went together; the end is written again alone, so that a
+            // failed record does not leave the round to be read as stopped.
+            let _ = w.rollback();
+            let _ = write_ends(&w);
+        }
+        r
     }
 }
