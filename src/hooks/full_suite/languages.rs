@@ -573,12 +573,13 @@ fn tox_narrows(before: &[Tok], after: &[Tok]) -> bool {
                     // pyproject.toml is read only where it names tox's table, as before.
                     TomlKind::PyProject if ini => text.contains("[tool.tox"),
                     // Alone, a pyproject.toml may name tox's table in a spelling not read: it is
-                    // tox's config unless it never mentions tox and every header is a plain table
-                    // of another tool.
+                    // tox's config unless it never mentions tox, every header is a plain table of
+                    // another tool and its root holds only plain keys other than `tool`.
                     TomlKind::PyProject => {
                         text.contains("tox")
-                            || toml_headers(&text)
-                                .is_none_or(|h| !h.iter().all(|h| not_tox_table(&h.0)))
+                            || toml_scan(&text).is_none_or(|s| {
+                                !s.headers.iter().all(|h| not_tox_table(&h.0)) || !plain_root(&s)
+                            })
                     }
                     _ => text.contains(section),
                 };
@@ -628,14 +629,33 @@ fn toml_kind(path: &Path) -> TomlKind {
     }
 }
 
-/// The table headers of the TOML text `text`, each as its name written between its brackets
-/// (blanks and quotes kept) and whether it is an array of tables (`[[...]]`). A small lexer finds
-/// them: it carries across lines whether it is inside a string (`"`, `'`, `"""`, `'''`) and the
-/// depth of brackets outside strings and `#` comments, and a line that starts with `[` outside
-/// both is a header. None where the text cannot be placed: a one-line string open at its line's
-/// end, a bracket closed that was not open, a string or bracket still open at the end, or a
-/// header line with more than a comment after its closing bracket.
-fn toml_headers(text: &str) -> Option<Vec<(String, bool)>> {
+/// The table headers and the keys of a TOML text, as `toml_scan` finds them.
+struct TomlScan {
+    /// Each header as its name written between its brackets (blanks and quotes kept) and whether
+    /// it is an array of tables (`[[...]]`).
+    headers: Vec<(String, bool)>,
+    /// Each key line: the index of the header it stands under (None before the first header),
+    /// its key as written, and whether it is plain: a bare key (only `A-Za-z0-9_-`, so neither
+    /// dotted, quoted nor escaped) whose value is not an inline table.
+    keys: Vec<(Option<usize>, String, bool)>,
+}
+
+/// Whether `key` is a bare TOML key: only `A-Za-z0-9_-`, so neither dotted, quoted nor escaped.
+fn bare_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// The table headers and key lines of the TOML text `text`. A small lexer finds them: it carries
+/// across lines whether it is inside a string (`"`, `'`, `"""`, `'''`) and the depth of brackets
+/// outside strings and `#` comments; a line that starts outside both with `[` is a header, and
+/// any other such line that is not blank or a comment is a key line. None where the text cannot
+/// be placed: a one-line string open at its line's end, a bracket closed that was not open, a
+/// string or bracket still open at the end, or a header line with more than a comment after its
+/// closing bracket.
+fn toml_scan(text: &str) -> Option<TomlScan> {
     #[derive(PartialEq)]
     enum S {
         Normal,
@@ -647,6 +667,7 @@ fn toml_headers(text: &str) -> Option<Vec<(String, bool)>> {
     let mut s = S::Normal;
     let mut depth: i64 = 0;
     let mut headers = Vec::new();
+    let mut keys = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
         if s == S::Normal && depth == 0 && trimmed.starts_with('[') {
@@ -660,6 +681,17 @@ fn toml_headers(text: &str) -> Option<Vec<(String, bool)>> {
             }
             headers.push((inner[..end].to_string(), array));
             continue;
+        }
+        if s == S::Normal && depth == 0 && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            // A key line; a line without `=` is no key this reader can place.
+            let (key, plain) = match trimmed.split_once('=') {
+                Some((k, v)) => (
+                    k.trim(),
+                    bare_key(k.trim()) && !v.trim_start().starts_with('{'),
+                ),
+                None => (trimmed, false),
+            };
+            keys.push((headers.len().checked_sub(1), key.to_string(), plain));
         }
         let b = line.as_bytes();
         let at = |i: usize, q: &[u8]| b[i..].starts_with(q);
@@ -706,7 +738,17 @@ fn toml_headers(text: &str) -> Option<Vec<(String, bool)>> {
             return None;
         }
     }
-    (s == S::Normal && depth == 0).then_some(headers)
+    (s == S::Normal && depth == 0).then_some(TomlScan { headers, keys })
+}
+
+/// Whether the key lines of a pyproject.toml before its first header are plain bare keys other
+/// than `tool`: any other root line (`tool.tox... = `, `tool = { ... }`, a quoted or escaped key)
+/// may set tox's table where no header names it.
+fn plain_root(scan: &TomlScan) -> bool {
+    scan.keys
+        .iter()
+        .filter(|(table, _, _)| table.is_none())
+        .all(|(_, key, plain)| *plain && key != "tool")
 }
 
 /// Whether the header name `name` of a pyproject.toml is a plain table of something other than
@@ -726,25 +768,40 @@ fn not_tox_table(name: &str) -> bool {
     }
 }
 
-/// Whether the table headers of the config text `text` of kind `kind` leave it read: an
+/// Whether the tables and keys of the config text `text` of kind `kind` leave it read: an
 /// allowlist of exact spellings. tox.toml holds only `[env_run_base]`; a pyproject.toml holds
 /// `[tool.tox]` or `[tool.tox.env_run_base]`, at least one of them, and otherwise only plain
-/// tables of other tools. Any other header may hold commands this reader does not see.
+/// tables of other tools. Every key of tox's tables (all of tox.toml) is plain, and a
+/// pyproject.toml's root holds only plain keys other than `tool`: a dotted, quoted or escaped key,
+/// or an inline table, may set commands this reader does not see.
 fn toml_tables_read(text: &str, kind: TomlKind) -> bool {
     if kind == TomlKind::Ini {
         return true;
     }
-    let Some(headers) = toml_headers(text) else {
+    let Some(scan) = toml_scan(text) else {
         return false;
     };
+    let headers = &scan.headers;
     let tox = |(name, array): &(String, bool)| {
         !*array && matches!(name.as_str(), "tool.tox" | "tool.tox.env_run_base")
     };
     match kind {
-        TomlKind::Tox => headers
-            .iter()
-            .all(|(name, array)| !*array && name == "env_run_base"),
-        _ => headers.iter().any(tox) && headers.iter().all(|h| tox(h) || not_tox_table(&h.0)),
+        TomlKind::Tox => {
+            headers
+                .iter()
+                .all(|(name, array)| !*array && name == "env_run_base")
+                && scan.keys.iter().all(|(_, _, plain)| *plain)
+        }
+        _ => {
+            headers.iter().any(tox)
+                && headers.iter().all(|h| tox(h) || not_tox_table(&h.0))
+                && plain_root(&scan)
+                && scan
+                    .keys
+                    .iter()
+                    .filter(|(table, _, _)| table.is_some_and(|t| tox(&headers[t])))
+                    .all(|(_, _, plain)| *plain)
+        }
     }
 }
 
