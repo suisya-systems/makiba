@@ -221,11 +221,11 @@ fn regular_at(repo: &Path, rev: &str, path: &str) -> bool {
 }
 
 /// Issue 1758: whether `path`, a test file `base` holds, is an everyday test under `list`: a
-/// file, not a helper by the acceptance checker's classification (`gate::is_helper`), a regular
-/// file at `base`, and `gate::everyday_path`.
+/// file, not a support file by the acceptance checker's classification
+/// (`gate::is_support_file`), a regular file at `base`, and `gate::everyday_path`.
 fn everyday_test(repo: &Path, base: &str, path: &str, list: &[String]) -> bool {
     !path.ends_with('/')
-        && !gate::is_helper(path)
+        && !gate::is_support_file(path)
         && gate::everyday_path(path, list)
         && regular_at(repo, base, path)
 }
@@ -581,7 +581,7 @@ pub fn push_refusal(repo: &Path, base: &str, sent: &str, allowed: &[String]) -> 
     found.dedup();
     found.retain(|p| {
         !(allowed.contains(p)
-            && !gate::is_helper(p)
+            && !gate::is_support_file(p)
             && gate::everyday_path(p, &list)
             && regular_at(repo, sent, p))
     });
