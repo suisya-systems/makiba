@@ -2143,7 +2143,11 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
     // is removed.
     let mut made: Vec<String> = Vec::new();
     let mut kept_new: Vec<String> = Vec::new();
-    for rel in new_paths(e, &c, &last) {
+    // A path under a folder git ignored whole at E is older than the batch unless a Bash call
+    // other than a git-only step may have written it; then it cannot be told, and the run stops.
+    let any_writer = bash_recs.iter().any(|r| !r.b("git_only"));
+    let mut untold: Vec<String> = Vec::new();
+    for (rel, under_ignored) in new_paths(e, &c, &last) {
         let cf = match c.files.get(&rel) {
             Some(i) => i.clone(),
             None => probe(&root, &rel, None)?.0,
@@ -2162,10 +2166,24 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
             if !c.index.contains_key(&rel) {
                 kept_new.push(rel);
             }
+        } else if under_ignored {
+            if any_writer {
+                untold.push(rel);
+            }
         } else {
             made.push(rel.clone());
             forbidden.push((rel, Target::E(Info::absent())));
         }
+    }
+    if !untold.is_empty() {
+        return Err(Fail::Stop {
+            cause: format!(
+                "the ignore rules changed in a batch with a Bash call, and {} under a folder git ignored before may be older or the call's",
+                untold.join(", ")
+            ),
+            paths: untold,
+            calls: calls_of(&batch),
+        });
     }
     if !kept_new.is_empty() {
         added.extend(kept_new.iter().cloned());
@@ -2237,11 +2255,12 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
 }
 
 /// Issue 2364: the paths new since E, by the untracked files git lists and the index, that no
-/// file-tool call of the batch wrote: not in E's files, index or untracked files, not what git
-/// ignored at E (a file, or under a folder it ignored whole: there before a change of the ignore
-/// rules), not the keep folder or under it, not a gitlink nor under one. An older state with no
-/// lists of untracked and ignored files judges only the index's.
-fn new_paths(e: &State, c: &State, last: &BTreeMap<String, &Rec>) -> Vec<String> {
+/// file-tool call of the batch wrote: not in E's files, index or untracked files, not a file git
+/// ignored at E (there before a change of the ignore rules), not the keep folder or under it, not
+/// a gitlink nor under one; each with whether it lies under a folder git ignored whole at E, so
+/// that it may be older than the batch. An older state with no lists of untracked and ignored
+/// files judges only the index's.
+fn new_paths(e: &State, c: &State, last: &BTreeMap<String, &Rec>) -> Vec<(String, bool)> {
     let keep = super::tracked_write::KEEP;
     let gitlinks: Vec<&String> = c
         .index
@@ -2254,20 +2273,19 @@ fn new_paths(e: &State, c: &State, last: &BTreeMap<String, &Rec>) -> Vec<String>
         (Some(_), Some(_), Some(now)) => now.iter().collect(),
         _ => Vec::new(),
     };
-    let was_ignored = |rel: &str| {
+    let ignored_file = |rel: &str| e.ignored.as_ref().is_some_and(|ig| ig.contains(rel));
+    let under_ignored = |rel: &str| {
         e.ignored.as_ref().is_some_and(|ig| {
-            ig.contains(rel)
-                || ig
-                    .iter()
-                    .any(|d| d.ends_with('/') && rel.starts_with(d.as_str()))
+            ig.iter()
+                .any(|d| d.ends_with('/') && rel.starts_with(d.as_str()))
         })
     };
-    let mut out: Vec<String> = untracked
+    let mut out: Vec<(String, bool)> = untracked
         .into_iter()
         .chain(c.index.keys())
         .filter(|rel| !e.files.contains_key(*rel) && !e.index.contains_key(*rel))
         .filter(|rel| e.others.as_ref().is_none_or(|o| !o.contains(*rel)))
-        .filter(|rel| !was_ignored(rel))
+        .filter(|rel| !ignored_file(rel))
         .filter(|rel| !last.contains_key(*rel))
         .filter(|rel| rel.split('/').next() != Some(keep))
         .filter(|rel| {
@@ -2278,7 +2296,7 @@ fn new_paths(e: &State, c: &State, last: &BTreeMap<String, &Rec>) -> Vec<String>
                         .is_some_and(|r| r.starts_with('/'))
             })
         })
-        .cloned()
+        .map(|rel| (rel.clone(), under_ignored(rel)))
         .collect();
     out.sort();
     out.dedup();

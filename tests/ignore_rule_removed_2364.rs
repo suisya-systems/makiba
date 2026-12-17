@@ -161,6 +161,32 @@ impl Run {
     fn exists(&self, rel: &str) -> bool {
         self.tree.join(rel).exists()
     }
+
+    fn stopped(&self) -> bool {
+        !makiba::hooks::tracked_files::stops(&self.dir).is_empty()
+    }
+}
+
+/// A Write that removes an ignore rule while a Bash call runs beside it: a file under the folder
+/// git ignored whole may be the call's, or older; nothing is removed, and the run stops.
+#[test]
+fn a_bash_call_beside_the_removal_of_an_ignore_rule_stops_the_run() {
+    let r = run("beside");
+    std::fs::create_dir_all(r.tree.join("build")).unwrap();
+    std::fs::write(r.tree.join("build/old.o"), "obj\n").unwrap();
+    assert_eq!(r.bash("true").code, 0);
+
+    let write = json!({"file_path": r.tree.join(".gitignore"), "content": ""});
+    let bash = json!({"command": "printf 'x\\n' > build/new.rs"});
+    let (w, b) = (r.id(), r.id());
+    assert_eq!(r.hook("PreToolUse", "Write", &write, &w).code, 0);
+    assert_eq!(r.hook("PreToolUse", "Bash", &bash, &b).code, 0);
+    std::fs::write(r.tree.join(".gitignore"), "").unwrap();
+    std::fs::write(r.tree.join("build/new.rs"), "x\n").unwrap();
+    r.hook("PostToolUse", "Bash", &bash, &b);
+    r.hook("PostToolUse", "Write", &write, &w);
+    assert!(r.stopped(), "the run stops");
+    assert!(r.exists("build/old.o"), "nothing older is removed");
 }
 
 #[test]
