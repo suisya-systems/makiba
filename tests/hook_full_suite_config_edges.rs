@@ -227,6 +227,46 @@ fn quoted_words_and_comments_are_no_directory_change() {
 }
 
 #[test]
+fn help_does_not_clear_a_script_that_is_not_read() {
+    let w = repo();
+    std::fs::write(
+        w.path().join("package.json"),
+        "{\"scripts\": {\"test\": \"vitest run && eslint .\"}}",
+    )
+    .unwrap();
+    check(w.path(), &["npm test -- --help"], 2);
+}
+
+#[test]
+fn a_lifecycle_script_of_another_suite_is_not_verified() {
+    let w = repo();
+    std::fs::write(
+        w.path().join("package.json"),
+        serde_json::json!({"scripts": {"test": "jest", "pretest": "cargo test"}}).to_string(),
+    )
+    .unwrap();
+    check(w.path(), &["npm test -- src/a.test.ts"], 2);
+}
+
+#[test]
+fn a_tox_override_may_replace_the_commands() {
+    let w = repo();
+    std::fs::write(
+        w.path().join("tox.ini"),
+        "[testenv]\ncommands = pytest {posargs}\n",
+    )
+    .unwrap();
+    check(
+        w.path(),
+        &[
+            "tox -x testenv.commands=pytest -- tests/test_a.py",
+            "tox --override testenv.commands=pytest -- tests/test_a.py",
+        ],
+        2,
+    );
+}
+
+#[test]
 fn a_lifecycle_script_that_calls_another_script_is_not_verified() {
     let w = repo();
     let d = w.path();

@@ -401,15 +401,20 @@ fn test_script_is_a_runner() -> Result<Vec<String>, ()> {
     // npm runs `pretest` and `posttest` around `test`, without the forwarded words.
     for hook in ["pretest", "posttest"] {
         if let Some(h) = json.pointer(&format!("/scripts/{hook}")) {
-            // A hook that runs a runner, or another script, may run the suite: it is not
-            // verified.
-            let h = h.as_str().unwrap_or("vitest");
-            if [
-                "vitest", "jest", "npm", "yarn", "pnpm", "npx", "node", "run",
-            ]
-            .iter()
-            .any(|n| h.contains(n))
-            {
+            // A hook may run any suite, or another script: only one command of a program known
+            // to run no tests is verified.
+            let harmless = h.as_str().is_some_and(|h| {
+                words::simple_commands(h).is_ok_and(|cs| {
+                    matches!(cs.as_slice(), [c] if !c.iter().any(|w| w.value.contains(['$', '`']))
+                    && c.iter().find(|w| !words::is_assignment(w)).is_some_and(|w| {
+                        matches!(
+                            words::base(&w.value).as_str(),
+                            "tsc" | "eslint" | "prettier" | "rimraf" | "echo" | "true"
+                        )
+                    }))
+                })
+            });
+            if !harmless {
                 return Err(());
             }
         }
@@ -456,11 +461,12 @@ fn test_script_is_a_runner() -> Result<Vec<String>, ()> {
 /// changed folder first, or named one, reads another project's config than the one looked at: it
 /// is the full suite.
 fn script(args: &[Tok]) -> bool {
+    // A script that is not read may run tests whatever words it is given, `--help` too.
     let Ok(own) = test_script_is_a_runner() else {
-        return !help(args);
+        return true;
     };
     if moved() {
-        return !help(args);
+        return true;
     }
     let mut all: Vec<Tok> = own.iter().map(|v| Tok { v, k: Kind::Lit }).collect();
     // The package manager drops the `--`: the script's runner never sees it.
@@ -510,6 +516,13 @@ fn tox_narrows(before: &[Tok], after: &[Tok]) -> bool {
     }
     if configs.is_empty() {
         return true;
+    }
+    // An override may replace the commands the config holds.
+    if before
+        .iter()
+        .any(|t| matches!(t.lit(), Some("-x" | "--override")) || t.v.starts_with("--override="))
+    {
+        return false;
     }
     let forwarded: Vec<Tok> = after
         .iter()
