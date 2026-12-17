@@ -159,6 +159,13 @@ fn a_completion_removes_the_runs_marker_at_once() {
             [ev],
         )
         .unwrap();
+    // A done report moves its run into review (one still `in_use` was sent back: Issue 2296).
+    w.conn()
+        .execute(
+            "UPDATE runs SET status = 'review' WHERE task_id = 'done'",
+            [],
+        )
+        .unwrap();
     let key = issue_key(&w, Role::Secretary, "secretary", None, None).unwrap();
     let door = Door::new(w, Arc::new(Stub::new()), "claude_code".into());
 
