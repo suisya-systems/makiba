@@ -79,8 +79,8 @@
 # a Go or Vitest/Jest test runs; a Ruby spec/a_spec.rb does not), or a file under tests/ outside
 # tests/common/ and tests/fixtures/ that is no target, left to CI and named on the line before the
 # last; helpers by place alone are still refused. A Go or JS run that could not start (no go or
-# node on PATH, no runner installed) is unjudged too. makibad runs this mode before it pushes a head of a branch with a test commit; the
-# main mode is unchanged.
+# node on PATH, no runner installed) is unjudged too. makibad runs this mode before it pushes a
+# head of a branch with a test commit; the main mode is unchanged.
 #   bash scripts/acceptance-check.sh --classify
 # reads NUL-delimited paths on stdin and prints, for each, "<path>\t<class>\t<run>\t<native>"
 # (Issue 2293): the class setup (is_infra), helper (is_helper), test (is_test, the gate's rule:
@@ -1080,15 +1080,20 @@ declare -A npm_done=()
 js_run() { # js_run <tree> <path> <package dir>
   local choice bin lock rel v= j= report=$work/js-report.json
   runner=js; rc=0; : >"$work/out"
-  command -v node >/dev/null 2>&1 || { res="env node is not on PATH"; return; }
-  # The runner the package names among its dependencies, read with node's own JSON.parse.
-  choice=$(node -e '
-    const p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-    const d = Object.assign({}, p.dependencies || {}, p.devDependencies || {});
-    const v = Object.prototype.hasOwnProperty.call(d, "vitest");
-    const j = Object.prototype.hasOwnProperty.call(d, "jest");
-    console.log(v && j ? "both" : v ? "vitest" : j ? "jest" : "neither");
-  ' "$1/$3/package.json" 2>>"$work/out") || { res="cannot its package.json ($3/package.json) cannot be read"; return; }
+  # The runner the package names among its dependencies. The JSON is read with python3, which the
+  # checker needs anyway, so which runner a package names, and that it names none, is judged also
+  # where node is missing; node is needed only to run the runner.
+  choice=$(python3 -I -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    p = json.load(f)
+d = {}
+for k in ("dependencies", "devDependencies"):
+    if isinstance(p.get(k), dict):
+        d.update(p[k])
+v, j = "vitest" in d, "jest" in d
+print("both" if v and j else "vitest" if v else "jest" if j else "neither")
+' "$1/$3/package.json" 2>>"$work/out") || { res="cannot its package.json ($3/package.json) cannot be read"; return; }
   if [ "$choice" = neither ]; then
     compgen -G "$1/$3/vitest.config.*" >/dev/null && v=1
     compgen -G "$1/$3/jest.config.*" >/dev/null && j=1
@@ -1102,6 +1107,7 @@ js_run() { # js_run <tree> <path> <package dir>
     both) res="cannot package.json names both vitest and jest"; return ;;
     *) res="cannot package.json names neither vitest nor jest"; return ;;
   esac
+  command -v node >/dev/null 2>&1 || { res="env node is not on PATH"; return; }
   if ! bin=$(js_bin "$1" "$3" "$runner"); then
     lock=$(nearest "$1" "$3" package-lock.json) ||
       { res="env no node_modules/.bin/$runner and no package-lock.json to install it from"; return; }
@@ -1121,28 +1127,40 @@ js_run() { # js_run <tree> <path> <package dir>
   [ -f "$report" ] || { res=absent; return; }
   # Only the report's entries for the declared file count, every one of them (a runner of several
   # projects reports a file once per project that takes it); any other entry is ignored.
-  res=$(node -e '
-    const fs = require("fs"), path = require("path");
-    const real = (p) => { try { return fs.realpathSync(p); } catch (e) { return path.resolve(p); } };
-    const want = real(process.argv[2]);
-    let r;
-    try { r = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch (e) { console.log("absent"); process.exit(0); }
-    const all = r && Array.isArray(r.testResults) ? r.testResults : [];
-    const mine = all.filter((x) => x && typeof x.name === "string" && real(x.name) === want);
-    if (mine.length === 0) { console.log("absent"); process.exit(0); }
-    let p = 0, f = 0, s = 0, broken = false;
-    for (const e of mine) {
-      const a = Array.isArray(e.assertionResults) ? e.assertionResults : [];
-      let ef = 0;
-      for (const x of a) {
-        if (x && x.status === "passed") p++;
-        else if (x && x.status === "failed") { f++; ef++; }
-        else s++;
-      }
-      if (e.status === "failed" && ef === 0) broken = true;
-    }
-    console.log(broken ? "broken" : `counts ${p} ${f} ${s}`);
-  ' "$report" "$1/$2" 2>>"$work/out") || res=absent
+  res=$(python3 -I -c '
+import json, os, sys
+want = os.path.realpath(sys.argv[2])
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        r = json.load(f)
+except (OSError, ValueError):
+    print("absent")
+    sys.exit(0)
+results = r.get("testResults") if isinstance(r, dict) else None
+results = results if isinstance(results, list) else []
+mine = [e for e in results
+        if isinstance(e, dict) and isinstance(e.get("name"), str) and os.path.realpath(e["name"]) == want]
+if not mine:
+    print("absent")
+    sys.exit(0)
+p = f = s = 0
+broken = False
+for e in mine:
+    a = e.get("assertionResults")
+    ef = 0
+    for x in a if isinstance(a, list) else []:
+        st = x.get("status") if isinstance(x, dict) else None
+        if st == "passed":
+            p += 1
+        elif st == "failed":
+            f += 1
+            ef += 1
+        else:
+            s += 1
+    if e.get("status") == "failed" and ef == 0:
+        broken = True
+print("broken" if broken else "counts %d %d %d" % (p, f, s))
+' "$report" "$1/$2" 2>>"$work/out") || res=absent
 }
 # judge_tc <path>: judges $res at the test commit; returns 1 when the path cannot be run here at
 # all (nothing is then run at head).
