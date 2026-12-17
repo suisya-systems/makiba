@@ -16,6 +16,7 @@
 //! (`landing::CheckPaths`, the list the merge order of Issue 331 uses) is also not ready while
 //! a landing since added or changed a test (`gate::is_test`, Issue 2274: any file under a folder
 //! `tests`, of any language, fixtures included, or a test by its language's own name anywhere;
+//! Issue 2278: or a source file under the top-level `test`, or a `*_spec.rb` under a `spec`;
 //! the one that failed PR 534 reached the checker through `include_str!` without naming it).
 //!
 //! A reading may also read the head against its peers (Issue 573, docs/design/queue-overlap.md):
@@ -39,7 +40,9 @@ use std::time::{Duration, Instant};
 /// `tests/`.
 /// Version 3 (Issue 2275): the check paths are the project's (`landing::CheckPaths` at the base
 /// tip), no longer makiba's `tools/` for every project, and test setup by name counts.
-pub const RULE: i64 = 3;
+/// Version 4 (Issue 2278): `gate::is_test` also takes a source file under the top-level folder
+/// `test` and a `*_spec.rb` under a folder `spec`.
+pub const RULE: i64 = 4;
 
 /// The readiness rule in one sentence (Issue 1132), for the notice that asks for a judgement by
 /// hand. It states what `RULE` versions: a change of one changes the other.
@@ -49,8 +52,9 @@ paths (a file under .github/ or tests/common/, the file scripts/acceptance-check
 file such as conftest.py, pyproject.toml, package.json or vitest.config.*, or a path the base's \
 .github/check-paths lists), or, where the head itself changes one of these, added or changed a \
 file under tests/ or another test file: one under a folder tests or \
-__tests__, or named *_test.go, test_*.py, *_test.py, or <name>.test.<ext> or <name>.spec.<ext> in \
-JavaScript or TypeScript";
+__tests__, a .js, .jsx, .ts, .tsx, .mjs, .cjs, .mts, .cts, .py, .go or .rb file under the top-level \
+folder test, one named *_spec.rb under a folder spec, or one named *_test.go, test_*.py, \
+*_test.py, or <name>.test.<ext> or <name>.spec.<ext> in JavaScript or TypeScript";
 
 /// A landing on the base that changed what the checks check, with the paths that count.
 #[derive(Debug, Clone, PartialEq, Eq)]

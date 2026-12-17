@@ -38,9 +38,10 @@
 //! `#[tokio::test]`, or a `cfg` or `cfg_attr` whose condition holds `test` outside `not(..)`);
 //! production lines alone, and added lines alone, are not. Issue 2259: a test kept where its own
 //! language keeps it (`*_test.go`, `*.test.ts` and the like, a folder `__tests__`, `test_*.py`:
-//! `is_test`) is a test as a whole file, wherever it lies. Not seen: a test module in a file of
-//! its own, an inner `#![cfg(test)]`, and a test of another language whose name `is_test` does
-//! not read.
+//! `is_test`) is a test as a whole file, wherever it lies; Issue 2278: so is a source file under
+//! the top-level folder `test`, and a `*_spec.rb` under a folder `spec`. Not seen: a test module
+//! in a file of its own, an inner `#![cfg(test)]`, and a test of another language whose name or
+//! place `is_test` does not read.
 //!
 //! Test helpers (Issue 513, docs/design/helper-fix.md option D): no rule tells a helper repaired
 //! from a helper weakened, so two lists ask the person's key under either mode, each path with
@@ -2018,14 +2019,30 @@ pub(super) fn holds_tests(text: &str) -> bool {
 /// `<stem>.spec.<ext>` (Issue 2259).
 const NATIVE_TEST_EXTS: &[&str] = &["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"];
 
+/// The names of a folder that holds tests (Issue 2278): the one list setup proposes for the trust
+/// list (`setup::test_folders`) and `is_test` gives a reach to, each name its own: every file
+/// under `tests` or `__tests__`, a source file under the top-level `test`, a `*_spec.rb` under
+/// `spec`.
+pub(crate) const TEST_FOLDERS: &[&str] = &["tests", "test", "spec", "__tests__"];
+
+/// The extensions of a source file that is a test under the top-level folder `test` (Issue
+/// 2278): JavaScript and TypeScript (`NATIVE_TEST_EXTS`), Python, Go and Ruby.
+const TEST_SOURCE_EXTS: &[&str] = &[
+    "js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "py", "go", "rb",
+];
+
 /// Whether `path` is a test file: what the gate reports when a pull request edits it without
 /// declaring it, what a test-only change touches (`test_only`), and what design approval
 /// (`existing_test`, `held_test`) and the review's held mark count as a test. The one rule, with
 /// no copy elsewhere: a file under a folder `tests`, or (Issue 2259) one kept where its language
 /// keeps tests, anywhere in the tree: under a folder `__tests__`, or named `*_test.go`,
 /// `<stem>.test.<ext>` or `<stem>.spec.<ext>` (`ext` one of `NATIVE_TEST_EXTS`, the name's last
-/// `.` part), `test_*.py` or `*_test.py`. Case is matched exactly. Unit tests in a Rust source
-/// file are read by `unit_tests_edited` (Issue 694).
+/// `.` part), `test_*.py` or `*_test.py`. Issue 2278: also a source file (`ext` one of
+/// `TEST_SOURCE_EXTS`) under the top-level folder `test` (Mocha's place), at any depth below it,
+/// and a file named `*_spec.rb` under a folder `spec` anywhere (RSpec's). Anything else under a
+/// folder `test` or `spec` is plain: product code in a nested `cmd/test/`, data and config files,
+/// a `spec/a.js`. Case is matched exactly. Unit tests in a Rust source file are read by
+/// `unit_tests_edited` (Issue 694).
 pub(crate) fn is_test(path: &str) -> bool {
     if path.starts_with("tests/") || path.contains("/tests/") {
         return true;
@@ -2033,7 +2050,19 @@ pub(crate) fn is_test(path: &str) -> bool {
     if path.starts_with("__tests__/") || path.contains("/__tests__/") {
         return true;
     }
-    is_native_test_name(path.rsplit('/').next().unwrap_or(path))
+    let mut parts: Vec<&str> = path.split('/').collect();
+    // `split` yields at least one part: the file's own name.
+    let name = parts.pop().unwrap_or(path);
+    let source = name
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| TEST_SOURCE_EXTS.contains(&ext));
+    if source && parts.first() == Some(&"test") {
+        return true;
+    }
+    if name.ends_with("_spec.rb") && parts.contains(&"spec") {
+        return true;
+    }
+    is_native_test_name(name)
 }
 
 /// Whether the file name `name` (no folder) is a language-native test name (Issue 2259): `*_test.go`,
@@ -5027,5 +5056,23 @@ mod tests {
     fn a_header_over_two_lines_is_one_item() {
         let text = "#[test]\npub(crate)\nfn t() {\n    assert!(true);\n}\n\npub fn p() {}\n";
         assert_eq!(test_items(text), vec![(1, 5)]);
+    }
+
+    /// Issue 2278: every name of the one list `TEST_FOLDERS` gives a test some file under it,
+    /// `tests` and `__tests__` keep their whole reach, and a path with no folder is read by its
+    /// name alone.
+    #[test]
+    fn every_test_folder_name_holds_a_test() {
+        for f in TEST_FOLDERS {
+            let file = if *f == "spec" { "a_spec.rb" } else { "a.js" };
+            assert!(is_test(&format!("{f}/{file}")), "{f}/{file}");
+        }
+        for p in ["tests/x.yaml", "a/__tests__/x.json", "a/tests/b/c.toml"] {
+            assert!(is_test(p), "{p}");
+        }
+        for p in ["package.json", "test", "spec", "index.js", "test.js"] {
+            assert!(!is_test(p), "{p}");
+        }
+        assert!(is_test("a_test.go"));
     }
 }
