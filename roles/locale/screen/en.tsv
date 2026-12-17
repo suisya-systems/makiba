@@ -518,7 +518,8 @@ repomode.limits	Work within its limits: makiba changes no repository setting, co
 repomode.type	Type 1 or 2 (Enter: decide later):
 repomode.set	Set.
 repomode.later	makiba sets this when it has copied the repository.
-repomode.unset	Not chosen. Nothing about this changed, and the next setup asks again. Until you choose, makiba shows this choice as missing.
+repomode.skipped	You chose to work within the repository's limits, so the required checks and the ruleset proposed above are not applied.
+repomode.unsetNot chosen. Nothing about this changed, and the next setup asks again. Until you choose, makiba shows this choice as missing.
 settings.open	Settings
 settings.close	Close
 settings.main	Settings you may want to change

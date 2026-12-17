@@ -2163,11 +2163,17 @@ pub fn run_offering(
         apply(repo, None, read, n, (asking, mode), door, out)?;
     }
     let mut k = n;
-    if let Some((p, value, had)) = &checks {
+    // Issue 2327: `limits` chosen just now ends what was proposed under the question before it:
+    // makiba changes no repository setting.
+    let limits_now = mode == Some("limits");
+    if limits_now && (checks.is_some() || history) {
+        let _ = writeln!(out, "{}", words.get("repomode.skipped"));
+    }
+    if let Some((p, value, had)) = checks.as_ref().filter(|_| !limits_now) {
         k += 1;
         apply_checks(k, p, value, had, door, out);
     }
-    if history {
+    if history && !limits_now {
         k += 1;
         apply_ruleset(k, gh, repo, out);
     }
