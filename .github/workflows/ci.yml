@@ -610,6 +610,45 @@ jobs:
             echo "base_fixture passed with no hc: it did not run on the real base"; exit 1
           fi
           grep -q "the real base is the pinned release" "$RUNNER_TEMP/negative.log" || { cat "$RUNNER_TEMP/negative.log"; echo "it failed for another reason"; exit 1; }
+  mcp-official:
+    # The official MCP clients against makiba's MCP servers (Issue 2295, docs/mcp-official-clients.md):
+    # the MCP Inspector CLI per role and on the channel, and the MCP Conformance suite at the protocol
+    # versions the door claims. The tools are pinned in tests/mcp-official (package.json and its
+    # lockfile); the release binary does not use them. The test target's tests are #[ignore], so
+    # the shards leave them out and only this job runs them.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-deps-mcp-official-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-deps-mcp-official-
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: tests/mcp-official/package-lock.json
+      - name: Install the pinned MCP tools
+        working-directory: tests/mcp-official
+        run: npm ci --no-audit --no-fund
+      - name: Install the pinned cargo-nextest
+        # Version and SHA-256 are pinned in the script; nothing is installed unless the digest matches.
+        run: bash scripts/install-nextest.sh "$HOME/.cargo"
+      - name: The official MCP clients
+        run: |
+          export MAKIBA_MCP_TOOLS="$GITHUB_WORKSPACE/tests/mcp-official"
+          cargo nextest run --locked --no-fail-fast --run-ignored all --test mcp_official_2295
+      - name: Keep only the dependencies in the cache
+        run: |
+          cargo clean --locked -p makiba
+          rm -rf target/tmp
   lint:
     runs-on: ubuntu-latest
     steps:
