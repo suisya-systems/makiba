@@ -310,11 +310,35 @@ fn a_config_in_a_parent_folder_is_read() {
 }
 
 #[test]
+fn repeated_tox_config_options_are_not_narrowing() {
+    let w = repo();
+    let d = w.path();
+    std::fs::write(
+        d.join("narrow.ini"),
+        "[testenv]\ncommands = pytest {posargs}\n",
+    )
+    .unwrap();
+    std::fs::write(d.join("full.ini"), "[testenv]\ncommands = pytest\n").unwrap();
+    check(d, &["tox -c narrow.ini -- tests/test_a.py"], 0);
+    check(
+        d,
+        &[
+            "tox -c narrow.ini -c full.ini -- tests/test_a.py",
+            "tox -c full.ini -c narrow.ini -- tests/test_a.py",
+            "tox --conf=narrow.ini -- tests/test_a.py",
+        ],
+        2,
+    );
+}
+
+#[test]
 fn a_wrapper_that_changes_folder_is_seen() {
     let w = repo();
     check(
         w.path(),
         &[
+            "command -- cd sub && npm test -- src/a.test.ts",
+            "env -u X cd sub && npm test -- src/a.test.ts",
             "env --chdir sub npm test -- src/a.test.ts",
             "env --chdir=sub tox -- tests/test_a.py",
         ],

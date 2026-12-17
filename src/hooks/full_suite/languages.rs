@@ -355,14 +355,20 @@ pub(super) fn set_folder(dir: &Path, command: &str) {
             let mut program = c
                 .iter()
                 .filter(|w| !words::is_assignment(w))
-                .map(|w| &w.value);
-            let first = program.next().map(String::as_str);
-            let second = program.next().map(String::as_str);
-            let program = match first {
-                Some("command" | "builtin") => second,
-                other => other,
+                .map(|w| w.value.as_str());
+            // A command that starts with a wrapper may run anything after its options: any
+            // word of it that is a `cd` counts.
+            let changes = match program.next() {
+                Some(first) if super::WRAPPERS.iter().any(|(n, _)| *n == first) => {
+                    c.iter().any(|w| CHANGING.contains(&w.value.as_str()))
+                }
+                Some("builtin" | "command" | "--") => {
+                    c.iter().any(|w| CHANGING.contains(&w.value.as_str()))
+                }
+                Some(first) => CHANGING.contains(&first),
+                None => false,
             };
-            program.is_some_and(|p| CHANGING.contains(&p)) || c.iter().any(|w| option(&w.value))
+            changes || c.iter().any(|w| option(&w.value))
         }),
         // A command the word reader cannot cut: its words as text, any of them.
         Err(words::Lost) => command
@@ -476,9 +482,20 @@ fn tox_narrows(before: &[Tok], after: &[Tok]) -> bool {
     let Some(dir) = folder() else {
         return true;
     };
+    // tox uses the last of repeated config options, and its other spellings are not read.
+    let configs_named = before
+        .iter()
+        .filter(|t| matches!(t.lit(), Some("-c" | "--conf")))
+        .count();
+    let attached = before
+        .iter()
+        .any(|t| (t.v.starts_with("-c") && t.v.len() > 2) || t.v.starts_with("--conf="));
+    if configs_named > 1 || attached {
+        return false;
+    }
     let named = before
         .iter()
-        .position(|t| t.lit() == Some("-c"))
+        .position(|t| matches!(t.lit(), Some("-c" | "--conf")))
         .and_then(|p| before.get(p + 1))
         .and_then(Tok::lit)
         .map(|p| dir.join(p));
