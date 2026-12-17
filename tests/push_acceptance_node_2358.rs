@@ -118,8 +118,36 @@ fn lib(v: &str) -> String {
     format!("pub fn flag() -> &'static str {{\n    \"{v}\"\n}}\n")
 }
 
-/// The declared test: what `node fixed` prints is the flag.
-const RS_NODE: &str = "#[test]\nfn flag() {\n    let out = std::process::Command::new(\"node\")\n        .arg(\"fixed\")\n        .output()\n        .expect(\"node is not on PATH\");\n    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), fixture::flag());\n}\n";
+/// The declared test: `node fixed` runs, and what it prints is the flag.
+const RS_NODE: &str = "#[test]\nfn flag() {\n    let out = std::process::Command::new(\"node\")\n        .arg(\"fixed\")\n        .output()\n        .expect(\"node is not on PATH\");\n    assert!(out.status.success(), \"node failed: {}\", String::from_utf8_lossy(&out.stderr));\n    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), fixture::flag());\n}\n";
+
+/// The fixture node's source: it prints its arguments, whatever it is named.
+const NODE_SRC: &str = "fn main() {\n    let a: Vec<String> = std::env::args().skip(1).collect();\n    println!(\"{}\", a.join(\" \"));\n}\n";
+
+/// The fixture node, built once per process with rustc (a real executable, no script; a copy of
+/// a system program may be a multi-call binary that does nothing when named `node`).
+fn fixture_node() -> &'static Path {
+    static NODE: OnceLock<PathBuf> = OnceLock::new();
+    NODE.get_or_init(|| {
+        let dir = std::fs::canonicalize(tempfile::tempdir().unwrap().keep()).unwrap();
+        let src = dir.join("node.rs");
+        std::fs::write(&src, NODE_SRC).unwrap();
+        let out = Command::new("rustc")
+            .args(["--edition", "2021", "-o"])
+            .arg(dir.join("node"))
+            .arg(&src)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap_or_else(|e| panic!("the fixture node cannot be built: rustc: {e}"));
+        assert!(
+            out.status.success(),
+            "the fixture node cannot be built: rustc {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        dir.join("node")
+    })
+}
 
 /// The nvm-shaped install of the fixture home.
 const NVM: &str = ".nvm/versions/node/v24.0.0";
@@ -133,10 +161,10 @@ fn system(name: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("no {name} in /usr/bin or /bin"))
 }
 
-/// A Node.js install at `root`: `bin/node`, a copy of `echo`, and the install's mark.
+/// A Node.js install at `root`: `bin/node`, the fixture node, and the install's mark.
 fn node_install(root: &Path) {
     std::fs::create_dir_all(root.join("bin")).unwrap();
-    common::exe::copy(&system("echo"), &root.join("bin/node"));
+    common::exe::copy(fixture_node(), &root.join("bin/node"));
     let mark = root.join("include/node/node_version.h");
     std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
     std::fs::write(mark, "#define NODE_MAJOR_VERSION 24\n").unwrap();
@@ -578,22 +606,10 @@ fn a_fix_whose_declared_test_runs_a_node_under_the_home_is_judged_pass_at_head()
     let fix = commit_in(&o.worktree, "The fix", &[("src/lib.rs", &lib("fixed"))]);
     o.report_done(&format!("fix committed at {fix}."));
     o.start();
-    assert_eq!(
-        o.secretary_push(),
-        "done",
-        "{:?} {:?}",
-        o.notices(),
-        o.told_worker()
-    );
-    assert_eq!(o.at_origin().as_deref(), Some(fix.as_str()));
-    for m in o.told_worker() {
-        assert!(!m.contains("fails at head"), "{m}");
-    }
-    for n in o.notices() {
-        assert!(!n.contains("could not judge the declared tests"), "{n}");
-    }
+    let pushed = o.secretary_push();
 
-    // What that run's boundary was given of the fixture home.
+    // What that run's boundary was given of the fixture home, asserted first: a missing mount is
+    // named as such before the push's end is.
     let home = root().join("home");
     let args: Vec<String> = std::fs::read_to_string(root().join("boundary-args"))
         .unwrap()
@@ -625,6 +641,15 @@ fn a_fix_whose_declared_test_runs_a_node_under_the_home_is_judged_pass_at_head()
                 "the lone link's folder is given: {opt} {s:?} {d:?}"
             );
         }
+    }
+
+    assert_eq!(pushed, "done", "{:?} {:?}", o.notices(), o.told_worker());
+    assert_eq!(o.at_origin().as_deref(), Some(fix.as_str()));
+    for m in o.told_worker() {
+        assert!(!m.contains("fails at head"), "{m}");
+    }
+    for n in o.notices() {
+        assert!(!n.contains("could not judge the declared tests"), "{n}");
     }
 }
 
