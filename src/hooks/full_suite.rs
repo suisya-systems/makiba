@@ -456,6 +456,8 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     if command.is_empty() {
         return Ok(());
     }
+    let dir = folder(payload);
+    languages::set_folder(&dir);
     let suites = match words::simple_commands(&command) {
         Ok(simple) => own_words(&simple),
         Err(words::Lost) => as_text(&command),
@@ -463,7 +465,6 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     let Some(matched) = suites.first().cloned() else {
         return Ok(());
     };
-    let dir = folder(payload);
     let cannot = |why: String| {
         Refusal::new(
             ASK,

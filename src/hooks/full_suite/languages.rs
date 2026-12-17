@@ -9,8 +9,10 @@
 //! no wildcard, and every option is one this reader lists: an option it does not know may take the
 //! next word as its value or widen the run itself, so it costs an ask, never a pass.
 
+use super::words;
 use super::{Kind, Tok};
 use crate::daemon::suite::{PACKAGE_MANAGER_VALUE, program_name};
+use std::path::{Path, PathBuf};
 
 /// The options of Vitest and Jest that take no value, so the word after them may narrow the run.
 const NODE_FLAGS: &[&str] = &[
@@ -310,9 +312,106 @@ fn go(w: &[Tok], i: usize) -> bool {
         .any(|t| t.k != Kind::Lit || matches!(t.v, "all" | "std" | "cmd") || t.v.contains("..."))
 }
 
-/// A test script's arguments, which its runner (Vitest or Jest) reads.
+thread_local! {
+    /// The folder whose config the readers below look at, set by the hook before it reads a
+    /// command. None (the unit tests of the word reader) reads no config.
+    static FOLDER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the folder of the project whose config (`package.json`, the tox config) says where the
+/// words after `--` go.
+pub(super) fn set_folder(dir: &Path) {
+    FOLDER.with(|f| *f.borrow_mut() = Some(dir.to_path_buf()));
+}
+
+fn folder() -> Option<PathBuf> {
+    FOLDER.with(|f| f.borrow().clone())
+}
+
+/// Whether `package.json`'s `scripts.test` is one Vitest or Jest command, so that the arguments of
+/// `npm test` reach it. Where no `package.json` is there, or it holds no test script, nothing
+/// runs and the words narrow nothing that runs: true. A file that cannot be read as JSON, or a
+/// script of several commands or of another program, is false.
+fn test_script_is_a_runner() -> bool {
+    let Some(dir) = folder() else {
+        return true;
+    };
+    let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else {
+        return true;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let Some(line) = json.pointer("/scripts/test") else {
+        return true;
+    };
+    let Some(line) = line.as_str() else {
+        return false;
+    };
+    let Ok(commands) = words::simple_commands(line) else {
+        return false;
+    };
+    let [command] = commands.as_slice() else {
+        return false;
+    };
+    let mut program = command.iter().filter(|w| !words::is_assignment(w));
+    let mut name = program.next().map(|w| words::base(&w.value));
+    if name.as_deref() == Some("npx") {
+        name = program
+            .find(|w| !w.value.starts_with('-'))
+            .map(|w| words::base(&w.value));
+    }
+    matches!(name.as_deref(), Some("vitest" | "jest"))
+}
+
+/// A test script's arguments, which its runner (Vitest or Jest) reads where the script is one
+/// command of it.
 fn script(args: &[Tok]) -> bool {
-    full_unless_narrowed(args, Shape::Node, &[])
+    full_unless_narrowed(args, Shape::Node, &[]) || !test_script_is_a_runner()
+}
+
+/// Whether the tox config the run reads forwards `{posargs}` to its commands. Where no config is
+/// there tox runs nothing, so true. The config is the file `-c` names (a folder holds the same
+/// files below), else the tox config of the folder: `tox.ini`, `tox.toml`, a `setup.cfg` with a
+/// `[tox:tox]` section, a `pyproject.toml` with a `[tool.tox` table. `posargs` is looked for as
+/// text: any section of the config that names it counts.
+fn tox_forwards_posargs(before: &[Tok]) -> bool {
+    let Some(dir) = folder() else {
+        return true;
+    };
+    let named = before
+        .iter()
+        .position(|t| t.lit() == Some("-c"))
+        .and_then(|p| before.get(p + 1))
+        .and_then(Tok::lit)
+        .map(|p| dir.join(p));
+    let (files, dir): (Vec<PathBuf>, PathBuf) = match named {
+        Some(p) if p.is_file() => (vec![p], dir),
+        Some(p) => (Vec::new(), p),
+        None => (Vec::new(), dir),
+    };
+    let mut configs: Vec<String> = files
+        .iter()
+        .filter_map(|f| std::fs::read_to_string(f).ok())
+        .collect();
+    if files.is_empty() {
+        for (name, section) in [
+            ("tox.ini", ""),
+            ("tox.toml", ""),
+            ("setup.cfg", "[tox:tox]"),
+            ("pyproject.toml", "[tool.tox"),
+        ] {
+            if let Ok(text) = std::fs::read_to_string(dir.join(name))
+                && text.contains(section)
+            {
+                configs.push(text);
+            }
+        }
+    }
+    configs.is_empty()
+        || configs
+            .iter()
+            .any(|c| c.contains("{posargs") || c.contains("\"posargs\"") || c.contains("'posargs'"))
 }
 
 /// After `run` (or its other names), at `w[j..]`: whether it runs the test script.
@@ -472,6 +571,6 @@ fn tox(args: &[Tok]) -> bool {
     }
     match after {
         None => true,
-        Some(a) => full_unless_narrowed(a, Shape::Python, &[]),
+        Some(a) => full_unless_narrowed(a, Shape::Python, &[]) || !tox_forwards_posargs(before),
     }
 }
