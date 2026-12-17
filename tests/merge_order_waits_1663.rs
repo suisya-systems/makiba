@@ -153,6 +153,8 @@ impl Case {
                 ("pyproject.toml", Some("[project]\nname = 'x'\n")),
                 ("tools/old_check.py", Some("raise SystemExit(0)\n")),
                 ("tests/common/helper.rs", Some("// a helper\n")),
+                // makiba's own check paths (Issue 2275).
+                (".github/check-paths", Some("tools/\n")),
             ],
         );
         let clone = home.join("repos").join(name);

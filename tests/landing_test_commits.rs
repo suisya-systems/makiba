@@ -187,6 +187,10 @@ impl Project {
         std::fs::write(origin.join("README.md"), "base\n").unwrap();
         std::fs::create_dir_all(origin.join("src")).unwrap();
         std::fs::write(origin.join("src").join("lib.rs"), "// base\n").unwrap();
+        // makiba's own check paths (Issue 2275): `tools/` in `.github/check-paths`, in the base.
+        std::fs::create_dir_all(origin.join(".github")).unwrap();
+        std::fs::write(origin.join(".github/check-paths"), "tools/\n").unwrap();
+        git(&origin, &["add", ".github/check-paths"]);
         git(&origin, &["add", "README.md", "src/lib.rs"]);
         git(&origin, &["commit", "-q", "-m", "base"]);
         git(&origin, &["checkout", "-q", "--detach"]);

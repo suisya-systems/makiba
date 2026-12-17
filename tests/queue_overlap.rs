@@ -267,6 +267,10 @@ impl World {
         let repo = home.join("repos").join(slug);
         std::fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
+        // makiba's own check paths (Issue 2275): `tools/` in `.github/check-paths`, in the base.
+        std::fs::create_dir_all(repo.join(".github")).unwrap();
+        std::fs::write(repo.join(".github/check-paths"), "tools/\n").unwrap();
+        git(&repo, &["add", ".github/check-paths"]);
         commit_in(&repo, SHARED, &shared(&[]));
         let origin = top.join("origin.git");
         git(&top, &["init", "-q", "--bare", &origin.to_string_lossy()]);
