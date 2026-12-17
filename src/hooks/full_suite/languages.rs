@@ -9,8 +9,10 @@
 //! no wildcard, and every option is one this reader lists: an option it does not know may take the
 //! next word as its value or widen the run itself, so it costs an ask, never a pass.
 
+use super::words;
 use super::{Kind, Tok};
 use crate::daemon::suite::{PACKAGE_MANAGER_VALUE, program_name};
+use std::path::{Path, PathBuf};
 
 /// The options of Vitest and Jest that take no value, so the word after them may narrow the run.
 const NODE_FLAGS: &[&str] = &[
@@ -20,6 +22,7 @@ const NODE_FLAGS: &[&str] = &[
     "--silent",
     "--verbose",
     "--passWithNoTests",
+    "--ci",
     "--ui",
 ];
 
@@ -206,6 +209,12 @@ fn names_test(v: &str, shape: Shape) -> bool {
 /// to every test, whatever the others name; so may an option this reader does not list, which
 /// may also take the next word, a selector, as its value.
 fn narrowed(args: &[Tok], shape: Shape, narrowing: &[&str]) -> bool {
+    selects(args, shape, narrowing) == Some(true)
+}
+
+/// What the written-out arguments `args` select: none when a selector or an option may widen the
+/// run, else whether they select some tests (each of them named).
+fn selects(args: &[Tok], shape: Shape, narrowing: &[&str]) -> Option<bool> {
     let mut selected = false;
     let mut select = |value: &str| {
         selected = true;
@@ -222,30 +231,30 @@ fn narrowed(args: &[Tok], shape: Shape, narrowing: &[&str]) -> bool {
             if let Some((name, value)) = v.split_once('=') {
                 if narrowing.contains(&name) {
                     if !select(value) {
-                        return false;
+                        return None;
                     }
                 } else if !shape.values().contains(&name) {
-                    return false;
+                    return None;
                 }
                 continue;
             }
             if narrowing.contains(&v) {
                 if !select(args.get(i).map_or("", |x| x.v)) {
-                    return false;
+                    return None;
                 }
                 i += 1;
             } else if shape.values().contains(&v) {
                 i += 1;
             } else if !shape.flags().contains(&v) {
-                return false;
+                return None;
             }
             continue;
         }
         if !select(v) {
-            return false;
+            return None;
         }
     }
-    selected
+    Some(selected)
 }
 
 /// Whether the arguments `args` of a runner leave it the full suite.
@@ -310,9 +319,384 @@ fn go(w: &[Tok], i: usize) -> bool {
         .any(|t| t.k != Kind::Lit || matches!(t.v, "all" | "std" | "cmd") || t.v.contains("..."))
 }
 
-/// A test script's arguments, which its runner (Vitest or Jest) reads.
+thread_local! {
+    /// The folder whose config the readers below look at, set by the hook before it reads a
+    /// command. None (the unit tests of the word reader) reads no config.
+    static FOLDER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// Whether the command may run in another folder than that one.
+    static MOVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets the folder of the project whose config (`package.json`, the tox config) says where the
+/// words after `--` go, and whether the command may run elsewhere: any command line that is not
+/// plainly written out, a `cd`, `pushd` or `popd`, or an option that names a folder, a workspace
+/// or a package.
+pub(super) fn set_folder(dir: &Path, command: &str) {
+    const CHANGING: &[&str] = &["cd", "pushd", "popd"];
+    const MOVING: &[&str] = &[
+        "--prefix",
+        "--cwd",
+        "--dir",
+        "-C",
+        "-w",
+        "--workspace",
+        "--workspaces",
+        "--filter",
+        "-F",
+        "--root",
+        "--workdir",
+        "--chdir",
+    ];
+    let option = |w: &str| MOVING.contains(&w.split_once('=').map_or(w, |(n, _)| n));
+    // The positive rule: the command line is one simple command or a chain of `&&` of simple
+    // commands with every word written out (no expansion, substitution, subshell, pipe, list
+    // separator, redirection, glob or escape), and none of them runs a program that may run
+    // another command line or change the folder. Any other line may run in another folder.
+    const OTHER_LINES: &[&str] = &[
+        "builtin", "command", "eval", "source", ".", "sh", "bash", "zsh", "dash", "ksh", "xargs",
+        "find", "script", "setsid", "watch", "parallel", "su", "ssh",
+    ];
+    let written_out = written_out(command);
+    let plain = |c: &Vec<words::Word>| {
+        let program = c
+            .iter()
+            .find(|w| !words::is_assignment(w))
+            .map(|w| w.value.as_str());
+        let runs_others = program.is_some_and(|p| {
+            CHANGING.contains(&p)
+                || OTHER_LINES.contains(&p)
+                || super::WRAPPERS.iter().any(|(n, _)| *n == p)
+        });
+        !runs_others && !c.iter().any(|w| option(&w.value))
+    };
+    let moved = match words::simple_commands(command) {
+        Ok(simple) => !written_out || !simple.iter().all(plain),
+        Err(words::Lost) => true,
+    };
+    FOLDER.with(|f| *f.borrow_mut() = Some(dir.to_path_buf()));
+    MOVED.with(|m| m.set(moved));
+}
+
+/// Whether the shell text `s` is one simple command or a chain of `&&`, every word written out:
+/// no expansion, substitution, subshell, pipe, list separator, redirection, glob, escape or
+/// comment (a comment would swallow the words a package manager appends).
+fn written_out(s: &str) -> bool {
+    !s.replace("&&", " ").contains([
+        '$', '`', '(', ')', '{', '}', ';', '|', '&', '<', '>', '\n', '\\', '*', '?', '[', ']', '~',
+        '!', '#',
+    ])
+}
+
+fn moved() -> bool {
+    folder().is_some() && MOVED.with(|m| m.get())
+}
+
+fn folder() -> Option<PathBuf> {
+    FOLDER.with(|f| f.borrow().clone())
+}
+
+/// Whether `package.json`'s `scripts.test` is one Vitest or Jest command, so that the arguments of
+/// `npm test` reach it. Where no `package.json` is there, or it holds no test script, nothing
+/// runs and the words narrow nothing that runs: true. A file that cannot be read as JSON, or a
+/// script of several commands or of another program, is false.
+fn test_script_is_a_runner() -> Result<Vec<String>, ()> {
+    let Some(dir) = folder() else {
+        return Ok(Vec::new());
+    };
+    // npm reads the nearest package.json of the folder or its parents.
+    let Some(text) = dir
+        .ancestors()
+        .find_map(|d| std::fs::read_to_string(d.join("package.json")).ok())
+    else {
+        return Ok(Vec::new());
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Err(());
+    };
+    let Some(line) = json.pointer("/scripts/test") else {
+        return Ok(Vec::new());
+    };
+    // npm runs `pretest` and `posttest` around `test`, without the forwarded words.
+    // A hook may run any suite or another script, and none is read: one is the full suite.
+    for hook in ["pretest", "posttest"] {
+        if json.pointer(&format!("/scripts/{hook}")).is_some() {
+            return Err(());
+        }
+    }
+    let Some(line) = line.as_str() else {
+        return Err(());
+    };
+    if !written_out(line) {
+        return Err(());
+    }
+    let Ok(commands) = words::simple_commands(line) else {
+        return Err(());
+    };
+    let [command] = commands.as_slice() else {
+        return Err(());
+    };
+    if command.iter().any(|w| w.value.contains(['$', '`'])) {
+        return Err(());
+    }
+    let mut program = command.iter().filter(|w| !words::is_assignment(w));
+    let mut name = program.next().map(|w| words::base(&w.value));
+    if name.as_deref() == Some("npx") {
+        name = program
+            .by_ref()
+            .find(|w| !w.value.starts_with('-'))
+            .map(|w| words::base(&w.value));
+    }
+    let mut own: Vec<String> = program.map(|w| w.value.clone()).collect();
+    if name.as_deref() == Some("vitest")
+        && matches!(
+            own.first().map(String::as_str),
+            Some("run" | "watch" | "dev")
+        )
+    {
+        own.remove(0);
+    }
+    if matches!(name.as_deref(), Some("vitest" | "jest")) {
+        Ok(own)
+    } else {
+        Err(())
+    }
+}
+
+/// A test script's arguments, which its runner (Vitest or Jest) reads after the words the script
+/// itself holds, where the script is one command of it: both are read as one list, so that a
+/// script ending in an option that takes a value takes the first forwarded word. A command that
+/// changed folder first, or named one, reads another project's config than the one looked at: it
+/// is the full suite.
 fn script(args: &[Tok]) -> bool {
-    full_unless_narrowed(args, Shape::Node, &[])
+    // A script that is not read may run tests whatever words it is given, `--help` too.
+    let Ok(own) = test_script_is_a_runner() else {
+        return true;
+    };
+    if moved() {
+        return true;
+    }
+    let mut all: Vec<Tok> = own.iter().map(|v| Tok { v, k: Kind::Lit }).collect();
+    // The package manager drops the `--`: the script's runner never sees it.
+    all.extend(args.iter().filter(|t| t.lit() != Some("--")));
+    full_unless_narrowed(&all, Shape::Node, &[])
+}
+
+/// Whether the tox config the run reads leaves the words `after` the `--` narrowing: every
+/// command of it that runs pytest, read as plain words, takes them and selects only test files
+/// with them. Where no config is there tox runs nothing, so true. The config is the file `-c`
+/// names (a folder holds the same files below), else the tox config of the folder: `tox.ini`,
+/// `tox.toml`, a `setup.cfg` with a `[tox:tox]` section, a `pyproject.toml` with a `[tool.tox`
+/// table. A config with several environments is read whole; one command that cannot be read is
+/// not narrowing.
+fn tox_narrows(before: &[Tok], after: &[Tok]) -> bool {
+    let Some(dir) = folder() else {
+        return true;
+    };
+    // tox uses the last of repeated config options, and its other spellings are not read.
+    let configs_named = before
+        .iter()
+        .filter(|t| matches!(t.lit(), Some("-c" | "--conf")))
+        .count();
+    let attached = before
+        .iter()
+        .any(|t| (t.v.starts_with("-c") && t.v.len() > 2) || t.v.starts_with("--conf="));
+    if configs_named > 1 || attached {
+        return false;
+    }
+    let named = before
+        .iter()
+        .position(|t| matches!(t.lit(), Some("-c" | "--conf")))
+        .and_then(|p| before.get(p + 1))
+        .and_then(Tok::lit)
+        .map(|p| dir.join(p));
+    let (files, dir): (Vec<PathBuf>, PathBuf) = match named {
+        Some(p) if p.is_file() => (vec![p], dir),
+        Some(p) => (Vec::new(), p),
+        None => (Vec::new(), dir),
+    };
+    let mut configs: Vec<String> = files
+        .iter()
+        .filter_map(|f| std::fs::read_to_string(f).ok())
+        .collect();
+    if files.is_empty() {
+        // tox looks in the folder and then in its parents; the first folder with a config wins.
+        for dir in dir.ancestors() {
+            for (name, section) in [
+                ("tox.ini", ""),
+                ("tox.toml", ""),
+                ("setup.cfg", "[tox:tox]"),
+                ("pyproject.toml", "[tool.tox"),
+            ] {
+                if let Ok(text) = std::fs::read_to_string(dir.join(name))
+                    && text.contains(section)
+                {
+                    configs.push(text);
+                }
+            }
+            if !configs.is_empty() {
+                break;
+            }
+        }
+    }
+    if configs.is_empty() {
+        return true;
+    }
+    // An override may replace the commands the config holds.
+    if before
+        .iter()
+        .any(|t| matches!(t.lit(), Some("-x" | "--override")) || t.v.starts_with("--override="))
+    {
+        return false;
+    }
+    let forwarded: Vec<Tok> = after
+        .iter()
+        .filter(|t| t.lit() != Some("--"))
+        .copied()
+        .collect();
+    configs.iter().all(|c| match pytest_commands(c) {
+        Some(commands) => {
+            !commands.is_empty() && commands.iter().all(|cmd| command_narrows(cmd, &forwarded))
+        }
+        None => false,
+    })
+}
+
+/// One word of a command the tox config writes: a word as it is, or the place where tox puts the
+/// words after `--`.
+#[derive(Debug, Clone, PartialEq)]
+enum Item {
+    Word(String),
+    Posargs,
+}
+
+/// A command of an INI config (`pytest -q {posargs}`): only plain words and `{posargs}` (or
+/// `{posargs:default}` without a blank) are read; a quote, an escape, a substitution, a shell
+/// operator or another `{...}` makes the command unread (None).
+fn read_ini_command(v: &str) -> Option<Vec<Item>> {
+    let v = v.trim();
+    // The closing quote of a `legacy_tox_ini` string in pyproject.toml.
+    let v = match v.strip_suffix('"') {
+        Some(s) if !s.contains('"') => s,
+        _ => v,
+    };
+    if v.contains([
+        '"', '\'', '\\', '$', '`', '#', ';', '|', '&', '>', '<', '(', ')',
+    ]) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for t in v.split_whitespace() {
+        if t.starts_with("{posargs") && t.ends_with('}') && t.matches('{').count() == 1 {
+            out.push(Item::Posargs);
+        } else if t.contains(['{', '}']) {
+            return None;
+        } else {
+            out.push(Item::Word(t.to_string()));
+        }
+    }
+    Some(out)
+}
+
+/// The commands of a TOML array of arrays on a line (`[["pytest", { replace = "posargs" }]]`):
+/// strings without a quote or escape inside and `{ replace = "posargs" }` are read; anything else
+/// makes the line unread (None).
+fn read_toml_lists(v: &str) -> Option<Vec<Vec<Item>>> {
+    if v.contains(['\'', '\\']) || v.contains("default") || v.contains("extend") {
+        return None;
+    }
+    let mut out = Vec::new();
+    for seg in v.split('[').skip(1) {
+        let inner = seg.split(']').next().unwrap_or("");
+        if inner.trim().is_empty() {
+            continue;
+        }
+        let mut cmd = Vec::new();
+        for item in inner.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let squeezed: String = item.split_whitespace().collect();
+            if squeezed == "{replace=\"posargs\"}" {
+                cmd.push(Item::Posargs);
+            } else if item.len() >= 2
+                && item.starts_with('"')
+                && item.ends_with('"')
+                && !item[1..item.len() - 1].contains(['"', '{', '}'])
+            {
+                cmd.push(Item::Word(item[1..item.len() - 1].to_string()));
+            } else {
+                return None;
+            }
+        }
+        out.push(cmd);
+    }
+    Some(out)
+}
+
+/// The commands of the config text `text` that run pytest, each as its words; None when a
+/// command that mentions pytest cannot be read. The commands are the values of the keys that
+/// start with `commands` (the key's own line and the indented lines after it). A comment, a
+/// `deps` entry or a command that does not mention pytest is none.
+fn pytest_commands(text: &str) -> Option<Vec<Vec<Item>>> {
+    let text = text.replace("\\n", "\n");
+    let mut in_commands = false;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with(['#', ';']) {
+            continue;
+        }
+        let mut value = trimmed;
+        if trimmed.len() == line.len() {
+            in_commands = line.starts_with("commands") && line.contains('=');
+            if in_commands {
+                value = line.split_once('=').map_or("", |(_, v)| v);
+            }
+        }
+        let value = value.trim();
+        // A line of only the brackets and commas of a TOML array holds no command.
+        if !in_commands || value.chars().all(|c| matches!(c, '[' | ']' | ',' | ' ')) {
+            continue;
+        }
+        let read = if value.starts_with('[') {
+            read_toml_lists(value)
+        } else {
+            read_ini_command(value).map(|c| vec![c])
+        };
+        // A command that is not read, or is not one of the known forms of pytest, is not narrow.
+        out.extend(read?);
+    }
+    Some(out)
+}
+
+/// Whether the command `cmd` of the config, with the words `forwarded` put where it takes them,
+/// selects only some tests: it has a `{posargs}` after pytest, and all its words after pytest
+/// together are read as the arguments of a run (so `pytest tests {posargs}` and `pytest --ignore
+/// {posargs}` do not narrow).
+fn command_narrows(cmd: &[Item], forwarded: &[Tok]) -> bool {
+    // The known forms: `pytest ...`, `py.test ...` and `python -m pytest ...`.
+    let word = |n: usize| match cmd.get(n) {
+        Some(Item::Word(w)) => w.as_str(),
+        _ => "",
+    };
+    let at = match (word(0), word(1), word(2)) {
+        ("pytest" | "py.test", _, _) => 0,
+        ("python" | "python3", "-m", "pytest") => 2,
+        _ => return false,
+    };
+    let mut toks: Vec<Tok> = Vec::new();
+    let mut takes = false;
+    for item in &cmd[at + 1..] {
+        match item {
+            Item::Word(w) => toks.push(Tok { v: w, k: Kind::Lit }),
+            Item::Posargs => {
+                takes = true;
+                toks.extend_from_slice(forwarded);
+            }
+        }
+    }
+    takes && selects(&toks, Shape::Python, &[]) == Some(true)
 }
 
 /// After `run` (or its other names), at `w[j..]`: whether it runs the test script.
@@ -472,6 +856,8 @@ fn tox(args: &[Tok]) -> bool {
     }
     match after {
         None => true,
-        Some(a) => full_unless_narrowed(a, Shape::Python, &[]),
+        Some(a) => {
+            full_unless_narrowed(a, Shape::Python, &[]) || moved() || !tox_narrows(before, a)
+        }
     }
 }

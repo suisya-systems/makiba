@@ -456,6 +456,16 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     if command.is_empty() {
         return Ok(());
     }
+    let dir = folder(payload);
+    // The config a run reads is the one of the folder the command runs in: the payload's `cwd`,
+    // which may be a package inside the project folder the grant is read from.
+    let cwd = super::field(payload, "/cwd");
+    let config = if cwd.is_empty() {
+        dir.clone()
+    } else {
+        PathBuf::from(cwd)
+    };
+    languages::set_folder(&config, &command);
     let suites = match words::simple_commands(&command) {
         Ok(simple) => own_words(&simple),
         Err(words::Lost) => as_text(&command),
@@ -463,7 +473,6 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     let Some(matched) = suites.first().cloned() else {
         return Ok(());
     };
-    let dir = folder(payload);
     let cannot = |why: String| {
         Refusal::new(
             ASK,
