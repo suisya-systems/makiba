@@ -251,6 +251,7 @@ dependencies = [
  "proc-macro2",
  "regex",
  "rusqlite",
+ "rustix",
  "serde_json",
  "sha2",
  "signal-hook",
