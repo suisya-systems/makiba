@@ -484,15 +484,27 @@ pub(crate) const CHECKER: &str = include_str!("../../scripts/acceptance-check.sh
 
 /// The paths the test commit `msha` may not change, by the rule of `scripts/acceptance-check.sh`
 /// (docs/acceptance-check.md, rule 2): every path it changes that is neither under a path it
-/// declares nor a test helper, sorted. The checker runs in `repo` with git hooks off.
+/// declares nor a test helper, sorted. The checker runs in `repo` with git hooks off; the
+/// configuration its caller's git sees through `GIT_CONFIG_COUNT` is kept, the hooks-off entry
+/// put after it, so the commit hook's checker reads trailers as the hook's git does (Issue 2318).
 pub fn test_commit_refusals(repo: &Path, msha: &str) -> Result<Vec<String>, Reject> {
     let (key, value) = HOOKS_OFF.split_once('=').unwrap_or((HOOKS_OFF, ""));
+    let inherited = match std::env::var("GIT_CONFIG_COUNT") {
+        Err(std::env::VarError::NotPresent) => 0,
+        Ok(n) if n.trim().is_empty() => 0,
+        Ok(n) => n.trim().parse::<usize>().map_err(|e| {
+            Reject(format!(
+                "GIT_CONFIG_COUNT {n:?} is not a count ({e}), so the acceptance checker cannot be run with git's configuration"
+            ))
+        })?,
+        Err(e) => return reject(format!("GIT_CONFIG_COUNT cannot be read: {e}")),
+    };
     let out = Command::new("bash")
         .args(["-c", CHECKER, "acceptance-check", "--test-commit", msha])
         .current_dir(repo)
-        .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", key)
-        .env("GIT_CONFIG_VALUE_0", value)
+        .env("GIT_CONFIG_COUNT", (inherited + 1).to_string())
+        .env(format!("GIT_CONFIG_KEY_{inherited}"), key)
+        .env(format!("GIT_CONFIG_VALUE_{inherited}"), value)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| Reject(format!("cannot run bash for the acceptance checker: {e}")))?;
