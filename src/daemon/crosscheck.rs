@@ -750,16 +750,31 @@ fn run(places: &Places, d: &Due, cancel: &AtomicBool, cap: Duration) -> Found {
         }
         Err(e) => return unchecked_all(format!("the base's acceptance check: {}", e.0)),
     }
+    let program = super::gh::program();
     match super::gate::fetch_with(&clone, &d.repo, d.pr, &d.branch, cancel) {
         Ok((_, h)) if h.eq_ignore_ascii_case(&d.head) => {}
+        // Issue 2360: a pull ref behind the head, which GitHub's API and the head branch name.
         Ok((_, h)) => {
-            return unchecked_all(format!(
-                "{}#{} is at {} at origin, not at {}",
-                d.repo,
+            let lag = super::gate::past_lagging_pull_ref(
+                &clone,
+                &program,
+                &d.repo,
                 d.pr,
-                short(&h),
-                short(&d.head)
-            ));
+                &d.head,
+                &h,
+                Some(cancel),
+            );
+            if let Err(lag) = lag {
+                if cancel.load(Ordering::SeqCst) {
+                    return Found::Cancelled;
+                }
+                return unchecked_all(format!(
+                    "{}#{} has the head {}",
+                    d.repo,
+                    d.pr,
+                    lag.names(&d.head)
+                ));
+            }
         }
         Err(e) => {
             if cancel.load(Ordering::SeqCst) {
@@ -805,14 +820,30 @@ fn run(places: &Places, d: &Due, cancel: &AtomicBool, cap: Duration) -> Found {
         let (_, repo, pr, h) = run;
         match super::gate::fetch_with(&clone, repo, *pr, &d.branch, cancel) {
             Ok((_, at)) if at.eq_ignore_ascii_case(h) => {}
+            // Issue 2360: a pull ref behind the recorded head, which GitHub's API and the head
+            // branch name.
             Ok((_, at)) => {
-                c.why = Some(format!(
-                    "origin holds {} for {repo}#{pr}, not its recorded head {}",
-                    short(&at),
-                    short(h)
-                ));
-                tasks.push(c);
-                continue;
+                let lag = super::gate::past_lagging_pull_ref(
+                    &clone,
+                    &program,
+                    repo,
+                    *pr,
+                    h,
+                    &at,
+                    Some(cancel),
+                );
+                if let Err(lag) = lag {
+                    if cancel.load(Ordering::SeqCst) {
+                        cancelled = true;
+                        break;
+                    }
+                    c.why = Some(format!(
+                        "{repo}#{pr} has the head {} (its recorded head)",
+                        lag.names(h)
+                    ));
+                    tasks.push(c);
+                    continue;
+                }
             }
             Err(e) => {
                 if cancel.load(Ordering::SeqCst) {
