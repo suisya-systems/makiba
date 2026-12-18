@@ -303,26 +303,29 @@ fn a_write_inside_a_submodule_neither_stops_nor_refuses() {
     assert!(!r.stopped(), "no stop of the run");
 }
 
+/// Issue 2364: a file made again by Bash once gone is a new file no file tool wrote: refused, and
+/// removed.
 #[test]
-fn a_new_file_removed_and_made_again_by_bash_is_left_alone() {
+fn a_new_file_removed_and_made_again_by_bash_is_refused() {
     let r = run("again");
     assert_eq!(r.write("gone.txt", "one\n").code, 0);
     let out = r.bash("rm -f gone.txt");
     assert_eq!(out.code, 0, "a removal is accepted: {out:?}");
     let out = r.bash("printf 'made\\n' > gone.txt");
     assert_eq!(
-        out.code, 0,
-        "a file made again once gone is not judged: {out:?}"
+        out.code, 2,
+        "a file made again once gone is refused: {out:?}"
     );
-    assert_eq!(r.read("gone.txt"), "made\n", "and stays");
+    assert!(out.err.contains("gone.txt"), "{out:?}");
+    assert!(!r.tree.join("gone.txt").exists(), "and removed");
 }
 
-/// A file Bash itself made is not judged when a later Bash call rewrites it: the push still
-/// refuses its bytes.
+/// An untracked file that was there before the run's first call, which Bash rewrites, is not
+/// judged at the call: the push still refuses its bytes.
 #[test]
 fn a_new_file_bash_made_and_rewrote_is_refused_at_the_push() {
     let r = run("bashmade");
-    assert_eq!(r.bash("printf 'one\\n' > made.txt").code, 0);
+    std::fs::write(r.tree.join("made.txt"), "one\n").unwrap();
     assert_eq!(r.bash(&format!("{SED}made.txt")).code, 0);
     assert_eq!(r.read("made.txt"), "two\n");
     assert_eq!(r.bash("git add made.txt").code, 0);

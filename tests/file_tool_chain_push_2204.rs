@@ -286,10 +286,12 @@ fn an_edit_whose_bytes_differ_from_its_input_with_no_bash() {
 #[test]
 fn a_bash_write_between_the_commits_is_refused() {
     let r = run("c2");
+    // A file whose bytes are no file tool's, there (untracked) before the run's first call
+    // (Issue 2364: a Bash call that made it would be refused).
+    std::fs::create_dir_all(r.path("docs")).unwrap();
+    std::fs::write(r.path("docs/other.md"), "from bash\n").unwrap();
     assert_eq!(r.write("docs/notes.md", "one\ntwo\n"), 0);
     r.commit("first");
-    // A new file is left in place by the hook; its bytes are no file tool's.
-    assert_eq!(r.bash("printf 'from bash\\n' > docs/other.md"), 0);
     assert_eq!(r.bash("git add docs/other.md && git commit -qm second"), 0);
     assert_eq!(r.edit("docs/notes.md", "two", "TWO"), 0);
     r.commit("third");

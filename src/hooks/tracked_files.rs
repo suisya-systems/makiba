@@ -6,7 +6,9 @@
 //! restores a tracked file a Bash call changed, and refuses the call; and it records, in
 //! `certified`, the bytes a file tool's own input determines, which the push (`push_refusal` in
 //! `crate::daemon::tracked_files`) lets leave the run. What git checks out of a commit is accepted
-//! in the worktree, and judged at the push instead: the push is the boundary for content.
+//! in the worktree, and judged at the push instead: the push is the boundary for content. Since
+//! Issue 2364 it also removes a file new since E that no file tool wrote and no git step accepts,
+//! and accepts what a kept patch put back forward only as a file tool's bytes.
 //!
 //! Its folder is `MAKIBA_TRACKED_DIR` (`<state>/git-hooks/tracked-files/<task>`, made by makibad,
 //! outside the worker's write surface); the run's repository `MAKIBA_RUN_GIT` and its worktree
@@ -595,6 +597,58 @@ fn read_index(p: &Places) -> Result<Index, String> {
     Ok(idx)
 }
 
+/// Issue 2364: the files git does not track and does not ignore (the run's own excludes, which
+/// hide the sandbox's stubs, included), as git lists them.
+fn read_others(p: &Places) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+    let out = git_ok(p, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let mut all = BTreeSet::new();
+    let mut odd = BTreeSet::new();
+    for name in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let shown = String::from_utf8_lossy(name).into_owned();
+        // A name that is not UTF-8 cannot be probed or removed by its shown form.
+        if std::str::from_utf8(name).is_err() {
+            odd.insert(shown.clone());
+        }
+        all.insert(shown);
+    }
+    Ok((all, odd))
+}
+
+/// Issue 2364: the files git ignores, a folder it ignores whole as one entry ending in `/`, so
+/// that what was there before a change of the ignore rules is not taken for a new file.
+fn read_ignored(p: &Places) -> Result<BTreeSet<String>, String> {
+    list_others(
+        p,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ],
+    )
+}
+
+/// A saved list of strings, `None` when the state holds none.
+fn strings(v: &Value) -> Option<BTreeSet<String>> {
+    v.as_array().map(|a| {
+        a.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+fn list_others(p: &Places, args: &[&str]) -> Result<BTreeSet<String>, String> {
+    let out = git_ok(p, args)?;
+    Ok(out
+        .split(|b| *b == 0)
+        .filter(|r| !r.is_empty())
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect())
+}
+
 /// The commit HEAD names, if any.
 fn read_head(p: &Places) -> Result<Option<String>, String> {
     match git(
@@ -925,6 +979,14 @@ struct State {
     /// Issue 2343: the paths of `files` that git did not track when a file tool wrote them, kept
     /// until the file is gone and not in the index.
     added: BTreeSet<String>,
+    /// Issue 2364: the files git neither tracked nor ignored at this state; `None` in a state an
+    /// older binary saved, whose next batch only records them.
+    others: Option<BTreeSet<String>>,
+    /// Issue 2364: the files and whole folders git ignored at this state (`read_ignored`); `None`
+    /// as `others`.
+    ignored: Option<BTreeSet<String>>,
+    /// Issue 2364: the names of `others` that are not UTF-8, as shown there; not saved.
+    odd: BTreeSet<String>,
 }
 
 impl State {
@@ -968,6 +1030,9 @@ impl State {
                 .filter_map(Value::as_str)
                 .map(str::to_string)
                 .collect(),
+            others: strings(&v["others"]),
+            ignored: strings(&v["ignored"]),
+            odd: BTreeSet::new(),
         }))
     }
 
@@ -984,7 +1049,8 @@ impl State {
             .collect();
         let v = json!({
             "gen": self.generation, "head": self.head, "index": index, "files": files,
-            "keep_missing": self.keep_missing, "added": self.added,
+            "keep_missing": self.keep_missing, "added": self.added, "others": self.others,
+            "ignored": self.ignored,
         });
         let part = dir.join(format!("{STATE}.part"));
         std::fs::write(&part, v.to_string()).map_err(|e| format!("{}: {e}", part.display()))?;
@@ -1001,6 +1067,8 @@ impl State {
     ) -> Result<State, String> {
         let head = read_head(p)?;
         let index = read_index(p)?;
+        let (others, odd) = read_others(p)?;
+        let ignored = read_ignored(p)?;
         let root = Dir::open_root(&p.tree)?;
         let mut files = BTreeMap::new();
         let mut paths: BTreeSet<String> = index
@@ -1031,6 +1099,9 @@ impl State {
             files,
             keep_missing,
             added: BTreeSet::new(),
+            others: Some(others),
+            ignored: Some(ignored),
+            odd,
         })
     }
 
@@ -1262,6 +1333,19 @@ fn tool_rel(p: &Places, payload: &Value) -> Option<String> {
 /// Whether the Bash line, run in `cwd`, is git only, and the kept patches its `git apply [-R]`
 /// names.
 fn git_only(command: &str, cwd: &Path, tree: &Path) -> (bool, Vec<String>) {
+    let (only, steps) = git_only_steps(command, cwd, tree);
+    let mut patches: Vec<String> = Vec::new();
+    for (patch, _) in steps {
+        if !patches.contains(&patch) {
+            patches.push(patch);
+        }
+    }
+    (only, patches)
+}
+
+/// Issue 2364: `git_only`, with each kept patch the line applies and whether it applies it forward
+/// (with no `-R`); a patch the line applies both ways is listed both ways.
+fn git_only_steps(command: &str, cwd: &Path, tree: &Path) -> (bool, Vec<(String, bool)>) {
     use super::words;
     let none = (false, Vec::new());
     if command.contains("$(") || command.contains('`') || command.contains("<(") {
@@ -1330,9 +1414,11 @@ fn git_only(command: &str, cwd: &Path, tree: &Path) -> (bool, Vec<String>) {
                 _ => None,
             };
             if let (true, Some(kept)) = (opts_ok, kept) {
-                // The line is read both ways and as written: each patch once.
-                if !patches.contains(&kept) {
-                    patches.push(kept);
+                // The line is read both ways and as written: each patch and way once.
+                let forward = !rest.iter().any(|w| *w == "-R" || *w == "--reverse");
+                let step = (kept, forward);
+                if !patches.contains(&step) {
+                    patches.push(step);
                 }
                 any = true;
                 continue;
@@ -1618,10 +1704,23 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
     let inflight = read_recs(&p.dir, INFLIGHT);
     if tool == "Bash" {
         let tree = p.tree.display().to_string();
-        let (only, patches) = match super::worker_boundary::payload_cwd("Bash", payload, &tree) {
-            Ok(cwd) => git_only(&super::command(payload), Path::new(&cwd), &p.tree),
-            Err(_) => (false, Vec::new()),
-        };
+        let (only, patches, forward) =
+            match super::worker_boundary::payload_cwd("Bash", payload, &tree) {
+                Ok(cwd) => {
+                    let command = super::command(payload);
+                    let (only, patches) = git_only(&command, Path::new(&cwd), &p.tree);
+                    // Issue 2364: the patches the line applies forward, whose bytes must be a
+                    // file tool's.
+                    let forward: Vec<String> = git_only_steps(&command, Path::new(&cwd), &p.tree)
+                        .1
+                        .into_iter()
+                        .filter(|(_, f)| *f)
+                        .map(|(p, _)| p)
+                        .collect();
+                    (only, patches, forward)
+                }
+                Err(_) => (false, Vec::new(), Vec::new()),
+            };
         // Issue 2145: a step that checks files out of commits, joined with anything else, is
         // refused before it runs; run after, its files would be judged as Bash writes and its
         // commit would stop the run.
@@ -1635,6 +1734,7 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
         }
         v["git_only"] = json!(only);
         v["patches"] = json!(patches);
+        v["forward"] = json!(forward);
         v["command"] = json!(super::command(payload));
         if only {
             v["found"] = Value::Object(pending_files(p, &e.generation)?);
@@ -1968,12 +2068,17 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
     }
     // Issue 2343: a new file a file tool wrote is taken into the next E, so that a later Bash
     // change of it is judged as one of a tracked file; it is judged only from the next batch on.
-    let added = added_paths(p, e, &last);
+    let mut added = added_paths(p, e, &last);
     let mut e_paths: Vec<String> = e.files.keys().cloned().collect();
     e_paths.extend(added.iter().filter(|a| !e.files.contains_key(*a)).cloned());
     let mut c = State::take(p, Some(e), &e.generation, &e_paths)?;
     c.keep_added(&added);
     let root = Dir::open_root(&p.tree)?;
+    // Issue 2364: the ids a forward kept patch may put back.
+    let certs: BTreeSet<String> = certified(&p.dir)
+        .into_iter()
+        .flat_map(|c| [c.raw, c.clean])
+        .collect();
     let git_recs: Vec<&&Rec> = batch.iter().filter(|r| r.b("git_only")).collect();
     let git_recs_flat: Vec<&Rec> = git_recs.iter().map(|r| **r).collect();
     // Every Bash call that may still run counts beside a git step too: an unposted record an
@@ -2018,7 +2123,9 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
             // to what it is now; the last that changed it is asked as in a batch of its own.
             // Asked of what the step left, with the exec bit it left.
             let accepted = match git_chain(r, &git_recs_flat, &bash_recs, rel, &cf) {
-                Some((g, left)) => git_accepts(p, &root, g, rel, &left, &c, &mut head_tree)?,
+                Some((g, left)) => {
+                    git_accepts(p, &root, g, rel, &left, &c, &mut head_tree, &certs)?
+                }
                 None => false,
             };
             if !accepted {
@@ -2037,7 +2144,7 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
         }
         let mut accepted = false;
         for r in &git_recs {
-            if git_accepts(p, &root, r, rel, &cf, &c, &mut head_tree)? {
+            if git_accepts(p, &root, r, rel, &cf, &c, &mut head_tree, &certs)? {
                 accepted = true;
                 break;
             }
@@ -2045,6 +2152,64 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
         if !accepted {
             forbidden.push((rel.clone(), Target::E(ef.clone())));
         }
+    }
+    // Issue 2364: a file new since E that no file-tool call of the batch wrote is kept only when a
+    // git step of the batch accepts it, and then held as a file tool's new file is; otherwise it
+    // is removed.
+    let mut made: Vec<String> = Vec::new();
+    let mut kept_new: Vec<String> = Vec::new();
+    // A path under a folder git ignored whole at E is older than the batch unless a Bash call
+    // other than a git-only step may have written it; then it cannot be told, and the run stops,
+    // as for a new name that is not UTF-8, which cannot be probed or removed.
+    let any_writer = bash_recs.iter().any(|r| !r.b("git_only"));
+    let mut untold: Vec<String> = Vec::new();
+    for (rel, under_ignored) in new_paths(e, &c, &last) {
+        if c.odd.contains(&rel) {
+            untold.push(rel);
+            continue;
+        }
+        let cf = match c.files.get(&rel) {
+            Some(i) => i.clone(),
+            None => probe(&root, &rel, None)?.0,
+        };
+        if cf.kind == Kind::Absent {
+            continue;
+        }
+        let mut accepted = false;
+        for r in &git_recs {
+            if git_accepts(p, &root, r, &rel, &cf, &c, &mut head_tree, &certs)? {
+                accepted = true;
+                break;
+            }
+        }
+        if accepted {
+            if !c.index.contains_key(&rel) {
+                kept_new.push(rel);
+            }
+        } else if under_ignored {
+            if any_writer {
+                untold.push(rel);
+            }
+        } else {
+            made.push(rel.clone());
+            forbidden.push((rel, Target::E(Info::absent())));
+        }
+    }
+    if !untold.is_empty() {
+        return Err(Fail::Stop {
+            cause: format!(
+                "a new file the check cannot judge: {} (a name that is not UTF-8, or a file under a folder git ignored before, while a Bash call ran and the ignore rules changed)",
+                untold.join(", ")
+            ),
+            paths: untold,
+            calls: calls_of(&batch),
+        });
+    }
+    if !kept_new.is_empty() {
+        added.extend(kept_new.iter().cloned());
+        e_paths.extend(kept_new);
+        c = State::take(p, Some(&c), &e.generation, &e_paths)?;
+        c.keep_added(&added);
     }
     let keep_made = e.keep_missing && !c.keep_missing;
     if forbidden.is_empty() && !keep_made {
@@ -2081,13 +2246,81 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
         });
     }
     let calls = calls_of(&batch);
-    Err(Fail::Refuse(refusal(
-        &calls.join("; "),
-        format!(
-            "this Bash call changed {}, which git tracks or a file tool wrote; the change is undone; change such a file only with the Edit or Write tool",
-            paths.join(", ")
-        ),
-    )))
+    let mut why = format!(
+        "this Bash call changed or made {}, which git tracks, a file tool wrote, or no file tool wrote; the change is undone (a new file is removed); write such a file only with the Write tool or the Edit tool",
+        paths.join(", ")
+    );
+    // Issue 2364: what a forward kept patch put back, and what a program may have made.
+    let by_patch = forbidden.iter().any(|(rel, _)| {
+        git_recs.iter().any(|r| {
+            !r.b("stale")
+                && r.v["forward"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .any(|patch| patch_paths(p, patch).contains(rel))
+        })
+    });
+    if by_patch {
+        why.push_str(". A kept patch put back with `git apply` must give back the bytes a file tool wrote; make the change again with the Edit tool or the Write tool");
+    }
+    if !made.is_empty() {
+        why.push_str(&format!(
+            ". Removed as new files no file tool wrote: {}; if a program you ran made one (a generator, a snapshot test), report blocked naming it, and do not work around the refusal",
+            made.join(", ")
+        ));
+    }
+    Err(Fail::Refuse(refusal(&calls.join("; "), why)))
+}
+
+/// Issue 2364: the paths new since E, by the untracked files git lists and the index, that no
+/// file-tool call of the batch wrote: not in E's files, index or untracked files, not a file git
+/// ignored at E (there before a change of the ignore rules), not the keep folder or under it, not
+/// a gitlink nor under one; each with whether it lies under a folder git ignored whole at E, so
+/// that it may be older than the batch. An older state with no lists of untracked and ignored
+/// files judges only the index's.
+fn new_paths(e: &State, c: &State, last: &BTreeMap<String, &Rec>) -> Vec<(String, bool)> {
+    let keep = super::tracked_write::KEEP;
+    let gitlinks: Vec<&String> = c
+        .index
+        .iter()
+        .chain(e.index.iter())
+        .filter(|(_, es)| es.iter().any(|(m, ..)| m == "160000"))
+        .map(|(k, _)| k)
+        .collect();
+    let untracked = match (&e.others, &e.ignored, &c.others) {
+        (Some(_), Some(_), Some(now)) => now.iter().collect(),
+        _ => Vec::new(),
+    };
+    let ignored_file = |rel: &str| e.ignored.as_ref().is_some_and(|ig| ig.contains(rel));
+    let under_ignored = |rel: &str| {
+        e.ignored.as_ref().is_some_and(|ig| {
+            ig.iter()
+                .any(|d| d.ends_with('/') && rel.starts_with(d.as_str()))
+        })
+    };
+    let mut out: Vec<(String, bool)> = untracked
+        .into_iter()
+        .chain(c.index.keys())
+        .filter(|rel| !e.files.contains_key(*rel) && !e.index.contains_key(*rel))
+        .filter(|rel| e.others.as_ref().is_none_or(|o| !o.contains(*rel)))
+        .filter(|rel| !ignored_file(rel))
+        .filter(|rel| !last.contains_key(*rel))
+        .filter(|rel| rel.split('/').next() != Some(keep))
+        .filter(|rel| {
+            !gitlinks.iter().any(|g| {
+                *rel == *g
+                    || rel
+                        .strip_prefix(g.as_str())
+                        .is_some_and(|r| r.starts_with('/'))
+            })
+        })
+        .map(|rel| (rel.clone(), under_ignored(rel)))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The Bash calls of the batch, as shown.
@@ -2141,7 +2374,9 @@ fn finish(p: &Places, s: State, done: &[Rec], stale: &[Rec]) -> Result<(), Fail>
     Ok(())
 }
 
-/// Whether the git-only record `r` accepts what is at `rel` now.
+/// Whether the git-only record `r` accepts what is at `rel` now. `certs` holds the raw and clean
+/// ids of the run's certified lines.
+#[allow(clippy::too_many_arguments)]
 fn git_accepts(
     p: &Places,
     root: &Dir,
@@ -2150,20 +2385,36 @@ fn git_accepts(
     cf: &Info,
     c: &State,
     head_tree: &mut Option<BTreeMap<String, (String, String)>>,
+    certs: &BTreeSet<String>,
 ) -> Result<bool, String> {
     let entries = c.index.get(rel).cloned().unwrap_or_default();
     if entries.iter().any(|(_, _, s)| *s > 0) {
         return Ok(true);
     }
-    if !r.b("stale")
-        && r.v["patches"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .any(|patch| patch_paths(p, patch).contains(rel))
-    {
-        return Ok(true);
+    if !r.b("stale") {
+        let names = |key: &str| {
+            r.v[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|patch| patch_paths(p, patch).contains(rel))
+        };
+        if names("forward") {
+            // Issue 2364: a patch put back forward keeps only bytes a file tool wrote; else the
+            // index's or HEAD's below.
+            if cf.raw.as_deref().is_some_and(|raw| certs.contains(raw)) {
+                return Ok(true);
+            }
+            if matches!(cf.kind, Kind::File | Kind::Exec)
+                && let (_, Some(bytes)) = probe(root, rel, None)?
+                && certs.contains(&clean_id(p, rel, &bytes)?)
+            {
+                return Ok(true);
+            }
+        } else if names("patches") {
+            return Ok(true);
+        }
     }
     let mut candidates: Vec<(String, String)> = entries
         .iter()

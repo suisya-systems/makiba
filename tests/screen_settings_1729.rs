@@ -285,7 +285,12 @@ fn the_groups_set_apart_what_a_person_changes_and_show_the_values() {
     for g in &groups[1..] {
         assert_eq!(
             sorted(&g["main"]),
-            ["artifact_language", "asking", "triage_lane"]
+            [
+                "artifact_language",
+                "asking",
+                "repository_mode",
+                "triage_lane"
+            ]
         );
         assert_eq!(sorted(&g["rest"]), ["network_hosts", "required_checks"]);
     }
@@ -366,7 +371,7 @@ fn the_line_of_each_choice_sets_it() {
         }
     }
     // The conversation language, and each project's level, language and triage lane.
-    assert_eq!(ran, 2 + 2 * (3 + 2 + 2));
+    assert_eq!(ran, 2 + 2 * (3 + 2 + 2 + 2));
     assert_eq!(
         org.entry("en", Some("acme"), "asking")["choices"][1]["line"],
         "makiba config set asking flagged --project acme"

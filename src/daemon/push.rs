@@ -1690,6 +1690,16 @@ fn in_scratch(
             programs.push(p);
         }
     }
+    // Issue 2358: the toolchains declared tests run, where makibad's PATH finds their own binary
+    // in its own install (a Node.js install with its global packages, a GOROOT), never a version
+    // manager's shim or a lone link.
+    for tool in ["node", "go"] {
+        if let Some(p) = super::review::resolve(Path::new(tool))
+            && super::review::toolchain_binary(&p, tool)
+        {
+            programs.push(p);
+        }
+    }
     let mut extra: Vec<(PathBuf, PathBuf)> = vec![];
     let ro = |extra: &mut Vec<(PathBuf, PathBuf)>, from: &Path, to: &Path| {
         if from.exists() {

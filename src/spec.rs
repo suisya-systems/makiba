@@ -758,6 +758,10 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
         "the merge approval mode the person set for the project, null when unset",
     ),
     (
+        "projects[].repository_mode",
+        "adapt (makiba proposes rulesets and CI) or limits (makiba changes no repository setting), the person's choice, null when not chosen",
+    ),
+    (
         "projects[].required_checks.branch",
         "the branch the required checks were read of",
     ),

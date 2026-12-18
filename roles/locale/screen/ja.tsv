@@ -510,6 +510,14 @@ asking.type	1、2、3 のどれかを入力してください(Enter なら後で
 asking.set	設定しました。
 asking.later	リポジトリの複製が終わると設定されます。
 asking.unset	選ばれませんでした。この設定は変わっていません。次の setup でもう一度聞きます。
+repomode.question	makiba が頼んだら、このリポジトリの設定（ルールセット、必須チェック、CI）を変えられますか?
+repomode.adapt	リポジトリを合わせる。makiba がルールセットと CI を提案し、あなたが追加します。最も強い守りです。
+repomode.limits	今の制約の中で作業する。makiba はリポジトリの設定を一切変えず、このマシンでできる範囲を守り、失われるものを一覧にします。
+repomode.type	1 か 2 を入力してください(Enter なら後で決める):
+repomode.set	設定しました。
+repomode.later	リポジトリの複製が終わると設定されます。
+repomode.skipped	今の制約の中で作業する方を選んだので、上で提案した必須チェックとルールセットは適用しません。
+repomode.unset	選ばれませんでした。この設定は変わっていません。次の setup でもう一度聞きます。選ぶまでは、この選択は未設定と表示されます。
 settings.open	設定
 settings.close	閉じる
 settings.main	よく変える設定
@@ -538,6 +546,10 @@ setting.asking	確認を求める頻度
 setting.asking.does	どの変更であなたの「はい」を待つかを決めます。
 setting.asking.flagged.confirm	CI と makiba の確認を通った変更は、あなたに確認せずにマージできるようになります。
 setting.asking.fewest.confirm	CI と makiba の確認を通った変更は、あなたに確認せずにマージできるようになります。普段のテストの変更も、より多くが確認なしになります。
+setting.repository_mode	リポジトリの設定
+setting.repository_mode.does	makiba がこのリポジトリの設定の変更を提案するか、今の設定の範囲で作業するかを決めます。
+setting.repository_mode.adapt	リポジトリを合わせる
+setting.repository_mode.limits	今の制約の中で作業する
 setting.triage_lane	トリアージ枠
 setting.triage_lane.does	もう 1 人のワーカーが、このプロジェクトのゴールに役立つ Issue にゴールの順で取り組みます。先にあなたに確認しません。
 setting.triage_lane.on	オン

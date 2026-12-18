@@ -145,6 +145,51 @@ pub(super) fn resolve(p: &Path) -> Option<PathBuf> {
     agents::on_path(&p.to_string_lossy())
 }
 
+/// Issue 2358: whether `found`, the program `tool` as found on PATH, is a toolchain's own binary
+/// in its own install, so that the local acceptance run may bind that install read-only (through
+/// `plan_mounts`, which gives `program_root` of `found` and of its real file). Only `node` (a
+/// Node.js install: `include/node/node_version.h` beside its `bin`) and `go` (a GOROOT:
+/// `src/runtime`) are known. The real file must be named `tool`, be no `#!` script, and lie in
+/// the install's `bin`; `found`'s own folder must be a `bin` that resolves to that one, and its
+/// parent to the install, so that both folders `plan_mounts` binds are the install; and no
+/// `node_modules` may hold either path, so that `plan_mounts` adds no dependency tree around it.
+/// A version manager's shim (a link to the manager, a script, a manager binary named `node` with
+/// no install around it) or a lone link elsewhere on PATH is not.
+pub fn toolchain_binary(found: &Path, tool: &str) -> bool {
+    let mark = match tool {
+        "node" => "include/node/node_version.h",
+        "go" => "src/runtime",
+        _ => return false,
+    };
+    let Ok(real) = std::fs::canonicalize(found) else {
+        return false;
+    };
+    let named = |p: &Path, n: &str| p.file_name().is_some_and(|f| f == n);
+    let (Some(bin), Some(found_bin)) = (real.parent(), found.parent()) else {
+        return false;
+    };
+    let (Some(root), Some(found_root)) = (bin.parent(), found_bin.parent()) else {
+        return false;
+    };
+    let in_modules = |p: &Path| p.ancestors().any(|a| named(a, "node_modules"));
+    let script = || {
+        let mut head = [0u8; 2];
+        std::fs::File::open(&real)
+            .and_then(|mut f| f.read_exact(&mut head))
+            .map_or(true, |()| head == *b"#!")
+    };
+    named(&real, tool)
+        && std::fs::metadata(&real).is_ok_and(|m| m.is_file())
+        && !script()
+        && named(bin, "bin")
+        && named(found_bin, "bin")
+        && root.join(mark).exists()
+        && std::fs::canonicalize(found_bin).is_ok_and(|b| b == bin)
+        && std::fs::canonicalize(found_root).is_ok_and(|r| r == root)
+        && !in_modules(found)
+        && !in_modules(&real)
+}
+
 fn name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())

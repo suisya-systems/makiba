@@ -284,6 +284,13 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         1,
         r#""fetch", "--no-tags", "--quiet", "--refmap=", "origin", &format!("+refs/pull/{pr}/head:{r}/head"), &format!("+refs/heads/{base_branch}:{r}/base"),"#,
     ),
+    // The gate: the pull request's head branch at its own repository, when GitHub's pull ref lags
+    // behind the head (Issue 2351).
+    (
+        "src/daemon/gate.rs",
+        1,
+        r#""fetch", "--no-tags", "--quiet", "--refmap=", "origin", &format!("+refs/heads/{head_branch}:{r}"),"#,
+    ),
     (
         "src/daemon/gate.rs",
         1,

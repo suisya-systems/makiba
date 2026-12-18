@@ -3580,11 +3580,25 @@ pub fn merge_order(
         return Ok(m);
     }
     for (task, pr) in others {
-        let read = pr_view_read(program, repo, *pr).and_then(|(_, branch, _)| {
+        let read = pr_view_read(program, repo, *pr).and_then(|(_, branch, api_head)| {
             if branch != base_branch {
                 return Ok(None);
             }
-            let (b, h) = fetch_read(clone, repo, *pr, &branch)?;
+            let (b, mut h) = fetch_read(clone, repo, *pr, &branch)?;
+            // Issue 2360: a pull ref behind the head GitHub's API names is read at that head when
+            // the head branch is at it too. Issue 2363: otherwise the pull ref is stale and is not
+            // read; the pull request is recorded as not read, which holds the order.
+            if h != api_head {
+                if let Err(lag) =
+                    past_lagging_pull_ref(clone, program, repo, *pr, &api_head, &h, None)
+                {
+                    return Err(Fault::Refused(format!(
+                        "its pull ref is not at the head GitHub's API names: {}",
+                        lag.names(&api_head)
+                    )));
+                }
+                h = api_head;
+            }
             Ok(Some((find_manifest(clone, &b, &h)?, b, h)))
         });
         match read {
@@ -4429,7 +4443,7 @@ pub fn github_repo_of(url: &str, repo: &str, pr: i64) -> Option<String> {
 /// if it still fails, is `Fault::Unavailable`; an answer that is not what was asked is
 /// `Fault::Refused`.
 pub fn pr_view_read(program: &str, repo: &str, pr: i64) -> Result<(String, String, String), Fault> {
-    let (url, base, head, _) = view_fields(program, repo, pr, false)?;
+    let (url, base, head, _) = view_fields(program, repo, pr, false, None)?;
     Ok((url, base, head))
 }
 
@@ -4440,7 +4454,19 @@ pub fn pr_view_branch_read(
     repo: &str,
     pr: i64,
 ) -> Result<(String, String, String, String), Fault> {
-    let (url, base, head, branch) = view_fields(program, repo, pr, true)?;
+    let (url, base, head, branch) = view_fields(program, repo, pr, true, None)?;
+    Ok((url, base, head, branch.unwrap_or_default()))
+}
+
+/// `pr_view_branch_read`, one try; the gh child is killed when `cancel` is set (a pass's thread at
+/// makibad's stop, as `fetch_with`).
+pub fn pr_view_branch_with(
+    program: &str,
+    repo: &str,
+    pr: i64,
+    cancel: &AtomicBool,
+) -> Result<(String, String, String, String), Fault> {
+    let (url, base, head, branch) = view_fields(program, repo, pr, true, Some(cancel))?;
     Ok((url, base, head, branch.unwrap_or_default()))
 }
 
@@ -4449,6 +4475,7 @@ fn view_fields(
     repo: &str,
     pr: i64,
     branch: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(String, String, String, Option<String>), Fault> {
     let n = pr.to_string();
     let fields = if branch {
@@ -4457,7 +4484,17 @@ fn view_fields(
         "number,url,baseRefName,headRefOid"
     };
     let args = ["pr", "view", &n, "--repo", repo, "--json", fields];
-    let out = with_tries(|| gh_try(program, &args, "gh pr view failed"))?;
+    let what = "gh pr view failed";
+    let out = match cancel {
+        None => with_tries(|| gh_try(program, &args, what))?,
+        Some(cancel) => match gh::run_gh(program, &args, cancel) {
+            Ok(out) => out,
+            Err(e) => {
+                let (why, _) = gh_failure(program, e);
+                return Err(Fault::Unavailable(format!("{what}: {why}")));
+            }
+        },
+    };
     let v: Value = serde_json::from_str(out.trim())
         .map_err(|e| Fault::Refused(format!("gh pr view answered no JSON: {e}")))?;
     let field = |k: &str| v[k].as_str().map(String::from);
@@ -4513,6 +4550,175 @@ pub fn fetch_with(
         Try::Done(r) => r.map_err(Reject::from),
         Try::Again(why) => Err(Reject(why)),
     }
+}
+
+/// Issue 2351, where GitHub's pull ref lags behind the pull request's head: the tip of the PR's
+/// head branch `head_branch`, fetched through the clone's own `origin` (which must name `repo`)
+/// into a ref of its own under `refs/makiba/gate/<repo>/<n>/`. A failed fetch is tried again and,
+/// if it still fails (a head branch of a fork is not at origin), is a `Reject`.
+pub fn fetch_head_branch(
+    clone: &Path,
+    repo: &str,
+    pr: i64,
+    head_branch: &str,
+) -> Result<String, Reject> {
+    let never = AtomicBool::new(false);
+    with_tries(|| fetch_branch_try(clone, repo, pr, head_branch, &never)).map_err(Reject::from)
+}
+
+/// Issue 2360: what a reader saw of a pull request whose pull ref at origin is not at the head it
+/// judges, and that the head branch and GitHub's API did not both confirm: each value, or
+/// "unread (why)" for one that could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lagging {
+    pub pull_ref: String,
+    pub branch: String,
+    pub head_branch: String,
+    pub api: String,
+}
+
+impl Lagging {
+    /// The values against `head`, as the `pr` verb's refusal names them (Issue 2351).
+    pub fn names(&self, head: &str) -> String {
+        let Lagging {
+            pull_ref,
+            branch,
+            head_branch,
+            api,
+        } = self;
+        format!(
+            "{pull_ref} at origin's pull ref, {branch} at its head branch {head_branch}, and {api} at GitHub's API, not {head}"
+        )
+    }
+}
+
+/// Issue 2351, shared by every reader of a pull request's head since Issue 2360: origin's pull ref
+/// is at `fetched`, not at `head`. GitHub's pull ref can lag behind the pull request's head; `head`
+/// stands only when GitHub's API names it (`api_head`) and the head branch `head_branch` at origin
+/// is at it too (fetched with `fetch_head_branch`, which also brings its objects into the clone).
+/// With `cancel` the branch is fetched in one try, killed when it is set.
+#[allow(clippy::too_many_arguments)]
+pub fn branch_holds(
+    clone: &Path,
+    repo: &str,
+    pr: i64,
+    head: &str,
+    fetched: &str,
+    api_head: &str,
+    head_branch: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), Lagging> {
+    let branch = if api_head != head {
+        Err(Reject(String::from("not the head GitHub's API names")))
+    } else {
+        match cancel {
+            None => fetch_head_branch(clone, repo, pr, head_branch),
+            Some(cancel) => match fetch_branch_try(clone, repo, pr, head_branch, cancel) {
+                Try::Done(r) => r.map_err(Reject::from),
+                Try::Again(why) => Err(Reject(why)),
+            },
+        }
+    };
+    match branch {
+        Ok(tip) if tip == head => Ok(()),
+        other => Err(Lagging {
+            pull_ref: fetched.to_string(),
+            branch: match other {
+                Ok(tip) => tip,
+                Err(e) => format!("unread ({})", e.0),
+            },
+            head_branch: head_branch.to_string(),
+            api: api_head.to_string(),
+        }),
+    }
+}
+
+/// Issue 2360: `branch_holds` for a reader that has not read the pull request's head branch: the
+/// API's `headRefOid` and `headRefName` are read now (after the fetch that found `fetched`), with
+/// tries, or in one try killed at `cancel`. A read that fails answers every value it could not
+/// read as "unread (why)".
+pub fn past_lagging_pull_ref(
+    clone: &Path,
+    program: &str,
+    repo: &str,
+    pr: i64,
+    head: &str,
+    fetched: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), Lagging> {
+    let read = match cancel {
+        None => pr_view_branch_read(program, repo, pr),
+        Some(cancel) => pr_view_branch_with(program, repo, pr, cancel),
+    };
+    match read {
+        Ok((_, _, api_head, head_branch)) => branch_holds(
+            clone,
+            repo,
+            pr,
+            head,
+            fetched,
+            &api_head,
+            &head_branch,
+            cancel,
+        ),
+        Err(Fault::Refused(why) | Fault::Unavailable(why)) => {
+            let unread = format!("unread ({why})");
+            Err(Lagging {
+                pull_ref: fetched.to_string(),
+                branch: unread.clone(),
+                head_branch: String::from("(unread)"),
+                api: unread,
+            })
+        }
+    }
+}
+
+/// One try of `fetch_head_branch`, as `fetch_try`.
+fn fetch_branch_try(
+    clone: &Path,
+    repo: &str,
+    pr: i64,
+    head_branch: &str,
+    cancel: &AtomicBool,
+) -> Try<String> {
+    let origin = match origin_of(clone, repo) {
+        Ok(o) => o,
+        Err(e) => return Try::Done(Err(e.into())),
+    };
+    let r = format!("refs/makiba/gate/{repo}/{pr}/branch");
+    let dir = clone.display().to_string();
+    let fetched = gh::run_gh(
+        "git",
+        &[
+            "-C",
+            &dir,
+            "-c",
+            HOOKS_OFF,
+            "fetch",
+            "--no-tags",
+            "--quiet",
+            "--refmap=",
+            "origin",
+            &format!("+refs/heads/{head_branch}:{r}"),
+        ],
+        cancel,
+    );
+    if let Err(e) = fetched {
+        let (why, again) = gh_failure("git", e);
+        let why = format!(
+            "git fetch of the head branch {head_branch} through origin ({origin}) failed: {why}"
+        );
+        return if again {
+            Try::Again(why)
+        } else {
+            Try::Done(Err(Fault::Unavailable(why)))
+        };
+    }
+    Try::Done(
+        git(clone, &["rev-parse", &format!("{r}^{{commit}}")])
+            .map(|s| s.trim().to_string())
+            .map_err(Fault::from),
+    )
 }
 
 /// One try of the fetch: a refusal of the clone's origin, or a failed git fetch, which another try
@@ -5090,5 +5296,45 @@ mod tests {
             assert!(!is_test(p), "{p}");
         }
         assert!(is_test("a_test.go"));
+    }
+
+    /// Issue 2360: a landing reader's fallback past a lagging pull ref, stopped by makibad's stop
+    /// before its branch fetch, fetches nothing and names the branch unread.
+    #[test]
+    fn a_stopped_branch_fetch_is_unread_and_fetches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let clone = dir.path();
+        git(clone, &["init", "-q"]).unwrap();
+        git(
+            clone,
+            &["remote", "add", "origin", "https://github.com/o/r.git"],
+        )
+        .unwrap();
+        let (head, old) = ("a".repeat(40), "b".repeat(40));
+        let stopped = AtomicBool::new(true);
+        let lag = branch_holds(
+            clone,
+            "o/r",
+            3,
+            &head,
+            &old,
+            &head,
+            "feature",
+            Some(&stopped),
+        )
+        .unwrap_err();
+        assert_eq!(lag.pull_ref, old);
+        assert_eq!(lag.api, head);
+        assert_eq!(lag.head_branch, "feature");
+        assert!(
+            lag.branch.starts_with("unread (") && lag.branch.contains("cancelled"),
+            "{lag:?}"
+        );
+        let refs = git(clone, &["for-each-ref", "refs/makiba/"]).unwrap();
+        assert_eq!(refs.trim(), "", "nothing is fetched");
+        let named = lag.names(&head);
+        for v in [&old, &head, &lag.branch] {
+            assert!(named.contains(v.as_str()), "{named}");
+        }
     }
 }
