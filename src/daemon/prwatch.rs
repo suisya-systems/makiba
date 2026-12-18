@@ -140,6 +140,8 @@ pub struct PrWatch {
     gh: String,
     interval: Duration,
     budget: Duration,
+    /// Issue 2383: the base of the wait between reruns of a head GitHub never started.
+    infra_wait: Duration,
     /// Issue 1806: the delay and the number of watches again of a head that ended without a result.
     retry_delay: Duration,
     retries: i64,
@@ -328,6 +330,7 @@ impl PrWatch {
             gh: super::gh::program(),
             interval: millis_env("MAKIBA_PRWATCH_INTERVAL_MS", DEFAULT_INTERVAL),
             budget: millis_env("MAKIBA_PRWATCH_BUDGET_MS", DEFAULT_BUDGET),
+            infra_wait: millis_env("MAKIBA_PRWATCH_INFRA_WAIT_MS", Duration::from_secs(60)),
             retry_delay: millis_env("MAKIBA_PRWATCH_RETRY_DELAY_MS", DEFAULT_RETRY_DELAY),
             retries: std::env::var("MAKIBA_PRWATCH_RETRIES")
                 .ok()
@@ -573,10 +576,10 @@ impl PrWatch {
             let rerun = is_rerun(w, id, &stamp)?;
             // Issue 2339: whether the watch has a task to tell, and whether this head was rerun
             // already because GitHub never started its jobs.
-            let (has_task, infra_tried): (bool, bool) = w.conn().query_row(
+            let (has_task, infra_tries): (bool, i64) = w.conn().query_row(
                 "SELECT EXISTS (SELECT 1 FROM pr_watches p JOIN runs r ON r.id = p.run_id
                                  WHERE p.id = ?1),
-                        EXISTS (SELECT 1 FROM events WHERE kind = 'ci_infra_rerun'
+                        (SELECT count(*) FROM events WHERE kind = 'ci_infra_rerun'
                                  AND lower(json_extract(payload_json, '$.repo')) = lower(?2)
                                  AND json_extract(payload_json, '$.pr') = ?3
                                  AND json_extract(payload_json, '$.head_oid') = ?4)",
@@ -588,6 +591,7 @@ impl PrWatch {
             let handle = {
                 let (gh, tx, cancel) = (self.gh.clone(), self.tx.clone(), Arc::clone(&cancel));
                 let (interval, budget) = (self.interval, self.budget);
+                let infra_wait = self.infra_wait;
                 let done = (id, stamp.clone(), repo.clone(), pr, head.clone());
                 std::thread::spawn(move || {
                     let (id, stamp, repo, pr, head) = done;
@@ -620,7 +624,8 @@ impl PrWatch {
                         _ => None,
                     };
                     let infra = match never {
-                        Some(n) => match infra_end(&gh, &repo, n, infra_tried, &cancel) {
+                        Some(n) => match infra_end(&gh, &repo, n, infra_tries, infra_wait, &cancel)
+                        {
                             Some(i) => Some(i),
                             None => return,
                         },

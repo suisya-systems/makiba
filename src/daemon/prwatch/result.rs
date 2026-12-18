@@ -131,10 +131,19 @@ fn infra_notice(d: &Done, infra: &InfraEnd) -> String {
             "the rerun call reported failure ({}), and it may still have been applied",
             clip(msg, 200)
         ),
-        _ => "the head was rerun once and GitHub did not start it again".to_string(),
+        InfraKind::Second(n) => format!(
+            "the head was rerun {n} times, with a growing wait between the tries, and GitHub did not start it again; makibad stops rerunning it"
+        ),
+        InfraKind::Rerun => "the head was rerun and GitHub did not start it again".to_string(),
+    };
+    let what_to_do = match &infra.kind {
+        InfraKind::Second(_) => {
+            " You can rerun the failed jobs by hand (`gh run rerun <run> --failed`, or the Actions page) when runners are free, then run `makiba pr rerun` so that makibad watches the head again."
+        }
+        _ => "",
     };
     format!(
-        "GitHub did not start {} of {}#{} at {} (runner capacity): {why}. This is not a failure of the change; makibad told no worker.",
+        "GitHub did not start {} of {}#{} at {} (runner capacity): {why}. This is not a failure of the change; makibad told no worker.{what_to_do}",
         name_list(&names),
         d.repo,
         d.pr,
