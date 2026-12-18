@@ -697,11 +697,44 @@ pub(super) fn bounded(c: Command, input: Option<&str>, bound: Duration) -> Resul
 /// stop): the child's process group is killed as at the bound, and the wait for its output ends at
 /// once with what it has, so a descendant outside the group that keeps a pipe open holds nothing.
 pub(super) fn bounded_until(
-    mut c: Command,
+    c: Command,
     input: Option<&str>,
     bound: Duration,
     cancel: &AtomicBool,
 ) -> Result<Ran, String> {
+    let ran = bounded_bytes(c, input, bound, cancel, None)?;
+    Ok(Ran {
+        ok: ran.ok,
+        out: String::from_utf8_lossy(&ran.out).into_owned(),
+        err: ran.err,
+        timed_out: ran.timed_out,
+        code: ran.code,
+        cancelled: ran.cancelled,
+    })
+}
+
+/// What a finished child left, its standard output as bytes (Issue 2368).
+pub(super) struct RanBytes {
+    pub(super) ok: bool,
+    pub(super) out: Vec<u8>,
+    pub(super) err: String,
+    pub(super) timed_out: bool,
+    /// The output went past `max_out`: the child was ended and `out` holds no more than that.
+    pub(super) over: bool,
+    pub(super) code: Option<i32>,
+    pub(super) cancelled: bool,
+}
+
+/// Issue 2368: `bounded_until` with the output kept as bytes, and, with `max_out`, at most that
+/// many bytes of it read: past them the child's process group is ended, as at the bound, and the
+/// answer says `over`.
+pub(super) fn bounded_bytes(
+    mut c: Command,
+    input: Option<&str>,
+    bound: Duration,
+    cancel: &AtomicBool,
+    max_out: Option<usize>,
+) -> Result<RanBytes, String> {
     c.stdin(if input.is_some() {
         Stdio::piped()
     } else {
@@ -718,16 +751,32 @@ pub(super) fn bounded_until(
             let _ = stdin.write_all(text.as_bytes());
         });
     }
-    // Each pipe is read on a thread that hands its text over a channel: a descendant still holding
+    // Each pipe is read on a thread that hands its bytes over a channel: a descendant still holding
     // the pipe cannot keep the round waiting past the bound.
-    let pipe = |r: Option<Box<dyn Read + Send>>| {
+    let over = std::sync::Arc::new(AtomicBool::new(false));
+    let pipe = |r: Option<Box<dyn Read + Send>>, max: Option<usize>| {
         let (tx, rx) = std::sync::mpsc::channel();
+        let over = std::sync::Arc::clone(&over);
         std::thread::spawn(move || {
             let mut s = Vec::new();
-            if let Some(mut r) = r {
-                let _ = r.read_to_end(&mut s);
+            if let Some(r) = r {
+                match max {
+                    None => {
+                        let mut r = r;
+                        let _ = r.read_to_end(&mut s);
+                    }
+                    Some(max) => {
+                        // One byte past the cap tells that there was more; the pipe is then
+                        // dropped and the child ended.
+                        let _ = r.take(max as u64 + 1).read_to_end(&mut s);
+                        if s.len() > max {
+                            s.truncate(max);
+                            over.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
             }
-            let _ = tx.send(String::from_utf8_lossy(&s).into_owned());
+            let _ = tx.send(s);
         });
         rx
     };
@@ -736,18 +785,26 @@ pub(super) fn bounded_until(
             .stdout
             .take()
             .map(|o| Box::new(o) as Box<dyn Read + Send>),
+        max_out,
     );
     let err = pipe(
         child
             .stderr
             .take()
             .map(|o| Box::new(o) as Box<dyn Read + Send>),
+        None,
     );
     let until = Instant::now() + bound;
     let mut cancelled = false;
     let (status, timed_out) = loop {
         match child.try_wait().map_err(|e| e.to_string())? {
             Some(s) => break (Some(s), false),
+            None if over.load(Ordering::SeqCst) => {
+                // SAFETY: a signal to the process group this function made for the child.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                let _ = child.wait();
+                break (None, false);
+            }
             None if Instant::now() >= until || cancel.load(Ordering::SeqCst) => {
                 cancelled = Instant::now() < until;
                 // SAFETY: a signal to the process group this function made for the child.
@@ -761,7 +818,7 @@ pub(super) fn bounded_until(
     // The group is ended either way: nothing the reader started outlives the round.
     // SAFETY: as above; the group is gone or holds only the reader's descendants.
     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-    let rest = |rx: std::sync::mpsc::Receiver<String>| {
+    let rest = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
         let end = until.max(Instant::now()) + Duration::from_secs(5);
         loop {
             if cancel.load(Ordering::SeqCst) {
@@ -769,22 +826,24 @@ pub(super) fn bounded_until(
             }
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return String::new();
+                return Vec::new();
             }
             match rx.recv_timeout(left.min(Duration::from_millis(50))) {
                 Ok(s) => return s,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return String::new(),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Vec::new(),
             }
         }
     };
     let out = rest(out);
-    let err = rest(err);
-    Ok(Ran {
-        ok: status.is_some_and(|s| s.success()),
+    let err = String::from_utf8_lossy(&rest(err)).into_owned();
+    let over = over.load(Ordering::SeqCst);
+    Ok(RanBytes {
+        ok: !over && status.is_some_and(|s| s.success()),
         out,
         err,
         timed_out,
+        over,
         code: status.and_then(|s| s.code()),
         cancelled: cancelled || cancel.load(Ordering::SeqCst),
     })
@@ -2585,6 +2644,47 @@ fn bounded_text(text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 2368: the byte form keeps bytes that are not UTF-8, ends a child at its bound and
+    /// one that writes past its cap, and keeps `bounded`'s answer for input and a plain run.
+    #[test]
+    fn the_byte_form_keeps_bytes_and_ends_at_its_bound_and_its_cap() {
+        let never = AtomicBool::new(false);
+        let mut c = Command::new("printf");
+        c.arg("a\\377\\376b");
+        let ran = bounded_bytes(c, None, Duration::from_secs(10), &never, Some(16)).unwrap();
+        assert!(ran.ok && !ran.over && !ran.timed_out);
+        assert_eq!(ran.out, b"a\xff\xfeb");
+
+        let mut c = Command::new("sh");
+        c.args(["-c", "sleep 30"]);
+        let at = Instant::now();
+        let ran = bounded_bytes(c, None, Duration::from_millis(200), &never, Some(16)).unwrap();
+        assert!(ran.timed_out && !ran.ok, "{:?}", ran.code);
+        assert!(at.elapsed() < Duration::from_secs(10));
+
+        let mut c = Command::new("head");
+        c.args(["-c", "1000000", "/dev/zero"]);
+        let ran = bounded_bytes(c, None, Duration::from_secs(10), &never, Some(1000)).unwrap();
+        assert!(ran.over && !ran.ok && !ran.timed_out);
+        assert_eq!(ran.out.len(), 1000);
+
+        let mut c = Command::new("yes");
+        c.arg("y");
+        let at = Instant::now();
+        let ran = bounded_bytes(c, None, Duration::from_secs(30), &never, Some(4096)).unwrap();
+        assert!(ran.over && !ran.ok);
+        assert!(at.elapsed() < Duration::from_secs(10), "ended at the cap");
+
+        let ran = bounded(
+            Command::new("cat"),
+            Some("in \u{e9}"),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(ran.ok);
+        assert_eq!(ran.out, "in \u{e9}");
+    }
 
     /// Issue 2055, diff review round 1: a link inside a credential-named folder of a program
     /// folder is a credential too; its target is covered where a system folder shows it, as a

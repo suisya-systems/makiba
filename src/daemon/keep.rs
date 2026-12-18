@@ -1,0 +1,298 @@
+//! `keep` (Issue 2368): makibad writes the patch of a worker's uncommitted change into the run's
+//! kept folder, so that the take-out the worker's rules require for test-first has no Bash call
+//! that writes a patch through a shell redirect, which auto mode may read as undermining oversight.
+//!
+//! The door's `keep` (worker role only, its own task) checks the paths, then, with the door's lock
+//! released, reads the run's repository (`read`); then, in its transaction, places the patch
+//! (`place`) and records `change_kept`; the patch stands only with its record (`Placed`).
+//!
+//! The git runs are makibad's, unsandboxed, on a worker's folder, and read only: the run's own
+//! repository (`run_repo::git`: optional locks, hooks, fsmonitor and submodule recursion off), no
+//! system or global configuration, literal pathspecs, submodules ignored, each run bounded in time
+//! and in output (`review::bounded_bytes`). A checked-out submodule refuses the call before any
+//! diff, as `rebuild` refuses one: its own configuration is never read. No filter runs: filter
+//! drivers come from the run repository's configuration, which makibad made and the worker cannot
+//! write.
+//!
+//! The write never follows a link: the kept folder is opened with `O_NOFOLLOW` (missing or a link:
+//! refused, never made), and every step is done on that folder: a `change.patch` there is moved
+//! aside as an entry (a link included, never followed; a folder refuses), the new bytes are
+//! placed by `transfer::place_in` (a temporary name, then a rename that replaces nothing), and
+//! the aside entry is removed after the commit, or put back when the record does not stand.
+
+use super::run_repo;
+use super::transfer;
+use rustix::fs::{self, AtFlags, FileType, RenameFlags};
+use rustix::io::Errno;
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::os::fd::OwnedFd;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+/// The most paths one call names.
+pub const MAX_PATHS: usize = 200;
+
+/// The patch's name in the kept folder.
+pub const PATCH: &str = "change.patch";
+
+/// The most bytes of a diff read (64 MiB): a longer one refuses the call.
+const DIFF_MAX: usize = 64 << 20;
+
+/// The most bytes of a list of names read.
+const LIST_MAX: usize = 1 << 20;
+
+/// How long one git run may take.
+const BOUND: Duration = Duration::from_secs(60);
+
+/// Why `p` is not a path a worker may keep, if it is not: a plain relative path of the work tree,
+/// outside the kept folder and git's own folder, with no pathspec magic.
+pub fn refused_path(p: &str) -> Option<&'static str> {
+    if p.split('/').next() == Some(run_repo::KEEP) {
+        return Some("is in the kept folder");
+    }
+    if p.starts_with(':') {
+        return Some("starts with ':', which names no plain path");
+    }
+    super::rebuild::refused_path(p)
+}
+
+/// What `read` found: the patch's bytes, its sha256 and the paths its headers name.
+pub struct Kept {
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+    pub files: Vec<String>,
+}
+
+/// One bounded git run on the run's repository with `args`, then `paths` after `--`: its output,
+/// or why it failed.
+fn git(
+    gitdir: &Path,
+    worktree: &Path,
+    args: &[&str],
+    paths: &[String],
+    max: usize,
+) -> Result<Vec<u8>, String> {
+    let mut c = run_repo::git(gitdir, worktree);
+    c.current_dir(worktree)
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .args(args);
+    if !paths.is_empty() {
+        c.arg("--").args(paths);
+    }
+    let what = format!("git {}", args.first().copied().unwrap_or_default());
+    let ran = super::review::bounded_bytes(c, None, BOUND, &AtomicBool::new(false), Some(max))
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if ran.over {
+        return Err(format!("{what} wrote more than {max} bytes"));
+    }
+    if ran.timed_out {
+        return Err(format!("{what} did not end within {} s", BOUND.as_secs()));
+    }
+    if !ran.ok {
+        return Err(format!("{what}: {}", ran.err.trim()));
+    }
+    Ok(ran.out)
+}
+
+/// The NUL-separated names of `out`.
+fn names(out: &[u8]) -> Vec<String> {
+    out.split(|b| *b == 0)
+        .filter(|n| !n.is_empty())
+        .map(|n| String::from_utf8_lossy(n).into_owned())
+        .collect()
+}
+
+/// The patch of `paths` in the run's work tree, or why `keep` writes none: a checked-out
+/// submodule, a new file under a path not marked with `git add -N`, a path with no change, or a
+/// git run that failed, ran too long or wrote too much.
+pub fn read(gitdir: &Path, worktree: &Path, paths: &[String]) -> Result<Kept, String> {
+    // A checked-out submodule: only the index is read, as `run_repo::checked_out_submodules`
+    // reads it, bounded.
+    let staged = git(
+        gitdir,
+        worktree,
+        &["ls-files", "--stage", "-z"],
+        &[],
+        LIST_MAX,
+    )?;
+    let subs: Vec<String> = staged
+        .split(|b| *b == 0)
+        .filter_map(|e| {
+            let e = std::str::from_utf8(e).ok()?;
+            let (_, p) = e.strip_prefix("160000 ")?.split_once('\t')?;
+            Some(p.to_string())
+        })
+        .filter(|p| std::fs::read_dir(worktree.join(p)).is_ok_and(|mut d| d.next().is_some()))
+        .collect();
+    if !subs.is_empty() {
+        return Err(format!(
+            "the worktree has a checked-out submodule ({}): its work is never read; keep wrote nothing",
+            subs.join(", ")
+        ));
+    }
+    let unmarked = names(&git(
+        gitdir,
+        worktree,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+        paths,
+        LIST_MAX,
+    )?);
+    if !unmarked.is_empty() {
+        return Err(format!(
+            "not marked: run `git add -N` on {} first, so that the patch holds them; keep wrote nothing",
+            unmarked.join(", ")
+        ));
+    }
+    let changed = names(&git(
+        gitdir,
+        worktree,
+        &[
+            "diff",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=all",
+        ],
+        paths,
+        LIST_MAX,
+    )?);
+    for p in paths {
+        let under = format!("{p}/");
+        if !changed.iter().any(|n| n == p || n.starts_with(&under)) {
+            return Err(format!(
+                "no change under {p}: name only the change's paths; keep wrote nothing"
+            ));
+        }
+    }
+    let bytes = git(
+        gitdir,
+        worktree,
+        &[
+            "diff",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--ignore-submodules=all",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ],
+        paths,
+        DIFF_MAX,
+    )?;
+    if bytes.is_empty() {
+        return Err("the diff of these paths is empty; keep wrote nothing".into());
+    }
+    let sha256 = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let files = crate::hooks::tracked_files::header_paths(&bytes)
+        .into_iter()
+        .collect();
+    Ok(Kept {
+        bytes,
+        sha256,
+        files,
+    })
+}
+
+/// A patch placed in the kept folder, standing until `done` (its record was committed) or `undo`.
+pub struct Placed {
+    dir: OwnedFd,
+    aside: Option<String>,
+}
+
+impl Placed {
+    /// The record stands: the entry moved aside goes.
+    pub fn done(self) {
+        if let Some(aside) = &self.aside {
+            let _ = fs::unlinkat(&self.dir, aside.as_str(), AtFlags::empty());
+        }
+    }
+
+    /// The record does not stand: the patch goes and the entry moved aside comes back.
+    pub fn undo(self) {
+        let _ = fs::unlinkat(&self.dir, PATCH, AtFlags::empty());
+        if let Some(aside) = &self.aside {
+            let _ = fs::renameat_with(
+                &self.dir,
+                aside.as_str(),
+                &self.dir,
+                PATCH,
+                RenameFlags::NOREPLACE,
+            );
+        }
+    }
+}
+
+/// Why opening the kept folder failed.
+fn keep_folder_error(e: &std::io::Error) -> String {
+    match e.raw_os_error().map(Errno::from_raw_os_error) {
+        Some(Errno::LOOP) | Some(Errno::NOTDIR) => {
+            "the run's kept folder is a symbolic link or not a folder, which keep never follows; keep wrote nothing".into()
+        }
+        Some(Errno::NOENT) => {
+            "the run has no kept folder, and keep never makes one; keep wrote nothing".into()
+        }
+        _ => format!("the run's kept folder cannot be opened: {}", e.kind()),
+    }
+}
+
+/// Put `bytes` as `change.patch` into the kept folder of `worktree`, through no link, the entry
+/// there moved aside first.
+pub fn place(worktree: &Path, bytes: &[u8]) -> Result<Placed, String> {
+    let root = transfer::open_dir(None, worktree)
+        .map_err(|e| format!("the run's worktree cannot be opened: {}", e.kind()))?;
+    let dir = transfer::open_dir(Some(&root), Path::new(run_repo::KEEP))
+        .map_err(|e| keep_folder_error(&e))?;
+    let id = crate::hooks::tracked_files::random_id();
+    let aside = match fs::statat(&dir, PATCH, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => None,
+        Err(e) => {
+            return Err(format!(
+                "{PATCH} in the kept folder cannot be read: {}",
+                std::io::Error::from(e).kind()
+            ));
+        }
+        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Directory => {
+            return Err(format!(
+                "{PATCH} in the kept folder is a folder; keep wrote nothing"
+            ));
+        }
+        Ok(_) => {
+            let aside = format!(".{PATCH}.{id}.old");
+            fs::renameat_with(&dir, PATCH, &dir, aside.as_str(), RenameFlags::NOREPLACE).map_err(
+                |e| {
+                    format!(
+                        "{PATCH} in the kept folder cannot be moved aside: {}",
+                        std::io::Error::from(e).kind()
+                    )
+                },
+            )?;
+            Some(aside)
+        }
+    };
+    let placed = Placed { dir, aside };
+    let tmp = format!(".{PATCH}.{id}.tmp");
+    if let Err(why) = transfer::place_in(&placed.dir, &tmp, PATCH, bytes, |f, b| f.write_all(b)) {
+        // Nothing of this call is under `PATCH`: only the entry moved aside comes back.
+        if let Some(aside) = &placed.aside {
+            let _ = fs::renameat_with(
+                &placed.dir,
+                aside.as_str(),
+                &placed.dir,
+                PATCH,
+                RenameFlags::NOREPLACE,
+            );
+        }
+        return Err(why);
+    }
+    Ok(placed)
+}

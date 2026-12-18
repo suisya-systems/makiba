@@ -88,8 +88,9 @@ pub fn open(c: &Connection, task: &str) -> rusqlite::Result<bool> {
     )
 }
 
-/// Why `p` is not a plain path of the work tree a request may keep, if it is not.
-fn refused_path(p: &str) -> Option<&'static str> {
+/// Why `p` is not a plain path of the work tree a request may keep, if it is not. Also read by
+/// the door's `keep` (Issue 2368), which refuses the kept folder first in words of its own.
+pub(super) fn refused_path(p: &str) -> Option<&'static str> {
     if p.is_empty() {
         return Some("is empty");
     }
