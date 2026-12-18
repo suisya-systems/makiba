@@ -1544,6 +1544,7 @@ impl Door {
                         if let Some(e) = json_block_refusal(role, to, text) {
                             return Err(e);
                         }
+                        other_worktree_refusal(&w, role, to, text)?;
                         // A parked worker has no terminal: the message is stored, which wakes it.
                         if parked(&w, to)? {
                             return Ok(None);
@@ -2125,6 +2126,7 @@ fn run(
             if let Some(e) = json_block_refusal(role, to, text) {
                 return Err(e);
             }
+            other_worktree_refusal(w, role, to, text)?;
             match super::project::base_stale(w, role, actor, to, text).map_err(internal)? {
                 Some(answer) => Ok(answer),
                 None => {
