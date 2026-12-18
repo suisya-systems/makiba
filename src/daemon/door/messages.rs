@@ -145,11 +145,19 @@ pub(super) fn other_worktree_refusal(
         if task == own_task || path.len() < 2 || own.contains(&path) {
             continue;
         }
+        let name_char = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
         let named = text.match_indices(path).any(|(at, _)| {
-            !text[at + path.len()..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '-' || c == '_')
+            // The path starts a path of its own: not the tail of a longer one.
+            let before = text[..at].chars().next_back();
+            let after = &text[at + path.len()..];
+            let mut next = after.chars();
+            let ends = match next.next() {
+                Some(c) if name_char(c) => false,
+                // A dot ends the sentence, unless a name goes on after it (`<worktree>.backup`).
+                Some('.') => !next.next().is_some_and(name_char),
+                _ => true,
+            };
+            ends && !before.is_some_and(|c| name_char(c) || c == '/' || c == '.')
         });
         if named {
             return Err(refuse(
