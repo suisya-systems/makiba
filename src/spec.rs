@@ -72,6 +72,7 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "ci_rerun",
     "ci_infra_rerun",
     "ci_infra_stop",
+    "test_commit_unproven",
     "run_closed",
     "secretary_renewed",
     "curator_started",

@@ -119,8 +119,148 @@ pub(super) fn record_result(
         None,
         None,
         None,
+        &[],
     )
 }
+
+/// Issue 2329: the first sentence of the record of a test commit whose CI did not fail.
+fn unproven_sentence(d: &Done) -> String {
+    format!(
+        "This repository's CI did not fail at the test commit {} of {}#{}, so CI cannot prove the test first here.",
+        &d.head[..d.head.len().min(7)],
+        d.repo,
+        d.pr
+    )
+}
+
+/// Issue 2329, in the transaction of a passed result of a head that is its test commit alone
+/// (`lone_test_commit`) of `task`'s watch: record once, per pull request and test commit, that
+/// CI did not fail there (`test_commit_unproven`, with the checks it concluded on and the
+/// project's `repository_mode` read now). Under `limits` the fix may go at once; under `adapt`,
+/// or with no mode chosen, the person is asked first (`admit::put_to_person`), and the record
+/// names that entry. The worker of a run at work, in review, queued, suspended or parked, and not
+/// held (`auto_refused::HELD`), is told; under `limits` it goes back to work. The sentence for the
+/// secretary's notice, or `None` when the record was there already, or when a failed CI run is
+/// recorded at that commit (a rerun that passed after it): that run is the test-first proof.
+fn record_unproven(
+    w: &StateWriter,
+    d: &Done,
+    task: &str,
+    checks: &[String],
+) -> Result<Option<String>> {
+    let known: bool = w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'test_commit_unproven'
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_extract(payload_json, '$.pr') = ?2
+           AND json_extract(payload_json, '$.test_commit') = ?3)",
+        params![d.repo, d.pr, d.head],
+        |r| r.get(0),
+    )?;
+    if known || super::door::failed_heads(w.conn(), &d.repo, d.pr)?.contains(&d.head) {
+        return Ok(None);
+    }
+    let mode = match super::gate::project_of(w.conn(), task)? {
+        Some(p) => crate::daemon::language::get(
+            w.conn(),
+            &p,
+            crate::daemon::settings::REPOSITORY_MODE_KEY,
+        )?,
+        None => None,
+    };
+    let limits = mode.as_deref() == Some("limits");
+    let short = &d.head[..d.head.len().min(7)];
+    let first = unproven_sentence(d);
+    let pending = if limits {
+        None
+    } else {
+        let range: Option<i64> = w
+            .conn()
+            .query_row(
+                "SELECT range_id FROM runs WHERE task_id = ?1",
+                [task],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let ask = crate::daemon::admit::OwnerAsk {
+            task,
+            range,
+            line: UNPROVEN_LINE,
+            question: format!(
+                "CI did not fail at the test commit {short} of {}#{}: add CI that runs the declared test, or go on without the test-first proof?",
+                d.repo, d.pr
+            ),
+            background: format!(
+                "{first} Every CI check at the test commit finished and none failed ({}), so the declared test was not shown to fail before the change. makiba takes the test-first proof only from a failed CI run there.",
+                if checks.is_empty() {
+                    "no check named".to_string()
+                } else {
+                    checks.join(", ")
+                }
+            ),
+            if_yes: "go on: the fix may be pushed, and its merge comes to your key with a warning"
+                .to_string(),
+            if_no: "the task waits for a failed CI run at the test commit, as today (add CI, then push the test commit again)".to_string(),
+            recommend: "none",
+            why: "whether the repository's CI should run the declared test is the person's choice",
+            object: vec![(
+                "test_commit_unproven",
+                json!({"repo": d.repo, "pr": d.pr, "test_commit": d.head}),
+            )],
+        };
+        let key = format!("{UNPROVEN_LINE}:{}#{}:{}", d.repo, d.pr, d.head);
+        Some(crate::daemon::admit::put_to_person(w, ask, || Ok(key))?)
+    };
+    write_event(
+        w,
+        "test_commit_unproven",
+        "makibad",
+        Some(task),
+        &json!({"repo": d.repo, "pr": d.pr, "test_commit": d.head, "checks": checks,
+                "mode": mode, "pending": pending}),
+    )?;
+    let (to_worker, to_secretary) = match pending {
+        None => (
+            format!(
+                "{first} Go on: commit the change and report as your rules say; the merge will need the person's key."
+            ),
+            format!(
+                "{first} The fix may be pushed; its merge comes to the person's key with a warning."
+            ),
+        ),
+        Some(id) => (
+            format!(
+                "{first} Wait: the person is asked whether to go on without the proof; the secretary tells you the answer."
+            ),
+            format!(
+                "{first} The person is asked, in pending entry {id}, whether to add CI that runs the declared test or go on without the test-first proof."
+            ),
+        ),
+    };
+    let agent = crate::spec::worker_agent_id(task);
+    let due: bool = w.conn().query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM runs r WHERE r.task_id = ?1
+                            AND r.status IN ('queued', 'in_use', 'review', 'suspended', 'parked')
+                            AND NOT {})
+               AND NOT EXISTS (SELECT 1 FROM messages
+                               WHERE sender = 'makibad' AND recipient = ?2 AND body = ?3)",
+            super::auto_refused::HELD
+        ),
+        params![task, agent, to_worker],
+        |r| r.get(0),
+    )?;
+    if due {
+        super::door::notice(w, &agent, task, &to_worker)?;
+        if pending.is_none() {
+            super::door::sent_back(w, &agent)?;
+        }
+    }
+    Ok(Some(to_secretary))
+}
+
+/// Issue 2329: the stop line of the question `record_unproven` puts to the person.
+const UNPROVEN_LINE: &str = "test_first";
 
 /// Issue 2339: the secretary's notice of a failed head whose jobs GitHub never started and that
 /// is not rerun again: it says what happened and that no worker was told.
@@ -167,6 +307,7 @@ pub(super) fn record_result_lines(
     acceptance_lines: Option<&[String]>,
     class: Option<&str>,
     infra: Option<&InfraEnd>,
+    checks: &[String],
 ) -> Result<()> {
     w.transaction(|w| {
         let (status, conclusion) = match &d.outcome {
@@ -276,6 +417,15 @@ pub(super) fn record_result_lines(
             payload["acceptance_check"] = json!(lines);
         }
         write_event(w, kind, "makibad", task.as_deref(), &payload)?;
+        // Issue 2329: a passed test commit alone did not show its test failing first.
+        let unproven = match (&d.outcome, &task) {
+            (Outcome::Concluded(s, _), Some(task))
+                if s.status == "passed" && lone_test_commit && infra.is_none() =>
+            {
+                record_unproven(w, d, task, checks)?
+            }
+            _ => None,
+        };
         // Issue 2339: a head GitHub never started again, or whose rerun call reported failure,
         // goes to the secretary only. A rerun call that failed may have been applied, so the head
         // is marked rerun as well, and no scout or later watch asks it again.
@@ -362,6 +512,10 @@ pub(super) fn record_result_lines(
             let excerpt = d.excerpt.as_deref().unwrap_or("");
             let first = body.strip_suffix(excerpt).unwrap_or(&body);
             format!("{first}{sentence}{excerpt}")
+        };
+        let body = match &unproven {
+            Some(said) => format!("{body} {said}"),
+            None => body,
         };
         // The notice (spec 5.4): the event, the message, the pending delivery with no attempt.
         let event = w.append_event(&NewEvent {

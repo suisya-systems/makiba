@@ -36,6 +36,20 @@ pub(super) struct Finished {
     /// Issue 2339: a failed result whose failed jobs GitHub never started (`never_started`), and
     /// what the poller did about it.
     pub(super) infra: Option<InfraEnd>,
+    /// Issue 2329: of a passed result of a lone test commit, the names of the checks it was
+    /// concluded on (a check run's `name`, a status's `context`), sorted; else empty.
+    pub(super) checks: Vec<String>,
+}
+
+/// Issue 2329: the names of the checks of `seen` (a check run's `name`, a status's `context`),
+/// sorted, each once.
+pub(super) fn check_names(seen: &[Value]) -> Vec<String> {
+    let names: std::collections::BTreeSet<String> = seen
+        .iter()
+        .filter_map(|e| e["name"].as_str().or_else(|| e["context"].as_str()))
+        .map(String::from)
+        .collect();
+    names.into_iter().collect()
 }
 
 /// What became of a failed result whose jobs GitHub never started (Issue 2339).

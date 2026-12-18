@@ -1375,7 +1375,10 @@ impl Door {
         let w = match (v, gate_args(&args)) {
             (Verb::Pr, Ok((repo, pr, head))) if !rerun => {
                 let projects = active_projects(&w).map_err(internal)?;
-                let failed = failed_heads(w.conn(), &repo, pr).map_err(internal)?;
+                let mut failed = failed_heads(w.conn(), &repo, pr).map_err(internal)?;
+                // Issue 2329: a test commit whose CI did not fail and that may go on without the
+                // test-first proof lets a later head be recorded, as a failed run there does.
+                failed.extend(unproven_heads(w.conn(), &repo, pr).map_err(internal)?);
                 let mine = task_branch(&w)?;
                 let before = newest_watch(&w, &repo, pr).map_err(internal)?;
                 // Issue 358: the head recorded last, which a pushed merge of the base is judged against.
@@ -3975,6 +3978,8 @@ impl Door {
                     || v.result == "unavailable"
                     // Issues 1530 and 1539: allowed under both modes, with the warning below.
                     || is_no_ci(&v.result)
+                    // Issue 2329: likewise, with its own warning below.
+                    || v.result == super::gate::CI_NOT_FAILED
                     || (v.result == "no_manifest" && (mode == "human" || docs));
                 let reason = if v.result == "no_manifest" && !allow {
                     format!(
@@ -4252,6 +4257,22 @@ impl Door {
         // key lands it.
         if let Some(v) = event.as_ref().filter(|v| is_no_ci(&v.result)) {
             let Warned { line, part } = no_ci_warning(&v.result, &v.publishes);
+            if allow {
+                warn = true;
+                reason = format!("{reason}; WARNING {line}: the person decides this landing");
+                parts.push(part);
+                warnings.push(line);
+            } else {
+                reason = format!("{reason}; {line}");
+            }
+        }
+        // Issue 2329: a test commit whose CI did not fail is a warning under both modes, so only
+        // the person's key lands it; never a passed condition (b).
+        if event
+            .as_ref()
+            .is_some_and(|v| v.result == super::gate::CI_NOT_FAILED)
+        {
+            let Warned { line, part } = ci_not_failed_warning();
             if allow {
                 warn = true;
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");

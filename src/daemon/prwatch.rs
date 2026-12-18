@@ -459,6 +459,7 @@ impl PrWatch {
                 f.acceptance_lines.as_deref(),
                 class.as_deref(),
                 f.infra.as_ref(),
+                &f.checks,
             ) {
                 Ok(()) => {
                     if let Some(class) = class {
@@ -693,6 +694,13 @@ impl PrWatch {
                             only_approvable_acceptance(&gh, &repo, &seen, &cancel)
                         }))
                         .unwrap_or(false);
+                    // Issue 2329: the checks a passed test commit alone was concluded on.
+                    let checks = match &outcome {
+                        Outcome::Concluded(s, _) if s.status == "passed" && lone_test_commit => {
+                            check_names(&seen)
+                        }
+                        _ => Vec::new(),
+                    };
                     let _ = tx.send(Finished {
                         done: Done {
                             id,
@@ -708,6 +716,7 @@ impl PrWatch {
                         acceptance_approvable,
                         acceptance_lines,
                         infra,
+                        checks,
                     });
                 })
             };

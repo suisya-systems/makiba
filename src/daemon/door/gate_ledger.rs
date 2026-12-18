@@ -11,6 +11,10 @@ pub(super) struct GateRows {
     pub(super) latest_ci: Option<(String, String)>,
     /// The heads with a failed `ci_completed` for the PR.
     pub(super) failed: std::collections::BTreeSet<String>,
+    /// Issue 2329: the PR's test commits whose CI did not fail and that may go on without the
+    /// test-first proof (`unproven_heads`); read again when the verdict is recorded, a difference
+    /// there is "ask again".
+    pub(super) unproven: std::collections::BTreeSet<String>,
     pub(super) pin: Option<super::gate::Pin>,
     pub(super) projects: Vec<(String, Option<String>)>,
     pub(super) task: Option<String>,
@@ -159,6 +163,10 @@ pub(super) fn changed_while_gate_ran(
 ) -> Option<&'static str> {
     if now.latest_ci != rows.latest_ci {
         Some("the PR's CI result changed while the gate ran; ask again")
+    } else if now.unproven != rows.unproven {
+        Some(
+            "what the records say of a test commit whose CI did not fail changed while the gate ran; ask again",
+        )
     } else if is_no_ci(&v.result) && now.no_ci != rows.no_ci {
         Some("what the records say of CI for the repository changed while the gate ran; ask again")
     } else if rows.pin.is_none()
@@ -218,6 +226,17 @@ pub(crate) fn no_ci_warning(result: &str, publishes: &[String]) -> Warned {
         part: json!({"key": "no_ci_publish", "files": files}),
     }
 }
+
+/// Issue 2329: the warning of a verdict `ci_not_failed`, word for word the Issue's.
+pub(crate) fn ci_not_failed_warning() -> Warned {
+    Warned {
+        line: CI_NOT_FAILED_WARNING.to_string(),
+        part: json!({"key": "ci_not_failed"}),
+    }
+}
+
+const CI_NOT_FAILED_WARNING: &str =
+    "CI did not fail at the test commit: the test was not shown to fail first";
 
 /// The warning of a review state that asks the person (`none`, `not-established`, `blockers`).
 pub(crate) fn review_warning(r: &Value) -> Warned {
@@ -625,6 +644,7 @@ pub(super) fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Resul
             .map(|(_, v)| (text(v, "status"), text(v, "head_oid"))),
         // Issue 2375: with the proof taken from a pull request this one replaces.
         failed: failed_heads(c, repo, pr)?,
+        unproven: unproven_heads(c, repo, pr)?,
         pin,
         projects,
         task,
@@ -829,6 +849,32 @@ pub(crate) fn failed_heads(
     let mut failed = failed_of(&ci_rows(c, repo, pr)?);
     failed.extend(replaced_proofs(c, repo, pr)?);
     Ok(failed)
+}
+
+/// Issue 2329: the test commits of `repo#pr` whose CI did not fail (`test_commit_unproven`) and
+/// that may go on without the test-first proof: the record was made under `repository_mode`
+/// `limits`, or the person's own yes answers the entry it names. Never a failed run: the merge
+/// gate gives such a commit `ci_not_failed`, a warning only the person's key lands, and Issue
+/// 307's check before CI lets the rest of the branch go after it.
+pub(crate) fn unproven_heads(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+) -> rusqlite::Result<std::collections::BTreeSet<String>> {
+    c.prepare(
+        "SELECT DISTINCT json_extract(e.payload_json, '$.test_commit') FROM events e
+         WHERE e.kind = 'test_commit_unproven'
+           AND lower(json_extract(e.payload_json, '$.repo')) = lower(?1)
+           AND json_extract(e.payload_json, '$.pr') = ?2
+           AND json_type(e.payload_json, '$.test_commit') = 'text'
+           AND (json_extract(e.payload_json, '$.mode') = 'limits'
+                OR EXISTS (SELECT 1 FROM pending p
+                           WHERE p.id = json_extract(e.payload_json, '$.pending')
+                             AND p.status = 'answered' AND p.answer = 'yes'
+                             AND p.answered_by = ?3))",
+    )?
+    .query_map(params![repo, pr, crate::spec::AGENT_PERSON], |r| r.get(0))?
+    .collect()
 }
 
 /// The heads with a failed `ci_completed` of `repo#pr` itself, read by the pull request's own rows
@@ -1570,7 +1616,8 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
         )
     } else {
         // Issue 1169: the person's yes naming the declared test lifts condition (a) for it.
-        gate::evaluate_designed(
+        // Issue 2329: a test commit whose CI did not fail and that may go on is `ci_not_failed`.
+        gate::evaluate_unproven(
             &clone,
             &base,
             head,
@@ -1578,6 +1625,7 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
             rows.pin.as_ref(),
             &mut ci,
             &failed,
+            &|sha| rows.unproven.contains(sha),
             &rows.design_tests,
             &mut v,
         )

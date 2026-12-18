@@ -3777,6 +3777,51 @@ pub fn evaluate_designed(
     designed: &[(i64, Vec<String>)],
     v: &mut Verdict,
 ) -> Result<(), Reject> {
+    evaluate_unproven(
+        repo,
+        base,
+        head,
+        slug,
+        pin,
+        ci,
+        failed_at,
+        &|_| false,
+        designed,
+        v,
+    )
+}
+
+/// Issue 2329: the verdict of a test commit whose CI did not fail and that may go on without the
+/// test-first proof (`door::unproven_heads`). Never `passed`: the door lets it through under both
+/// merge approval modes with a warning, so that only the person's key lands it.
+pub const CI_NOT_FAILED: &str = "ci_not_failed";
+
+/// `evaluate_designed`, with `unproven`: whether a test commit's CI did not fail and it may go on
+/// without the test-first proof (Issue 2329). Where the gate would refuse for no failed CI run at
+/// the test commit, or would pass by the repository's own acceptance check while no failed run is
+/// recorded there, such a test commit gives `ci_not_failed` instead. Conditions (a) and the
+/// commit order are judged first as ever, and a failed run at the test commit, when one is
+/// recorded, is judged as ever.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_unproven(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    slug: &str,
+    pin: Option<&Pin>,
+    ci: &mut Ci,
+    failed_at: FailedAt,
+    unproven: &dyn Fn(&str) -> bool,
+    designed: &[(i64, Vec<String>)],
+    v: &mut Verdict,
+) -> Result<(), Reject> {
+    let not_failed = |v: &mut Verdict, msha: &str, also: &str| {
+        v.result = CI_NOT_FAILED.into();
+        v.reason = format!(
+            "CI did not fail at the test commit {}: the test was not shown to fail first{also}",
+            &msha[..msha.len().min(12)]
+        );
+    };
     let Some((msha, manifest)) = manifest_of(repo, base, head, pin, v)? else {
         v.result = "no_manifest".into();
         v.reason = format!("no commit in base..head has an {TRAILER} trailer");
@@ -3816,6 +3861,17 @@ pub fn evaluate_designed(
             .map(|(_, c)| c)
             .collect();
         if !at_head.is_empty() && at_head.iter().all(|c| c == "success") {
+            if unproven(&msha) && !failed_at(&msha)? {
+                not_failed(
+                    v,
+                    &msha,
+                    &format!(
+                        " (the repository's acceptance check {check:?} succeeded at head {})",
+                        &head[..12]
+                    ),
+                );
+                return Ok(());
+            }
             v.result = "passed".into();
             v.reason = format!(
                 "the repository's acceptance check {check:?} ({named_in} at base) succeeded at head {}",
@@ -3825,6 +3881,10 @@ pub fn evaluate_designed(
         }
     }
     if !failed_at(&msha)? {
+        if unproven(&msha) {
+            not_failed(v, &msha, "");
+            return Ok(());
+        }
         return reject(format!(
             "no failed CI run recorded at the test commit {}: push the test commit alone first, record it with the pr tool and let CI fail on it",
             &msha[..12]

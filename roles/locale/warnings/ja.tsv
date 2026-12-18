@@ -8,6 +8,7 @@ warning.merged_tests	宣言したテストが、最新コミットではテス�
 warning.acceptance_ask	受け入れチェックは、この変更の性質上かならず失敗します: {records}
 warning.acceptance_approved	受け入れチェックが変更の性質上失敗することは、確認事項 {id} で承認済みです: {records}
 warning.no_ci	このリポジトリには CI がありません。この変更を動かしたのはワーカーだけです
+warning.ci_not_failed	テストコミットで CI が失敗しませんでした。テストが先に失敗することは示されていません
 warning.no_ci_publish	取り込む前にこの変更を確かめたものはありません。動かしたのはワーカーだけです。承認すると、このリポジトリの自動処理は公開するだけだと認めることにもなります（{files}）
 warning.order	{pr} はプロジェクトの検査パス {paths} を変えます（テストへの検査を増やすか厳しくする可能性があります）。未マージのプルリクエストに、宣言したテストをもう変えられないテストコミットがあります
 warning.order.waits	#{n}（タスク {task}、テストコミット {commit}: {files}）
