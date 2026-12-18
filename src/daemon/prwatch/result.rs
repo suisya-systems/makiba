@@ -45,7 +45,16 @@ fn go_on_text(short: &str, repo: &str, pr: i64) -> String {
 /// when the run is open and it was not told this before. Whether it was told now.
 fn tell_to_go_on(w: &StateWriter, d: &Done, task: &str) -> Result<bool> {
     let agent = crate::spec::worker_agent_id(task);
-    let text = go_on_text(&d.head[..d.head.len().min(7)], &d.repo, d.pr);
+    let mut text = go_on_text(&d.head[..d.head.len().min(7)], &d.repo, d.pr);
+    // Issue 2411: a wait recorded for the run stands; the notice says so and does not say go on.
+    if let Some(wait) = crate::daemon::auto_merge::standing_wait(w.conn(), task)? {
+        text = format!(
+            "CI failed at your test commit {} of {}#{}, as expected. {wait} makibad tells you this in the secretary's place.",
+            &d.head[..d.head.len().min(7)],
+            d.repo,
+            d.pr
+        );
+    }
     let due: bool = w.conn().query_row(
         "SELECT EXISTS (SELECT 1 FROM runs WHERE task_id = ?1
                         AND status IN ('queued', 'in_use', 'review', 'suspended', 'parked'))

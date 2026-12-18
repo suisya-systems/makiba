@@ -402,6 +402,44 @@ pub(super) fn ordinary_hold(c: &Connection, task: &str) -> Result<Option<i64>> {
     .optional()?)
 }
 
+/// Issue 2411: what the ordinary hold of `task` that stands waits for (a pull request or an Issue
+/// that must land), as a sentence for a notice that tells the worker to go on, or none when no
+/// hold that names a landing stands. The notice says the wait stands, so it never contradicts the
+/// wait the secretary decided.
+pub(super) fn standing_wait(c: &Connection, task: &str) -> Result<Option<String>> {
+    let Some(id) = ordinary_hold(c, task)? else {
+        return Ok(None);
+    };
+    let (until, reason): (Option<String>, Option<String>) = c.query_row(
+        "SELECT json_extract(payload_json, '$.until'), json_extract(payload_json, '$.reason')
+         FROM events WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let Some(until) = until.and_then(|u| serde_json::from_str::<serde_json::Value>(&u).ok()) else {
+        return Ok(None);
+    };
+    let (Some(after), Some(number), Some(repo)) = (
+        until["after"].as_str(),
+        until["number"].as_i64(),
+        until["repo"].as_str(),
+    ) else {
+        return Ok(None);
+    };
+    let what = if after == "pr" {
+        "pull request"
+    } else {
+        "Issue"
+    };
+    Ok(Some(format!(
+        "A wait recorded for your task still stands: it is held until {what} {repo}#{number} lands{}. Do not commit the change before it lands; the secretary tells you when the wait ends.",
+        reason
+            .filter(|r| !r.trim().is_empty())
+            .map(|r| format!(" ({})", r.trim()))
+            .unwrap_or_default()
+    )))
+}
+
 /// The hold of `task` for the person's answer that stands, with its pending entry, if any (Issue
 /// 1754): the run's newest `merge_held` with a `pending_id`, while no lift of that entry, landing
 /// or close of the run follows it and its entry is neither withdrawn nor answered yes. A newer

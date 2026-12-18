@@ -749,10 +749,14 @@ pub fn settle(w: &StateWriter) -> Result<()> {
                 json!({"task_id": task, "outcome": "released", "issues": wait.issues,
                        "released": let_go}),
             )?;
-            let body = format!(
+            let mut body = format!(
                 "The person let you go on without {}: your design-only wait is over. Build on the base as it is: code, tests, the reviews, then report done.",
                 named(&let_go)
             );
+            // Issue 2411: a wait recorded for the run still stands.
+            if let Some(wait) = super::auto_merge::standing_wait(w.conn(), &task)? {
+                body = format!("{body} {wait}");
+            }
             if status == "parked" {
                 super::park::wake_with_notice(
                     w,
@@ -799,10 +803,14 @@ pub fn settle(w: &StateWriter) -> Result<()> {
                 named(&let_go)
             )
         };
-        let body = format!(
+        let mut body = format!(
             "{}. origin/{base} is now {head}. Your design-only wait is over: run git fetch origin, bring your branch up to origin/{base}, and build: code, tests, the reviews, then report done.{without}",
             each.join("; ")
         );
+        // Issue 2411: a wait recorded for the run still stands.
+        if let Some(wait) = super::auto_merge::standing_wait(w.conn(), &task)? {
+            body = format!("{body} {wait}");
+        }
         let issues: Vec<i64> = landed.iter().map(|d| d.issue).collect();
         let detail = json!({"issues": issues, "prs": prs, "base": base, "base_head": head,
                             "released": let_go});
