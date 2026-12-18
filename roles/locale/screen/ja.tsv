@@ -566,3 +566,49 @@ setting.network_hosts.confirm	追加したサイトには、ワーカーがあ�
 setting.required_checks	GitHub で必須にするチェック
 setting.required_checks.does	これらのチェックが GitHub で必須でないと分かっている間、makiba は既定のブランチに何もマージしません。
 setting.required_checks.confirm	一覧から外したチェックが GitHub で必須でなくても、makiba はマージを止めなくなります。
+setup.req.line	{name}: {state}
+setup.req.line.loss	{name}: {state}。これが無いと失うもの: {loss}
+setup.req.line.ask	{name}: {state}。「いいえ」の場合: {loss}
+setup.req.both	repository_mode が adapt なら {adapt}。limits なら {limits}
+setup.req.if_no	「いいえ」の場合: {loss}
+setup.req.state.found	あり
+setup.req.state.missing	なし
+setup.req.state.unknown	不明
+setup.req.state.ask	不明（ファイルからは分からないので、質問でお尋ねします）
+setup.req.history_rules.name	既定のブランチの履歴ルール
+setup.req.history_rules.adapt	setup が「Restrict deletions」と「Block force pushes」のルールセットを提案します。追加するまでは履歴を削除・強制プッシュでき、makibad は秘書に伝えて makiba status に表示するだけです
+setup.req.history_rules.limits	makiba はリポジトリの設定を変えないので、履歴を削除・強制プッシュできます。makibad は秘書に伝えて makiba status に表示するだけです
+setup.req.required_checks.name	既定のブランチの必須チェック
+setup.req.required_checks.adapt	setup が GitHub で必須のチェックを required_checks に保つよう提案します。無い間は、手でのマージが CI の通らないまま入りえ、外されたチェックには気づけません
+setup.req.required_checks.limits	setup は required_checks にチェックを保ちません。手でのマージが CI の通らないまま入りえ、外されたチェックには気づけません
+setup.req.merge_queue.name	マージキュー
+setup.req.merge_queue.adapt	各プルリクエストは、その時点のベースと合わせたヘッドではなく、自身のヘッドの CI で入ります。makibad は、チェック対象のパスを変えた取り込みのあと、待つヘッドを止めます
+setup.req.merge_queue.limits	各プルリクエストは、その時点のベースと合わせたヘッドではなく、自身のヘッドの CI で入ります。makibad は、チェック対象のパスを変えた取り込みのあと、待つヘッドを止めます
+setup.req.ci_on_pull_requests.name	プルリクエストでテストを走らせる CI
+setup.req.ci_on_pull_requests.adapt	変更を裏づける CI の結果がないので、どの変更もあなたの了承を待ちます。makiba に CI の追加を頼めます
+setup.req.ci_on_pull_requests.limits	変更を裏づける CI の結果がないので、どの変更もあなたの了承を待ちます。makiba は CI を追加しません
+setup.req.ci_fails_at_test_commit.name	テストコミットで失敗する CI
+setup.req.ci_fails_at_test_commit.question	変更をまだ入れていない、テストだけのコミットで CI は失敗しますか。
+setup.req.ci_fails_at_test_commit.adapt	CI が失敗しないテストコミットは、修正のプッシュを止めます。CI がテストコミットで失敗するまで makibad は拒みます
+setup.req.ci_fails_at_test_commit.limits	CI が失敗しないテストコミットは、修正のプッシュを止めます。CI がテストコミットで失敗するまで makibad は拒みます
+setup.req.acceptance_check.name	受け入れチェック（.github/acceptance-check）
+setup.req.acceptance_check.adapt	テストファーストのプルリクエストには、テストコミットで失敗し最新のコミットで通る CI のジョブが要ります
+setup.req.acceptance_check.limits	テストファーストのプルリクエストには、テストコミットで失敗し最新のコミットで通る CI のジョブが要ります
+setup.req.acceptance_approvers.name	受け入れの承認者（.github/acceptance-approvers）
+setup.req.acceptance_approvers.adapt	setup が承認鍵の行を足すプルリクエストを提案します。取り込むまでは、acceptance だけで CI が失敗したヘッドをあなたの署名つき承認で入れられず、GitHub でご自身がマージします
+setup.req.acceptance_approvers.limits	makiba はそのプルリクエストを提案しません。acceptance だけで CI が失敗したヘッドをあなたの署名つき承認で入れられず、GitHub でご自身がマージします
+setup.req.trust_list.name	安全テストの一覧（.github/trust-paths）
+setup.req.trust_list.adapt	setup が追加するプルリクエストを提案します。無いと、makibad はあなたに代わって承認する設計を判断できず、あなたにお尋ねします
+setup.req.trust_list.limits	makiba は提案しません。無いと、makibad はあなたに代わって承認する設計を判断できず、あなたにお尋ねします
+setup.req.check_paths.name	チェック対象パス（.github/check-paths）
+setup.req.check_paths.adapt	組み込みのチェック対象パス（.github/、tests/common/、受け入れチェッカー、名前で分かるテスト設定）だけが効きます。プロジェクト独自のフォルダを変えた取り込みは、待つヘッドを止めません
+setup.req.check_paths.limits	組み込みのチェック対象パス（.github/、tests/common/、受け入れチェッカー、名前で分かるテスト設定）だけが効きます。プロジェクト独自のフォルダを変えた取り込みは、待つヘッドを止めません
+setup.req.serial_folders.name	順番に進めるフォルダ（.github/serial-folders）
+setup.req.serial_folders.adapt	同じ共有フォルダを変えるタスクが同時に走るので、そのプルリクエストが衝突することがあります
+setup.req.serial_folders.limits	同じ共有フォルダを変えるタスクが同時に走るので、そのプルリクエストが衝突することがあります
+setup.req.github_changes.name	GitHub でマージできるログイン
+setup.req.github_changes.adapt	マージモード acceptance では、テストなしで .github/ を変えるプルリクエストはあなたが GitHub の画面でマージします。そこでマージできないログインでは、どれも入りません
+setup.req.github_changes.limits	マージモード acceptance では、テストなしで .github/ を変えるプルリクエストはあなたが GitHub の画面でマージします。そこでマージできないログインでは、どれも入りません
+setup.req.github_reads.name	ブランチ保護の読み取り
+setup.req.github_reads.adapt	管理者権限がないと GitHub は読み取りを拒む（403）ため、必須チェックが見えず、外されたチェックにも気づけません
+setup.req.github_reads.limits	管理者権限がないと GitHub は読み取りを拒む（403）ため、必須チェックが見えず、外されたチェックにも気づけません

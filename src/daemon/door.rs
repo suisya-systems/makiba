@@ -1052,6 +1052,7 @@ fn more_args(v: Verb) -> &'static [&'static str] {
             "reads_read",
             "reads",
             "notes",
+            "requirements",
             "ci_words",
             "branch",
             "pull_unread",

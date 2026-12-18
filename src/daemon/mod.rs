@@ -62,6 +62,7 @@ pub mod secretary;
 mod serial;
 pub mod settings;
 pub mod setup;
+pub(crate) mod setup_requirements;
 pub mod shell_step;
 pub mod snapshot;
 pub mod suite;
