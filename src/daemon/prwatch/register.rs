@@ -34,9 +34,30 @@ pub fn register_with(
     head: &str,
     base_merge: bool,
 ) -> Result<Registered> {
+    register_replacing(w, kind, task, repo, pr, head, base_merge, None)
+}
+
+/// As `register_with`; `replaces` (Issue 2375): the pull request a `pr_opened` replaces and the
+/// test commit whose failed run there it takes as its test-first proof, written into the event
+/// as `replaces` and `proof_head` (read by `door::failed_heads`).
+#[allow(clippy::too_many_arguments)]
+pub fn register_replacing(
+    w: &StateWriter,
+    kind: &str,
+    task: &str,
+    repo: &str,
+    pr: i64,
+    head: &str,
+    base_merge: bool,
+    replaces: Option<&(i64, String)>,
+) -> Result<Registered> {
     let mut payload = json!({"repo": repo, "pr": pr, "head_oid": head});
     if base_merge {
         payload["base_merge"] = json!(true);
+    }
+    if let Some((n1, m)) = replaces {
+        payload["replaces"] = json!(n1);
+        payload["proof_head"] = json!(m);
     }
     w.transaction(|w| {
         write_event(w, kind, "makibad", Some(task), &payload)?;

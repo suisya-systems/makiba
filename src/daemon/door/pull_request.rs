@@ -9,6 +9,18 @@ use super::*;
 /// update on its queue readiness judgement records its head through this too (`push.rs`, Issue
 /// 475), in the transaction of the update's end.
 pub(in crate::daemon) fn pr(w: &StateWriter, args: &Value, base_merge: bool) -> Response {
+    pr_replacing(w, args, base_merge, None)
+}
+
+/// `pr`; `replaces` (Issue 2375): for `pr opened`, the closed pull request of the task this one
+/// replaces and the test commit whose failed run there is its proof, as the door judged them
+/// outside its lock (`pr_before_ci`) and read again inside it.
+pub(in crate::daemon) fn pr_replacing(
+    w: &StateWriter,
+    args: &Value,
+    base_merge: bool,
+    replaces: Option<&(i64, String)>,
+) -> Response {
     let state = str_arg(args, "state")?;
     let kind = match state {
         "opened" => "pr_opened",
@@ -131,8 +143,10 @@ pub(in crate::daemon) fn pr(w: &StateWriter, args: &Value, base_merge: bool) -> 
         _ => None,
     };
     let base_merge = base_merge && kind == "fix_pushed";
-    let r = super::prwatch::register_with(w, kind, task, repo, number, head, base_merge)
-        .map_err(internal)?;
+    let replaces = replaces.filter(|_| kind == "pr_opened");
+    let r =
+        super::prwatch::register_replacing(w, kind, task, repo, number, head, base_merge, replaces)
+            .map_err(internal)?;
     if let Some(a) = dequeued {
         merge_dequeued(w, task, repo, number, &a, "head recorded").map_err(internal)?;
     }
@@ -152,7 +166,11 @@ pub(in crate::daemon) fn pr(w: &StateWriter, args: &Value, base_merge: bool) -> 
     // `budget_fixes` is a stop of the task; a merge of the base is no fix (Issues 358, 1194). The
     // push is recorded whatever the count.
     super::belt::head_recorded(w, task, repo, number, head).map_err(internal)?;
-    Ok(json!({"watch_id": r.watch_id, "status": r.status}))
+    let mut answer = json!({"watch_id": r.watch_id, "status": r.status});
+    if let Some((n1, _)) = replaces {
+        answer["replaces"] = json!(n1);
+    }
+    Ok(answer)
 }
 
 /// Issue 1188: `pr` names the task whose branch holds the head. makibad's own push records of
