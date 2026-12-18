@@ -31,8 +31,15 @@
 //! made `failed`, a read shows whether GitHub applied the act whose answer was lost. Tries are
 //! counted in memory: after a restart a step has three more, and the read before every act keeps a
 //! try from acting twice.
+//!
+//! Issue 2371: a rerun keeps a run's event, and a `pull_request` run reads the comments of the
+//! pull request its event named. A failed `pull_request` run is rerun only when its `acceptance`
+//! job log names A's pull request in the env of the step that reads the approval comments
+//! (`APPROVAL_STEP`); a run of another pull request, or one that cannot be told, is skipped and
+//! listed in the `rerun` record (outcome `other_pr` when nothing was rerun), and the secretary is
+//! told when no run of A's own pull request was rerun. Runs of other events are rerun as before.
 
-use super::gh::{error_text, rerun_failed_jobs, run_gh};
+use super::gh::{error_text, rerun_failed_jobs, run_gh, run_gh_tail};
 use crate::db::Result;
 use crate::db::writer::{StateWriter, write_event};
 use crate::spec::AGENT_SECRETARY;
@@ -57,6 +64,16 @@ pub const AGAIN: Duration = Duration::from_secs(60);
 /// and skipping); every other conclusion of a completed run is a failure.
 const NOT_FAILED: &[&str] = &["success", "skipped", "neutral"];
 
+/// The events whose runs read the comments of the pull request the event named (Issue 2371).
+const PR_EVENTS: &[&str] = &["pull_request", "pull_request_target"];
+
+/// The job that reads the approval comments, and its step whose env names the pull request.
+const ACCEPTANCE_JOB: &str = "acceptance";
+const APPROVAL_STEP: &str = "Read the owner's approval comments";
+
+/// How much of a job's log is read: its last 4 MiB (as the CI watch's failure log reads it).
+const LOG_KEEP: usize = 4 << 20;
+
 /// The notice the person's acceptance approval of pending entry `id` sends the secretary.
 pub fn approval_notice(
     id: i64,
@@ -79,6 +96,14 @@ struct Run {
     completed: bool,
     failed: bool,
     conclusion: String,
+    event: String,
+}
+
+impl Run {
+    /// Whether the run reads the comments of the pull request its event named.
+    fn of_a_pull_request(&self) -> bool {
+        PR_EVENTS.contains(&self.event.as_str())
+    }
 }
 
 /// What a call on GitHub answered.
@@ -87,6 +112,8 @@ enum Answer {
     Posted(std::result::Result<(), String>),
     Runs(std::result::Result<Vec<Run>, String>),
     Rerun(i64, std::result::Result<(), String>),
+    /// Run id -> the pull request its event named (None: cannot be told), or a failed read.
+    Owner(i64, std::result::Result<Option<i64>, String>),
 }
 
 /// The approval as `acceptance_approved` holds it.
@@ -100,6 +127,7 @@ struct Approval {
     task: String,
     pending: i64,
     comment: String,
+    method: String,
 }
 
 /// The steps an approval has recorded.
@@ -109,6 +137,8 @@ struct Steps {
     /// run id -> the attempt it was at when the rerun was asked.
     asked: HashMap<i64, i64>,
     called: HashSet<i64>,
+    /// Whether a run that the approval's own pull request started was asked for (Issue 2371).
+    asked_own: bool,
 }
 
 /// The `gh` program and the flag that ends every call of the pass, with what it started.
@@ -136,6 +166,9 @@ pub struct ApprovedSteps {
     open: Option<BTreeMap<i64, Approval>>,
     /// The newest `acceptance_approved` read so far.
     seen: i64,
+    /// (approval, run) -> the pull request the run's event named, None when it cannot be told
+    /// (Issue 2371). A read, not an act: after a restart it is read again.
+    owners: HashMap<(i64, i64), Option<i64>>,
 }
 
 impl Default for ApprovedSteps {
@@ -172,6 +205,7 @@ impl ApprovedSteps {
             last: HashMap::new(),
             open: None,
             seen: 0,
+            owners: HashMap::new(),
         }
     }
 
@@ -312,6 +346,7 @@ impl ApprovedSteps {
         self.last.retain(|(id, _), _| *id != a);
         self.not_before.remove(&a);
         self.posted.remove(&a);
+        self.owners.retain(|(id, _), _| *id != a);
         if let Some(open) = self.open.as_mut() {
             open.remove(&a);
         }
@@ -384,7 +419,7 @@ impl ApprovedSteps {
             Some(Answer::Posted(Err(e))) => {
                 self.failed_try(a.id, STEP, &e);
             }
-            Some(Answer::Runs(_) | Answer::Rerun(..)) | None => {
+            Some(Answer::Runs(_) | Answer::Rerun(..) | Answer::Owner(..)) | None => {
                 if self.ready(a.id) {
                     let (gh, ep) = (self.gh.clone(), comments_ep(a));
                     self.spawn(a.id, move || Answer::Comments(read_comments(&gh, &ep)));
@@ -417,14 +452,30 @@ impl ApprovedSteps {
             Some(Answer::Rerun(_, Err(e))) => {
                 self.failed_try(a.id, STEP, &e);
             }
-            Some(Answer::Comments(_) | Answer::Posted(_)) | None => {
-                if self.ready(a.id) {
-                    let (gh, ep) = (self.gh.clone(), runs_ep(a));
-                    self.spawn(a.id, move || Answer::Runs(read_runs(&gh, &ep)));
+            // Issue 2371: the pull request a run's event named; the runs are read again after it.
+            Some(Answer::Owner(run, Ok(pr))) => {
+                self.tries.remove(&(a.id, OWNER));
+                self.owners.insert((a.id, run), pr);
+                self.read_runs_of(a);
+            }
+            // A read that failed its tries leaves the run's pull request unknown: not rerun.
+            Some(Answer::Owner(run, Err(e))) => {
+                if self.failed_try(a.id, OWNER, &e) >= TRIES {
+                    self.tries.remove(&(a.id, OWNER));
+                    self.owners.insert((a.id, run), None);
                 }
             }
+            Some(Answer::Comments(_) | Answer::Posted(_)) | None => self.read_runs_of(a),
         }
         Ok(())
+    }
+
+    /// The read of the head's runs, when a call for `a` may start now.
+    fn read_runs_of(&mut self, a: &Approval) {
+        if self.ready(a.id) {
+            let (gh, ep) = (self.gh.clone(), runs_ep(a));
+            self.spawn(a.id, move || Answer::Runs(read_runs(&gh, &ep)));
+        }
     }
 
     /// What the runs read call for.
@@ -433,6 +484,10 @@ impl ApprovedSteps {
         let mut failed_unasked = None;
         let mut not_taken = None;
         let mut going = false;
+        // Issue 2371: a failed pull_request run whose pull request is not yet read, and those of
+        // another pull request or none that can be told: (run, pull request).
+        let mut unread = None;
+        let mut skipped: Vec<(i64, Option<i64>)> = Vec::new();
         for r in runs {
             match steps.asked.get(&r.id) {
                 Some(at) => {
@@ -442,11 +497,26 @@ impl ApprovedSteps {
                     }
                 }
                 None if !r.completed => going = true,
-                None if r.failed && failed_unasked.is_none() => failed_unasked = Some(r.clone()),
+                None if r.failed && r.of_a_pull_request() => match self.owners.get(&(a.id, r.id)) {
+                    None => {
+                        if unread.is_none() {
+                            unread = Some(r.id);
+                        }
+                    }
+                    Some(Some(pr)) if *pr == a.pr => {
+                        if failed_unasked.is_none() {
+                            failed_unasked = Some((r.clone(), Some(*pr)));
+                        }
+                    }
+                    Some(pr) => skipped.push((r.id, *pr)),
+                },
+                None if r.failed && failed_unasked.is_none() => {
+                    failed_unasked = Some((r.clone(), None));
+                }
                 None => {}
             }
         }
-        if let Some(r) = failed_unasked {
+        if let Some((r, own)) = failed_unasked {
             if self.tries_of(a.id, STEP) >= TRIES {
                 let why = self.with_last(
                     a.id,
@@ -459,11 +529,12 @@ impl ApprovedSteps {
                 if not_due(w.conn(), a)?.is_some() {
                     return Ok(false);
                 }
-                record(
-                    w,
-                    a,
-                    json!({"step": "rerun_asked", "run": r.id, "attempt": r.attempt}),
-                )?;
+                let mut asked = json!({"step": "rerun_asked", "run": r.id, "attempt": r.attempt});
+                if let Some(pr) = own {
+                    // `record` writes the approval's own `pr`; the run's pull request has a key of its own.
+                    asked["run_pr"] = json!(pr);
+                }
+                record(w, a, asked)?;
                 Ok(true)
             })?;
             if asked {
@@ -481,6 +552,13 @@ impl ApprovedSteps {
             if not_due(w.conn(), a)?.is_none() {
                 self.spawn_rerun(a, r.id);
             }
+        } else if let Some(run) = unread {
+            if self.ready(a.id) {
+                let (gh, github) = (self.gh.clone(), a.github.clone());
+                self.spawn(a.id, move || {
+                    Answer::Owner(run, read_owner(&gh, &github, run))
+                });
+            }
         } else if going {
             self.not_before.insert(a.id, Instant::now() + self.again);
         } else {
@@ -489,9 +567,27 @@ impl ApprovedSteps {
                 v.sort_unstable();
                 v
             };
+            skipped.sort_unstable();
+            let listed: Vec<Value> = skipped
+                .iter()
+                .map(|(run, pr)| json!({"run": run, "pr": pr}))
+                .collect();
             w.transaction(|w| {
+                if !skipped.is_empty() && !steps.asked_own {
+                    super::door::notice(
+                        w,
+                        AGENT_SECRETARY,
+                        &a.task,
+                        &other_pr_notice(a, &skipped),
+                    )?;
+                }
                 if asked.is_empty() {
-                    record(w, a, json!({"step": STEP, "outcome": "none_failed"}))?;
+                    let done = if skipped.is_empty() {
+                        json!({"step": STEP, "outcome": "none_failed"})
+                    } else {
+                        json!({"step": STEP, "outcome": "other_pr", "skipped": listed})
+                    };
+                    record(w, a, done)?;
                     return Ok(());
                 }
                 // `prwatch::rerun` answers `watching` both for a watch it took up again and for one
@@ -509,7 +605,11 @@ impl ApprovedSteps {
                     Err(super::prwatch::RerunRefused::Passed) => json!("passed"),
                     Err(e) => json!({"ended": format!("{e:?}")}),
                 };
-                record(w, a, json!({"step": STEP, "runs": asked, "watch": watch}))?;
+                let mut done = json!({"step": STEP, "runs": asked, "watch": watch});
+                if !listed.is_empty() {
+                    done["skipped"] = json!(listed);
+                }
+                record(w, a, done)?;
                 Ok(())
             })?;
             self.forget(a.id);
@@ -538,6 +638,129 @@ fn runs_ep(a: &Approval) -> String {
         "repos/{}/actions/runs?head_sha={}&per_page=100",
         a.github, a.head
     )
+}
+
+/// The tries' key of the read of a run's pull request (Issue 2371).
+const OWNER: &str = "owner";
+
+/// The notice of runs not rerun because another pull request's event, or none makibad could
+/// tell, started them, when no run of `a`'s own pull request was rerun (Issue 2371).
+fn other_pr_notice(a: &Approval, skipped: &[(i64, Option<i64>)]) -> String {
+    let runs: Vec<String> = skipped
+        .iter()
+        .map(|(run, pr)| match pr {
+            Some(pr) => format!("run {run}, started by the pull_request event of #{pr}"),
+            None => format!(
+                "run {run}, whose event's pull request makibad could not tell from its acceptance job log"
+            ),
+        })
+        .collect();
+    let n = a.pr;
+    format!(
+        "makibad did not rerun {} for the person's approval in pending entry {} ({}#{n} at {}): a rerun keeps a run's event, so it would read that pull request's comments, not the approval comment posted on #{n}. No run of this head started by #{n}'s own pull_request event was rerun, so the approval cannot be read yet: tell the person that this head needs a run started by #{n}'s own pull_request event. A close and reopen of #{n} starts one at this head, and the approval comment stays on #{n} for it (makibad does not close or reopen); a push to the branch makes a new head, which needs a new approval. Once its CI notice says passed and it can be queued, ask merge again with method {}.",
+        runs.join("; "),
+        a.pending,
+        a.repo,
+        &a.head[..a.head.len().min(12)],
+        a.method
+    )
+}
+
+/// The pull request whose comments workflow run `run` reads: the `PR` of the env of the step
+/// `APPROVAL_STEP` of its `acceptance` job, from the job's log (Issue 2371). `Ok(None)` when it
+/// cannot be told (`approval_step_pr`); `Err` when a read failed.
+fn read_owner(gh: &Gh, github: &str, run: i64) -> std::result::Result<Option<i64>, String> {
+    let jobs = call(
+        gh,
+        &[
+            "api",
+            "--paginate",
+            &format!("repos/{github}/actions/runs/{run}/jobs?per_page=100"),
+            "--jq",
+            &format!(
+                ".jobs[] | select(.name == \"{ACCEPTANCE_JOB}\") | {{id, steps: [.steps[]? | {{name, started_at, completed_at}}]}}"
+            ),
+            "--hostname",
+            "github.com",
+        ],
+    )?;
+    let jobs: Vec<Value> = jobs
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).map_err(|e| format!("a job could not be read: {e}")))
+        .collect::<std::result::Result<_, _>>()?;
+    let [job] = jobs.as_slice() else {
+        return Ok(None);
+    };
+    let Some(window) = step_window(job) else {
+        return Ok(None);
+    };
+    let Some(id) = job["id"].as_i64() else {
+        return Ok(None);
+    };
+    let (raw, cut) = run_gh_tail(
+        &gh.program,
+        &[
+            "api",
+            &format!("repos/{github}/actions/jobs/{id}/logs"),
+            "--hostname",
+            "github.com",
+        ],
+        &gh.cancel,
+        LOG_KEEP,
+    )
+    .map_err(error_text)?;
+    let log = String::from_utf8_lossy(&raw);
+    Ok(approval_step_pr(&log, cut, &window))
+}
+
+/// The window of the step `APPROVAL_STEP` of a job as the jobs read gives it: the first 19
+/// characters (`YYYY-MM-DDTHH:MM:SS`) of its `started_at` and `completed_at`.
+fn step_window(job: &Value) -> Option<(String, String)> {
+    let step = job["steps"]
+        .as_array()?
+        .iter()
+        .find(|s| s["name"].as_str() == Some(APPROVAL_STEP))?;
+    let at = |k: &str| -> Option<String> {
+        let t = step[k].as_str()?;
+        (t.len() >= 19 && t.is_char_boundary(19)).then(|| t[..19].to_string())
+    };
+    Some((at("started_at")?, at("completed_at")?))
+}
+
+/// The one pull request number of the lines `  PR: <n>` of `log` whose timestamp lies in
+/// `window` (compared on its first 19 characters, which GitHub writes at a fixed width in UTC, so
+/// that text order is time order). None when the log was cut, holds no such line, or two numbers.
+fn approval_step_pr(log: &str, cut: bool, window: &(String, String)) -> Option<i64> {
+    if cut {
+        return None;
+    }
+    let mut found = None;
+    for line in log.lines() {
+        let Some((ts, text)) = line.split_once(' ') else {
+            continue;
+        };
+        if ts.len() < 19 || !ts.is_char_boundary(19) {
+            continue;
+        }
+        let at = &ts[..19];
+        if at < window.0.as_str() || at > window.1.as_str() {
+            continue;
+        }
+        let Some(n) = text
+            .strip_prefix("  PR: ")
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        match found {
+            None => found = Some(n),
+            Some(m) if m == n => {}
+            Some(_) => return None,
+        }
+    }
+    found
 }
 
 fn call(gh: &Gh, args: &[&str]) -> std::result::Result<String, String> {
@@ -593,7 +816,7 @@ fn read_runs(gh: &Gh, ep: &str) -> std::result::Result<Vec<Run>, String> {
             "--paginate",
             ep,
             "--jq",
-            ".workflow_runs[] | {id, run_attempt, status, conclusion}",
+            ".workflow_runs[] | {id, run_attempt, status, conclusion, event}",
             "--hostname",
             "github.com",
         ],
@@ -611,6 +834,7 @@ fn read_runs(gh: &Gh, ep: &str) -> std::result::Result<Vec<Run>, String> {
                 completed,
                 failed: completed && !NOT_FAILED.contains(&conclusion.as_str()),
                 conclusion,
+                event: v["event"].as_str().unwrap_or("").to_string(),
             })
         })
         .collect()
@@ -680,6 +904,7 @@ fn open(c: &Connection, after: i64, upto: i64) -> Result<Vec<Approval>> {
                 task: s("task_id"),
                 pending: p["pending_id"].as_i64().unwrap_or_default(),
                 comment: s("comment"),
+                method: s("method"),
             }
         })
         .collect())
@@ -703,6 +928,10 @@ fn steps(c: &Connection, a: i64) -> Result<Steps> {
             Some("rerun_asked") => {
                 if let (Some(run), Some(at)) = (p["run"].as_i64(), p["attempt"].as_i64()) {
                     s.asked.insert(run, at);
+                }
+                // Only a run of the approval's own pull request is asked with `run_pr`.
+                if p["run_pr"].is_i64() {
+                    s.asked_own = true;
                 }
             }
             Some("rerun_called") => {
@@ -770,4 +999,51 @@ fn not_due(c: &Connection, a: &Approval) -> Result<Option<String>> {
         return Ok(Some("a merge attempt at the head came after it".into()));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window() -> (String, String) {
+        ("2026-12-18T04:00:03".into(), "2026-12-18T04:00:05".into())
+    }
+
+    const LOG: &str = "2026-12-18T04:00:00.1000000Z   PR: 9\n\
+                       2026-12-18T04:00:03.1000000Z env:\n\
+                       2026-12-18T04:00:03.1300000Z   PR: 7\n\
+                       2026-12-18T04:00:05.9000000Z   PR: 7\n\
+                       2026-12-18T04:00:06.0000000Z   PR: 8\n";
+
+    #[test]
+    fn the_number_is_read_inside_the_step_window_only() {
+        assert_eq!(approval_step_pr(LOG, false, &window()), Some(7));
+    }
+
+    /// Issue 2371: a log read only in its end may have lost an earlier, other number.
+    #[test]
+    fn a_cut_log_cannot_be_told() {
+        assert_eq!(approval_step_pr(LOG, true, &window()), None);
+    }
+
+    #[test]
+    fn two_numbers_or_none_cannot_be_told() {
+        let two = format!("{LOG}2026-12-18T04:00:04.0000000Z   PR: 2359\n");
+        assert_eq!(approval_step_pr(&two, false, &window()), None);
+        assert_eq!(
+            approval_step_pr("2026-12-18T04:00:04.0Z   PR: x7\n", false, &window()),
+            None
+        );
+    }
+
+    #[test]
+    fn the_window_is_the_approval_steps() {
+        let job = json!({"id": 1, "steps": [
+            {"name": "Set up job", "started_at": "2026-12-18T04:00:00Z",
+             "completed_at": "2026-12-18T04:00:02Z"},
+            {"name": APPROVAL_STEP, "started_at": "2026-12-18T04:00:03Z",
+             "completed_at": "2026-12-18T04:00:05Z"}]});
+        assert_eq!(step_window(&job), Some(window()));
+        assert_eq!(step_window(&json!({"id": 1, "steps": []})), None);
+    }
 }
