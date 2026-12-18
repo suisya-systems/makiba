@@ -599,10 +599,19 @@ pub(crate) fn parse_time(s: &str) -> Option<i64> {
     Some(((days * 24 + h) * 60 + mi - offset) * 60_000 + sec * 1000 + ms)
 }
 
+/// Whether a log line is one the acceptance checker prints that is not a success-path line.
+fn checker_verdict(line: &str) -> bool {
+    match line.strip_prefix("acceptance-check: ") {
+        // An `approvable ...` record is the reason a gate refuses a head, so it is kept.
+        Some(text) => text.starts_with("approvable ") || !progress_line(text),
+        None => line.starts_with("ACCEPTANCE: "),
+    }
+}
+
 /// The lines of `idx` (indexes into `text`, in order) that fit in `chars` characters and `rows`
 /// rows as shown (each indented four spaces, a gap as `    ...`), chosen in this order, each
 /// piece whole or not at all: the first line of each run of `idx`, the `##[error]` lines (three
-/// at most), each line holding a marker with the three lines after it (earlier ones first, until
+/// at most), the acceptance checker's own lines (Issue 2373, not its progress lines), each line holding a marker with the three lines after it (earlier ones first, until
 /// one does not fit), and the last lines, from the end backwards. Shown in their order.
 pub(super) fn select(text: &[&str], idx: &[usize], chars: usize, rows: usize) -> String {
     use std::collections::BTreeSet;
@@ -644,6 +653,9 @@ pub(super) fn select(text: &[&str], idx: &[usize], chars: usize, rows: usize) ->
         .filter(|&p| text[idx[p]].starts_with("##[error]"))
         .take(3)
     {
+        add(&mut chosen, &[p]);
+    }
+    for p in (0..idx.len()).filter(|&p| checker_verdict(text[idx[p]])) {
         add(&mut chosen, &[p]);
     }
     for p in (0..idx.len()).filter(|&p| MARKERS.iter().any(|m| text[idx[p]].contains(m))) {
