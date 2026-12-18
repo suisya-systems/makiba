@@ -8,6 +8,8 @@ const LOG_KEEP: usize = 4 << 20;
 const MAX_JOBS: usize = 2;
 /// A log line is cut at this many characters.
 pub(super) const LINE_CHARS: usize = 200;
+/// An `acceptance-check:` log line is read up to this many characters (shown at `LINE_CHARS`).
+const CHECKER_LINE_MAX: usize = 1000;
 /// A job's part of the notice, with the blank line after it, and its log lines.
 pub(super) const JOB_CHARS: usize = 1500;
 const JOB_LINES: usize = 40;
@@ -534,7 +536,14 @@ pub(super) fn log_lines(text: &str, cut: bool) -> Vec<(Option<i64>, String)> {
                 .filter(|c| *c == '\t' || !(c.is_control() || *c == '\u{feff}'))
                 .collect();
             let clean = clean.strip_prefix("##[group]").unwrap_or(&clean);
-            (last, clean.trim_end().chars().take(LINE_CHARS).collect())
+            // A checker line is read whole (`checker_verdict` needs its end); `select` cuts it
+            // to `LINE_CHARS` for the notice.
+            let max = if clean.starts_with("acceptance-check: ") {
+                CHECKER_LINE_MAX
+            } else {
+                LINE_CHARS
+            };
+            (last, clean.trim_end().chars().take(max).collect())
         })
         .collect()
 }
@@ -603,11 +612,11 @@ pub(crate) fn parse_time(s: &str) -> Option<i64> {
 fn checker_verdict(line: &str) -> bool {
     match line.strip_prefix("acceptance-check: ") {
         // An `approvable ...` record is the reason a gate refuses a head, so it is kept.
-        // A line cut at `LINE_CHARS` lost the end `progress_line` reads: it is kept only by its
-        // start.
+        // A line cut at `CHECKER_LINE_MAX` lost the end `progress_line` reads: it is kept only by
+        // its start.
         Some(text) => {
             text.starts_with("approvable ")
-                || (line.chars().count() < LINE_CHARS && !progress_line(text))
+                || (line.chars().count() < CHECKER_LINE_MAX && !progress_line(text))
         }
         None => line.starts_with("ACCEPTANCE: "),
     }
@@ -631,7 +640,7 @@ pub(super) fn select(text: &[&str], idx: &[usize], chars: usize, rows: usize) ->
             if gap {
                 out.push("    ...".into());
             }
-            out.push(format!("    {}", text[idx[p]]));
+            out.push(format!("    {}", clip(text[idx[p]], LINE_CHARS)));
             prev = Some(p);
         }
         if prev.is_some_and(|q| q + 1 < idx.len()) {
