@@ -1222,6 +1222,15 @@ pub(super) fn question(
             "",
         ));
     }
+    // A typed answer reaches the terminal before its transaction: typed, a change could reach the
+    // worker beside an earlier answer pushed meanwhile, so a change is stored, never typed.
+    if replaces.is_some() && args.get("typed") == Some(&json!(true)) {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!("pending entry {id} is answered already, and a changed answer is not typed"),
+            "answer again without typed: the change is stored and replaces the earlier answer",
+        ));
+    }
     // The question goes with the answer: two answers of one task are told apart.
     let mut body = format!("Answer to pending entry {id} ({question}): {answer}");
     if let Some(e) = &replaces {
