@@ -937,6 +937,17 @@ fn finish_prepare(
                 if record["slug"].is_string() {
                     body.push_str(unread.as_deref().unwrap_or_default());
                 }
+                // Issue 2328: each requirement of the repository, in the words every surface uses.
+                let lines = super::setup_requirements::lines(
+                    &record["requirements"],
+                    &crate::words::Words::new("en"),
+                );
+                if !lines.is_empty() {
+                    body.push_str("\nWhat the repository has of what makiba asks for:");
+                    for l in lines {
+                        body.push_str(&format!("\n- {l}"));
+                    }
+                }
                 (Ok(json!({"read": read})), body)
             }
             Err(e) => (

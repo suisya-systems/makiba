@@ -226,6 +226,10 @@ pub(in crate::daemon) fn setup_checked(args: &Value) -> Result<Value, DoorError>
         record["reads"] = reads.into();
         record["reads_read"] = super::setup::shown(super::setup::text(args, "reads_read")).into();
     }
+    // Issue 2328: the requirements as read, each state once; a record without them says none.
+    if let Some(req) = crate::daemon::setup_requirements::checked(&args["requirements"]) {
+        record["requirements"] = req;
+    }
     if let Some(w @ ("no_ci" | "publish_only")) = args["ci_words"].as_str() {
         record["ci_words"] = w.into();
     }

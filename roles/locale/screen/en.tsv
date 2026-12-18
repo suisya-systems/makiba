@@ -568,3 +568,49 @@ setting.network_hosts.confirm	Workers can then reach the sites you add without a
 setting.required_checks	Checks GitHub must require
 setting.required_checks.does	makiba does not merge anything into the default branch that GitHub was last seen not to guard with these checks.
 setting.required_checks.confirm	makiba no longer stops merging because GitHub does not require a check you take off this list.
+setup.req.line	{name}: {state}
+setup.req.line.loss	{name}: {state}. Lost without it: {loss}
+setup.req.line.ask	{name}: {state}. If not: {loss}
+setup.req.both	with repository_mode adapt, {adapt}; with limits, {limits}
+setup.req.if_no	If not: {loss}
+setup.req.state.found	found
+setup.req.state.missing	not found
+setup.req.state.unknown	not known
+setup.req.state.ask	not known (files do not show it, so a question asks you)
+setup.req.history_rules.name	History rules of the default branch
+setup.req.history_rules.adapt	setup offers a ruleset with "Restrict deletions" and "Block force pushes"; until you add it, history can be deleted or force-pushed, and makibad only tells the secretary and shows it in makiba status
+setup.req.history_rules.limits	makiba changes no repository setting, so history can be deleted or force-pushed; makibad only tells the secretary and shows it in makiba status
+setup.req.required_checks.name	Required checks of the default branch
+setup.req.required_checks.adapt	setup offers to keep the checks GitHub requires in required_checks; with none, a merge by hand can land without CI having passed, and a lifted check is not noticed
+setup.req.required_checks.limits	setup keeps no check in required_checks; a merge by hand can land without CI having passed, and a lifted check is not noticed
+setup.req.merge_queue.name	Merge queue
+setup.req.merge_queue.adapt	each pull request lands on the CI of its own head, not of the head merged with the base as it is by then; makibad holds a head back after a landing that changed a check path
+setup.req.merge_queue.limits	each pull request lands on the CI of its own head, not of the head merged with the base as it is by then; makibad holds a head back after a landing that changed a check path
+setup.req.ci_on_pull_requests.name	CI that runs the tests on pull requests
+setup.req.ci_on_pull_requests.adapt	no CI result stands for a change, so each change waits for your yes; you can ask makiba to add CI
+setup.req.ci_on_pull_requests.limits	no CI result stands for a change, so each change waits for your yes; makiba adds no CI
+setup.req.ci_fails_at_test_commit.name	CI that fails at a test commit
+setup.req.ci_fails_at_test_commit.question	Does CI fail at a commit that holds only a test, when the change is not made yet?
+setup.req.ci_fails_at_test_commit.adapt	a test commit whose CI does not fail stops the push of the fix: makibad refuses it until CI has failed at the test commit
+setup.req.ci_fails_at_test_commit.limits	a test commit whose CI does not fail stops the push of the fix: makibad refuses it until CI has failed at the test commit
+setup.req.acceptance_check.name	The acceptance check (.github/acceptance-check)
+setup.req.acceptance_check.adapt	a test-first pull request needs a CI job that failed at its test commit and passes at its newest commit
+setup.req.acceptance_check.limits	a test-first pull request needs a CI job that failed at its test commit and passes at its newest commit
+setup.req.acceptance_approvers.name	The acceptance approvers (.github/acceptance-approvers)
+setup.req.acceptance_approvers.adapt	setup offers a pull request that adds the approval key's line; until you land it, a head whose CI failed in acceptance alone cannot land on your signed approval, so you merge it on GitHub
+setup.req.acceptance_approvers.limits	makiba proposes no pull request for it; a head whose CI failed in acceptance alone cannot land on your signed approval, so you merge it on GitHub
+setup.req.trust_list.name	The safety-test list (.github/trust-paths)
+setup.req.trust_list.adapt	setup offers a pull request that adds it; without it makibad cannot judge a design it would approve for you, so it asks you
+setup.req.trust_list.limits	makiba proposes none; without it makibad cannot judge a design it would approve for you, so it asks you
+setup.req.check_paths.name	The check paths (.github/check-paths)
+setup.req.check_paths.adapt	only the built-in check paths hold (.github/, tests/common/, the acceptance checker, test setup by name): a landing that changes one of the project's own folders does not hold back the heads that wait
+setup.req.check_paths.limits	only the built-in check paths hold (.github/, tests/common/, the acceptance checker, test setup by name): a landing that changes one of the project's own folders does not hold back the heads that wait
+setup.req.serial_folders.name	The serial folders (.github/serial-folders)
+setup.req.serial_folders.adapt	tasks that change the same shared folder go at the same time, so their pull requests can conflict
+setup.req.serial_folders.limits	tasks that change the same shared folder go at the same time, so their pull requests can conflict
+setup.req.github_changes.name	A login that may merge on GitHub
+setup.req.github_changes.adapt	under the merge mode acceptance a pull request that changes .github/ without a test is merged by you in the GitHub web UI, and with a login that cannot merge there, none of them lands
+setup.req.github_changes.limits	under the merge mode acceptance a pull request that changes .github/ without a test is merged by you in the GitHub web UI, and with a login that cannot merge there, none of them lands
+setup.req.github_reads.name	Reading the branch protection
+setup.req.github_reads.adapt	without admin rights GitHub refuses the read (403), so the required checks are not seen and a lifted check is not noticed
+setup.req.github_reads.limits	without admin rights GitHub refuses the read (403), so the required checks are not seen and a lifted check is not noticed
