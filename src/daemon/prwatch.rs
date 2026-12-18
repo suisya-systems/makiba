@@ -579,11 +579,18 @@ impl PrWatch {
             let (has_task, infra_tries): (bool, i64) = w.conn().query_row(
                 "SELECT EXISTS (SELECT 1 FROM pr_watches p JOIN runs r ON r.id = p.run_id
                                  WHERE p.id = ?1),
-                        (SELECT count(*) FROM events WHERE kind = 'ci_infra_rerun'
+                        max((SELECT count(*) FROM events WHERE kind = 'ci_infra_rerun'
                                  AND lower(json_extract(payload_json, '$.repo')) = lower(?2)
                                  AND json_extract(payload_json, '$.pr') = ?3
-                                 AND json_extract(payload_json, '$.head_oid') = ?4)",
-                params![id, repo, pr, head],
+                                 AND json_extract(payload_json, '$.head_oid') = ?4),
+                            -- A stop (also one after a rerun call that reported failure, which
+                            -- may have been applied) is final: the bound counts as reached.
+                            CASE WHEN EXISTS (SELECT 1 FROM events WHERE kind = 'ci_infra_stop'
+                                 AND lower(json_extract(payload_json, '$.repo')) = lower(?2)
+                                 AND json_extract(payload_json, '$.pr') = ?3
+                                 AND json_extract(payload_json, '$.head_oid') = ?4)
+                                 THEN ?5 ELSE 0 END)",
+                params![id, repo, pr, head, poller::MAX_INFRA_RERUNS],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let clone = watched_clone(w.conn(), &self.repos, id)?;
