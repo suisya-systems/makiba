@@ -3326,10 +3326,27 @@ fn views(c: &Ctx, failures: &[Value], ready: &Value, one_off: &Value, prs: &Valu
     let p = arr(prs);
     // Issue 1206: counted from the status rows (one screen row each), which say whether the head
     // is its branch's test commit; CI failing there is the expected step before the fix.
-    let p_failed = arr(&c.st["pull_requests"])
+    // Issue 2369: nor one the person is already asked about as a pending entry (a merge to
+    // approve is counted under "needs you"), nor one under a hold: they need nothing more.
+    let asked: HashSet<(String, i64)> = arr(&c.st["pending"])
+        .iter()
+        .filter(|p| p["status"] == "escalated" || is_merge(p))
+        .filter_map(|p| landing(p).map(|(pr, _)| pr))
+        .collect();
+    let p_failed_names: Vec<String> = arr(&c.st["pull_requests"])
         .iter()
         .filter(|r| r["ci"] == "failed" && r["state"] == "open" && r["at_test_commit"] != true)
-        .count();
+        .filter(|r| r["hold"].is_null())
+        .filter(|r| {
+            let at = (
+                str_of(&r["repo"]).unwrap_or("").to_ascii_lowercase(),
+                r["pr"].as_i64().unwrap_or(0),
+            );
+            !asked.contains(&at)
+        })
+        .map(|r| format!("{}#{}", str_of(&r["repo"]).unwrap_or(""), r["pr"]))
+        .collect();
+    let p_failed = p_failed_names.len();
     // Issue 1192: each view's name.
     let named = |mut v: Value, key: &str| {
         v["words"] = json!(c.w.get(key));
@@ -3363,7 +3380,7 @@ fn views(c: &Ctx, failures: &[Value], ready: &Value, one_off: &Value, prs: &Valu
     out.insert(
         "pull_requests",
         named(
-            json!({"count": p.len(), "mark": m, "mark_words": w}),
+            json!({"count": p.len(), "mark": m, "mark_words": w, "mark_names": p_failed_names}),
             "tab.prs",
         ),
     );
