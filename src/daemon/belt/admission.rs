@@ -363,6 +363,16 @@ pub(super) fn admit(
             });
         }
         if why.is_none()
+            && let Some(what) = crate::work_discovery::needs_person_line(&body)
+        {
+            // Its work waits on an input only the person can give (Issue 2397): no lane or range
+            // takes it while the line stands.
+            why = Some(match records_why(w, s, n)? {
+                Some(r) => r,
+                None => format!("needs the person: {what}"),
+            });
+        }
+        if why.is_none()
             && lane
             && let Some(l) = lane_out(i)
         {

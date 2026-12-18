@@ -26,6 +26,7 @@ when_to_use: A decision, a piece of work or a follow-up needs an issue in a repo
 
    A followup: first look for an open Issue that already asks the same, and comment there instead. It carries also, each on a line of its own before the dependency line:
    - `Follow-up of #N` (the Issue it was found on), `Needs host: <host>, <host>` when its work needs a network host, and `Stop line: <line>` when it would hit a stop line (`decision`, `irreversible`, ...): a host the project does not list, or a stop line, keeps a range from taking it unasked.
+   - `Needs the person: <what>`, on a line of its own, when its work waits on an input only the person can give (a capture on the host where makiba runs, a decision, a key): no lane or range takes the Issue while the line stands, and the triage notice and the screen list it with what it waits for. Remove the line once the input is handed over, and the Issue is taken in its order.
    - `Triage: now` or `Triage: backlog`. `now` needs one of: it was observed (a failure, a lost turn of the person, a filled disk; say where), a holder has a hole or may have one, it meets an `unmet if` line of the ledger (name the clause), or it blocks an open Issue (name it). Anything else is `backlog`, with a line `Taken up when: <a condition that can be checked>`.
 3. Dependencies: check that each number exists (`gh issue view <N> --repo <owner>/<name>`); one that does not is a mistake to fix, not to drop. Give each once. If there is any, the last line of the body is `Depends on #N #M`, alone, on one line.
 

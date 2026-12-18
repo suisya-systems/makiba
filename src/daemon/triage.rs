@@ -843,6 +843,7 @@ fn open_issue(repo: &str, of: &[(String, String)], issue: &Value) -> Option<Open
         updated_at: text("updatedAt").to_string(),
         aside: wd::triage_tier(body) == 2
             || wd::test_only_line(body).is_some()
+            || wd::needs_person_line(body).is_some()
             || wd::refs::has_block_label(issue)
             || wd::refs::label_names(issue)
                 .iter()
@@ -930,6 +931,18 @@ fn left_out_keys(scan: &Value, built: &[Built]) -> Vec<(String, String)> {
             key,
             format!(
                 "Dependency line not in the one form: {}#{} {}: \"{}\"; write it as Depends on #<n> (one keyword, Issue numbers, nothing else on the line), or remove it.",
+                s(&d["repo"]),
+                d["issue"],
+                s(&d["title"]),
+                s(&d["line"])
+            ),
+        ));
+    }
+    for d in arr(&scan["excluded_needs_person"]) {
+        out.push((
+            format!("needs_person:{}#{}", s(&d["repo"]), d["issue"]),
+            format!(
+                "Waits for the person, taken by no lane or range: {}#{} {}: needs {}; bring it to the person, and remove its Needs the person line once the input is handed over.",
                 s(&d["repo"]),
                 d["issue"],
                 s(&d["title"]),
@@ -1558,6 +1571,15 @@ fn shown(o: &Outcome, goals: &Path) -> Value {
             reason,
         );
     }
+    for d in arr(&scan["excluded_needs_person"]) {
+        leave(
+            &d["repo"],
+            d["issue"].clone(),
+            d["title"].clone(),
+            "needs_person",
+            format!("{NEEDS_PERSON_REASON}{}", s(&d["line"])),
+        );
+    }
     for b in &o.built {
         let reason = format!(
             "built by merged pull request #{} ({}); close the Issue instead of dispatching it",
@@ -1586,10 +1608,22 @@ fn shown(o: &Outcome, goals: &Path) -> Value {
         v.truncate(RECORD_MAX);
         n
     };
+    // What a `needs_person` entry waits for, apart from its sentence, for the screen's count.
+    for e in left_out.iter_mut().filter(|e| e["kind"] == "needs_person") {
+        e["what"] = json!(
+            e["reason"]
+                .as_str()
+                .and_then(|r| r.strip_prefix(NEEDS_PERSON_REASON))
+                .unwrap_or("")
+        );
+    }
     let (nc, nl) = (over(&mut candidates), over(&mut left_out));
     json!({"candidates": candidates, "left_out": left_out, "input_truncated": input.join(","),
            "candidates_not_recorded": nc, "left_out_not_recorded": nl})
 }
+
+/// The start of the reason of a `needs_person` entry (Issue 2397); what follows is what it needs.
+const NEEDS_PERSON_REASON: &str = "waits for the person: ";
 
 /// At most this many candidates, and as many entries left out, are recorded per scan.
 const RECORD_MAX: usize = 100;
