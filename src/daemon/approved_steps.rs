@@ -678,7 +678,7 @@ fn read_owner(gh: &Gh, github: &str, run: i64) -> std::result::Result<Option<i64
             &format!("repos/{github}/actions/runs/{run}/jobs?per_page=100"),
             "--jq",
             &format!(
-                ".jobs[] | select(.name == \"{ACCEPTANCE_JOB}\") | {{id, steps: [.steps[]? | {{name, conclusion, started_at}}]}}"
+                ".jobs[] | select(.name == \"{ACCEPTANCE_JOB}\") | {{id, steps: [.steps[]? | {{name, started_at, completed_at}}]}}"
             ),
             "--hostname",
             "github.com",
@@ -692,7 +692,7 @@ fn read_owner(gh: &Gh, github: &str, run: i64) -> std::result::Result<Option<i64
     let [job] = jobs.as_slice() else {
         return Ok(None);
     };
-    let Some(at) = step_at(job) else {
+    let Some(window) = step_window(job) else {
         return Ok(None);
     };
     let Some(id) = job["id"].as_i64() else {
@@ -711,76 +711,101 @@ fn read_owner(gh: &Gh, github: &str, run: i64) -> std::result::Result<Option<i64
     )
     .map_err(error_text)?;
     let log = String::from_utf8_lossy(&raw);
-    Ok(approval_step_pr(&log, cut, &at))
+    Ok(approval_step_pr(&log, cut, &window))
 }
 
-/// Where the step `APPROVAL_STEP`'s header is in a job's log: the second it started in (the first
-/// 19 characters, `YYYY-MM-DDTHH:MM:SS`, of its `started_at`), and how many steps before it ran
-/// and started in that same second, each of which writes its own `##[group]Run ` header there
-/// first. "Set up job" writes none, and a skipped step writes nothing.
+/// The seconds, as whole seconds since 1970-01-01 UTC, from which a step header in a job's log is
+/// read: from one second before the step `APPROVAL_STEP` started to one second after it completed
+/// (GitHub gives both in whole seconds, and a header may be stamped across a second's edge).
 #[derive(Debug, PartialEq)]
-struct StepAt {
-    second: String,
-    before: usize,
+struct Window {
+    from: i64,
+    to: i64,
 }
 
-fn second_of(t: &str) -> Option<String> {
-    (t.len() >= 19 && t.is_char_boundary(19)).then(|| t[..19].to_string())
+/// Whole seconds since 1970-01-01 UTC of a timestamp that starts `YYYY-MM-DDTHH:MM:SS` (GitHub's
+/// UTC form, in a job's steps and on each log line). None for any other text.
+fn seconds_of(t: &str) -> Option<i64> {
+    let b = t.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' {
+        return None;
+    }
+    if b[16] != b':' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let s = t.get(r)?;
+        s.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, mi, s) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+        return None;
+    }
+    // Days from 1970-01-01 of a civil date (the proleptic Gregorian calendar).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + mi * 60 + s)
 }
 
-/// `StepAt` of the step `APPROVAL_STEP` of a job as the jobs read gives it.
-fn step_at(job: &Value) -> Option<StepAt> {
-    let steps = job["steps"].as_array()?;
-    let i = steps
+/// `Window` of the step `APPROVAL_STEP` of a job as the jobs read gives it.
+fn step_window(job: &Value) -> Option<Window> {
+    let step = job["steps"]
+        .as_array()?
         .iter()
-        .position(|s| s["name"].as_str() == Some(APPROVAL_STEP))?;
-    let second = second_of(steps[i]["started_at"].as_str()?)?;
-    let before = steps[..i]
-        .iter()
-        .filter(|s| {
-            s["name"].as_str() != Some("Set up job")
-                && s["conclusion"].as_str() != Some("skipped")
-                && s["started_at"].as_str().and_then(second_of).as_deref() == Some(&second)
-        })
-        .count();
-    Some(StepAt { second, before })
+        .find(|s| s["name"].as_str() == Some(APPROVAL_STEP))?;
+    let from = seconds_of(step["started_at"].as_str()?)?;
+    let to = seconds_of(step["completed_at"].as_str()?)?;
+    (from <= to).then_some(Window {
+        from: from - 1,
+        to: to + 1,
+    })
 }
 
-/// The one pull request number of the lines `  PR: <n>` of the approval step's header in `log`:
-/// the header group that is the `before + 1`-th `##[group]Run ` line stamped in `at.second` or
-/// later (in log order, which is time order), up to its `##[endgroup]` (Issue 2371, diff review
-/// rounds 1 and 2: only that block, so another step's env in the same seconds does not count, and
-/// a header written after the next second began is still found). None when the log was cut, has
-/// no such header, or the header holds no such line or two numbers.
+/// The pull request the approval step's env names (Issue 2371, rule C1 of the person's answer to
+/// pending entry 1449): every line `  PR: <n>` inside a `##[group]Run ` header block, up to its
+/// `##[endgroup]`, whose header is stamped inside `w`. When they all give one number, that number;
+/// None when the log was cut, holds no such line, gives two numbers, or leaves such a block open.
+/// Conservative on purpose: it never gives a number another step's env alone would give when the
+/// approval step's own says another; a neighbouring step with an env `PR` of its own in those
+/// seconds makes the run untold (not rerun, the secretary told).
 ///
 /// A hand reader of GitHub's log text, kept to plain std string handling: no library reads an
 /// Actions log, and its assumptions are the header and env shape GitHub writes (`##[group]Run `,
-/// `  PR: <n>`, `##[endgroup]`, a fixed-width UTC timestamp). No other product of the person needs
-/// this judgement; it serves makibad's own approval step alone.
-fn approval_step_pr(log: &str, cut: bool, at: &StepAt) -> Option<i64> {
+/// `  PR: <n>`, `##[endgroup]`, a UTC timestamp at the start of each line). No other product of
+/// the person needs this judgement; it serves makibad's own approval step alone.
+fn approval_step_pr(log: &str, cut: bool, w: &Window) -> Option<i64> {
     if cut {
         return None;
     }
-    let mut headers = 0;
     let mut inside = false;
     let mut found = None;
     for line in log.lines() {
         let Some((ts, text)) = line.split_once(' ') else {
             continue;
         };
-        if !inside {
-            // Stamped in the step's start second or later: `started_at` holds whole seconds, and
-            // the header may be written after the next second began (diff review round 2).
-            if text.starts_with("##[group]Run ")
-                && second_of(ts).is_some_and(|s| s.as_str() >= at.second.as_str())
-            {
-                headers += 1;
-                inside = headers == at.before + 1;
+        if text.starts_with("##[group]Run ") {
+            if inside {
+                // A block never closed before the next header.
+                return None;
             }
+            inside = seconds_of(ts).is_some_and(|s| w.from <= s && s <= w.to);
+            continue;
+        }
+        if !inside {
             continue;
         }
         if text == "##[endgroup]" {
-            return found;
+            inside = false;
+            continue;
         }
         let Some(n) = text
             .strip_prefix("  PR: ")
@@ -795,8 +820,11 @@ fn approval_step_pr(log: &str, cut: bool, at: &StepAt) -> Option<i64> {
             Some(_) => return None,
         }
     }
-    // A header never closed: the log does not show its end.
-    None
+    if inside {
+        // A block in the window that the log does not show the end of.
+        return None;
+    }
+    found
 }
 
 fn call(gh: &Gh, args: &[&str]) -> std::result::Result<String, String> {
@@ -1041,83 +1069,108 @@ fn not_due(c: &Connection, a: &Approval) -> Result<Option<String>> {
 mod tests {
     use super::*;
 
-    fn at(before: usize) -> StepAt {
-        StepAt {
-            second: "2026-12-18T04:00:03".into(),
-            before,
+    /// The approval step ran from second 03 to 05: headers stamped from 02 to 06 are read.
+    fn window() -> Window {
+        Window {
+            from: seconds_of("2026-12-18T04:00:02").unwrap(),
+            to: seconds_of("2026-12-18T04:00:06").unwrap(),
         }
     }
 
-    /// A step before, then the approval step, then the next one, all in one second, each with a
-    /// `PR:` of its own.
-    const LOG: &str = "2026-12-18T04:00:02.9000000Z   PR: 1\n\
-                       2026-12-18T04:00:03.0100000Z ##[group]Run other\n\
-                       2026-12-18T04:00:03.0200000Z env:\n\
-                       2026-12-18T04:00:03.0300000Z   PR: 9\n\
-                       2026-12-18T04:00:03.0400000Z ##[endgroup]\n\
-                       2026-12-18T04:00:03.1000000Z ##[group]Run dir=x\n\
-                       2026-12-18T04:00:03.1100000Z env:\n\
-                       2026-12-18T04:00:03.1200000Z   GH_TOKEN: ***\n\
-                       2026-12-18T04:00:03.1300000Z   PR: 7\n\
-                       2026-12-18T04:00:03.1400000Z ##[endgroup]\n\
-                       2026-12-18T04:00:03.5000000Z approval comments: 0\n\
-                       2026-12-18T04:00:03.6000000Z ##[group]Run next\n\
-                       2026-12-18T04:00:03.6100000Z env:\n\
-                       2026-12-18T04:00:03.6200000Z   PR: 8\n\
-                       2026-12-18T04:00:03.6300000Z ##[endgroup]\n";
-
-    /// Diff review round 1: a step before the approval step, or after it, in the same second and
-    /// with a `PR:` of its own, does not make the approval step's untold.
-    #[test]
-    fn only_the_approval_steps_header_counts() {
-        assert_eq!(approval_step_pr(LOG, false, &at(1)), Some(7));
-        assert_eq!(approval_step_pr(LOG, false, &at(0)), Some(9));
+    /// A header block stamped at `ts` with env line `pr`.
+    fn block(ts: &str, pr: &str) -> String {
+        format!(
+            "2026-12-18T04:00:{ts}0Z ##[group]Run step\n\
+             2026-12-18T04:00:{ts}1Z env:\n\
+             2026-12-18T04:00:{ts}2Z   {pr}\n\
+             2026-12-18T04:00:{ts}3Z ##[endgroup]\n"
+        )
     }
 
-    /// Diff review round 2: the step started in second 03, its header was written in 04; a header
-    /// of an earlier step in 02 does not count.
     #[test]
-    fn a_header_written_in_the_next_second_is_found() {
-        let log = "2026-12-18T04:00:02.9000000Z ##[group]Run earlier\n\
-                   2026-12-18T04:00:02.9100000Z   PR: 9\n\
-                   2026-12-18T04:00:02.9200000Z ##[endgroup]\n\
-                   2026-12-18T04:00:04.0010000Z ##[group]Run dir=x\n\
-                   2026-12-18T04:00:04.0020000Z env:\n\
-                   2026-12-18T04:00:04.0030000Z   PR: 7\n\
-                   2026-12-18T04:00:04.0040000Z ##[endgroup]\n";
-        assert_eq!(approval_step_pr(log, false, &at(0)), Some(7));
+    fn the_approval_steps_own_number_is_read() {
+        let log = format!(
+            "{}2026-12-18T04:00:03.5Z approval comments: 0\n",
+            block("03.1", "PR: 7")
+        );
+        assert_eq!(approval_step_pr(&log, false, &window()), Some(7));
+    }
+
+    /// Diff review round 2: a header stamped in the second after the step's start is read.
+    #[test]
+    fn a_header_stamped_across_a_second_is_read() {
+        let w = Window {
+            from: seconds_of("2026-12-18T04:00:02").unwrap(),
+            to: seconds_of("2026-12-18T04:00:04").unwrap(),
+        };
+        assert_eq!(
+            approval_step_pr(&block("04.0", "PR: 7"), false, &w),
+            Some(7)
+        );
+    }
+
+    /// Rule C1: a neighbouring step's env `PR` with another number in the window makes the run
+    /// untold, never a wrong number (diff review rounds 1 and 3); one with the same number, or one
+    /// outside the window, changes nothing.
+    #[test]
+    fn a_neighbours_other_number_in_the_window_is_untold() {
+        let before = format!("{}{}", block("02.9", "PR: 9"), block("03.1", "PR: 7"));
+        assert_eq!(approval_step_pr(&before, false, &window()), None);
+        let after = format!("{}{}", block("03.1", "PR: 7"), block("06.5", "PR: 8"));
+        assert_eq!(approval_step_pr(&after, false, &window()), None);
+        let same = format!("{}{}", block("02.9", "PR: 7"), block("03.1", "PR: 7"));
+        assert_eq!(approval_step_pr(&same, false, &window()), Some(7));
+        let outside = format!("{}{}", block("00.5", "PR: 9"), block("03.1", "PR: 7"));
+        assert_eq!(approval_step_pr(&outside, false, &window()), Some(7));
     }
 
     /// Issue 2371: a log read only in its end may have lost an earlier, other number.
     #[test]
     fn a_cut_log_cannot_be_told() {
-        assert_eq!(approval_step_pr(LOG, true, &at(1)), None);
+        assert_eq!(
+            approval_step_pr(&block("03.1", "PR: 7"), true, &window()),
+            None
+        );
     }
 
     #[test]
-    fn two_numbers_none_or_no_header_cannot_be_told() {
-        let two = LOG.replace("GH_TOKEN: ***", "PR: 2359");
-        assert_eq!(approval_step_pr(&two, false, &at(1)), None);
-        let bad = LOG.replace("  PR: 7", "  PR: x7");
-        assert_eq!(approval_step_pr(&bad, false, &at(1)), None);
-        assert_eq!(approval_step_pr(LOG, false, &at(5)), None);
-        let open = "2026-12-18T04:00:03.1000000Z ##[group]Run dir=x\n\
-                    2026-12-18T04:00:03.1300000Z   PR: 7\n";
-        assert_eq!(approval_step_pr(open, false, &at(0)), None);
+    fn none_a_bad_number_or_an_open_block_cannot_be_told() {
+        assert_eq!(
+            approval_step_pr(&block("03.1", "X: 7"), false, &window()),
+            None
+        );
+        assert_eq!(
+            approval_step_pr(&block("03.1", "PR: x7"), false, &window()),
+            None
+        );
+        let open = "2026-12-18T04:00:03.1Z ##[group]Run dir=x\n\
+                    2026-12-18T04:00:03.2Z   PR: 7\n";
+        assert_eq!(approval_step_pr(open, false, &window()), None);
+        let unclosed = format!("{open}{}", block("03.5", "PR: 7"));
+        assert_eq!(approval_step_pr(&unclosed, false, &window()), None);
+        // A `PR:` line outside any header block is not read.
+        let bare = "2026-12-18T04:00:03.1Z   PR: 7\n";
+        assert_eq!(approval_step_pr(bare, false, &window()), None);
     }
 
     #[test]
-    fn the_steps_before_in_the_same_second_are_counted() {
+    fn seconds_are_counted_from_1970() {
+        assert_eq!(seconds_of("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(seconds_of("2000-03-01T00:00:00Z"), Some(951_868_800));
+        assert_eq!(seconds_of("2024-02-29T23:59:59.5Z"), Some(1_709_251_199));
+        assert_eq!(seconds_of("2024-13-01T00:00:00Z"), None);
+        assert_eq!(seconds_of("2024-02-29 23:59:59"), None);
+        assert_eq!(seconds_of("short"), None);
+    }
+
+    #[test]
+    fn the_window_spans_the_approval_step_and_a_second_each_side() {
         let job = json!({"id": 1, "steps": [
-            {"name": "Set up job", "conclusion": "success",
-             "started_at": "2026-12-18T04:00:03Z"},
-            {"name": "skipped", "conclusion": "skipped", "started_at": "2026-12-18T04:00:03Z"},
-            {"name": "earlier", "conclusion": "success", "started_at": "2026-12-18T04:00:02Z"},
-            {"name": "other", "conclusion": "success", "started_at": "2026-12-18T04:00:03Z"},
-            {"name": APPROVAL_STEP, "conclusion": "success",
-             "started_at": "2026-12-18T04:00:03Z"},
-            {"name": "next", "conclusion": "failure", "started_at": "2026-12-18T04:00:03Z"}]});
-        assert_eq!(step_at(&job), Some(at(1)));
-        assert_eq!(step_at(&json!({"id": 1, "steps": []})), None);
+            {"name": "Set up job", "started_at": "2026-12-18T04:00:00Z",
+             "completed_at": "2026-12-18T04:00:02Z"},
+            {"name": APPROVAL_STEP, "started_at": "2026-12-18T04:00:03Z",
+             "completed_at": "2026-12-18T04:00:05Z"}]});
+        assert_eq!(step_window(&job), Some(window()));
+        assert_eq!(step_window(&json!({"id": 1, "steps": []})), None);
     }
 }
