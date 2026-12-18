@@ -387,6 +387,11 @@ own.tracked_write.if_yes	窓口がタスクを打ち切り、やり直します�
 own.tracked_write.if_no	タスクは今の状態のまま続きます。その変更を含むコミットは、引き続きプッシュされません。
 own.tracked_write.recommend	推奨はありません。
 own.tracked_write.why	その変更に問題がないかは、makiba には分かりません。
+own.starved.question	プロジェクト {project} には、makiba が着手できる Issue も、動いている実行もありません（開いている Issue の内訳は下にあります）。作業を計画しますか?
+own.starved.if_yes	秘書がこのプロジェクトの作業を計画し、設計の Issue を起こします。
+own.starved.if_no	プロジェクトはそのままにします。候補か実行があって再び空になるまで、makiba は聞き直しません。
+own.starved.recommend	作業を計画してください。
+own.starved.why	作業が提案されるまで、このプロジェクトでは何も進みません。
 own.permission.question	作業者が、作業中の一つの操作について許可を求めています（タスク {task}）。操作の内容はここには出ません。先に、その作業者の端末で要求の全文を確認してください。許可しますか?
 own.permission.if_yes	その操作を今回だけ許可します。それまでに要求が変わっていれば、何も押されません。
 own.permission.if_no	要求を取り消すキーを押します。その後の作業者の動きは、makiba は確認しません。それまでに要求が変わっていれば、何も押されません。

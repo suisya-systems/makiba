@@ -1084,7 +1084,8 @@ pub(super) fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>
                     OR coalesce(json_extract(p.context_json, '$.hold') IS NOT NULL, 0)
                     OR (p.run_id IS NULL
                         AND coalesce(json_extract(p.context_json, '$.by') = ?2
-                                     OR json_extract(p.context_json, '$.stop_line') = 'auto_mode',
+                                     OR json_extract(p.context_json, '$.stop_line') IN
+                                        ('auto_mode', 'starved_project'),
                                      0)),
                     p.prompt_text IS NOT NULL
              FROM pending p LEFT JOIN runs r ON r.id = p.run_id WHERE p.id = ?1",
