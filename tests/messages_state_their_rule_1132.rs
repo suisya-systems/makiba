@@ -39,10 +39,10 @@ const SHARED: &str = "notes/shared.md";
 /// The sentence of `ready::RULE_TEXT`, written out so that this file builds without it.
 const RULE: &str = "a head is ready when its CI passed, it does not conflict with its base, and \
 no landing since the newest base commit it holds changed one of the project's check paths (a file \
-under .github/ or tests/common/, the file scripts/acceptance-check.sh, a test setup file such as \
-conftest.py, pyproject.toml, package.json or vitest.config.*, or a path the base's \
-.github/check-paths lists), or, where the head itself changes one of these, added or changed a \
-file under tests/";
+under .github/, .makiba/ or tests/common/, the file scripts/acceptance-check.sh, a test setup file \
+such as conftest.py, pyproject.toml, package.json or vitest.config.*, or a path the base's \
+.github/check-paths or .makiba/check-paths lists), or, where the head itself changes one of these, \
+added or changed a file under tests/";
 
 const STAND_IN: &str = r#"#!/bin/sh
 # gh pr view <n> --repo github.com/<o>/<r> --json ...: the pull request of the folder pr-<n> of the

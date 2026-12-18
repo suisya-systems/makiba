@@ -4210,7 +4210,7 @@ impl Door {
         // change to it is the person's to decide, in either phase and mode.
         // Issue 2053: so is a change that drops a test from it through `src/lines.rs`.
         let list_warnings = event.as_ref().map_or_else(Vec::new, |v| {
-            let changed = v.list_changed.then(safety_list_warning);
+            let changed = v.list_changed.map(safety_list_warning_of);
             let dropped = v.names_dropped.then(safety_names_warning);
             changed.into_iter().chain(dropped).collect()
         });
@@ -4477,7 +4477,7 @@ impl Door {
             && !order.person_holds()
             && !event
                 .as_ref()
-                .is_some_and(|v| v.list_changed || v.names_dropped);
+                .is_some_and(|v| v.list_changed.is_some() || v.names_dropped);
         let mut asked_back = false;
         if stale_only && let Some(t) = now.task.as_deref() {
             // The id of the newest command when the worker was asked at this head, if it was:

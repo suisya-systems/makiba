@@ -166,58 +166,45 @@ fn may_wait(c: &Connection, task: &str) -> rusqlite::Result<bool> {
 /// Issue 2277: the project's list of folders whose tasks go one at a time, read at a base.
 pub(crate) const FOLDERS_FILE: &str = ".github/serial-folders";
 
+/// Issue 2330: the places of the list; it is their union.
+pub const FOLDERS_FILES: [&str; 2] = [FOLDERS_FILE, ".makiba/serial-folders"];
+
 /// The folders of a project whose tasks go one at a time.
-pub(crate) enum Folders {
-    /// The base's `FOLDERS_FILE` entries; none where the file is absent.
-    Listed(Vec<String>),
-    /// The file is there but cannot be read, or holds a line that is neither a plain path or
-    /// folder (a folder ends in `/`), a `#` line nor blank: every changed path counts as shared.
-    Closed,
+pub enum Folders {
+    /// The entries of the base's `FOLDERS_FILES`, each with the file that holds it; none where no
+    /// place holds the file.
+    Listed(Vec<(String, &'static str)>),
+    /// The file of one place, named, is there but cannot be read (not a regular file, bytes git
+    /// cannot give or that are not text, or a line that is neither a plain path or folder, a `#`
+    /// line nor blank): every changed path counts as shared.
+    Closed(&'static str),
 }
 
 impl Folders {
-    /// The list at `base`. A file the tree does not hold is no list; one that is not a regular
-    /// file, whose bytes git cannot give or that is not text, or that holds another kind of line,
-    /// closes it.
-    pub(crate) fn at(repo: &Path, base: &str) -> Folders {
-        let git = super::design_approval::git;
-        let Some(entry) = git(repo, &["ls-tree", "-z", base, "--", FOLDERS_FILE]) else {
-            return Folders::Closed;
-        };
-        if entry.is_empty() {
-            return Folders::Listed(Vec::new());
+    /// The list at `base`, from each place of `FOLDERS_FILES`. A file the tree does not hold is
+    /// no list; one place whose file cannot be read closes it.
+    pub fn at(repo: &Path, base: &str) -> Folders {
+        match super::design_approval::places(repo, base, &FOLDERS_FILES) {
+            Ok(list) => Folders::Listed(list.unwrap_or_default()),
+            Err(file) => Folders::Closed(file),
         }
-        if !entry.starts_with(b"100") {
-            return Folders::Closed;
-        }
-        let Some(text) = git(
-            repo,
-            &["cat-file", "blob", &format!("{base}:{FOLDERS_FILE}")],
-        )
-        .and_then(|t| String::from_utf8(t).ok()) else {
-            return Folders::Closed;
-        };
-        let mut list = Vec::new();
-        for line in text.lines() {
-            if line.trim().is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if !super::design_approval::plain(line) {
-                return Folders::Closed;
-            }
-            list.push(line.to_string());
-        }
-        Folders::Listed(list)
     }
 
     /// Whether `path` (a file, or a design's folder ending in `/`) is of a folder whose tasks go
     /// one at a time.
-    pub(crate) fn covers(&self, path: &str) -> bool {
+    pub fn covers(&self, path: &str) -> bool {
+        self.file_of(path).is_some()
+    }
+
+    /// The file that makes `path` one of these folders: the first place whose entry covers it,
+    /// or the place that closed the list; `None` when `path` is not covered.
+    pub fn file_of(&self, path: &str) -> Option<String> {
         match self {
-            Folders::Closed => true,
+            Folders::Closed(file) => Some(file.to_string()),
             Folders::Listed(list) => list
                 .iter()
-                .any(|e| super::design_approval::overlaps(e, path)),
+                .find(|(e, _)| super::design_approval::overlaps(e, path))
+                .map(|(_, file)| file.to_string()),
         }
     }
 }

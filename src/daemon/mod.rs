@@ -59,7 +59,7 @@ pub mod review;
 pub mod review_rules;
 pub mod run_repo;
 pub mod secretary;
-mod serial;
+pub mod serial;
 pub mod settings;
 pub mod setup;
 pub(crate) mod setup_requirements;
