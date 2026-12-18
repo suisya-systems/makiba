@@ -140,6 +140,36 @@ esac"#
     assert!(out.contains("1 more failed jobs not read: `"), "{out}");
 }
 
+/// Issue 2373: a failed acceptance step's excerpt holds the checker's own lines, not the
+/// checkout's post-run cleanup that follows the error.
+#[test]
+fn an_acceptance_excerpt_holds_the_checkers_lines_before_the_cleanup() {
+    let (dir, gh) = stand_in(
+        r#"case "$2" in
+  */logs) printf '%s\n' '2026-11-23T10:00:30.0000000Z ##[group]Run scripts/acceptance-check.sh' \
+     '2026-11-23T10:00:31.0000000Z acceptance-check: test commit abc declares: tests/a.rs' \
+     '2026-11-23T10:00:31.0000000Z acceptance-check: approvable changed tests/b.rs' \
+     '2026-11-23T10:00:31.0000000Z acceptance-check: not approvable' \
+     '2026-11-23T10:00:31.0000000Z ACCEPTANCE: fail' \
+     '2026-11-23T10:00:32.0000000Z ##[error]Process completed with exit code 1.'
+     i=0; while [ $i -lt 60 ]; do
+       echo "2026-11-23T10:00:33.0000000Z [command]/usr/bin/git config --local --unset-all cleanup$i"; i=$((i+1)); done ;;
+  *) echo '{"steps":[]}' ;;
+esac"#,
+    );
+    let _keep = dir;
+    let entries = [json!({"id": 1, "name": "acceptance", "status": "completed",
+        "conclusion": "failure", "app": "github-actions"})];
+    let out = failure_excerpt(&gh, "o/r", &entries, &AtomicBool::new(false)).unwrap();
+    assert!(
+        out.contains("acceptance-check: approvable changed tests/b.rs"),
+        "{out}"
+    );
+    assert!(out.contains("acceptance-check: not approvable"), "{out}");
+    assert!(out.contains("ACCEPTANCE: fail"), "{out}");
+    assert!(out.contains("exit code 1."), "{out}");
+}
+
 #[test]
 fn a_log_line_loses_its_stamp_colour_and_controls_and_is_cut() {
     let long = "y".repeat(300);
