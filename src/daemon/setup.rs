@@ -1873,10 +1873,13 @@ fn missing_files(
 }
 
 /// The trust list proposed for a repository without one: the built-in paths, then its test
-/// folders.
+/// folders. Issue 2330: `.makiba/`, built in since, is not proposed; where makiba's lists may
+/// live is setup's own question (a follow-up of #2330).
 fn proposed_trust_list(folders: &[String]) -> Vec<String> {
-    let mut list: Vec<String> = super::design_approval::BUILT_IN
+    use super::design_approval::{BUILT_IN, MAKIBA_DIR};
+    let mut list: Vec<String> = BUILT_IN
         .iter()
+        .filter(|b| **b != MAKIBA_DIR)
         .map(|b| b.to_string())
         .collect();
     for f in folders {

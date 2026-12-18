@@ -20,10 +20,12 @@
 //! judges the branch's real changes by the same rule (`push_refusal`), and refuses a change that
 //! touches a trust boundary, so the person is asked.
 //!
-//! A trust boundary is a path under `.github/` or `.claude/`, `.mcp.json`, an existing test, or an
-//! entry of the project's trust list `.github/trust-paths` at the base. A base without a readable
-//! trust list gives no approval by makibad (fail closed). Issue 2053: the list also holds every
-//! test file the base's `src/lines.rs` names, where there is such a file (`lines_names`).
+//! A trust boundary is a path under `.github/`, `.claude/` or `.makiba/`, `.mcp.json`, an existing
+//! test, or an entry of the project's trust list at the base: `.github/trust-paths` and, Issue
+//! 2330, `.makiba/trust-paths`, the union of those there. A base without a readable trust list (no
+//! place holds one, or one place holds one that cannot be read) gives no approval by makibad (fail
+//! closed). Issue 2053: the list also holds every test file the base's `src/lines.rs` names, where
+//! there is such a file (`lines_names`).
 
 use super::gate;
 use super::run_repo;
@@ -34,10 +36,76 @@ use std::process::{Command, Stdio};
 
 /// The project's trust list, read at a base.
 pub const TRUST_FILE: &str = ".github/trust-paths";
+/// Issue 2330: the folder where a project may keep makiba's own lists instead of `.github/`.
+pub const MAKIBA_DIR: &str = ".makiba/";
+/// Issue 2330: the places of the trust list; the list is their union (`trust_list`).
+pub const TRUST_FILES: [&str; 2] = [TRUST_FILE, ".makiba/trust-paths"];
 /// Issue 2053: the registry whose named tests are on the trust list without being written there.
 pub(crate) const LINES_FILE: &str = "src/lines.rs";
 /// Trust boundaries of every project, whatever its list says.
-pub(crate) const BUILT_IN: &[&str] = &[".github/", ".claude/", ".mcp.json"];
+pub(crate) const BUILT_IN: &[&str] = &[".github/", ".claude/", ".mcp.json", MAKIBA_DIR];
+
+/// Issue 2330: one place of one of makiba's lists at a base.
+pub(crate) enum Place {
+    /// The tree does not hold the file.
+    Absent,
+    /// Its entries: one plain path, or folder ending in `/`, per line; blank lines and lines
+    /// starting with `#` say nothing.
+    Read(Vec<String>),
+    /// The file is there but cannot be read: git failed, it is not a regular file (a symlink, a
+    /// submodule, a folder), its bytes are not UTF-8, or a line is neither a plain path, a `#`
+    /// line nor blank.
+    Unreadable,
+}
+
+/// Issue 2330: the list `file` at `rev`, read as every one of makiba's lists is read, git only.
+pub(crate) fn place(repo: &Path, rev: &str, file: &str) -> Place {
+    let Some(entry) = git(repo, &["ls-tree", "-z", rev, "--", file]) else {
+        return Place::Unreadable;
+    };
+    if entry.is_empty() {
+        return Place::Absent;
+    }
+    if !entry.starts_with(b"100644 ") && !entry.starts_with(b"100755 ") {
+        return Place::Unreadable;
+    }
+    let Some(text) = git(repo, &["cat-file", "blob", &format!("{rev}:{file}")])
+        .and_then(|t| String::from_utf8(t).ok())
+    else {
+        return Place::Unreadable;
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !plain(line) {
+            return Place::Unreadable;
+        }
+        out.push(line.to_string());
+    }
+    Place::Read(out)
+}
+
+/// Issue 2330: a list read from each of `files` at `rev`, each entry with the file that holds it:
+/// `Ok(None)` when no place holds it, `Err(file)` naming the first place that cannot be read.
+pub(crate) fn places(
+    repo: &Path,
+    rev: &str,
+    files: &[&'static str],
+) -> Result<Option<Vec<(String, &'static str)>>, &'static str> {
+    let mut out: Option<Vec<(String, &'static str)>> = None;
+    for file in files {
+        match place(repo, rev, file) {
+            Place::Absent => {}
+            Place::Unreadable => return Err(file),
+            Place::Read(entries) => out
+                .get_or_insert_with(Vec::new)
+                .extend(entries.into_iter().map(|e| (e, *file))),
+        }
+    }
+    Ok(out)
+}
 /// Who answers a design entry it approves itself.
 pub const BY: &str = "makibad";
 
@@ -136,24 +204,26 @@ pub(crate) fn drops_lines_name(repo: &Path, base: &str, head: &str) -> bool {
     read().unwrap_or(true)
 }
 
-/// The trust list of the project at `base`: the entries of its file, and the tests its
-/// `LINES_FILE` names (`lines_names`); `None` when the file is missing or holds a line that is
-/// neither a plain path, a `#` line nor blank, or when `LINES_FILE` cannot be read.
+/// The trust list of the project at `base`: the entries of its files (`TRUST_FILES`, Issue 2330:
+/// their union), and the tests its `LINES_FILE` names (`lines_names`); `None` when no place holds
+/// the file, when one place holds one that cannot be read (`Place::Unreadable`), or when
+/// `LINES_FILE` cannot be read.
 pub fn trust_list(repo: &Path, base: &str) -> Option<Vec<String>> {
-    let text = git(repo, &["show", &format!("{base}:{TRUST_FILE}")])?;
-    let text = String::from_utf8(text).ok()?;
-    let mut out = Vec::new();
-    for line in text.lines() {
-        if line.trim().is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if !plain(line) {
-            return None;
-        }
-        out.push(line.to_string());
-    }
+    let mut out: Vec<String> = places(repo, base, &TRUST_FILES)
+        .ok()??
+        .into_iter()
+        .map(|(e, _)| e)
+        .collect();
     out.extend(lines_names(repo, base)?);
     Some(out)
+}
+
+/// Issue 2330: the trust list file, of `TRUST_FILES`, that a pull request whose own paths are
+/// `paths` changes; the first place when it changes both.
+pub fn trust_list_changed(paths: &[String]) -> Option<&'static str> {
+    TRUST_FILES
+        .into_iter()
+        .find(|f| paths.iter().any(|p| p == f))
 }
 
 /// Whether two entries (a path, or a folder ending in `/`) name a common path.
@@ -163,7 +233,7 @@ pub(crate) fn overlaps(a: &str, b: &str) -> bool {
 
 /// Whether `path` touches a trust boundary under `list`; `existing_test` says whether `path` is,
 /// or (a folder) holds, an existing test.
-pub(crate) fn touches(path: &str, list: &[String], existing_test: &dyn Fn(&str) -> bool) -> bool {
+pub fn touches(path: &str, list: &[String], existing_test: &dyn Fn(&str) -> bool) -> bool {
     BUILT_IN.iter().any(|b| overlaps(b, path))
         || list.iter().any(|e| overlaps(e, path))
         || existing_test(path)
@@ -555,8 +625,9 @@ pub fn push_refusal(repo: &Path, base: &str, sent: &str, allowed: &[String]) -> 
     let Some(list) = trust_list(repo, base) else {
         return Some(format!(
             "the design of this task was approved by makibad, and the base has no readable \
-             {TRUST_FILE}, so its changes cannot be judged: add the design question with pending \
-             add, stop_kind design, escalate it, and the person answers yes{nothing}"
+             {}, so its changes cannot be judged: add the design question with pending \
+             add, stop_kind design, escalate it, and the person answers yes{nothing}",
+            TRUST_FILES.join(" or ")
         ));
     };
     let Some(diff) = git(

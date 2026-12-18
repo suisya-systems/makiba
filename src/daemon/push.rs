@@ -568,8 +568,8 @@ fn first_push(dir: &Path, j: &Job, base: &str, sent: &str) -> std::result::Resul
 
 /// Why the branch at `sent` lacks a test placed first: it declares one in a commit that is not its
 /// first (the merge gate refuses that under either mode); or, under `acceptance`, it declares none
-/// and changes a file a test could cover (not a document, a test by `gate::is_test`, `.github/` or
-/// a manifest), and
+/// and changes a file a test could cover (not a document, a test by `gate::is_test`, `.github/`,
+/// `.makiba/` (Issue 2330: makiba's own lists) or a manifest), and
 /// is not a refactor-only change its diff review checked.
 fn untested(dir: &Path, j: &Job, base: &str, sent: &str) -> Option<String> {
     lacks_test(dir, j, base, sent, j.before.acceptance)
@@ -606,7 +606,9 @@ fn lacks_test(
             // of its own.
             !(p.ends_with(".md")
                 || gate::is_test(p)
-                || ["docs/", ".github/"].iter().any(|d| p.starts_with(d))
+                || ["docs/", ".github/", super::design_approval::MAKIBA_DIR]
+                    .iter()
+                    .any(|d| p.starts_with(d))
                 || MANIFESTS.contains(&name))
         })
     else {
@@ -2092,15 +2094,18 @@ fn not_ready(
         Ok(p) => p,
         Err(e) => return Ok(Some(format!("its changed files cannot be read ({})", e.0))),
     };
-    // Issue 2277: the folders the project names at the base, not makiba's own two.
+    // Issue 2277: the folders the project names at the base, not makiba's own two; Issue 2330:
+    // the file named is the one whose entry covers the path (or that closed the list).
     let folders = serial::Folders::at(dir, base);
-    Ok(paths.iter().find(|p| folders.covers(p)).map(|p| {
-        format!(
-            "it changes {p}: tasks that edit the folders the project's {} names go one at a \
-             time (Issue 1845), and makibad pushes no such first head by itself",
-            serial::FOLDERS_FILE
-        )
-    }))
+    Ok(paths
+        .iter()
+        .find_map(|p| folders.file_of(p).map(|file| (p, file)))
+        .map(|(p, file)| {
+            format!(
+                "it changes {p}: tasks that edit the folders the project's {file} names go one \
+                 at a time (Issue 1845), and makibad pushes no such first head by itself"
+            )
+        }))
 }
 
 /// The commit first, so no branch name can read as a force (`+`). Scanned first (Issue 231; the

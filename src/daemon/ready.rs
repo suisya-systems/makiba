@@ -42,15 +42,18 @@ use std::time::{Duration, Instant};
 /// tip), no longer makiba's `tools/` for every project, and test setup by name counts.
 /// Version 4 (Issue 2278): `gate::is_test` also takes a source file under the top-level folder
 /// `test` and a `*_spec.rb` under a folder `spec`.
-pub const RULE: i64 = 4;
+/// Version 5 (Issue 2330): `.makiba/` is a check path, and the project's own check paths are also
+/// read from `.makiba/check-paths`.
+pub const RULE: i64 = 5;
 
 /// The readiness rule in one sentence (Issue 1132), for the notice that asks for a judgement by
 /// hand. It states what `RULE` versions: a change of one changes the other.
 pub const RULE_TEXT: &str = "a head is ready when its CI passed, it does not conflict with its \
 base, and no landing since the newest base commit it holds changed one of the project's check \
-paths (a file under .github/ or tests/common/, the file scripts/acceptance-check.sh, a test setup \
-file such as conftest.py, pyproject.toml, package.json or vitest.config.*, or a path the base's \
-.github/check-paths lists), or, where the head itself changes one of these, added or changed a \
+paths (a file under .github/, .makiba/ or tests/common/, the file scripts/acceptance-check.sh, a \
+test setup file such as conftest.py, pyproject.toml, package.json or vitest.config.*, or a path \
+the base's .github/check-paths or .makiba/check-paths lists), or, where the head itself changes \
+one of these, added or changed a \
 file under tests/ or another test file: one under a folder tests or \
 __tests__, a .js, .jsx, .ts, .tsx, .mjs, .cjs, .mts, .cts, .py, .go or .rb file under the top-level \
 folder test, one named *_spec.rb under a folder spec, or one named *_test.go, test_*.py, \

@@ -44,12 +44,13 @@ use std::time::{Duration, Instant};
 
 /// The check paths of every project, whatever its own list says (Issue 2275): the paths whose
 /// change in a pull request may add or tighten a check that test targets must pass (Issue 331,
-/// docs/design/merge-order.md): `.github/`, the shared test helpers and the acceptance checker,
-/// which CI takes from the base. A folder ends with `/`; any other entry is one file. Test setup
-/// by name (`gate::is_infra`) is a check path too, and a project adds its own in `CHECK_FILE`
+/// docs/design/merge-order.md): `.github/`, `.makiba/` (Issue 2330: makiba's own lists, which
+/// say what is checked), the shared test helpers and the acceptance checker, which CI takes from
+/// the base. A folder ends with `/`; any other entry is one file. Test setup by name
+/// (`gate::is_infra`) is a check path too, and a project adds its own in `CHECK_FILES`
 /// (`CheckPaths`). The merge gate holds such a pull request while another open one has a test
 /// commit, unless its only check path is `CHECKER` (`holds_open_tests`, Issue 1419).
-pub const CHECKS: [&str; 3] = [".github/", "tests/common/", CHECKER];
+pub const CHECKS: [&str; 4] = [".github/", ".makiba/", "tests/common/", CHECKER];
 
 /// The acceptance checker, one of `CHECKS`.
 pub const CHECKER: &str = "scripts/acceptance-check.sh";
@@ -58,8 +59,11 @@ pub const CHECKER: &str = "scripts/acceptance-check.sh";
 /// per line; blank lines and lines starting with `#` say nothing. makiba lists `tools/` there.
 pub const CHECK_FILE: &str = ".github/check-paths";
 
+/// Issue 2330: the places of the project's own check paths; the list is their union.
+pub const CHECK_FILES: [&str; 2] = [CHECK_FILE, ".makiba/check-paths"];
+
 /// A project's check paths at one base commit: `CHECKS`, test setup by name, and the entries of
-/// its `CHECK_FILE` there.
+/// its `CHECK_FILES` there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckPaths {
     /// The file's entries; `None` when the file is there but cannot be read (a line that is not
@@ -95,36 +99,20 @@ impl CheckPaths {
         CheckPaths { own: read() }
     }
 
-    /// The list at `rev` in the repository `repo`, git only (no hook, no prompt). A file that is
-    /// absent at `rev` is the built-in list; one that cannot be read counts every path.
+    /// The list at `rev` in the repository `repo`, git only (no hook, no prompt), from each place
+    /// of `CHECK_FILES` (Issue 2330: their union). A file no place holds is the built-in list;
+    /// one place whose file cannot be read counts every path.
     pub fn at(repo: &Path, rev: &str) -> CheckPaths {
-        let git = |args: &[&str]| -> Option<Vec<u8>> {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo)
-                .args(["-c", super::run_repo::HOOKS_OFF])
-                .args(args)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GIT_NO_REPLACE_OBJECTS", "1")
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-                .ok()?;
-            out.status.success().then_some(out.stdout)
-        };
-        let unread = CheckPaths { own: None };
-        let Some(entry) = git(&["ls-tree", "-z", rev, "--", CHECK_FILE]) else {
-            return unread;
-        };
-        if entry.is_empty() {
-            return CheckPaths::built_in();
-        }
-        if !entry.starts_with(b"100644 ") && !entry.starts_with(b"100755 ") {
-            return unread;
-        }
-        match git(&["cat-file", "blob", &format!("{rev}:{CHECK_FILE}")]) {
-            Some(text) => CheckPaths::parse(&text),
-            None => unread,
+        match super::design_approval::places(repo, rev, &CHECK_FILES) {
+            Ok(own) => CheckPaths {
+                own: Some(
+                    own.unwrap_or_default()
+                        .into_iter()
+                        .map(|(e, _)| e)
+                        .collect(),
+                ),
+            },
+            Err(_) => CheckPaths { own: None },
         }
     }
 
