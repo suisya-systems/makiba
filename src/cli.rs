@@ -596,6 +596,13 @@ pub enum Command {
         /// Who decided the answer: person, operator or secretary. A claim: it opens nothing.
         #[arg(long)]
         decided_by: Option<String>,
+        /// The path the answer came by (Issue 2398): a line typed in a shell, the walk, the
+        /// screen or the phone. Kept with the answer to trace it; it opens nothing.
+        #[arg(long, value_parser = crate::spec::ANSWER_PATHS)]
+        via: Option<String>,
+        /// The control pressed on that path (a key, a button), kept with the answer.
+        #[arg(long)]
+        control: Option<String>,
     },
     /// Record that a pull request was opened or a fix pushed, and watch its CI; `rerun` watches
     /// the same head again after a rerun of its failed CI jobs.
@@ -1091,6 +1098,8 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
             note,
             typed,
             decided_by,
+            via,
+            control,
         } => {
             // Issue 1764: with no arguments it is the person's walk, which runs locally.
             let (Some(pending_id), Some(answer)) = (pending_id, answer) else {
@@ -1103,6 +1112,13 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
                 json!({"id": pending_id, "answer": answer, "note": none(note), "typed": typed});
             if let Some(d) = decided_by {
                 args["decided_by"] = d.into();
+            }
+            // Issue 2398: sent only when named, so a bare line's request stays as it was.
+            if let Some(v) = via {
+                args["via"] = v.into();
+            }
+            if let Some(c) = control {
+                args["control"] = c.into();
             }
             ("answer", args)
         }
@@ -1780,6 +1796,8 @@ pub fn main(c: Command) -> ExitCode {
         note: None,
         typed: false,
         decided_by: None,
+        via: None,
+        control: None,
     } = &c
     {
         return crate::answer_walk::main();

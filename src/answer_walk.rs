@@ -267,6 +267,8 @@ pub fn walk(
                         note: (!note.is_empty()).then(|| note.to_string()),
                         typed: false,
                         decided_by: None,
+                        via: None,
+                        control: None,
                     });
                     break;
                 }
@@ -282,6 +284,8 @@ pub fn walk(
                         note: (!note.is_empty()).then(|| note.to_string()),
                         typed: false,
                         decided_by: None,
+                        via: None,
+                        control: None,
                     });
                     break;
                 }
@@ -302,6 +306,38 @@ pub fn walk(
         }
     }
     say(out, format!("{}\n", own.get("end")));
+}
+
+/// The act `c` of the walk as it is sent (Issue 2398): an answer names the walk as its path and
+/// the key pressed for it (`y`, `n` or `e`) as its control. Any other act is as it was.
+pub fn traced(c: Command) -> Command {
+    match c {
+        Command::Answer {
+            pending_id,
+            answer,
+            note,
+            typed,
+            decided_by,
+            via: None,
+            control: None,
+        } => {
+            let key = match answer.as_deref() {
+                Some("yes") => "y",
+                Some("no") => "n",
+                _ => "e",
+            };
+            Command::Answer {
+                pending_id,
+                answer,
+                note,
+                typed,
+                decided_by,
+                via: Some("walk".to_string()),
+                control: Some(key.to_string()),
+            }
+        }
+        other => other,
+    }
 }
 
 /// `makiba answer` with no arguments.
@@ -341,7 +377,7 @@ pub fn main() -> ExitCode {
         &mut read_line,
         &mut std::io::stdout(),
         &mut |c| {
-            let code = crate::cli::main(c);
+            let code = crate::cli::main(traced(c));
             if code != ExitCode::SUCCESS {
                 last_failed = Some(code);
             }

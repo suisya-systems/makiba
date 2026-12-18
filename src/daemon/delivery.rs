@@ -318,6 +318,43 @@ impl Delivery {
                 }
                 batch.push((h, text));
             }
+            // Issue 2398: before the push, each message's delivery row says a push began
+            // (`first_attempt_at`), so a push that fails, or whose record fails, still counts as
+            // one that may have reached its recipient. A message withdrawn since it was read (a
+            // replaced answer) is no longer pending: it does not go, nor does the push without
+            // its lead message.
+            let begun = w.transaction(|w| {
+                let mut kept = Vec::new();
+                // The lead message is first: when it is withdrawn, nothing goes.
+                for (i, (b, t)) in batch.into_iter().enumerate() {
+                    let n = w.conn().execute(
+                        "UPDATE event_deliveries
+                           SET first_attempt_at = COALESCE(first_attempt_at,
+                                                           strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+                         WHERE source_event_id = ?1 AND recipient = ?2 AND status = 'pending'",
+                        params![b.event_id, b.recipient],
+                    )?;
+                    if n == 1 {
+                        kept.push((b, t));
+                    } else if i == 0 {
+                        break;
+                    }
+                }
+                Ok(kept)
+            });
+            let mut batch = match begun {
+                Ok(kept) if kept.iter().any(|(k, _)| k.id == m.id) => kept,
+                Ok(_) => continue,
+                Err(e) => {
+                    self.retry_at
+                        .insert(m.recipient.clone(), Instant::now() + RETRY_AFTER);
+                    eprintln!(
+                        "makibad: cannot begin the delivery of message {} to {}: {e}",
+                        m.id, m.recipient
+                    );
+                    continue;
+                }
+            };
             batch.sort_by_key(|(h, _)| h.id);
             let mut text = batch
                 .iter()

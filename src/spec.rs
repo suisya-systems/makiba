@@ -13,6 +13,12 @@ pub const BODY_LIMIT: usize = 4000;
 /// Where a body over `BODY_LIMIT` is cut.
 pub const CUT_AT: usize = 1500;
 
+/// The paths an answer of the person can name with `via` (Issue 2398): a line typed in a shell,
+/// the walk of `makiba answer`, the screen, the phone. A claim kept to trace the answer.
+pub const ANSWER_PATHS: [&str; 4] = ["shell", "walk", "screen", "phone"];
+/// The longest `control` an answer keeps (Issue 2398).
+pub const ANSWER_CONTROL_MAX: usize = 64;
+
 // Tag keys on the base's terminals (spec section 6.3).
 pub const TAG_ROLE: &str = "makiba.role";
 pub const TAG_TASK_ID: &str = "makiba.task_id";
@@ -169,6 +175,7 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "triage_lane_held",
     "pending_explain_asked",
     "pending_explained",
+    "pending_answer_changed",
     "change_kept",
 ];
 
@@ -222,6 +229,8 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "again",
     "ahead_issue",
     "ahead_task",
+    "answer_message",
+    "answers",
     "approval",
     "approved_on",
     "asks_line",
@@ -1596,7 +1605,7 @@ pub const VERBS: &[VerbSpec] = &[
         verb: Verb::Answer,
         // Issue 1764: the empty form is the person's walk over what waits; the door never sees it.
         forms: &[
-            "<pending id> yes|no|explain [--note <t>] [--typed] [--decided-by <who>]",
+            "<pending id> yes|no|explain [--note <t>] [--typed] [--decided-by <who>] [--via shell|walk|screen|phone] [--control <c>]",
             "",
         ],
         roles: ONLY_SECRETARY,
