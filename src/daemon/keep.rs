@@ -135,10 +135,12 @@ pub fn read(gitdir: &Path, worktree: &Path, paths: &[String]) -> Result<Kept, St
             subs.join(", ")
         ));
     }
+    // Ignored files included: a new file git ignores under a named path is not marked either, and
+    // the patch would leave it out without a word.
     let unmarked = names(&git(
         gitdir,
         worktree,
-        &["ls-files", "-z", "--others", "--exclude-standard"],
+        &["ls-files", "-z", "--others"],
         paths,
         LIST_MAX,
     )?);
@@ -295,4 +297,47 @@ pub fn place(worktree: &Path, bytes: &[u8]) -> Result<Placed, String> {
         return Err(why);
     }
     Ok(placed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// Diff review round 1: a new file git ignores, under a named folder beside a tracked change,
+    /// is not marked either, and refuses the call rather than being left out of the patch.
+    #[test]
+    fn an_ignored_new_file_under_a_named_folder_is_refused() {
+        let t = std::fs::canonicalize(tempfile::tempdir().unwrap().keep()).unwrap();
+        std::fs::create_dir_all(t.join("src")).unwrap();
+        git_in(&t, &["init", "-q", "-b", "main"]);
+        std::fs::write(t.join(".gitignore"), "*.gen\n").unwrap();
+        std::fs::write(t.join("src/a.rs"), "a\n").unwrap();
+        git_in(&t, &["add", "-A"]);
+        git_in(&t, &["commit", "-q", "-m", "first"]);
+        std::fs::write(t.join("src/a.rs"), "a changed\n").unwrap();
+        std::fs::write(t.join("src/b.gen"), "made\n").unwrap();
+        let why = read(&t.join(".git"), &t, &["src".to_string()])
+            .err()
+            .expect("an ignored new file is refused");
+        assert!(why.contains("src/b.gen"), "{why}");
+        assert!(why.contains("git add -N"), "{why}");
+        // Marked, it is kept with the change.
+        git_in(&t, &["add", "-N", "-f", "src/b.gen"]);
+        let kept = read(&t.join(".git"), &t, &["src".to_string()]).unwrap();
+        assert_eq!(kept.files, vec!["src/a.rs", "src/b.gen"]);
+    }
 }
