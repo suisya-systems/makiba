@@ -58,6 +58,43 @@ pub fn refused_path(p: &str) -> Option<&'static str> {
     super::rebuild::refused_path(p)
 }
 
+/// The worktree of `task`'s run when `keep` may write into it: a code run not over, whose newest
+/// launch has a worktree, with no rebuild open; else why not. Read under the door's lock before
+/// the git runs and again before the write (diff review round 2), so that a close or a rebuild
+/// asked meanwhile is not written past.
+pub fn open_run(
+    c: &rusqlite::Connection,
+    task: &str,
+) -> rusqlite::Result<Result<std::path::PathBuf, String>> {
+    use rusqlite::OptionalExtension;
+    let run: Option<(String, Option<String>, Option<String>)> = c
+        .query_row(
+            "SELECT r.status, l.kind, l.worktree FROM runs r
+             LEFT JOIN run_launch l ON l.id = (SELECT max(id) FROM run_launch WHERE run_id = r.id)
+             WHERE r.task_id = ?1",
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((status, kind, worktree)) = run else {
+        return Ok(Err(format!("there is no task {task:?}")));
+    };
+    if ["completed", "abandoned", "failed"].contains(&status.as_str()) {
+        return Ok(Err(format!("task {task} is {status}: keep writes nothing")));
+    }
+    let (Some("code"), Some(worktree)) = (kind.as_deref(), worktree) else {
+        return Ok(Err(format!(
+            "task {task} is not a launched code run: keep is for a code run's worktree"
+        )));
+    };
+    if super::rebuild::open(c, task)? {
+        return Ok(Err(format!(
+            "a rebuild of task {task} is open: keep writes nothing into a workplace being made again"
+        )));
+    }
+    Ok(Ok(std::path::PathBuf::from(worktree)))
+}
+
 /// What `read` found: the patch's bytes, its sha256 and the paths its headers name.
 pub struct Kept {
     pub bytes: Vec<u8>,
@@ -315,6 +352,58 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// Diff review round 2: the run is open to `keep` only while it is a code run not over with a
+    /// worktree and no rebuild open, as the door reads it before the git runs and before the write.
+    #[test]
+    fn a_closed_rebuilt_or_document_run_is_not_open_to_keep() {
+        use crate::db::writer::{RunUpsert, StateWriter, write_event};
+        let t = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&t.path().join("state.db")).unwrap();
+        let add = |task: &str, kind: &str| {
+            let run = w
+                .upsert_run(&RunUpsert {
+                    task_id: task,
+                    project_slug: "p",
+                    status: Some("in_use"),
+                    ..Default::default()
+                })
+                .unwrap();
+            w.conn()
+                .execute(
+                    "INSERT INTO run_launch (run_id, spawn_id, kind, agent, brief, worktree)
+                     VALUES (?1, ?2, ?3, 'fake', 'b', ?4)",
+                    rusqlite::params![run, format!("{task}-s"), kind, format!("/w/{task}")],
+                )
+                .unwrap();
+        };
+        add("c", "code");
+        add("d", "document");
+        assert_eq!(
+            open_run(w.conn(), "c").unwrap(),
+            Ok(std::path::PathBuf::from("/w/c"))
+        );
+        assert!(open_run(w.conn(), "d").unwrap().is_err());
+        assert!(open_run(w.conn(), "none").unwrap().is_err());
+        write_event(
+            &w,
+            "rebuild_asked",
+            "secretary",
+            Some("c"),
+            &serde_json::json!({"task_id": "c", "keep": [], "reason": "r"}),
+        )
+        .unwrap();
+        let why = open_run(w.conn(), "c").unwrap().unwrap_err();
+        assert!(why.contains("rebuild"), "{why}");
+        add("e", "code");
+        w.conn()
+            .execute(
+                "UPDATE runs SET status = 'completed' WHERE task_id = 'e'",
+                [],
+            )
+            .unwrap();
+        assert!(open_run(w.conn(), "e").unwrap().is_err());
     }
 
     /// Diff review round 1: a new file git ignores, under a named folder beside a tracked change,

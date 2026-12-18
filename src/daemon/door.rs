@@ -1930,31 +1930,12 @@ impl Door {
                 super::keep::MAX_PATHS
             )));
         }
-        let run = match review_run(&w, task) {
-            Ok(r) => r,
-            Err(e) => return fail(&w, Err(e)),
+        let workplace = match super::keep::open_run(w.conn(), task).map_err(internal)? {
+            Ok(p) => p,
+            Err(why) => return fail(&w, Err(refuse(ErrorKind::Conflict, why, ""))),
         };
-        let status: String = w
-            .conn()
-            .query_row("SELECT status FROM runs WHERE task_id = ?1", [task], |r| {
-                r.get(0)
-            })
-            .map_err(internal)?;
-        if run.kind != "code" || ["completed", "abandoned", "failed"].contains(&status.as_str()) {
-            return fail(
-                &w,
-                Err(refuse(
-                    ErrorKind::Conflict,
-                    format!(
-                        "task {task} is a {} run, {status}: keep is for a code run at work",
-                        run.kind
-                    ),
-                    "",
-                )),
-            );
-        }
         let gitdir = run_repo::dir(&self.state.join("settings"), task);
-        if !run_repo::is_run(&gitdir, &run.workplace) {
+        if !run_repo::is_run(&gitdir, &workplace) {
             return fail(
                 &w,
                 Err(refuse(
@@ -1965,7 +1946,7 @@ impl Door {
             );
         }
         drop(w);
-        let read = super::keep::read(&gitdir, &run.workplace, &paths);
+        let read = super::keep::read(&gitdir, &workplace, &paths);
         let w = self.writer();
         // The same request may have been recorded while the lock was released.
         if let Some(idem) = idem
@@ -1981,7 +1962,27 @@ impl Door {
         if let Err(e) = begin_as(&w, label) {
             return Err(internal(e));
         }
-        let placed = match super::keep::place(&run.workplace, &kept.bytes) {
+        // Diff review round 2: the run is read again in the transaction that writes, which holds
+        // the write lock: a close or a rebuild asked while the git runs ran, or a new launch
+        // elsewhere, refuses the write.
+        let again = match super::keep::open_run(w.conn(), task) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = w.rollback();
+                return Err(internal(e));
+            }
+        };
+        if let Some(why) = match again {
+            Ok(p) if p == workplace => None,
+            Ok(_) => Some(format!(
+                "task {task} has a new workplace since keep read it; call keep again"
+            )),
+            Err(why) => Some(why),
+        } {
+            let _ = w.rollback();
+            return fail(&w, Err(refuse(ErrorKind::Conflict, why, "")));
+        }
+        let placed = match super::keep::place(&workplace, &kept.bytes) {
             Ok(p) => p,
             Err(why) => {
                 let _ = w.rollback();
