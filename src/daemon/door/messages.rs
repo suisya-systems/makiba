@@ -145,7 +145,9 @@ pub(super) fn other_worktree_refusal(
         if task == own_task || path.len() < 2 || own.contains(&path) {
             continue;
         }
-        let name_char = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+        // A character a file name goes on with; whitespace, quotes, brackets and the like end a
+        // path in prose.
+        let name_char = |c: char| c.is_alphanumeric() || "-_+~@%=#$&".contains(c);
         let named = text.match_indices(path).any(|(at, _)| {
             // The path starts a path of its own: not the tail of a longer one.
             let before = text[..at].chars().next_back();
@@ -157,7 +159,8 @@ pub(super) fn other_worktree_refusal(
                 Some('.') => !next.next().is_some_and(name_char),
                 _ => true,
             };
-            ends && !before.is_some_and(|c| name_char(c) || c == '/' || c == '.')
+            // A Markdown `_` or `*` before it wraps the path; it is not a longer name.
+            ends && !before.is_some_and(|c| (name_char(c) && c != '_') || c == '/' || c == '.')
         });
         if named {
             return Err(refuse(
