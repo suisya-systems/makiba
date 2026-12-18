@@ -603,7 +603,12 @@ pub(crate) fn parse_time(s: &str) -> Option<i64> {
 fn checker_verdict(line: &str) -> bool {
     match line.strip_prefix("acceptance-check: ") {
         // An `approvable ...` record is the reason a gate refuses a head, so it is kept.
-        Some(text) => text.starts_with("approvable ") || !progress_line(text),
+        // A line cut at `LINE_CHARS` lost the end `progress_line` reads: it is kept only by its
+        // start.
+        Some(text) => {
+            text.starts_with("approvable ")
+                || (line.chars().count() < LINE_CHARS && !progress_line(text))
+        }
         None => line.starts_with("ACCEPTANCE: "),
     }
 }
