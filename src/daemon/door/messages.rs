@@ -105,6 +105,67 @@ pub(super) fn recipient(w: &StateWriter, role: Role, to: &str) -> Result<(), Doo
     }
 }
 
+/// Issue 2405: a secretary's message to a worker that names a path inside another run's worktree
+/// (its kept folder included) is refused at send time: the worker's read hook would refuse the
+/// read, and `transfer` is the way to hand it that file. The worker's own worktree is no such
+/// path, and a longer name (`<worktree>0`) is another folder.
+pub(super) fn other_worktree_refusal(
+    w: &StateWriter,
+    role: Role,
+    to: &str,
+    text: &str,
+) -> Result<(), DoorError> {
+    let Some(own_task) = to.strip_prefix(crate::spec::WORKER_AGENT_PREFIX) else {
+        return Ok(());
+    };
+    if role != Role::Secretary {
+        return Ok(());
+    }
+    // Every run's newest launch with a worktree: (task, worktree).
+    let mut stmt = w
+        .conn()
+        .prepare(
+            "SELECT r.task_id, l.worktree FROM runs r JOIN run_launch l ON l.id =
+               (SELECT MAX(x.id) FROM run_launch x WHERE x.run_id = r.id)
+             WHERE l.worktree <> ''",
+        )
+        .map_err(internal)?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(internal)?
+        .collect::<Result<_, _>>()
+        .map_err(internal)?;
+    let own: Vec<&str> = rows
+        .iter()
+        .filter(|(t, _)| t == own_task)
+        .map(|(_, p)| p.trim_end_matches('/'))
+        .collect();
+    for (task, path) in &rows {
+        let path = path.trim_end_matches('/');
+        if task == own_task || path.len() < 2 || own.contains(&path) {
+            continue;
+        }
+        let named = text.match_indices(path).any(|(at, _)| {
+            !text[at + path.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        });
+        if named {
+            return Err(refuse(
+                ErrorKind::Usage,
+                format!(
+                    "not sent: your message names a path inside task {task}'s worktree ({path}), \
+                     which the worker of {own_task} may not read"
+                ),
+                "hand the file over with transfer, which copies it into the worker's kept folder \
+                 on the person's yes, or check it yourself and send what you found",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Whether `agent` is the worker of a parked run (Issue 283).
 pub(super) fn parked(w: &StateWriter, agent: &str) -> Result<bool, DoorError> {
     super::park::parked_worker(w, agent)
