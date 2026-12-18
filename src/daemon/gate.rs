@@ -2046,8 +2046,9 @@ const TEST_SOURCE_EXTS: &[&str] = &[
 /// declaring it, what a test-only change touches (`test_only`), and what design approval
 /// (`existing_test`, `held_test`) and the review's held mark count as a test. The gate's one rule,
 /// checked row by row against `tests/fixtures/test_classes.tsv` by tests/test_classes_2293.rs
-/// (Issue 2293; the acceptance checker, which classes only `tests/` and test setup, is held to the
-/// same table by tests/test_acceptance_classes_2293.py): a file under a folder `tests`, or (Issue
+/// (Issue 2293; the acceptance checker's `is_test`, the same rule since Issue 2308, by which it
+/// takes a declared path for a test, is held to the same table by
+/// tests/test_acceptance_classes_2293.py): a file under a folder `tests`, or (Issue
 /// 2259) one kept where its language keeps tests, anywhere in the tree: under a folder `__tests__`,
 /// or named `*_test.go`,
 /// `<stem>.test.<ext>` or `<stem>.spec.<ext>` (`ext` one of `NATIVE_TEST_EXTS`, the name's last

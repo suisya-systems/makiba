@@ -1,13 +1,15 @@
 """Acceptance test for Issue 2272: under `scripts/acceptance-check.sh --side`, the run makibad makes
-before it pushes, a declared test in a place the checker cannot classify (anything other than a
-Cargo `tests/<name>.rs` or `tests/<name>/main.rs`, or a pytest `tests/**/test_*.py`; a file under
-`tests/` outside `tests/common/` and `tests/fixtures/` that is not one of them) is unjudged and left
-to CI: the last line is `ACCEPTANCE: unjudged`, exit 3, and the line before it names the paths. It
-is never a refusal on its own. A judged failure, a rule 2 failure, a declaration of helpers alone,
-and a kept path that is not an existing regular file are still refused. The main mode is unchanged.
+before it pushes, a declared test in a place the checker cannot run (since Issue 2308: anything
+other than a Cargo `tests/<name>.rs` or `tests/<name>/main.rs`, a pytest `tests/**/test_*.py`, a Go
+`*_test.go` in a module or a Vitest or Jest test in a package; a Ruby `spec/a_spec.rb`, a Python
+`tests/e2e_test.py` pytest is not given) is unjudged and left to CI: the last line is
+`ACCEPTANCE: unjudged`, exit 3, and the line before it names the paths. It is never a refusal on
+its own. A judged failure, a rule 2 failure, a declaration of helpers alone, and a kept path that is
+not an existing regular file are still refused. The main mode is unchanged.
 
-Each case builds a scratch repository as tests/test_acceptance_check.py does, with a Go package
-(`pkg/a.go`, `pkg/b.go`) added to its base."""
+Each case builds a scratch repository as tests/test_acceptance_check.py does, with a Ruby library
+(`lib/a.rb`, `lib/b.rb`) added to its base. Issue 2308 moved these cases from Go, which the checker
+now runs, to tests it still cannot run; every case and verdict is as it was."""
 
 import subprocess
 
@@ -16,7 +18,8 @@ import pytest
 from test_acceptance_check import ENV, Repo, last
 from test_acceptance_side_2001 import PASSES_AT_BASE, main_mode, side
 
-GO_TEST = 'package a\n\nimport "testing"\n\nfunc TestA(t *testing.T) {}\n'
+RB_TEST = 'describe "a" do\n  it "works" do\n  end\nend\n'
+PY_TEST = "def test_e2e():\n    pass\n"
 LEFT = "acceptance-check: not a test place this checker knows, left to CI: "
 
 
@@ -41,9 +44,9 @@ def on_base(repo, rel, text):
 @pytest.fixture
 def repo(tmp_path):
     r = Repo(tmp_path / "r")
-    on_base(r, "go.mod", "module example.com/a\n")
-    on_base(r, "pkg/a.go", "package a\n")
-    on_base(r, "pkg/b.go", "package a\n")
+    on_base(r, "Gemfile", 'source "https://rubygems.org"\n')
+    on_base(r, "lib/a.rb", "module A\nend\n")
+    on_base(r, "lib/b.rb", "module B\nend\n")
     return r
 
 
@@ -53,8 +56,8 @@ def commit(repo, msg_trailers, *paths):
     repo.g("commit", "-q", "-m", f"test: declare\n\n{msg_trailers}Co-Authored-By: t <t@t>")
 
 
-def go_test_commit(repo, rel="pkg/a_test.go"):
-    repo.write(rel, GO_TEST)
+def spec_test_commit(repo, rel="spec/a_spec.rb", text=RB_TEST):
+    repo.write(rel, text)
     commit(repo, f"Acceptance-Test: {rel}\n", rel)
 
 
@@ -76,24 +79,24 @@ def assert_refused(rc, out, *words):
         assert w in out, out
 
 
-def test_a_go_test_on_the_test_commit_side_is_unjudged(repo):
-    go_test_commit(repo)
+def test_a_ruby_spec_on_the_test_commit_side_is_unjudged(repo):
+    spec_test_commit(repo)
     rc, out = side(repo, "test-commit")
-    assert_unjudged(rc, out, "pkg/a_test.go")
+    assert_unjudged(rc, out, "spec/a_spec.rb")
 
 
-def test_the_main_mode_still_refuses_a_go_test(repo):
-    go_test_commit(repo)
+def test_the_main_mode_still_refuses_a_ruby_spec(repo):
+    spec_test_commit(repo)
     rc, out = main_mode(repo)
-    assert_refused(rc, out, "declared path pkg/a_test.go is not a test target")
+    assert_refused(rc, out, "declared path spec/a_spec.rb is not a test target")
 
 
-def test_a_rule_2_failure_beside_a_go_test_is_still_refused(repo):
-    repo.write("pkg/a_test.go", GO_TEST)
-    repo.write("pkg/a.go", "package a\n\nfunc A() {}\n")
-    commit(repo, "Acceptance-Test: pkg/a_test.go\n", "pkg/a_test.go", "pkg/a.go")
+def test_a_rule_2_failure_beside_a_ruby_spec_is_still_refused(repo):
+    repo.write("spec/a_spec.rb", RB_TEST)
+    repo.write("lib/a.rb", "module A\n  def self.a; end\nend\n")
+    commit(repo, "Acceptance-Test: spec/a_spec.rb\n", "spec/a_spec.rb", "lib/a.rb")
     rc, out = side(repo, "test-commit")
-    assert_refused(rc, out, "pkg/a.go")
+    assert_refused(rc, out, "lib/a.rb")
 
 
 def test_a_declaration_of_helpers_alone_is_still_refused(repo):
@@ -103,108 +106,109 @@ def test_a_declaration_of_helpers_alone_is_still_refused(repo):
     assert_refused(rc, out, "no declared path is a test target")
 
 
-def test_a_go_test_on_the_head_side_is_unjudged(repo):
-    go_test_commit(repo)
-    repo.write("pkg/a.go", "package a\n\nfunc A() {}\n")
+def test_a_ruby_spec_on_the_head_side_is_unjudged(repo):
+    spec_test_commit(repo)
+    repo.write("lib/a.rb", "module A\n  def self.a; end\nend\n")
     repo.g("commit", "-q", "-am", "fix")
     rc, out = side(repo, "head")
-    assert_unjudged(rc, out, "pkg/a_test.go")
+    assert_unjudged(rc, out, "spec/a_spec.rb")
 
 
-def test_a_judged_failure_beside_a_go_test_is_still_refused(repo):
+def test_a_judged_failure_beside_a_ruby_spec_is_still_refused(repo):
     if not pytest_here():
         pytest.skip("pytest is not importable here")
-    repo.write("pkg/a_test.go", GO_TEST)
+    repo.write("spec/a_spec.rb", RB_TEST)
     repo.write("tests/test_ok.py", PASSES_AT_BASE)
     commit(
         repo,
-        "Acceptance-Test: pkg/a_test.go\nAcceptance-Test: tests/test_ok.py\n",
-        "pkg/a_test.go",
+        "Acceptance-Test: spec/a_spec.rb\nAcceptance-Test: tests/test_ok.py\n",
+        "spec/a_spec.rb",
         "tests/test_ok.py",
     )
     rc, out = side(repo, "test-commit")
     assert_refused(rc, out, "tests/test_ok.py passes at the test commit")
 
 
-def test_an_existing_go_test_kept_beside_a_go_test_is_unjudged(repo):
-    on_base(repo, "pkg/old_test.go", GO_TEST)
-    repo.write("pkg/a_test.go", GO_TEST)
-    repo.write("pkg/old_test.go", GO_TEST + "\nfunc TestOld(t *testing.T) {}\n")
+def test_an_existing_ruby_spec_kept_beside_a_ruby_spec_is_unjudged(repo):
+    on_base(repo, "spec/old_spec.rb", RB_TEST)
+    repo.write("spec/a_spec.rb", RB_TEST)
+    repo.write("spec/old_spec.rb", RB_TEST + '\ndescribe "old" do\nend\n')
     commit(
         repo,
-        "Acceptance-Test: pkg/a_test.go\nAcceptance-Kept: pkg/old_test.go\n",
-        "pkg/a_test.go",
-        "pkg/old_test.go",
+        "Acceptance-Test: spec/a_spec.rb\nAcceptance-Kept: spec/old_spec.rb\n",
+        "spec/a_spec.rb",
+        "spec/old_spec.rb",
     )
     rc, out = side(repo, "test-commit")
-    assert_unjudged(rc, out, "pkg/a_test.go", "pkg/old_test.go")
+    assert_unjudged(rc, out, "spec/a_spec.rb", "spec/old_spec.rb")
 
 
-def test_a_new_go_file_kept_is_still_refused(repo):
-    repo.write("pkg/a_test.go", GO_TEST)
-    repo.write("pkg/new_test.go", GO_TEST)
+def test_a_new_ruby_file_kept_is_still_refused(repo):
+    repo.write("spec/a_spec.rb", RB_TEST)
+    repo.write("spec/new_spec.rb", RB_TEST)
     commit(
         repo,
-        "Acceptance-Test: pkg/a_test.go\nAcceptance-Kept: pkg/new_test.go\n",
-        "pkg/a_test.go",
-        "pkg/new_test.go",
+        "Acceptance-Test: spec/a_spec.rb\nAcceptance-Kept: spec/new_spec.rb\n",
+        "spec/a_spec.rb",
+        "spec/new_spec.rb",
     )
     rc, out = side(repo, "test-commit")
-    assert_refused(rc, out, "kept path pkg/new_test.go is not an existing test")
+    assert_refused(rc, out, "kept path spec/new_spec.rb is not an existing test")
 
 
 def test_a_kept_link_is_still_refused(repo):
     repo.g("checkout", "-q", "main")
-    (repo.path / "pkg" / "link_test.go").symlink_to("a.go")
-    repo.g("add", "pkg/link_test.go")
+    (repo.path / "spec").mkdir()
+    (repo.path / "spec" / "link_spec.rb").symlink_to("../lib/a.rb")
+    repo.g("add", "spec/link_spec.rb")
     repo.g("commit", "-q", "-m", "main: link")
     repo.base = repo.rev("HEAD")
     repo.g("checkout", "-q", "feat/x")
     repo.g("merge", "-q", "--ff-only", "main")
-    (repo.path / "pkg" / "link_test.go").unlink()
-    (repo.path / "pkg" / "link_test.go").symlink_to("b.go")
-    repo.write("pkg/a_test.go", GO_TEST)
+    (repo.path / "spec" / "link_spec.rb").unlink()
+    (repo.path / "spec" / "link_spec.rb").symlink_to("../lib/b.rb")
+    repo.write("spec/a_spec.rb", RB_TEST)
     commit(
         repo,
-        "Acceptance-Test: pkg/a_test.go\nAcceptance-Kept: pkg/link_test.go\n",
-        "pkg/a_test.go",
-        "pkg/link_test.go",
+        "Acceptance-Test: spec/a_spec.rb\nAcceptance-Kept: spec/link_spec.rb\n",
+        "spec/a_spec.rb",
+        "spec/link_spec.rb",
     )
     rc, out = side(repo, "test-commit")
-    assert_refused(rc, out, "kept path pkg/link_test.go is not a test target file at the test commit")
+    assert_refused(rc, out, "kept path spec/link_spec.rb is not a test target file at the test commit")
 
 
-def test_a_go_test_under_tests_is_unjudged(repo):
-    go_test_commit(repo, "tests/e2e_test.go")
+def test_a_python_test_pytest_is_not_given_under_tests_is_unjudged(repo):
+    spec_test_commit(repo, "tests/e2e_test.py", PY_TEST)
     rc, out = side(repo, "test-commit")
-    assert_unjudged(rc, out, "tests/e2e_test.go")
+    assert_unjudged(rc, out, "tests/e2e_test.py")
 
 
-def test_an_existing_go_test_under_tests_kept_is_unjudged(repo):
-    on_base(repo, "tests/old_test.go", GO_TEST)
-    repo.write("pkg/a_test.go", GO_TEST)
-    repo.write("tests/old_test.go", GO_TEST + "\nfunc TestOld(t *testing.T) {}\n")
+def test_an_existing_python_test_pytest_is_not_given_under_tests_kept_is_unjudged(repo):
+    on_base(repo, "tests/old_test.py", PY_TEST)
+    repo.write("spec/a_spec.rb", RB_TEST)
+    repo.write("tests/old_test.py", PY_TEST + "\n\ndef test_old():\n    pass\n")
     commit(
         repo,
-        "Acceptance-Test: pkg/a_test.go\nAcceptance-Kept: tests/old_test.go\n",
-        "pkg/a_test.go",
-        "tests/old_test.go",
+        "Acceptance-Test: spec/a_spec.rb\nAcceptance-Kept: tests/old_test.py\n",
+        "spec/a_spec.rb",
+        "tests/old_test.py",
     )
     rc, out = side(repo, "test-commit")
-    assert_unjudged(rc, out, "pkg/a_test.go", "tests/old_test.go")
+    assert_unjudged(rc, out, "spec/a_spec.rb", "tests/old_test.py")
 
 
-def test_a_go_test_under_tests_beside_a_judged_target_is_unjudged_not_passed(repo):
+def test_a_python_test_pytest_is_not_given_beside_a_judged_target_is_unjudged_not_passed(repo):
     if not pytest_here():
         pytest.skip("pytest is not importable here")
     repo.add_test("tests/test_flag.py")
-    repo.write("tests/e2e_test.go", GO_TEST)
+    repo.write("tests/e2e_test.py", PY_TEST)
     commit(
         repo,
-        "Acceptance-Test: tests/test_flag.py\nAcceptance-Test: tests/e2e_test.go\n",
+        "Acceptance-Test: tests/test_flag.py\nAcceptance-Test: tests/e2e_test.py\n",
         "tests/test_flag.py",
-        "tests/e2e_test.go",
+        "tests/e2e_test.py",
     )
     rc, out = side(repo, "test-commit")
     assert "tests/test_flag.py fails at the test commit (expected)" in out, out
-    assert_unjudged(rc, out, "tests/e2e_test.go")
+    assert_unjudged(rc, out, "tests/e2e_test.py")

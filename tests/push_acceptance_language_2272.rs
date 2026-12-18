@@ -1,10 +1,11 @@
 //! Issue 2272: makibad's local acceptance run before a push judges a declared test only by rules
-//! that hold for it. A declared test in a place the checker cannot classify (a Go
-//! `pkg/a_test.go`) is not refused: the push goes on, and the secretary has the held notice that
-//! the local check could not judge it, naming the path. CI and the gate decide.
+//! that hold for it. A declared test in a place the checker cannot run (a Ruby `spec/a_spec.rb`;
+//! until Issue 2308, which made the checker run Go tests, a Go `pkg/a_test.go`) is not refused: the
+//! push goes on, and the secretary has the held notice that the local check could not judge it,
+//! naming the path. CI and the gate decide.
 //!
-//! - A Go-layout project (`go.mod`, `pkg/a.go`, `.github/acceptance-check`) whose test commit
-//!   declares `Acceptance-Test: pkg/a_test.go`: makibad's own push goes, origin holds the test
+//! - A Ruby-layout project (`Gemfile`, `lib/a.rb`, `.github/acceptance-check`) whose test commit
+//!   declares `Acceptance-Test: spec/a_spec.rb`: makibad's own push goes, origin holds the test
 //!   commit, nobody is told of a refusal, and the held notice names the head and the path.
 //! - A Rust-layout project is judged as today: a declared `tests/flag.rs` that already passes at
 //!   the test commit is not pushed and the worker is told; one that fails there is pushed with no
@@ -69,7 +70,7 @@ shift
 exec "$@"
 "#;
 
-const GO_TEST: &str = "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n";
+const RB_TEST: &str = "describe \"a\" do\n  it \"works\" do\n  end\nend\n";
 
 const CARGO_TOML: &str =
     "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n";
@@ -497,15 +498,15 @@ fn rust_org(name: &str) -> Org {
 }
 
 #[test]
-fn a_go_test_commit_is_pushed_with_the_local_check_unjudged() {
+fn a_ruby_spec_test_commit_is_pushed_with_the_local_check_unjudged() {
     let mut o = org(
-        "golang",
+        "ruby",
         &[
-            ("go.mod", "module example.com/a\n"),
-            ("pkg/a.go", "package a\n"),
+            ("Gemfile", "source \"https://rubygems.org\"\n"),
+            ("lib/a.rb", "module A\nend\n"),
         ],
     );
-    let head = o.test_commit("pkg/a_test.go", GO_TEST);
+    let head = o.test_commit("spec/a_spec.rb", RB_TEST);
     o.opens_at(&head);
     o.report_done(&format!(
         "test commit {head}: the test fails without the change."
@@ -519,7 +520,7 @@ fn a_go_test_commit_is_pushed_with_the_local_check_unjudged() {
     assert_eq!(unjudged.len(), 1, "{:?}", o.notices());
     let (said, held) = &unjudged[0];
     assert!(said.contains(&head), "{said}");
-    assert!(said.contains("pkg/a_test.go"), "{said}");
+    assert!(said.contains("spec/a_spec.rb"), "{said}");
     assert!(*held, "it asks nothing: {said}");
 }
 
