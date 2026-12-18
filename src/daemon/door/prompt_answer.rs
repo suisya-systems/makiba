@@ -97,8 +97,13 @@ fn reopen(w: &StateWriter, r: &Reopen) -> crate::db::Result<bool> {
             return Ok(false);
         }
         w.conn().execute(
+            // Issue 2398: the answer kept on the entry goes with it; it pressed nothing.
             "UPDATE pending SET status = ?1, answer = NULL, answered_by = NULL,
-               answered_at = NULL WHERE id = ?2 AND status = 'answered'",
+               answered_at = NULL,
+               context_json = CASE WHEN json_valid(context_json)
+                                   THEN json_remove(context_json, '$.answers[#-1]')
+                                   ELSE context_json END
+             WHERE id = ?2 AND status = 'answered'",
             params![r.was, r.pending],
         )?;
         w.conn()
@@ -420,6 +425,11 @@ pub(super) fn answer_prompt(
                 ],
             )
             .map_err(internal)?;
+        // Issue 2398: the path and control the answer came by, kept on the entry.
+        let (via, control) = trace_arg(args)?;
+        let item = json!({"answer": p.answer, "by": actor, "via": via, "control": control,
+                          "key": p.key});
+        answer_kept(w, p.id, &item, None).map_err(internal)?;
         let payload = json!({"pending_id": p.id, "prompt_sum": p.sum, "key": p.key});
         let event =
             write_event(w, "prompt_answered", actor, Some(&p.task), &payload).map_err(internal)?;

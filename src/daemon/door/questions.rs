@@ -1010,14 +1010,7 @@ impl Question {
             "answer": self.answer, "by": actor, "via": self.via, "control": self.control,
             "message": message,
         });
-        w.conn().execute(
-            "UPDATE pending SET context_json = json_set(context_json,
-               '$.answer_message', ?2,
-               '$.answers', json_insert(COALESCE(json_extract(context_json, '$.answers'), '[]'),
-                                        '$[#]', json_patch(?3, json_object('at', answered_at))))
-             WHERE id = ?1",
-            params![self.id, message, item.to_string()],
-        )?;
+        answer_kept(w, self.id, &item, Some(message))?;
         if let Some(e) = &self.replaces {
             write_event(
                 w,
@@ -1306,6 +1299,33 @@ pub(super) fn question(
     }))
 }
 
+/// Issue 2398: `item`, one answer of the entry `id` (answer, by, via, control, and its message
+/// when it has one), added to the entry's `answers` with `at`, the entry's `answered_at`, in the
+/// caller's transaction, after the entry was marked answered. `message` is also kept as
+/// `answer_message`, the message a change of the answer withdraws.
+pub(super) fn answer_kept(
+    w: &StateWriter,
+    id: i64,
+    item: &Value,
+    message: Option<i64>,
+) -> rusqlite::Result<()> {
+    w.conn().execute(
+        "UPDATE pending SET context_json = json_set(context_json,
+           '$.answers', json_insert(COALESCE(json_extract(context_json, '$.answers'), '[]'),
+                                    '$[#]', json_patch(?2, json_object('at', answered_at))))
+         WHERE id = ?1",
+        params![id, item.to_string()],
+    )?;
+    if let Some(message) = message {
+        w.conn().execute(
+            "UPDATE pending SET context_json = json_set(context_json, '$.answer_message', ?2)
+             WHERE id = ?1",
+            params![id, message],
+        )?;
+    }
+    Ok(())
+}
+
 /// `answer`'s `via` and `control` (Issue 2398): the path, one of `spec::ANSWER_PATHS`, and the
 /// control pressed, short text with no control character. Each is `None` when not given.
 pub(super) fn trace_arg(args: &Value) -> Result<(Option<String>, Option<String>), DoorError> {
@@ -1425,6 +1445,8 @@ fn earlier_answer(
 /// entry is answered, in the caller's transaction. The answer of a prompt is `answer_prompt`,
 /// called by `handle` before any transaction (Issue 578).
 pub(super) fn answer(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
+    // Issue 2398: a path or control out of form is refused for every answer, explain included.
+    trace_arg(args)?;
     // Issue 2173: an explain answers nothing; `handle`'s `explain_refusal` let it through.
     if args.get("answer").and_then(Value::as_str) == Some(EXPLAIN) {
         return explain(w, actor, args);
