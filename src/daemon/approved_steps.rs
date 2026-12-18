@@ -747,10 +747,16 @@ fn step_at(job: &Value) -> Option<StepAt> {
 }
 
 /// The one pull request number of the lines `  PR: <n>` of the approval step's header in `log`:
-/// the header group that is the `before + 1`-th `##[group]Run ` line stamped in `at.second`, up to
-/// its `##[endgroup]` (Issue 2371, diff review round 1: only that block, so another step's env in
-/// the same seconds does not count). None when the log was cut, has no such header, or the header
-/// holds no such line or two numbers.
+/// the header group that is the `before + 1`-th `##[group]Run ` line stamped in `at.second` or
+/// later (in log order, which is time order), up to its `##[endgroup]` (Issue 2371, diff review
+/// rounds 1 and 2: only that block, so another step's env in the same seconds does not count, and
+/// a header written after the next second began is still found). None when the log was cut, has
+/// no such header, or the header holds no such line or two numbers.
+///
+/// A hand reader of GitHub's log text, kept to plain std string handling: no library reads an
+/// Actions log, and its assumptions are the header and env shape GitHub writes (`##[group]Run `,
+/// `  PR: <n>`, `##[endgroup]`, a fixed-width UTC timestamp). No other product of the person needs
+/// this judgement; it serves makibad's own approval step alone.
 fn approval_step_pr(log: &str, cut: bool, at: &StepAt) -> Option<i64> {
     if cut {
         return None;
@@ -763,7 +769,11 @@ fn approval_step_pr(log: &str, cut: bool, at: &StepAt) -> Option<i64> {
             continue;
         };
         if !inside {
-            if text.starts_with("##[group]Run ") && second_of(ts).as_deref() == Some(&at.second) {
+            // Stamped in the step's start second or later: `started_at` holds whole seconds, and
+            // the header may be written after the next second began (diff review round 2).
+            if text.starts_with("##[group]Run ")
+                && second_of(ts).is_some_and(|s| s.as_str() >= at.second.as_str())
+            {
                 headers += 1;
                 inside = headers == at.before + 1;
             }
@@ -1062,6 +1072,20 @@ mod tests {
     fn only_the_approval_steps_header_counts() {
         assert_eq!(approval_step_pr(LOG, false, &at(1)), Some(7));
         assert_eq!(approval_step_pr(LOG, false, &at(0)), Some(9));
+    }
+
+    /// Diff review round 2: the step started in second 03, its header was written in 04; a header
+    /// of an earlier step in 02 does not count.
+    #[test]
+    fn a_header_written_in_the_next_second_is_found() {
+        let log = "2026-12-18T04:00:02.9000000Z ##[group]Run earlier\n\
+                   2026-12-18T04:00:02.9100000Z   PR: 9\n\
+                   2026-12-18T04:00:02.9200000Z ##[endgroup]\n\
+                   2026-12-18T04:00:04.0010000Z ##[group]Run dir=x\n\
+                   2026-12-18T04:00:04.0020000Z env:\n\
+                   2026-12-18T04:00:04.0030000Z   PR: 7\n\
+                   2026-12-18T04:00:04.0040000Z ##[endgroup]\n";
+        assert_eq!(approval_step_pr(log, false, &at(0)), Some(7));
     }
 
     /// Issue 2371: a log read only in its end may have lost an earlier, other number.
