@@ -122,7 +122,7 @@ fn worded(t: &'static str, part: &Value) -> Option<String> {
         }
         "acceptance_ask" => &["records"],
         "acceptance_approved" => &["id", "records"],
-        "no_ci" => &[],
+        "no_ci" | "ci_not_failed" => &[],
         "order" => return order(t, part),
         "safety_list" | "safety_names" => &["file"],
         "range_mode" => &["id", "approved", "mode"],

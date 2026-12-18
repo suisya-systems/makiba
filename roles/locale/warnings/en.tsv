@@ -9,6 +9,7 @@ warning.merged_tests	declared tests that head holds as git's clean merge of the 
 warning.acceptance_ask	acceptance fails by construction: {records}
 warning.acceptance_approved	acceptance failed by construction, approved in pending {id}: {records}
 warning.no_ci	this repository has no CI: nothing but the worker has run this change
+warning.ci_not_failed	CI did not fail at the test commit: the test was not shown to fail first
 warning.no_ci_publish	nothing checked this change before landing: only the worker has run it. Approving also says that this repository's automation only publishes ({files})
 warning.order	{pr} changes {paths}, the project's check paths (it may add or tighten a check over its tests); open pull requests have test commits whose declared tests cannot change
 warning.order.waits	#{n} (task {task}, test commit {commit}: {files})

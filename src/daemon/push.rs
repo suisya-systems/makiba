@@ -91,6 +91,10 @@ struct Readiness {
 struct Before {
     default_branch: String,
     failed: BTreeSet<String>,
+    /// Issue 2329: of the same pull requests, the test commits whose CI did not fail and that may
+    /// go on without the test-first proof (`door::unproven_heads`): the rest of the branch goes
+    /// after them as after a failed run. The merge gate never takes them as one.
+    unproven: BTreeSet<String>,
     /// Issue 337: why the task's test commit may not go yet (`design_wait`), read at job start.
     design: Option<String>,
     /// Issue 1422: the task's one design approval is makibad's (`design_approval::makibad_only`):
@@ -162,7 +166,9 @@ struct Open {
     /// The head recorded last, and the id of the newest record.
     head: Option<String>,
     record: Option<i64>,
-    /// The heads with a failed CI run on this pull request.
+    /// The heads with a failed CI run on this pull request, and (Issue 2329) its test commits
+    /// that may go on without the test-first proof (`door::unproven_heads`): what the `pr` verb's
+    /// check before CI takes.
     failed: BTreeSet<String>,
     projects: Vec<(String, Option<String>)>,
 }
@@ -175,7 +181,11 @@ impl Open {
         Ok(Some(Open {
             head: super::door::newest_head(w, &repo, pr)?,
             record: super::door::newest_watch(w, &repo, pr)?,
-            failed: super::door::failed_heads(w.conn(), &repo, pr)?,
+            failed: {
+                let mut heads = super::door::failed_heads(w.conn(), &repo, pr)?;
+                heads.extend(super::door::unproven_heads(w.conn(), &repo, pr)?);
+                heads
+            },
             projects: super::door::active_projects(w)?,
             repo,
             pr,
@@ -260,9 +270,10 @@ impl Before {
         let prs: Vec<(String, i64)> = st
             .query_map([task], |r| r.try_into())?
             .collect::<std::result::Result<_, _>>()?;
-        let mut failed = BTreeSet::new();
+        let (mut failed, mut unproven) = (BTreeSet::new(), BTreeSet::new());
         for (repo, pr) in &prs {
             failed.extend(super::door::failed_heads(c, repo, *pr)?);
+            unproven.extend(super::door::unproven_heads(c, repo, *pr)?);
         }
         let refactor_reviewed = super::door::newest_diff_review(c, task, true)?
             .map(|(_, r)| r)
@@ -288,6 +299,7 @@ impl Before {
             refactor_reviewed,
             default_branch,
             failed,
+            unproven,
             design: design_wait(c, task)?,
             makibad_approved: super::design_approval::makibad_only(c, task)?,
             designed_tests: super::design_approval::everyday_tests(c, task)?,
@@ -450,13 +462,14 @@ fn judged_base(dir: &Path, j: &Job) -> std::result::Result<String, String> {
 }
 
 /// Issue 307: `sent` may go to origin only when it is the branch's test commit or a failed CI run
-/// is recorded at that commit on a pull request of the task's branch (`gate::before_ci`).
+/// is recorded at that commit on a pull request of the task's branch (`gate::before_ci`). Issue
+/// 2329: or that commit's CI did not fail and it may go on without the test-first proof.
 fn before_ci(dir: &Path, j: &Job, base: &str, sent: &str) -> std::result::Result<(), String> {
     gate::before_ci(
         dir,
         base,
         sent,
-        &|sha| j.before.failed.contains(sha),
+        &|sha| j.before.failed.contains(sha) || j.before.unproven.contains(sha),
         "on this branch's pull requests",
     )
     .map_err(|e| format!("{}; nothing was pushed", e.0))?;
