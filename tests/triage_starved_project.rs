@@ -115,7 +115,9 @@ fn wait<T>(what: &str, mut ok: impl FnMut() -> Option<T>) -> T {
     panic!("timed out waiting for {what}");
 }
 
-/// Two projects, `busy` and `idle` (repositories `o/busy`, `o/idle`), each with a goal ledger.
+/// Two projects, named by the test (repositories `o/<name>`), each with a goal ledger. Each test
+/// has names of its own, so that the answer and ledger files of two tests never meet, whether they
+/// run as processes or as threads of one.
 struct World {
     _tmp: tempfile::TempDir,
     dir: PathBuf,
@@ -124,13 +126,13 @@ struct World {
 }
 
 impl World {
-    fn new() -> World {
+    fn new(busy: &str, idle: &str) -> World {
         let home = init();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("state");
         std::fs::create_dir_all(&dir).unwrap();
         let w = StateWriter::open(&dir.join("state.db")).unwrap();
-        for name in ["busy", "idle"] {
+        for name in [busy, idle] {
             std::fs::create_dir_all(home.join("answers").join(format!("o_{name}"))).unwrap();
             std::fs::write(home.join(format!("goals/o/{name}.md")), LEDGER).unwrap();
             w.ensure_project(name, None, Some(&format!("https://github.com/o/{name}")))
@@ -138,7 +140,7 @@ impl World {
         }
         w.upsert_run(&RunUpsert {
             task_id: "closer",
-            project_slug: "busy",
+            project_slug: busy,
             title: Some("A run"),
             status: Some("completed"),
             ..Default::default()
@@ -236,7 +238,7 @@ impl World {
 
 #[test]
 fn a_project_with_nothing_to_start_is_told_once_per_starvation() {
-    let world = World::new();
+    let world = World::new("busy", "idle");
     world.open_issues("busy", &[World::issue(1, &[], "Do it.")]);
     world.open_issues(
         "idle",
@@ -286,14 +288,14 @@ fn a_project_with_nothing_to_start_is_told_once_per_starvation() {
 
 #[test]
 fn an_open_run_keeps_a_project_from_being_starved() {
-    let world = World::new();
-    world.open_issues("busy", &[World::issue(1, &[], "Do it.")]);
-    world.open_issues("idle", &[World::issue(7, &["backlog"], "Later.")]);
+    let world = World::new("runbusy", "runidle");
+    world.open_issues("runbusy", &[World::issue(1, &[], "Do it.")]);
+    world.open_issues("runidle", &[World::issue(7, &["backlog"], "Later.")]);
     world
         .w
         .upsert_run(&RunUpsert {
             task_id: "working",
-            project_slug: "idle",
+            project_slug: "runidle",
             title: Some("A run"),
             status: Some("review"),
             ..Default::default()
