@@ -901,10 +901,18 @@ fn a_lane_and_a_range_do_not_take_an_issue_that_needs_the_person() {
         issue(2, Some(1), "", &[]),
         issue(3, Some(2), "", &[]),
     ]);
-    let since = org.newest();
-    org.read(&mut belt, l, since);
-    let c = org.candidates(l);
-    assert!(c.contains(&(1, true, None)), "{c:?}");
+    // A read already under way with the old text may finish after this point: read again until
+    // the lane's candidates show the new one (a hang watchdog only).
+    let start = Instant::now();
+    loop {
+        let since = org.newest();
+        org.read(&mut belt, l, since);
+        let c = org.candidates(l);
+        if c.contains(&(1, true, None)) {
+            break;
+        }
+        assert!(start.elapsed() < WAIT, "watchdog: {c:?}");
+    }
 }
 
 /// The daemon, stopped when dropped.
