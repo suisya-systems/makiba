@@ -74,6 +74,7 @@ fn init() -> PathBuf {
             std::env::set_var("FAKE_GH_DIR", home.path());
             std::env::set_var("MAKIBA_PRWATCH_INTERVAL_MS", "40");
             std::env::set_var("MAKIBA_PRWATCH_BUDGET_MS", "600");
+            std::env::set_var("MAKIBA_PRWATCH_INFRA_WAIT_MS", "40");
         }
     });
     HOME.get().unwrap().path().to_path_buf()
@@ -368,8 +369,8 @@ fn the_same_head_never_started_again_goes_to_the_secretary_only() {
     });
     settle();
 
-    assert_eq!(org.calls("post"), 1, "the head is rerun once");
-    assert_eq!(org.events("ci_infra_rerun").len(), 1);
+    assert_eq!(org.calls("post"), 4, "the head is rerun up to the bound");
+    assert_eq!(org.events("ci_infra_rerun").len(), 4);
     let stop = org.events("ci_infra_stop");
     assert_eq!(stop.len(), 1, "{stop:?}");
     assert_eq!(stop[0]["reason"], "runner_not_acquired_again");
@@ -384,12 +385,39 @@ fn the_same_head_never_started_again_goes_to_the_secretary_only() {
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains("transfer-macos"), "{notices:?}");
     assert!(notices[0].contains("told no worker"), "{notices:?}");
+    // Issue 2383: the notice says how often the head was rerun and what the secretary can do.
+    assert!(notices[0].contains("rerun 4 times"), "{notices:?}");
+    assert!(notices[0].contains("by hand"), "{notices:?}");
     assert_eq!(org.bodies("secretary", "CI failed%"), Vec::<String>::new());
     assert_eq!(
         org.worker(),
         Vec::<String>::new(),
         "not even a parked worker is woken"
     );
+}
+
+/// Issue 2383: a head never started at attempt 1 and again at makibad's rerun is rerun a further
+/// time, and the secretary is told nothing yet.
+#[test]
+fn a_head_never_started_at_two_attempts_gets_a_further_rerun() {
+    let org = Org::new("further", "review");
+    first_attempt_never_started(&org);
+    org.answer(
+        "check-runs",
+        true,
+        &[cancelled(&org.repo, 503), green("fmt")],
+    );
+    org.answer("runs", true, &[runs(2, "completed")]);
+    org.never_started(503, 2);
+    let _d = org.start();
+    wait("the second rerun to be recorded", || {
+        org.events("ci_infra_rerun").len() >= 2
+    });
+
+    assert!(org.calls("post") >= 2);
+    assert!(org.events("ci_infra_stop").is_empty());
+    assert_eq!(org.bodies("secretary", "GitHub did not start %").len(), 0);
+    assert_eq!(org.worker(), Vec::<String>::new());
 }
 
 #[test]
