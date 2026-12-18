@@ -859,6 +859,54 @@ fn a_lane_has_at_once_one() {
     org.lane(&[], 1);
 }
 
+/// Nine (Issue 2397): an Issue whose line `Needs the person: <what>` stands is taken by no lane
+/// and no range, and the lane dispatches the next one in the ledger's order; with the line
+/// removed, it is taken in its order.
+#[test]
+fn a_lane_and_a_range_do_not_take_an_issue_that_needs_the_person() {
+    const WHAT: &str = "a capture made on the host, with a comma";
+    let org = Org::new("person");
+    org.ledger(Some(LEDGER));
+    let line = format!("Needs the person: {WHAT}");
+    org.issues(&[
+        issue(1, Some(1), &line, &[]),
+        issue(2, Some(1), "", &[]),
+        issue(3, Some(2), "", &[]),
+    ]);
+    let why = format!("needs the person: {WHAT}");
+    let clones = tempfile::tempdir().unwrap();
+    let mut belt = Belt::from_env(clones.path().to_path_buf());
+    let l = org.lane(&[], 5);
+    org.approve(&mut belt, l);
+    org.until_dispatched(&mut belt, l, 2);
+    assert!(
+        !org.dispatched().contains(&(l, 1)),
+        "{:?}",
+        org.dispatched()
+    );
+    let c = org.candidates(l);
+    assert!(c.contains(&(1, false, Some(why.clone()))), "{c:?}");
+    assert!(c.contains(&(3, true, None)), "{c:?}");
+
+    // An ordinary range that lists it leaves it out as well.
+    let r = org.ordinary(&[1, 3], 5);
+    org.read(&mut belt, r, 0);
+    let o = org.candidates(r);
+    assert!(o.contains(&(1, false, Some(why))), "{o:?}");
+    assert!(o.contains(&(3, true, None)), "{o:?}");
+
+    // The line removed once the input is handed over: the next read admits it in its order.
+    org.issues(&[
+        issue(1, Some(1), "", &[]),
+        issue(2, Some(1), "", &[]),
+        issue(3, Some(2), "", &[]),
+    ]);
+    let since = org.newest();
+    org.read(&mut belt, l, since);
+    let c = org.candidates(l);
+    assert!(c.contains(&(1, true, None)), "{c:?}");
+}
+
 /// The daemon, stopped when dropped.
 struct Daemon(Child);
 
