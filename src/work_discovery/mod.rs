@@ -914,6 +914,17 @@ pub fn scan_repos_with(
                     continue;
                 }
             }
+            // An Issue whose work waits on an input only the person can give (Issue 2397) is
+            // listed for that, before any other reason (a dependency, a label) can hide it.
+            if let Some(what) =
+                needs_person_line(issue.get("body").and_then(Value::as_str).unwrap_or(""))
+            {
+                excluded_needs_person.push(json!({
+                    "repo": disp_repo(repo, collapse_repo), "issue": number, "line": what,
+                    "title": issue.get("title").cloned().unwrap_or(Value::Null),
+                }));
+                continue;
+            }
             if let Some(line) = unparsed_dependency_line(&dependency_text(issue)) {
                 warnings.push(json!({
                     "repo": disp_repo(repo, collapse_repo), "issue": number, "line": line,
@@ -959,16 +970,6 @@ pub fn scan_repos_with(
             {
                 excluded_test_only.push(json!({
                     "repo": disp_repo(repo, collapse_repo), "issue": number, "line": line,
-                    "title": issue.get("title").cloned().unwrap_or(Value::Null),
-                }));
-                continue;
-            }
-            // An Issue whose work waits on an input only the person can give (Issue 2397).
-            if let Some(what) =
-                needs_person_line(issue.get("body").and_then(Value::as_str).unwrap_or(""))
-            {
-                excluded_needs_person.push(json!({
-                    "repo": disp_repo(repo, collapse_repo), "issue": number, "line": what,
                     "title": issue.get("title").cloned().unwrap_or(Value::Null),
                 }));
                 continue;

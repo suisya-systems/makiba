@@ -2921,19 +2921,36 @@ fn ready(c: &Ctx) -> Value {
     // Issue 2397: the Issues no lane or range takes while their `Needs the person` line stands,
     // counted apart from the not ready ones, with what each needs. It is read from the newest
     // scan's record, so it stays across a renewal of the secretary.
-    let needs_person: Vec<Value> = arr(&nw["left_out"])
+    // One Issue of a repository shared by several projects is one Issue: its projects are listed.
+    let mut person_issues: Vec<(String, &Value, Vec<String>)> = Vec::new();
+    for e in arr(&nw["left_out"])
         .iter()
         .filter(|e| e["kind"] == "needs_person" && e["issue"].is_i64())
-        .map(|e| {
+    {
+        let key = format!(
+            "{}#{}",
+            str_of(&e["repo"]).unwrap_or("").to_ascii_lowercase(),
+            e["issue"]
+        );
+        let project = str_of(&e["project"]).map(String::from);
+        match person_issues.iter_mut().find(|(k, _, _)| *k == key) {
+            Some((_, _, ps)) => ps.extend(project),
+            None => person_issues.push((key, e, project.into_iter().collect())),
+        }
+    }
+    let needs_person: Vec<Value> = person_issues
+        .into_iter()
+        .map(|(_, e, mut ps)| {
+            ps.sort();
+            ps.dedup();
             let own = c.words(str_of(&e["repo"]), &e["issue"], &e["title"]);
-            let project = str_of(&e["project"]);
-            let reference = match (project, str_of(&e["repo"])) {
+            let reference = match (ps.first(), str_of(&e["repo"])) {
                 (Some(p), _) => format!("{p}#{}", e["issue"]),
                 (None, Some(r)) => format!("{r}#{}", e["issue"]),
                 _ => String::new(),
             };
             let mut entry = json!({
-                "ref": reference, "project": e["project"], "repo": e["repo"],
+                "ref": reference, "project": ps.first(), "projects": ps, "repo": e["repo"],
                 "issue": e["issue"], "title": own_title(own, &e["title"]), "what": e["what"],
             });
             add_words(&mut entry, own, &e["title"]);
