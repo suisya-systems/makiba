@@ -2195,6 +2195,14 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
         && bash_recs
             .iter()
             .all(|r| r.b("generator") || r.b("git_only"));
+    // A path under a folder git listed whole at E as untracked (a nested repository) was there,
+    // unseen, before the batch: what a generator shows of it is not what it wrote.
+    let under_opaque = |rel: &str| {
+        e.others.as_ref().is_some_and(|o| {
+            o.iter()
+                .any(|d| d.ends_with('/') && rel.starts_with(d.as_str()))
+        })
+    };
     let mut generated: Vec<String> = Vec::new();
     let mut untold: Vec<String> = Vec::new();
     for (rel, under_ignored) in new_paths(e, &c, &last) {
@@ -2229,6 +2237,7 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
         } else if by_generator
             && matches!(cf.kind, Kind::File | Kind::Exec)
             && !c.index.contains_key(&rel)
+            && !under_opaque(&rel)
         {
             kept_new.push(rel.clone());
             generated.push(rel);
