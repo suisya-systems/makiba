@@ -11,7 +11,8 @@
 //!     base, not from the PR. M may change only what `scripts/acceptance-check.sh` lets a test
 //!     commit change (its declared paths and test helpers: one rule, run from the built-in copy of
 //!     that script, Issue 361), and every path M changes is protected;
-//! (b) either the base names one check in `.github/acceptance-check`, `.github/workflows/` at head
+//! (b) either the base names one check in `.github/acceptance-check` or `.makiba/acceptance-check`
+//!     (Issue 2330: one name; `repo_check`), `.github/workflows/` at head
 //!     equals the base, and every run of that check at head succeeded; or before the fix the test
 //!     failed: a failed `ci_completed` at M is recorded, the same CI job (app, check name, workflow)
 //!     concluded `failure` at M and `success` at head, and the runs of M and of head were made
@@ -21,7 +22,8 @@
 //! be `passed` at that head. A PR without a manifest is `no_manifest`; the merge approval mode
 //! decides it (`human` lets it through, `acceptance` only when the change is docs-only, or, Issue
 //! 1103, test-only (`test_only`) or refactor-only: a `Refactor-Only` trailer (`refactor_values`)
-//! that the passed diff review of the head was asked to check, and no change under `.github/`).
+//! that the passed diff review of the head was asked to check, and no change under `.github/` or,
+//! Issue 2330, `.makiba/`).
 //!
 //! What it does not prove: that the declared test itself ran in CI. A change outside the protected
 //! paths can drop it from discovery. And it is not the bound: GitHub's branch protection is.
@@ -109,6 +111,8 @@ const INFRA_NAMES: &[&str] = &[
 const INFRA_PREFIXES: &[&str] = &["vitest.config.", "vitest.workspace.", "vite.config."];
 const WORKFLOWS: &str = ".github/workflows/";
 const REPO_CHECK: &str = ".github/acceptance-check";
+/// Issue 2330: the places of the acceptance check's name.
+pub const REPO_CHECKS: [&str; 2] = [REPO_CHECK, ".makiba/acceptance-check"];
 /// The mode's setting until `config` stores it (spec section 2).
 pub const MODE_ENV: &str = "MAKIBA_MERGE_APPROVAL_MODE";
 
@@ -837,23 +841,59 @@ pub fn check_first(repo: &Path, msha: &str, base: &str, head: &str) -> Result<()
     Ok(())
 }
 
-/// The check named in `.github/acceptance-check` at base, or `None` without the file. Issue 2001:
-/// makibad's push judges declared tests locally only where the base names one.
-pub(crate) fn repo_check(repo: &Path, base: &str) -> Result<Option<String>, Reject> {
-    let Ok(text) = git(repo, &["show", &format!("{base}:{REPO_CHECK}")]) else {
-        return Ok(None);
-    };
-    let names: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if names.len() != 1 {
-        return reject(format!(
-            "{REPO_CHECK} at base must name exactly one check, found {names:?}"
-        ));
+/// The check named in `.github/acceptance-check` or `.makiba/acceptance-check` (Issue 2330) at
+/// base, or `None` when neither place holds the file. Issue 2001: makibad's push judges declared
+/// tests locally only where the base names one.
+pub fn repo_check(repo: &Path, base: &str) -> Result<Option<String>, Reject> {
+    Ok(repo_check_from(repo, base)?.map(|(name, _)| name))
+}
+
+/// `repo_check` with the file that named the check (both, joined by " and ", when both name it).
+/// Each place that holds the file must name exactly one check (its lines that are not blank,
+/// trimmed); Issue 2330: a file that is there but cannot be read (git fails, not a regular file,
+/// not UTF-8) is refused, never read as no check, and two places that name different checks are
+/// refused.
+pub fn repo_check_from(repo: &Path, base: &str) -> Result<Option<(String, String)>, Reject> {
+    let git = super::design_approval::git;
+    let mut found: Vec<(String, &str)> = Vec::new();
+    for file in REPO_CHECKS {
+        let unread = || reject(format!("{file} at base cannot be read"));
+        let Some(entry) = git(repo, &["ls-tree", "-z", base, "--", file]) else {
+            return unread();
+        };
+        if entry.is_empty() {
+            continue;
+        }
+        if !entry.starts_with(b"100644 ") && !entry.starts_with(b"100755 ") {
+            return unread();
+        }
+        let Some(text) = git(repo, &["cat-file", "blob", &format!("{base}:{file}")])
+            .and_then(|t| String::from_utf8(t).ok())
+        else {
+            return unread();
+        };
+        let names: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if names.len() != 1 {
+            return reject(format!(
+                "{file} at base must name exactly one check, found {names:?}"
+            ));
+        }
+        found.push((names[0].to_string(), file));
     }
-    Ok(Some(names[0].to_string()))
+    match found.as_slice() {
+        [] => Ok(None),
+        [(name, file)] => Ok(Some((name.clone(), file.to_string()))),
+        [(a, fa), (b, fb)] if a == b => Ok(Some((a.clone(), format!("{fa} and {fb}")))),
+        _ => reject(format!(
+            "{} at base name different checks: {:?}; they must name the same one",
+            REPO_CHECKS.join(" and "),
+            found.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
+        )),
+    }
 }
 
 /// sha256 of the declared paths and their (mode, blob) in the manifest commit, and of the other
@@ -991,10 +1031,14 @@ pub fn refactor_declared(repo: &Path, base: &str, head: &str) -> Option<String> 
 }
 
 /// Issue 1103: the pull request's own change touches nothing under `.github/` (CI runs the pull
-/// request's own workflow, so CI cannot show a change there to alter nothing). A failed git is
-/// a touch.
+/// request's own workflow, so CI cannot show a change there to alter nothing), nor, Issue 2330,
+/// under `.makiba/` (makiba's own lists, which only makibad reads: CI cannot show a change of them
+/// to alter nothing either). A failed git is a touch.
 pub fn leaves_github(repo: &Path, base: &str, head: &str) -> bool {
-    own_paths(repo, base, head).is_ok_and(|ps| ps.iter().all(|p| !under(p, ".github")))
+    own_paths(repo, base, head).is_ok_and(|ps| {
+        ps.iter()
+            .all(|p| !under(p, ".github") && !under(p, ".makiba"))
+    })
 }
 
 /// The own changes of `a` and of `b` against `base` are byte-equal (Issue 263): what each adds to
@@ -1883,8 +1927,9 @@ pub struct Verdict {
     /// (`everyday_only`), and no declared test is held as a merge of the base's; the door decides
     /// what it means under the project's phase.
     pub everyday: bool,
-    /// Issue 1535: the pull request's own change touches the list of safety tests.
-    pub list_changed: bool,
+    /// Issue 1535: the pull request's own change touches the list of safety tests: the file it
+    /// changes (Issue 2330: of `design_approval::TRUST_FILES`).
+    pub list_changed: Option<&'static str>,
     /// Issue 2053: it drops a test `src/lines.rs` names, which takes it off that list.
     pub names_dropped: bool,
 }
@@ -3203,7 +3248,7 @@ asked at the landing. {AFTER_EVERYDAY}",
 
 /// What a new task of any other project is told (Issue 1694): the edit that a diff review by
 /// another model's reader found to check the same.
-pub(super) fn same_checks_words() -> String {
+pub fn same_checks_words() -> String {
     format!(
         "You need not ask before an edit of an existing everyday test file that leaves what it \
 checks as it was: every case, assertion and expected value that ran before still runs and is at \
@@ -3227,18 +3272,20 @@ stays unchanged after the test commit, is as it was.";
 
 /// `everyday_only`'s definition, as the briefs say it.
 fn everyday_definition() -> String {
-    use super::design_approval::{BUILT_IN, TRUST_FILE};
+    use super::design_approval::{BUILT_IN, MAKIBA_DIR, TRUST_FILES};
     let names = |l: &[&str]| format!("`{}`", l.join("`, `"));
+    let [github_list, makiba_list] = TRUST_FILES;
     format!(
         "A test file (for unit tests inside a source file: that \
-source file) is everyday only when all of this holds: `{TRUST_FILE}` on your base is there, every \
-line of it can be read, and no line of it covers the path, and `{lines}` on your base, where there \
+source file) is everyday only when all of this holds: at least one of `{github_list}` and \
+`{makiba_list}` is on your base and, for each one there, every line of it can be read and no line \
+of it covers the path, and `{lines}` on your base, where there \
 is one, names no test by that path; the path is none of, and under none of, \
 {built_in}; it is not test setup (named {setup}, or starting {setup_prefixes}); neither its name \
 nor that of the folder directly under `tests/` that holds it starts with {safety}, or holds \
 `hook`; your change keeps it a regular file (a removed, moved or renamed \
-test is not everyday); and your pull request changes nothing under `.github/`. If one test file \
-you would ask about is not everyday, the person is asked about all of them.",
+test is not everyday); and your pull request changes nothing under `.github/` or `{MAKIBA_DIR}`. \
+If one test file you would ask about is not everyday, the person is asked about all of them.",
         lines = super::design_approval::LINES_FILE,
         built_in = names(BUILT_IN),
         setup = names(INFRA_NAMES),
@@ -3260,8 +3307,8 @@ pub(crate) fn everyday_path(path: &str, list: &[String]) -> bool {
 /// (docs/design/phase.md): `base` holds a readable list of safety tests that does not cover it
 /// (nor does a built-in trust boundary), its name does not say it guards safety
 /// (`named_for_safety`), it is no test setup by name, `head` still holds it as a regular file, and
-/// the pull request changes nothing under `.github/`. A read that fails is "no": the person is asked
-/// as before.
+/// the pull request changes nothing under `.github/` nor, Issue 2330, under `.makiba/` (the lists
+/// the judgement is read from). A read that fails is "no": the person is asked as before.
 pub fn everyday_only(repo: &Path, base: &str, head: &str, asked: &[&str]) -> bool {
     if asked.is_empty() {
         return false;
@@ -3272,7 +3319,8 @@ pub fn everyday_only(repo: &Path, base: &str, head: &str, asked: &[&str]) -> boo
     let (Ok(own), Ok(at_head)) = (own_paths(repo, base, head), tree(repo, head)) else {
         return false;
     };
-    !own.iter().any(|p| p.starts_with(".github/"))
+    !own.iter()
+        .any(|p| p.starts_with(".github/") || p.starts_with(super::design_approval::MAKIBA_DIR))
         && asked.iter().all(|p| {
             everyday_path(p, &list)
                 && at_head
@@ -3800,10 +3848,10 @@ pub fn evaluate_unproven(
         v.declared_designed = Some((lifted, ids));
     }
     check_first(repo, &msha, base, head)?;
-    let check = repo_check(repo, base)?;
+    let check = repo_check_from(repo, base)?;
     // The job behind the name is the base's: neither the PR nor an older branch point may swap in
     // another one.
-    if let Some(check) = &check
+    if let Some((check, named_in)) = &check
         && workflows(repo, base)? == workflows(repo, head)?
     {
         let at_head: Vec<String> = ci
@@ -3826,7 +3874,7 @@ pub fn evaluate_unproven(
             }
             v.result = "passed".into();
             v.reason = format!(
-                "the repository's acceptance check {check:?} ({REPO_CHECK} at base) succeeded at head {}",
+                "the repository's acceptance check {check:?} ({named_in} at base) succeeded at head {}",
                 &head[..12]
             );
             return Ok(());
@@ -4259,9 +4307,10 @@ pub fn evaluate_failed(
         ));
     };
     check_first(repo, &msha, base, head)?;
-    let Some(check) = repo_check(repo, base)? else {
+    let Some((check, named_in)) = repo_check_from(repo, base)? else {
         return reject(format!(
-            "the base names no acceptance check ({REPO_CHECK}): a failed one is not judged"
+            "the base names no acceptance check ({}): a failed one is not judged",
+            REPO_CHECKS.join(", ")
         ));
     };
     let h12 = &head[..head.len().min(12)];
@@ -4343,7 +4392,7 @@ pub fn evaluate_failed(
         check_protected_held(repo, &msha, base, head, &manifest, &held, &BTreeSet::new())?.0;
     v.result = "passed".into();
     v.reason = format!(
-        "the repository's acceptance check {check:?} ({REPO_CHECK} at base) failed at head {h12} by construction ({} approvable record(s)); condition (b) is not judged on this path",
+        "the repository's acceptance check {check:?} ({named_in} at base) failed at head {h12} by construction ({} approvable record(s)); condition (b) is not judged on this path",
         set.len()
     );
     v.acceptance_failures = set;
@@ -4424,9 +4473,10 @@ pub fn evaluate_approved(
         ));
     };
     check_first(repo, &msha, base, head)?;
-    let Some(check) = repo_check(repo, base)? else {
+    let Some((check, named_in)) = repo_check_from(repo, base)? else {
         return reject(format!(
-            "the base names no acceptance check ({REPO_CHECK}), so the approved head cannot land on it"
+            "the base names no acceptance check ({}), so the approved head cannot land on it",
+            REPO_CHECKS.join(", ")
         ));
     };
     let h12 = &head[..head.len().min(12)];
@@ -4460,7 +4510,7 @@ pub fn evaluate_approved(
     }
     v.result = "passed".into();
     v.reason = format!(
-        "the repository's acceptance check {check:?} ({REPO_CHECK} at base) succeeded at head {h12} on the person's acceptance approval in pending {}",
+        "the repository's acceptance check {check:?} ({named_in} at base) succeeded at head {h12} on the person's acceptance approval in pending {}",
         approved.1
     );
     v.acceptance_failures = set.to_vec();

@@ -289,9 +289,15 @@ pub(crate) fn failed_warning(failures: &[String], approved_in: Option<i64>) -> W
     }
 }
 
-/// The warning of Issue 1535: the pull request changes the list of safety tests.
+/// The warning of Issue 1535: the pull request changes the list of safety tests (`.github/`'s).
+#[cfg(test)]
 pub(crate) fn safety_list_warning() -> Warned {
-    let file = super::design_approval::TRUST_FILE;
+    safety_list_warning_of(super::design_approval::TRUST_FILE)
+}
+
+/// `safety_list_warning`, naming the trust list `file` the pull request changes (Issue 2330: of
+/// `design_approval::TRUST_FILES`).
+pub(crate) fn safety_list_warning_of(file: &str) -> Warned {
     Warned {
         line: format!("the pull request changes the list of safety tests ({file})"),
         part: json!({"key": "safety_list", "file": file}),
@@ -1746,8 +1752,8 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
     v.everyday = everyday;
     match gate::own_paths(&clone, &base, head) {
         Ok(own) => {
-            use super::design_approval::{TRUST_FILE, drops_lines_name};
-            v.list_changed = own.iter().any(|p| p == TRUST_FILE);
+            use super::design_approval::{drops_lines_name, trust_list_changed};
+            v.list_changed = trust_list_changed(&own);
             // Not asked of `own`, which is read against one merge base alone.
             v.names_dropped = drops_lines_name(&clone, &base, head);
         }

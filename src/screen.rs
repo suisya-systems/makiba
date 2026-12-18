@@ -1877,6 +1877,12 @@ fn setups(c: &Ctx) -> Vec<Value> {
                 ];
                 notes.push(c.w.fill(&key, &vals));
             }
+            // Issue 2328: each requirement of the repository, from the one source `makiba setup`
+            // and the secretary's notice use.
+            notes.extend(crate::daemon::setup_requirements::lines(
+                &s["requirements"],
+                c.w,
+            ));
             let blocked = str_of(&s["blocked"]);
             if let Some(why) = blocked {
                 notes.push(c.w.fill(&format!("setup.note.{why}"), &of_repo));

@@ -8,7 +8,10 @@
 //! `crate::daemon::tracked_files`) lets leave the run. What git checks out of a commit is accepted
 //! in the worktree, and judged at the push instead: the push is the boundary for content. Since
 //! Issue 2364 it also removes a file new since E that no file tool wrote and no git step accepts,
-//! and accepts what a kept patch put back forward only as a file tool's bytes.
+//! and accepts what a kept patch put back forward only as a file tool's bytes. Since Issue 2365 a
+//! new file a Bash call the person declared as a project's generator wrote (`MAKIBA_GENERATORS`,
+//! its whole line byte for byte) is kept and certified instead, when no other Bash call may have
+//! written it.
 //!
 //! Its folder is `MAKIBA_TRACKED_DIR` (`<state>/git-hooks/tracked-files/<task>`, made by makibad,
 //! outside the worker's write surface); the run's repository `MAKIBA_RUN_GIT` and its worktree
@@ -55,6 +58,10 @@ pub const DONE: &str = "done";
 pub const STOPS: &str = "stops";
 pub const CERTIFIED: &str = "certified";
 pub const LOCK: &str = "lock";
+
+/// Issue 2365: the launch settings' variable that carries the command lines the person declared as
+/// the project's generators, a JSON array.
+pub const GENERATORS: &str = "MAKIBA_GENERATORS";
 
 /// The report tool, which passes a stop when it reports blocked.
 const REPORT: &str = "mcp__makiba__report";
@@ -1734,6 +1741,7 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
             )));
         }
         v["git_only"] = json!(only);
+        v["generator"] = json!(generator(p, payload));
         v["patches"] = json!(patches);
         v["forward"] = json!(forward);
         v["command"] = json!(super::command(payload));
@@ -1768,6 +1776,24 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
     v["at_seq"] = json!(next_seq(&p.dir));
     write_rec(&p.dir, INFLIGHT, &Rec { name, v })?;
     Ok(())
+}
+
+/// Issue 2365: whether the Bash call `payload` describes is one the person declared as a generator:
+/// run from the worktree's root, its whole line, trimmed, equal byte for byte to a declared one.
+/// An unset or ill-formed declaration declares none.
+fn generator(p: &Places, payload: &Value) -> bool {
+    let Some(declared) = std::env::var(GENERATORS)
+        .ok()
+        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+    else {
+        return false;
+    };
+    let tree = p.tree.display().to_string();
+    let at_root = super::worker_boundary::payload_cwd("Bash", payload, &tree)
+        .is_ok_and(|cwd| Path::new(&cwd) == p.tree);
+    let command = super::command(payload);
+    let line = command.trim();
+    at_root && !line.is_empty() && declared.iter().any(|d| d == line)
 }
 
 /// Whether an unmarked call is in flight.
@@ -2163,6 +2189,21 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
     // other than a git-only step may have written it; then it cannot be told, and the run stops,
     // as for a new name that is not UTF-8, which cannot be probed or removed.
     let any_writer = bash_recs.iter().any(|r| !r.b("git_only"));
+    // Issue 2365: a new file is a declared generator's only when every Bash call that may have
+    // written it is a declared generator or a git-only step, and one is a generator.
+    let by_generator = bash_recs.iter().any(|r| r.b("generator"))
+        && bash_recs
+            .iter()
+            .all(|r| r.b("generator") || r.b("git_only"));
+    // A path under a folder git listed whole at E as untracked (a nested repository) was there,
+    // unseen, before the batch: what a generator shows of it is not what it wrote.
+    let under_opaque = |rel: &str| {
+        e.others.as_ref().is_some_and(|o| {
+            o.iter()
+                .any(|d| d.ends_with('/') && rel.starts_with(d.as_str()))
+        })
+    };
+    let mut generated: Vec<String> = Vec::new();
     let mut untold: Vec<String> = Vec::new();
     for (rel, under_ignored) in new_paths(e, &c, &last) {
         if c.odd.contains(&rel) {
@@ -2188,9 +2229,18 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
                 kept_new.push(rel);
             }
         } else if under_ignored {
+            // Its bytes may be older than the batch, shown by a change of the ignore rules: never
+            // a generator's (Issue 2365).
             if any_writer {
                 untold.push(rel);
             }
+        } else if by_generator
+            && matches!(cf.kind, Kind::File | Kind::Exec)
+            && !c.index.contains_key(&rel)
+            && !under_opaque(&rel)
+        {
+            kept_new.push(rel.clone());
+            generated.push(rel);
         } else {
             made.push(rel.clone());
             forbidden.push((rel, Target::E(Info::absent())));
@@ -2205,6 +2255,21 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
             paths: untold,
             calls: calls_of(&batch),
         });
+    }
+    // Issue 2365: a declared generator's new file leaves the run as a file tool's would.
+    for rel in &generated {
+        if let Some((_, bytes)) = regular_bytes(p, rel)? {
+            let raw = blob_id(&bytes);
+            let clean = clean_id(p, rel, &bytes)?;
+            append_cert(
+                &p.dir,
+                &Cert {
+                    raw,
+                    clean,
+                    source: None,
+                },
+            )?;
+        }
     }
     if !kept_new.is_empty() {
         added.extend(kept_new.iter().cloned());

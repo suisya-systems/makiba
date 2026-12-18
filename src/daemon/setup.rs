@@ -45,6 +45,7 @@
 
 use super::gh::{GhError, run_gh};
 use super::required_checks::{Protection, Readiness, readiness, rule_names};
+use super::setup_requirements as requirements;
 use crate::spec::ErrorKind;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -325,6 +326,14 @@ struct Ready {
     signers: Option<String>,
     /// Issue 1996: the tool groups the file list shows, each with the files that show it.
     tools: BTreeMap<&'static str, Vec<String>>,
+    /// Issue 2328: `.github/check-paths` and `.github/serial-folders` are listed.
+    check_paths: bool,
+    serial_folders: bool,
+    /// Issue 2328: `.github/trust-paths` is listed (`trust_list` is also true past a cut list).
+    trust_listed: bool,
+    /// Issue 2328: the login may push to the repository, as `repos/{repo}` says; None when it
+    /// says nothing.
+    can_push: Option<bool>,
 }
 
 /// A required check was read. A read of the checks that failed is its own question and does not
@@ -338,6 +347,74 @@ impl Ready {
     /// No CI found (Issue 1537): the whole file list shows none, and no required check was read.
     fn no_ci(&self) -> bool {
         self.whole && !self.ci_files && !required(&self.branch)
+    }
+
+    /// Issue 2328: the state of each requirement of [`requirements::IDS`], in its order.
+    fn requirements(&self) -> Vec<(&'static str, &'static str)> {
+        let listed = |there: bool| match (there, self.whole) {
+            (true, _) => "found",
+            (false, true) => "missing",
+            (false, false) => "unknown",
+        };
+        let history = match &self.branch.rules {
+            Ok((_, missing)) if missing.is_empty() => "found",
+            Ok(_) => "missing",
+            Err(_) => "unknown",
+        };
+        let checks = match (&self.branch.rules, &self.branch.protection) {
+            _ if required(&self.branch) => "found",
+            (
+                Ok(_),
+                Ok(Protection::Checks(_) | Protection::NoChecks | Protection::NotProtected),
+            ) => "missing",
+            _ => "unknown",
+        };
+        let queue = match self.branch.queue {
+            Some(true) => "found",
+            Some(false) => "missing",
+            None => "unknown",
+        };
+        let ci = if self.publishes || self.no_ci() {
+            "missing"
+        } else if !self.workflows.is_empty() || self.whole {
+            "ask"
+        } else {
+            "unknown"
+        };
+        let acceptance = match &self.check {
+            Some(Ok(text)) => {
+                let named = text.lines().filter(|l| !l.trim().is_empty()).count();
+                if named == 1 { "found" } else { "missing" }
+            }
+            Some(Err(_)) => "unknown",
+            None => listed(false),
+        };
+        let reads = match &self.branch.protection {
+            Ok(Protection::Hidden(_)) => "missing",
+            Ok(_) => "found",
+            Err(e) if e.contains("403") => "missing",
+            Err(_) => "unknown",
+        };
+        let pushes = match self.can_push {
+            Some(true) => "found",
+            Some(false) => "missing",
+            None => "unknown",
+        };
+        let states = [
+            history,
+            checks,
+            queue,
+            ci,
+            ci,
+            acceptance,
+            listed(self.signers.is_some()),
+            listed(self.trust_listed),
+            listed(self.check_paths),
+            listed(self.serial_folders),
+            pushes,
+            reads,
+        ];
+        requirements::IDS.into_iter().zip(states).collect()
     }
 }
 
@@ -399,6 +476,8 @@ fn ready_lines(
     ready: &Ready,
     say: Option<String>,
     goals: Result<Value, Failure>,
+    req: &Value,
+    words: &crate::words::Words,
 ) -> (Vec<String>, Vec<String>) {
     let (mut lines, mut questions) = (Vec::new(), Vec::new());
     let b = shown(branch);
@@ -519,6 +598,16 @@ fn ready_lines(
             shown(e)
         ));
     }
+    // Issue 2328: each requirement once, whether or not a line above spoke of it.
+    lines.extend(requirements::lines(req, words));
+    let fails = "ci_fails_at_test_commit";
+    if requirements::is_asked(req, fails) {
+        questions.push(format!(
+            "{} {}",
+            words.get("setup.req.ci_fails_at_test_commit.question"),
+            requirements::consequence(fails, req["mode"].as_str(), words)
+        ));
+    }
     (lines, questions)
 }
 
@@ -610,6 +699,10 @@ fn read_github(
         publishes: publishes == Some(true),
         unread: publishes.is_none(),
         trust_list: !whole || files.contains(&super::design_approval::TRUST_FILE),
+        trust_listed: files.contains(&super::design_approval::TRUST_FILE),
+        check_paths: files.contains(&super::landing::CHECK_FILE),
+        serial_folders: files.contains(&super::serial::FOLDERS_FILE),
+        can_push: info["permissions"]["push"].as_bool(),
         test_folders: test_folders(&files),
         tools: crate::agents::tool_groups::recognise(&files),
         signers: tree["tree"]
@@ -1138,7 +1231,9 @@ pub(super) fn read_proposal(
             .collect(),
         None => Vec::new(),
     };
-    let (ready, ready_questions) = ready_lines(&branch, &ready, say, goals);
+    let req = requirements::record(&ready.requirements(), repository_mode);
+    let words = crate::words::Words::new(status["conversation_language"].as_str().unwrap_or("en"));
+    let (ready, ready_questions) = ready_lines(&branch, &ready, say, goals, &req, &words);
     questions.extend(ready_questions);
 
     // The proposal, as it is kept.
@@ -1174,6 +1269,7 @@ pub(super) fn read_proposal(
         "hosts_read": had,
         "hosts": new,
         "notes": notes,
+        "requirements": req,
     });
     if !reads.is_empty() {
         record["reads"] = reads.into();
@@ -1873,10 +1969,13 @@ fn missing_files(
 }
 
 /// The trust list proposed for a repository without one: the built-in paths, then its test
-/// folders.
+/// folders. Issue 2330: `.makiba/`, built in since, is not proposed; where makiba's lists may
+/// live is setup's own question (a follow-up of #2330).
 fn proposed_trust_list(folders: &[String]) -> Vec<String> {
-    let mut list: Vec<String> = super::design_approval::BUILT_IN
+    use super::design_approval::{BUILT_IN, MAKIBA_DIR};
+    let mut list: Vec<String> = BUILT_IN
         .iter()
+        .filter(|b| **b != MAKIBA_DIR)
         .map(|b| b.to_string())
         .collect();
     for f in folders {

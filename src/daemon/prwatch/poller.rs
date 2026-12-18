@@ -56,8 +56,8 @@ pub(super) fn check_names(seen: &[Value]) -> Vec<String> {
 pub(super) enum InfraKind {
     /// The head's failed jobs were rerun, the first time: the head is watched again.
     Rerun,
-    /// The head was rerun before and was not started again.
-    Second,
+    /// The head was rerun this many times (the bound) and was not started again (Issue 2383).
+    Second(i64),
     /// The rerun call reported failure (it may still have been applied): its text.
     RerunFailed(String),
 }
@@ -71,24 +71,43 @@ pub(super) struct InfraEnd {
     pub(super) seen: Option<(i64, i64)>,
 }
 
-/// Rerun the failed jobs of `never`, unless the head was rerun this way before (`tried`). `None`:
-/// cancelled. A call cancelled by a shutdown may have been applied: the head is then asked once
-/// more by the watch that starts again, as after a crash between the call and its record.
+/// How many times a head whose jobs GitHub never started is rerun (Issue 2383).
+pub(super) const MAX_INFRA_RERUNS: i64 = 4;
+
+/// The wait before the rerun after `tries` earlier ones: none for the first, then `base`, twice
+/// that, four times that (Issue 2383).
+pub(super) fn infra_wait(base: Duration, tries: i64) -> Duration {
+    if tries <= 0 {
+        return Duration::ZERO;
+    }
+    base.saturating_mul(1u32 << (tries - 1).min(16))
+}
+
+/// Rerun the failed jobs of `never`, unless the head was rerun this way `MAX_INFRA_RERUNS` times
+/// before (`tries`), after the wait `infra_wait` gives. `None`: cancelled. A call cancelled by a
+/// shutdown may have been applied: the head is then asked once more by the watch that starts
+/// again, as after a crash between the call and its record.
 pub(super) fn infra_end(
     gh: &str,
     repo: &str,
     never: NeverStarted,
-    tried: bool,
+    tries: i64,
+    wait: Duration,
     cancel: &AtomicBool,
 ) -> Option<InfraEnd> {
     let runs: Vec<i64> = never.runs.iter().map(|r| r.0).collect();
     let seen = never.runs.first().map(|(run, attempt)| (*run, attempt + 1));
+    let tried = tries >= MAX_INFRA_RERUNS;
     let mut kind = if tried {
-        InfraKind::Second
+        InfraKind::Second(tries)
     } else {
         InfraKind::Rerun
     };
     if !tried {
+        sleep_unless(cancel, infra_wait(wait, tries));
+        if cancel.load(Ordering::SeqCst) {
+            return None;
+        }
         for run in &runs {
             match super::gh::rerun_failed_jobs(gh, repo, *run, cancel) {
                 Ok(()) => {}
