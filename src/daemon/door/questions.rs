@@ -859,6 +859,18 @@ pub(super) struct Question {
     question: String,
     /// The claim of who decided the answer (Issue 1519).
     decided_by: Option<String>,
+    /// The path and the control the answer came by (Issue 2398), as claimed.
+    via: Option<String>,
+    control: Option<String>,
+    /// The person's earlier answer this one replaces (Issue 2398), when nothing acted on it.
+    replaces: Option<Earlier>,
+}
+
+/// The person's earlier answer of an entry that a different answer of the person replaces
+/// (Issue 2398): its answer, and its message, never pushed, which the replacement withdraws.
+pub(super) struct Earlier {
+    answer: String,
+    message: i64,
 }
 
 impl Question {
@@ -866,6 +878,31 @@ impl Question {
     /// answer to a worker is told to the secretary (Issue 612); an answer to a stop makibad wrote
     /// is the secretary's message already.
     fn answered(&self, w: &StateWriter, actor: &str, role: Role, message: i64) -> Response {
+        // Issue 2398: the earlier answer's message is withdrawn first, and only while it was
+        // never pushed: a push the delivery pass made since refuses the change.
+        if let Some(earlier) = &self.replaces {
+            let withdrawn = w
+                .conn()
+                .execute(
+                    "UPDATE event_deliveries SET status = 'failed',
+                       last_error = 'replaced by the person''s changed answer'
+                     WHERE status = 'pending' AND attempt = 0 AND first_attempt_at IS NULL
+                       AND (source_event_id, recipient) =
+                           (SELECT event_id, recipient FROM messages WHERE id = ?1)",
+                    [earlier.message],
+                )
+                .map_err(internal)?;
+            if withdrawn != 1 {
+                return Err(refuse(
+                    ErrorKind::Conflict,
+                    format!(
+                        "pending entry {} is answered already: its answer {} reached {} meanwhile",
+                        self.id, earlier.answer, self.to
+                    ),
+                    "tell the secretary what you meant",
+                ));
+            }
+        }
         let changed = w
             .conn()
             .execute(
@@ -874,12 +911,14 @@ impl Question {
                    context_json = json_patch(context_json, json_object('decided_by', ?4))
                  WHERE id = ?3 AND (status IN ('open','escalated','set_aside')
                    OR (status = 'answered' AND answer = 'no' AND ?1 = 'yes'
-                       AND json_extract(context_json, '$.stop_line') = 'auto_mode'))",
+                       AND json_extract(context_json, '$.stop_line') = 'auto_mode')
+                   OR (status = 'answered' AND answer = ?5))",
                 params![
                     self.answer,
                     actor,
                     self.id,
-                    decided(actor, self.decided_by.as_deref())
+                    decided(actor, self.decided_by.as_deref()),
+                    self.replaces.as_ref().map(|e| e.answer.as_str()),
                 ],
             )
             .map_err(internal)?;
@@ -889,6 +928,7 @@ impl Question {
                 self.id
             )));
         }
+        self.traced(w, actor, message).map_err(internal)?;
         // Issue 1371: the person's own yes to the language check question is a pass of holder
         // `language`, recorded with the answer; the merge attempt that lands by it claims it.
         self.language_passed(w, actor).map_err(internal)?;
@@ -900,18 +940,23 @@ impl Question {
         }
         if role == Role::Person && self.to != crate::spec::AGENT_SECRETARY {
             let task = self.task.as_deref().unwrap_or("-");
-            let told = person_act(
-                w,
-                self.task.as_deref(),
-                &format!(
-                    "{} answered pending entry {} of task {task}: {}. The answer was sent to the worker.\n{}",
+            let what = match &self.replaces {
+                Some(e) => format!(
+                    "{} changed the answer of pending entry {} of task {task} from {} to {}. The earlier answer was withdrawn before it reached the worker; the new one was sent to the worker.",
                     who(actor),
                     self.id,
-                    self.answer,
-                    self.body
+                    e.answer,
+                    self.answer
                 ),
-            )
-            .map_err(internal)?;
+                None => format!(
+                    "{} answered pending entry {} of task {task}: {}. The answer was sent to the worker.",
+                    who(actor),
+                    self.id,
+                    self.answer
+                ),
+            };
+            let told = person_act(w, self.task.as_deref(), &format!("{what}\n{}", self.body))
+                .map_err(internal)?;
             // A yes to a design that has reached the worker asks nothing (Issue 1555).
             let design: bool = w
                 .conn()
@@ -953,6 +998,40 @@ impl Question {
             return Err(internal(e));
         }
         r
+    }
+
+    /// Issue 2398: the trace of this answer on its entry, in the caller's transaction: its
+    /// message (`answer_message`, which a change of the answer withdraws) and one more item of
+    /// `answers`, the entry's answers in order, each with who gave it, the path and control it
+    /// came by (null when not named) and when. A change is also the event
+    /// `pending_answer_changed`.
+    fn traced(&self, w: &StateWriter, actor: &str, message: i64) -> crate::db::Result<()> {
+        let item = json!({
+            "answer": self.answer, "by": actor, "via": self.via, "control": self.control,
+            "message": message,
+        });
+        w.conn().execute(
+            "UPDATE pending SET context_json = json_set(context_json,
+               '$.answer_message', ?2,
+               '$.answers', json_insert(COALESCE(json_extract(context_json, '$.answers'), '[]'),
+                                        '$[#]', json_patch(?3, json_object('at', answered_at))))
+             WHERE id = ?1",
+            params![self.id, message, item.to_string()],
+        )?;
+        if let Some(e) = &self.replaces {
+            write_event(
+                w,
+                "pending_answer_changed",
+                actor,
+                self.task.as_deref(),
+                &json!({
+                    "pending_id": self.id, "from": e.answer, "to": self.answer,
+                    "via": self.via, "control": self.control,
+                    "withdrawn_message": e.message, "message": message,
+                }),
+            )?;
+        }
+        Ok(())
     }
 
     /// Issue 1929: when `actor` is the person and the answer is yes to an entry of a task whose
@@ -1063,14 +1142,20 @@ fn quoted(text: &str) -> String {
 }
 
 /// The entry an `answer` names: `Some` for an open question, `None` for a prompt (answered by
-/// `answer` itself); refused when there is none or it is closed.
-pub(super) fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>, DoorError> {
+/// `answer` itself); refused when there is none or it is closed, unless `actor` is the person
+/// changing their own answer nothing acted on yet (Issue 2398, [`earlier_answer`]).
+pub(super) fn question(
+    w: &StateWriter,
+    actor: &str,
+    args: &Value,
+) -> Result<Option<Question>, DoorError> {
     let id = id_arg(args)?;
     let answer = str_arg(args, "answer")?;
     if !["yes", "no"].contains(&answer) {
         return Err(usage(format!("answer is yes or no, not {answer:?}")));
     }
     let decided_by = decided_by_arg(args)?;
+    let (via, control) = trace_arg(args)?;
     let note = args
         .get("note")
         .and_then(Value::as_str)
@@ -1132,7 +1217,12 @@ pub(super) fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>
     };
     let live =
         ["open", "escalated", "set_aside"].contains(&status.as_str()) || (retry && was_no()?);
-    if !live {
+    // Issue 2398: the person's different answer replaces their own earlier one nothing acted on.
+    let replaces = match live {
+        true => None,
+        false => earlier_answer(w.conn(), actor, id, answer, &question).map_err(internal)?,
+    };
+    if !live && replaces.is_none() {
         return Err(refuse(
             ErrorKind::Conflict,
             format!("pending entry {id} is {status} already"),
@@ -1141,6 +1231,12 @@ pub(super) fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>
     }
     // The question goes with the answer: two answers of one task are told apart.
     let mut body = format!("Answer to pending entry {id} ({question}): {answer}");
+    if let Some(e) = &replaces {
+        body.push_str(&format!(
+            "\nThis replaces the earlier answer {}, which was withdrawn before it reached you.",
+            e.answer
+        ));
+    }
     if let Some(note) = note {
         body.push_str(&format!("\nNote: {note}"));
     }
@@ -1169,6 +1265,9 @@ pub(super) fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>
             kind,
             question,
             decided_by,
+            via,
+            control,
+            replaces,
         }));
     }
     let Some(task) = task else {
@@ -1201,6 +1300,124 @@ pub(super) fn question(w: &StateWriter, args: &Value) -> Result<Option<Question>
         kind,
         question,
         decided_by,
+        via,
+        control,
+        replaces,
+    }))
+}
+
+/// `answer`'s `via` and `control` (Issue 2398): the path, one of `spec::ANSWER_PATHS`, and the
+/// control pressed, short text with no control character. Each is `None` when not given.
+pub(super) fn trace_arg(args: &Value) -> Result<(Option<String>, Option<String>), DoorError> {
+    let via = match args.get("via") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(v)) if crate::spec::ANSWER_PATHS.contains(&v.as_str()) => {
+            Some(v.clone())
+        }
+        Some(other) => {
+            return Err(usage(format!(
+                "via is one of {}, not {other}",
+                crate::spec::ANSWER_PATHS.join(", ")
+            )));
+        }
+    };
+    let control = match args.get("control") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(c))
+            if !c.is_empty()
+                && c.chars().count() <= crate::spec::ANSWER_CONTROL_MAX
+                && !c.chars().any(char::is_control) =>
+        {
+            Some(c.clone())
+        }
+        Some(_) => {
+            return Err(usage(format!(
+                "control is text of 1 to {} characters with no control character",
+                crate::spec::ANSWER_CONTROL_MAX
+            )));
+        }
+    };
+    Ok((via, control))
+}
+
+/// Issue 2398: the person's own earlier answer of the entry `id` that their different answer
+/// `answer` replaces, when nothing has acted on it yet; else `None`, and the entry stays answered.
+/// Nothing has acted on it when all of this holds:
+/// - `actor` is the person, who gave the earlier answer, yes or no, other than `answer`, to a
+///   question (not a prompt or a merge);
+/// - that answer went to the task's worker as a message (`answer_message`) that was stored, not
+///   typed, and never pushed: its delivery is still `pending`, never attempted;
+/// - the entry is none whose answer acts in its own transaction: a step auto mode refused, a read,
+///   a transfer, an admit, the language check's question, a raise of review rounds, a wait for
+///   another Issue (`ahead`), a hold, a stop of makibad or of `makiba up`;
+/// - no event since that message names the entry (`$.pending_id` or `$.pending`), but for an
+///   earlier change of its answer.
+fn earlier_answer(
+    c: &Connection,
+    actor: &str,
+    id: i64,
+    answer: &str,
+    question: &str,
+) -> rusqlite::Result<Option<Earlier>> {
+    if actor != crate::spec::AGENT_PERSON || language_subject(question).is_some() {
+        return Ok(None);
+    }
+    let row: Option<(String, i64, i64)> = c
+        .query_row(
+            // Read only from a context that is JSON, so no json_extract raises on another.
+            "SELECT p.answer, m.id, m.event_id
+             FROM (SELECT id, run_id, kind, status, answered_by, answer,
+                          CASE WHEN json_valid(context_json)
+                               THEN json_extract(context_json, '$.answer_message') END AS said,
+                          CASE WHEN json_valid(context_json)
+                               THEN json_extract(context_json, '$.stop_line') IS NULL
+                                AND json_extract(context_json, '$.read_path') IS NULL
+                                AND json_extract(context_json, '$.review_rounds') IS NULL
+                                AND json_extract(context_json, '$.ahead_task') IS NULL
+                                AND json_extract(context_json, '$.hold') IS NULL
+                                AND json_extract(context_json, '$.range_id') IS NULL
+                                AND json_extract(context_json, '$.by') IS NULL
+                               ELSE 0 END AS plain
+                   FROM pending WHERE id = ?1) p
+               JOIN runs r ON r.id = p.run_id
+               JOIN messages m ON m.id = p.said
+               JOIN events e ON e.id = m.event_id
+               JOIN event_deliveries d ON d.source_event_id = m.event_id
+                                      AND d.recipient = m.recipient
+             WHERE p.kind = 'question' AND p.status = 'answered' AND p.plain
+               AND p.answered_by = ?2 AND p.answer IN ('yes', 'no') AND p.answer != ?3
+               AND m.recipient = ?4 || r.task_id
+               AND COALESCE(json_extract(e.payload_json, '$.typed'), 0) = 0
+               AND d.status = 'pending' AND d.attempt = 0 AND d.first_attempt_at IS NULL",
+            params![
+                id,
+                crate::spec::AGENT_PERSON,
+                answer,
+                crate::spec::WORKER_AGENT_PREFIX
+            ],
+            |r| r.try_into(),
+        )
+        .optional()?;
+    let Some((earlier, message, event)) = row else {
+        return Ok(None);
+    };
+    if auto_mode_entry(c, id)?
+        || super::read_extend::entry_path(c, id)?.is_some()
+        || super::transfer::is_entry(c, id)?
+        || super::admit::is_entry(c, id)?
+    {
+        return Ok(None);
+    }
+    let acted: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE id > ?1 AND kind != 'pending_answer_changed'
+           AND (json_extract(payload_json, '$.pending_id') = ?2
+                OR json_extract(payload_json, '$.pending') = ?2))",
+        params![event, id],
+        |r| r.get(0),
+    )?;
+    Ok((!acted).then_some(Earlier {
+        answer: earlier,
+        message,
     }))
 }
 
@@ -1212,7 +1429,7 @@ pub(super) fn answer(w: &StateWriter, actor: &str, role: Role, args: &Value) -> 
     if args.get("answer").and_then(Value::as_str) == Some(EXPLAIN) {
         return explain(w, actor, args);
     }
-    let Some(q) = question(w, args)? else {
+    let Some(q) = question(w, actor, args)? else {
         return Err(internal(
             "the answer of a prompt is handled by the door's handle",
         ));

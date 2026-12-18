@@ -1032,6 +1032,8 @@ fn more_args(v: Verb) -> &'static [&'static str] {
             "need",
         ],
         Verb::Update => &["head"],
+        // Issue 2398: the path and control the person's answer came by.
+        Verb::Answer => &["via", "control"],
         Verb::Merge => &["shown", "signature"],
         Verb::Config => &["action", "key", "value", "project", "expect"],
         Verb::Gate => &["repo", "pr", "head"],
@@ -1552,7 +1554,7 @@ impl Door {
                     }),
                 // An answer to a stop makibad wrote goes to the secretary, as a message: never typed.
                 // Nor is one to a parked worker, which has no terminal (Issue 283).
-                Verb::Answer => question(&w, &args).and_then(|q| match q {
+                Verb::Answer => question(&w, &actor, &args).and_then(|q| match q {
                     Some(q) if q.to != crate::spec::AGENT_SECRETARY && !parked(&w, &q.to)? => {
                         Ok(Some((q.to.clone(), q.body.clone(), Some(q))))
                     }
@@ -1598,7 +1600,7 @@ impl Door {
         let left_out = (v == Verb::Config)
             .then(|| read_paths_left_out(&w, &*self.base, &args))
             .flatten();
-        if v == Verb::Answer && matches!(question(&w, &args), Ok(None)) {
+        if v == Verb::Answer && matches!(question(&w, &actor, &args), Ok(None)) {
             return answer_prompt(&w, &*self.base, &self.reopens, &actor, role, &args, idem);
         }
         // The verb's writes and its record are one transaction (a verb's own transaction joins it).
