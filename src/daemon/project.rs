@@ -142,6 +142,51 @@ pub fn hosts_of(c: &rusqlite::Connection, project: &str) -> rusqlite::Result<Vec
         .collect())
 }
 
+/// The project's setting that declares its generators (Issue 2365): the exact Bash command lines
+/// whose new files the check after a worker's call keeps and certifies, as a JSON array.
+pub const GENERATORS_KEY: &str = "generators";
+
+/// The most generators a project declares, and the longest line of one.
+const GENERATORS_MAX: usize = 16;
+const GENERATOR_LEN: usize = 512;
+
+/// The value of `generators` as stored: a JSON array of the declared command lines, each trimmed;
+/// or why it is refused. An empty value or `[]` declares none and is stored as `[]`.
+pub fn generators_value(v: &str) -> std::result::Result<String, String> {
+    if v.trim().is_empty() {
+        return Ok("[]".into());
+    }
+    let shape = "a JSON array of whole command lines, such as '[\"make gen\"]'";
+    let list: Vec<Value> = serde_json::from_str(v).map_err(|_| format!("{v:?} is not {shape}"))?;
+    if list.len() > GENERATORS_MAX {
+        return Err(format!(
+            "at most {GENERATORS_MAX} generators are declared, not {}",
+            list.len()
+        ));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for e in &list {
+        let Some(line) = e.as_str().map(str::trim) else {
+            return Err(format!("{e} is not a command line: the value is {shape}"));
+        };
+        if line.is_empty() || line.len() > GENERATOR_LEN || line.contains(['\0', '\r', '\n']) {
+            return Err(format!(
+                "{line:?} is not one command line: non-empty, at most {GENERATOR_LEN} bytes, no line break"
+            ));
+        }
+        if !out.iter().any(|o| o == line) {
+            out.push(line.to_string());
+        }
+    }
+    Ok(serde_json::to_string(&out).expect("a list of strings"))
+}
+
+/// The generators declared for `project`, as stored; `None` when none is declared.
+pub fn generators_of(c: &rusqlite::Connection, project: &str) -> rusqlite::Result<Option<String>> {
+    let v = super::language::get(c, project, GENERATORS_KEY)?;
+    Ok(v.filter(|v| !v.is_empty() && v != "[]"))
+}
+
 /// The project's list of the folders under home its workers may read (Issue 1996): see
 /// `tool_groups::READS_KEY`.
 pub const READS_KEY: &str = crate::agents::tool_groups::READS_KEY;
@@ -891,6 +936,17 @@ fn finish_prepare(
                 };
                 if record["slug"].is_string() {
                     body.push_str(unread.as_deref().unwrap_or_default());
+                }
+                // Issue 2328: each requirement of the repository, in the words every surface uses.
+                let lines = super::setup_requirements::lines(
+                    &record["requirements"],
+                    &crate::words::Words::new("en"),
+                );
+                if !lines.is_empty() {
+                    body.push_str("\nWhat the repository has of what makiba asks for:");
+                    for l in lines {
+                        body.push_str(&format!("\n- {l}"));
+                    }
                 }
                 (Ok(json!({"read": read})), body)
             }

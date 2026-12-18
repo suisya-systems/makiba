@@ -253,6 +253,46 @@ fn the_screen_lists_the_kept_proposal_with_its_reasons_in_its_language() {
 
     let e = org.entry();
     let read = e["read"].as_i64().expect("a read number");
+    // Issue 2328: then each requirement of the repository, as `makiba setup` says it (the repository
+    // here has none of them, and its repository_mode is not chosen).
+    let w = makiba::words::Words::new("en");
+    let mut notes = vec![
+        "Registers acme/shop as project shop and copies it to this machine".to_string(),
+        "makiba could not read which addresses web/yarn.lock needs".to_string(),
+        "A build or test may fetch more than makiba can see".to_string(),
+    ];
+    for (id, state) in [
+        ("history_rules", "unknown"),
+        ("required_checks", "unknown"),
+        ("merge_queue", "unknown"),
+        ("ci_on_pull_requests", "missing"),
+        ("ci_fails_at_test_commit", "missing"),
+        ("acceptance_check", "missing"),
+        ("acceptance_approvers", "missing"),
+        ("trust_list", "missing"),
+        ("check_paths", "missing"),
+        ("serial_folders", "missing"),
+        ("github_changes", "unknown"),
+        ("github_reads", "missing"),
+    ] {
+        let of = |m: &str| w.get(&format!("setup.req.{id}.{m}"));
+        let loss = if of("adapt") == of("limits") {
+            of("adapt")
+        } else {
+            w.fill(
+                "setup.req.both",
+                &[("adapt", of("adapt")), ("limits", of("limits"))],
+            )
+        };
+        notes.push(w.fill(
+            "setup.req.line.loss",
+            &[
+                ("name", of("name")),
+                ("state", w.get(&format!("setup.req.state.{state}"))),
+                ("loss", loss),
+            ],
+        ));
+    }
     assert_eq!(
         e,
         json!({
@@ -269,11 +309,7 @@ fn the_screen_lists_the_kept_proposal_with_its_reasons_in_its_language() {
                 {"host": "static.rust-lang.org",
                  "reason": "rust-toolchain.toml pins a Rust toolchain downloaded from here"}
             ],
-            "notes": [
-                "Registers acme/shop as project shop and copies it to this machine",
-                "makiba could not read which addresses web/yarn.lock needs",
-                "A build or test may fetch more than makiba can see"
-            ],
+            "notes": notes,
             "approve": {"key": "setup.approve", "words": "Approve this repository", "line": null,
                         "confirm": {"act": "setup", "id": "shop", "read_id": read}}
         })

@@ -56,6 +56,9 @@ pub const EVENT: &str = "required_checks_read";
 /// The rule types of a ruleset that hold line L-K3 on the server (Issue 242), sorted: "Restrict
 /// deletions" and "Block force pushes".
 const HISTORY_RULES: [&str; 2] = ["deletion", "non_fast_forward"];
+/// The ruleset rule that gives a branch a merge queue; `read_rules` lists it among the rules it
+/// found, and the watch's read leaves it out.
+const MERGE_QUEUE_RULE: &str = "merge_queue";
 
 /// The history rules not among `found`.
 fn history_missing(found: &[String]) -> Vec<String> {
@@ -404,14 +407,21 @@ pub(super) struct Readiness {
     /// The checks the rulesets require, and the history rules no active ruleset has.
     pub rules: std::result::Result<(Vec<String>, Vec<String>), String>,
     pub protection: std::result::Result<Protection, String>,
+    /// Whether an active ruleset gives the branch a merge queue, when the rules were read.
+    pub queue: Option<bool>,
 }
 
 pub(super) fn readiness(gh: &str, repo: &str, branch: &str, cancel: &AtomicBool) -> Readiness {
     let branch = path_part(branch);
+    let rules = read_rules(gh, repo, &branch, cancel);
+    let queue = rules
+        .as_ref()
+        .ok()
+        .map(|(_, found)| found.iter().any(|k| k == MERGE_QUEUE_RULE));
     Readiness {
-        rules: read_rules(gh, repo, &branch, cancel)
-            .map(|(checks, history)| (checks, history_missing(&history))),
+        rules: rules.map(|(checks, history)| (checks, history_missing(&history))),
         protection: read_protection(gh, repo, &branch, cancel),
+        queue,
     }
 }
 
@@ -420,7 +430,15 @@ pub(super) fn readiness(gh: &str, repo: &str, branch: &str, cancel: &AtomicBool)
 fn read(gh: &str, t: &Target, cancel: &AtomicBool) -> std::result::Result<Found, String> {
     let branch = path_part(&t.branch);
     let rules = read_rules(gh, &t.repo, &branch, cancel);
-    let history = rules.as_ref().map(|(_, h)| h.clone()).map_err(Clone::clone);
+    let history = rules
+        .as_ref()
+        .map(|(_, h)| {
+            h.iter()
+                .filter(|k| *k != MERGE_QUEUE_RULE)
+                .cloned()
+                .collect()
+        })
+        .map_err(Clone::clone);
     let checks = read_protection(gh, &t.repo, &branch, cancel).and_then(|protection| {
         let (rulesets, _) = rules?;
         // Every 404 is none here (Issue 621).
@@ -492,7 +510,7 @@ fn read_rules(
             rules
                 .iter()
                 .filter_map(|r| r["type"].as_str())
-                .filter(|k| HISTORY_RULES.contains(k))
+                .filter(|k| HISTORY_RULES.contains(k) || *k == MERGE_QUEUE_RULE)
                 .map(String::from),
         );
         for r in rules

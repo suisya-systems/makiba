@@ -896,6 +896,18 @@ impl Prepare {
                         agents::set_env(&settings_file, var, &value.display().to_string())
                             .map_err(|e| e.to_string())?;
                     }
+                    // Issue 2365: the command lines the person declared as the project's
+                    // generators, whose new files the check keeps.
+                    if let Some(list) = super::project::generators_of(w.conn(), &l.project)
+                        .map_err(|e| e.to_string())?
+                    {
+                        agents::set_env(
+                            &settings_file,
+                            crate::hooks::tracked_files::GENERATORS,
+                            &list,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
                 }
                 None => agents::set_env(&settings_file, "MAKIBA_TRACKED", "off")
                     .map_err(|e| e.to_string())?,

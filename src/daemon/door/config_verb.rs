@@ -71,6 +71,14 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if key == super::project::READS_KEY {
         return read_paths(w, args);
     }
+    // Issue 2365: a project's declared generators, kept out of the screen's settings (no row yet).
+    if key == super::project::GENERATORS_KEY {
+        let action = str_arg(args, "action")?;
+        if !["get", "set"].contains(&action) {
+            return Err(usage(format!("action is get or set, not {action:?}")));
+        }
+        return generators(w, actor, action, args);
+    }
     if super::settings::find(key).is_none() {
         return Err(usage(format!(
             "no setting {key:?}; the settings are {}",
@@ -289,6 +297,40 @@ fn network_hosts(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Re
         return Ok(shown(v.as_deref()));
     }
     let value = super::project::hosts_value(str_arg(args, "value")?).map_err(usage)?;
+    expected(w, project, key, args)?;
+    write_event(
+        w,
+        "config_set",
+        actor,
+        None,
+        &json!({"project": project, "key": key, "value": value}),
+    )
+    .map_err(internal)?;
+    let mut v = shown(Some(&value));
+    v["applies"] = json!(
+        "at the next launch of each worker of the project (makiba down, then makiba up, relaunches running ones)"
+    );
+    Ok(v)
+}
+
+/// `config get|set generators --project <slug>` (Issue 2365): the exact Bash command lines the
+/// person declares as the project's generators, a JSON array (`project::generators_value`). Stored
+/// as `config_set`; a code worker's launch carries it (`MAKIBA_GENERATORS`), so it applies at the
+/// next launch. `config` is the person's verb alone: no agent declares a generator.
+fn generators(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = super::project::GENERATORS_KEY;
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    let shown = |v: Option<&str>| json!({"key": key, "project": project, "value": v});
+    if action == "get" {
+        let v = super::language::get(w.conn(), project, key).map_err(internal)?;
+        return Ok(shown(v.as_deref()));
+    }
+    let value = super::project::generators_value(str_arg(args, "value")?).map_err(usage)?;
     expected(w, project, key, args)?;
     write_event(
         w,
