@@ -159,8 +159,9 @@ pub(super) fn other_worktree_refusal(
                 Some('.') => !next.next().is_some_and(name_char),
                 _ => true,
             };
-            // A Markdown `_` or `*` before it wraps the path; it is not a longer name.
-            ends && !before.is_some_and(|c| (name_char(c) && c != '_') || c == '/' || c == '.')
+            // Only a name or a path character before it makes it the tail of a longer path; `_`,
+            // `*`, `=` and the like wrap or introduce it.
+            ends && !before.is_some_and(|c| c.is_alphanumeric() || c == '/' || c == '.')
         });
         if named {
             return Err(refuse(

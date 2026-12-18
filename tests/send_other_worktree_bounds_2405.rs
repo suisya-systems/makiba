@@ -23,6 +23,7 @@ fn lookalike_paths_are_sent_and_a_path_after_a_quote_is_refused() {
         (format!("it is {OTHER}. Done"), false),
         (format!("{OTHER}+backup/file"), true),
         (format!("Read _{OTHER}/file_"), false),
+        (format!("Read file={OTHER}/.makiba-keep/design.md"), false),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("state.db");
