@@ -1355,6 +1355,9 @@ impl Door {
         if v == Verb::Review && role == Role::Worker {
             return self.review(w, &actor, &args, idem);
         }
+        if v == Verb::Keep {
+            return self.keep(w, &actor, &args, idem);
+        }
         // Issue 307: the check before CI reads GitHub and git with the lock released, as the gate.
         let mut base_merge = false;
         // A rerun records no new head (Issue 375): the head was checked when it was recorded.
@@ -1879,6 +1882,153 @@ pub(super) fn finish_dispatch(
     Ok(())
 }
 
+impl Door {
+    /// `keep` (Issue 2368), a worker's on its own task: makibad writes the patch of `paths` to the
+    /// run's kept folder (`keep::read`, `keep::place`). The run is read under the door's lock; the
+    /// git runs hold none; the patch is placed and `change_kept` recorded in one transaction, and
+    /// the patch stands only with its record.
+    fn keep(
+        &self,
+        w: MutexGuard<'_, StateWriter>,
+        actor: &str,
+        args: &Value,
+        idem: Option<&str>,
+    ) -> Response {
+        let fail = |w: &StateWriter, r: Response| {
+            let _ = record(w, actor, "keep", args, idem, &r);
+            r
+        };
+        let task = str_arg(args, "task")?;
+        if actor != worker_agent_id(task) {
+            return fail(
+                &w,
+                Err(refuse(
+                    ErrorKind::Denied,
+                    format!("{actor} keeps the change of its own task only, not of {task}"),
+                    "give your own task",
+                )),
+            );
+        }
+        let Some(listed) = args["paths"].as_array() else {
+            return Err(usage("paths is a list of the change's paths"));
+        };
+        let mut paths: Vec<String> = Vec::new();
+        for p in listed {
+            let Some(p) = p.as_str() else {
+                return Err(usage("paths is a list of the change's paths"));
+            };
+            if let Some(why) = super::keep::refused_path(p) {
+                return Err(usage(format!("the path {p:?} {why}; nothing was written")));
+            }
+            if !paths.iter().any(|q| q == p) {
+                paths.push(p.to_string());
+            }
+        }
+        if paths.is_empty() || paths.len() > super::keep::MAX_PATHS {
+            return Err(usage(format!(
+                "paths names 1 to {} paths of the change",
+                super::keep::MAX_PATHS
+            )));
+        }
+        let workplace = match super::keep::open_run(w.conn(), task).map_err(internal)? {
+            Ok(p) => p,
+            Err(why) => return fail(&w, Err(refuse(ErrorKind::Conflict, why, ""))),
+        };
+        let gitdir = run_repo::dir(&self.state.join("settings"), task);
+        if !run_repo::is_run(&gitdir, &workplace) {
+            return fail(
+                &w,
+                Err(refuse(
+                    ErrorKind::Conflict,
+                    format!("task {task} has no run repository of its own"),
+                    "",
+                )),
+            );
+        }
+        drop(w);
+        let read = super::keep::read(&gitdir, &workplace, &paths);
+        let w = self.writer();
+        // The same request may have been recorded while the lock was released.
+        if let Some(idem) = idem
+            && let Some(first) = replay(&w, actor, idem).map_err(internal)?
+        {
+            return first;
+        }
+        let kept = match read {
+            Ok(k) => k,
+            Err(why) => return fail(&w, Err(refuse(ErrorKind::Conflict, why, ""))),
+        };
+        let label = "door keep";
+        if let Err(e) = begin_as(&w, label) {
+            return Err(internal(e));
+        }
+        // Diff review round 2: the run is read again in the transaction that writes, which holds
+        // the write lock: a close or a rebuild asked while the git runs ran, or a new launch
+        // elsewhere, refuses the write.
+        let again = match super::keep::open_run(w.conn(), task) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = w.rollback();
+                return Err(internal(e));
+            }
+        };
+        if let Some(why) = match again {
+            Ok(p) if p == workplace => None,
+            Ok(_) => Some(format!(
+                "task {task} has a new workplace since keep read it; call keep again"
+            )),
+            Err(why) => Some(why),
+        } {
+            let _ = w.rollback();
+            return fail(&w, Err(refuse(ErrorKind::Conflict, why, "")));
+        }
+        let placed = match super::keep::place(&workplace, &kept.bytes) {
+            Ok(p) => p,
+            Err(why) => {
+                let _ = w.rollback();
+                return fail(&w, Err(refuse(ErrorKind::Conflict, why, "")));
+            }
+        };
+        let path = format!("{}/{}", run_repo::KEEP, super::keep::PATCH);
+        let event = write_event(
+            &w,
+            "change_kept",
+            actor,
+            Some(task),
+            &json!({
+                "task_id": task,
+                "paths": paths,
+                "bytes": kept.bytes.len(),
+                "sha256": kept.sha256,
+                "files": kept.files,
+            }),
+        );
+        let r: Response = Ok(json!({
+            "path": path,
+            "bytes": kept.bytes.len(),
+            "sha256": kept.sha256,
+            "files": kept.files,
+        }));
+        // The patch stands only with its record: without it a retry would find a patch nobody
+        // recorded.
+        if event.is_err() || !record(&w, actor, "keep", args, idem, &r) || w.conn().is_autocommit()
+        {
+            let _ = w.rollback();
+            placed.undo();
+            return Err(internal(
+                "the request could not be recorded; nothing was written",
+            ));
+        }
+        if let Err(e) = w.commit() {
+            let _ = w.rollback();
+            placed.undo();
+            return Err(internal(e));
+        }
+        placed.done();
+        r
+    }
+}
+
 fn record(
     w: &StateWriter,
     actor: &str,
@@ -1951,6 +2101,8 @@ fn run(
         Verb::Transfer => transfer(w, args, undo),
         Verb::Admit => admit(w, args),
         Verb::Rebuild => rebuild(w, args),
+        // Its git runs hold no lock (Issue 2368): `handle` calls `keep`.
+        Verb::Keep => Err(internal("keep is handled by the door's handle")),
         Verb::Close => close(w, actor, role, args),
         Verb::Show => show(w, actor, args),
         Verb::Inbox => {

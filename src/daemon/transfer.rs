@@ -98,8 +98,8 @@ fn open_at(dir: Option<&OwnedFd>, name: &Path, flags: OFlags, mode: u32) -> io::
 }
 
 /// The folder `name` of `dir` (or the absolute folder `name`), opened without following a link
-/// at its last part.
-fn open_dir(dir: Option<&OwnedFd>, name: &Path) -> io::Result<OwnedFd> {
+/// at its last part. Also the door's `keep`'s (Issue 2368).
+pub(super) fn open_dir(dir: Option<&OwnedFd>, name: &Path) -> io::Result<OwnedFd> {
     open_at(
         dir,
         name,

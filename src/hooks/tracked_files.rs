@@ -1497,8 +1497,9 @@ fn patch_paths(p: &Places, rel: &str) -> BTreeSet<String> {
 /// `diff --git` (the only header of a binary, mode-only or empty file's patch), and `rename` or
 /// `copy` `from` and `to`. A name git quoted is unquoted; an unquoted one ends at a tab or the
 /// line's end with its spaces kept, and `diff --git`'s two unquoted names are read only where
-/// they are the same name.
-fn header_paths(patch: &[u8]) -> BTreeSet<String> {
+/// they are the same name. Issue 2368: the door's `keep` answers the paths of the patch it wrote
+/// with it.
+pub fn header_paths(patch: &[u8]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut add = |name: &[u8]| {
         if !name.is_empty() {

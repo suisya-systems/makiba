@@ -168,6 +168,7 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "triage_lane_held",
     "pending_explain_asked",
     "pending_explained",
+    "change_kept",
 ];
 
 /// The kinds of a message (`messages.kind`, spec section 5).
@@ -1386,6 +1387,7 @@ pub enum Verb {
     Transfer,
     Admit,
     Rebuild,
+    Keep,
 }
 
 impl Verb {
@@ -1431,6 +1433,7 @@ impl Verb {
         Verb::Transfer,
         Verb::Admit,
         Verb::Rebuild,
+        Verb::Keep,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1476,6 +1479,7 @@ impl Verb {
             Verb::Transfer => "transfer",
             Verb::Admit => "admit",
             Verb::Rebuild => "rebuild",
+            Verb::Keep => "keep",
         }
     }
 }
@@ -1499,6 +1503,7 @@ const ONLY_SECRETARY: &[Role] = &[Role::Secretary];
 const SECRETARY_AND_WORKER: &[Role] = &[Role::Secretary, Role::Worker];
 const WORKER_AND_CURATOR: &[Role] = &[Role::Worker, Role::Curator];
 const EVERY_AGENT: &[Role] = &[Role::Secretary, Role::Worker, Role::Curator];
+const ONLY_WORKER: &[Role] = &[Role::Worker];
 
 /// One entry per verb, in the order of `Verb::ALL`.
 pub const VERBS: &[VerbSpec] = &[
@@ -1805,6 +1810,13 @@ pub const VERBS: &[VerbSpec] = &[
         roles: ONLY_SECRETARY,
         tool: true,
         meaning: "Have makibad rebuild a task's never-pushed branch from its base, keeping the files the worker names.",
+    },
+    VerbSpec {
+        verb: Verb::Keep,
+        forms: &[],
+        roles: ONLY_WORKER,
+        tool: true,
+        meaning: "Have makibad write the patch of a worker's uncommitted change to its kept folder, for test-first.",
     },
 ];
 
