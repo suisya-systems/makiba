@@ -1360,6 +1360,8 @@ impl Door {
         }
         // Issue 307: the check before CI reads GitHub and git with the lock released, as the gate.
         let mut base_merge = false;
+        // Issue 2375: the pull request an opened one replaces, and the test commit of the proof.
+        let mut replaces: Option<(i64, String)> = None;
         // A rerun records no new head (Issue 375): the head was checked when it was recorded.
         let rerun = args.get("state").and_then(Value::as_str) == Some("rerun");
         // Issue 1189: the task's branch, compared with the pull request's head branch at GitHub.
@@ -1376,14 +1378,25 @@ impl Door {
                 let mine = task_branch(&w)?;
                 let before = newest_watch(&w, &repo, pr).map_err(internal)?;
                 // Issue 358: the head recorded last, which a pushed merge of the base is judged against.
-                let prev = match args.get("state").and_then(Value::as_str) {
+                let state = args.get("state").and_then(Value::as_str);
+                let prev = match state {
                     Some("pushed") => newest_head(&w, &repo, pr).map_err(internal)?,
                     _ => None,
                 };
+                // Issue 2375: an opened pull request may replace a closed one of its task.
+                let task = args.get("task").and_then(Value::as_str);
+                let candidates = |w: &StateWriter| match (state, task) {
+                    (Some("opened"), Some(t)) => {
+                        replaced_candidates(w.conn(), t, &repo, pr).map_err(internal)
+                    }
+                    _ => Ok(Vec::new()),
+                };
+                let replaced = candidates(&w)?;
                 drop(w);
                 let mut found = pr_before_ci(
                     &projects,
                     &failed,
+                    &replaced,
                     &repo,
                     pr,
                     &head,
@@ -1403,6 +1416,20 @@ impl Door {
                         "{repo}#{pr} was recorded again while this record was checked; nothing was recorded, record the newest head again"
                     )));
                 }
+                // Issue 2375: the pull request replaced is still one this record may replace.
+                if let Ok(Passed {
+                    replaces: Some((n1, m)),
+                    ..
+                }) = &found
+                    && !candidates(&w)?
+                        .iter()
+                        .any(|(n, heads)| n == n1 && heads.contains(m))
+                {
+                    found = Err(Before::Ci(format!(
+                        "{repo}#{n1}, whose failed run at the test commit {} {repo}#{pr} takes, was reopened, merged or recorded again while this record was checked; nothing was recorded, record it again",
+                        &m[..m.len().min(12)]
+                    )));
+                }
                 match found {
                     Err(Before::Ci(why)) => {
                         let r = Err(refuse(
@@ -1418,7 +1445,10 @@ impl Door {
                         let _ = record(&w, &actor, verb, &args, idem, &r);
                         return r;
                     }
-                    Ok(merge) => base_merge = merge,
+                    Ok(passed) => {
+                        base_merge = passed.base_merge;
+                        replaces = passed.replaces;
+                    }
                 }
                 w
             }
@@ -1596,6 +1626,7 @@ impl Door {
                 v,
                 &args,
                 base_merge,
+                replaces.as_ref(),
                 &mut undo,
             ),
         };
@@ -2058,8 +2089,9 @@ fn record(
     }
 }
 
-/// `base_merge`: what the door judged outside its lock for `pr pushed` (Issue 358), never an
-/// argument of the request.
+/// `base_merge`: what the door judged outside its lock for `pr pushed` (Issue 358), and
+/// `replaces`: the pull request a `pr opened` replaces and the test commit of the proof it takes
+/// (Issue 2375); never arguments of the request.
 #[allow(clippy::too_many_arguments)]
 fn run(
     w: &StateWriter,
@@ -2069,6 +2101,7 @@ fn run(
     v: Verb,
     args: &Value,
     base_merge: bool,
+    replaces: Option<&(i64, String)>,
     undo: &mut Vec<(PathBuf, Option<Vec<u8>>)>,
 ) -> Response {
     let r = match v {
@@ -2116,7 +2149,7 @@ fn run(
         }
         // What it names is read before the transaction (Issue 2096): `handle` calls `config`.
         Verb::Config => Err(internal("config is handled by the door's handle")),
-        Verb::Pr => pr(w, args, base_merge),
+        Verb::Pr => pr_replacing(w, args, base_merge, replaces),
         Verb::Note => note(w, actor, args),
         Verb::Push => push(w, args),
         Verb::Project => match args.get("prepare") {

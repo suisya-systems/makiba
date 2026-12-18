@@ -617,7 +617,8 @@ pub(super) fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Resul
         latest_ci: ci
             .last()
             .map(|(_, v)| (text(v, "status"), text(v, "head_oid"))),
-        failed: failed_of(&ci),
+        // Issue 2375: with the proof taken from a pull request this one replaces.
+        failed: failed_heads(c, repo, pr)?,
         pin,
         projects,
         task,
@@ -811,13 +812,111 @@ fn ci_rows(c: &Connection, repo: &str, pr: i64) -> rusqlite::Result<Vec<(i64, Va
 }
 
 /// The heads with a failed `ci_completed` for `repo#pr`: what the merge gate takes as the failed
-/// run at a test commit (`GateRows::failed`), and what Issue 307's check before CI reads.
+/// run at a test commit (`GateRows::failed`), and what Issue 307's check before CI reads. Issue
+/// 2375: with them, the test commit whose proof the pull request took from one it replaces
+/// (`replaced_proofs`).
 pub(crate) fn failed_heads(
     c: &Connection,
     repo: &str,
     pr: i64,
 ) -> rusqlite::Result<std::collections::BTreeSet<String>> {
-    Ok(failed_of(&ci_rows(c, repo, pr)?))
+    let mut failed = failed_of(&ci_rows(c, repo, pr)?);
+    failed.extend(replaced_proofs(c, repo, pr)?);
+    Ok(failed)
+}
+
+/// The heads with a failed `ci_completed` of `repo#pr` itself, read by the pull request's own rows
+/// (never a proof it took from another).
+fn own_failed_heads(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+) -> rusqlite::Result<std::collections::BTreeSet<String>> {
+    c.prepare(
+        "SELECT DISTINCT json_extract(payload_json, '$.head_oid') FROM events
+         WHERE kind = 'ci_completed'
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_extract(payload_json, '$.pr') = ?2
+           AND json_extract(payload_json, '$.status') = 'failed'
+           AND json_extract(payload_json, '$.head_oid') IS NOT NULL",
+    )?
+    .query_map(params![repo, pr], |r| r.get(0))?
+    .collect()
+}
+
+/// Issue 2375: the test commits whose proof `repo#pr` took from a pull request it replaces: the
+/// `proof_head` of each `pr_opened` of it that names `replaces`, kept only while that pull request
+/// has a failed `ci_completed` of its own there (the record claims, the ledger proves).
+fn replaced_proofs(c: &Connection, repo: &str, pr: i64) -> rusqlite::Result<Vec<String>> {
+    let payloads: Vec<Option<String>> = c
+        .prepare(
+            "SELECT payload_json FROM events
+             WHERE kind = 'pr_opened'
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2",
+        )?
+        .query_map(params![repo, pr], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for v in payloads
+        .into_iter()
+        .flatten()
+        .filter_map(|t| serde_json::from_str::<Value>(&t).ok())
+    {
+        let (Some(n1), Some(m)) = (v["replaces"].as_i64(), v["proof_head"].as_str()) else {
+            continue;
+        };
+        if n1 != pr && own_failed_heads(c, repo, n1)?.contains(m) {
+            out.push(m.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Issue 2375: the pull requests `pr` of task `task` may replace: each other pull request of
+/// `repo` watched by the task's run that is not merged and that the ledger reads closed (its
+/// newest `pr_closed`, `pr_reopened`, `pr_opened` or `fix_pushed` is `pr_closed`), with its own
+/// failed heads (never a proof it took itself: no chains), oldest first. One with none is left
+/// out. Whether its head branch is the pull request's own is read at GitHub (`pr_before_ci`).
+pub(in crate::daemon) fn replaced_candidates(
+    c: &Connection,
+    task: &str,
+    repo: &str,
+    pr: i64,
+) -> rusqlite::Result<Vec<(i64, std::collections::BTreeSet<String>)>> {
+    let prs: Vec<i64> = c
+        .prepare(
+            "SELECT p.pr FROM pr_watches p JOIN runs r ON r.id = p.run_id
+             WHERE r.task_id = ?1 AND lower(p.repo) = lower(?2) AND p.pr != ?3
+               AND NOT EXISTS (SELECT 1 FROM events m WHERE m.kind = 'pr_merged'
+                 AND lower(json_extract(m.payload_json, '$.repo')) = lower(?2)
+                 AND json_extract(m.payload_json, '$.pr') = p.pr)
+               AND coalesce((SELECT e.kind = 'pr_closed' FROM events e
+                 WHERE e.kind IN ('pr_closed', 'pr_reopened', 'pr_opened', 'fix_pushed')
+                   AND lower(json_extract(e.payload_json, '$.repo')) = lower(?2)
+                   AND json_extract(e.payload_json, '$.pr') = p.pr
+                 ORDER BY e.id DESC LIMIT 1), 0)
+             GROUP BY p.pr ORDER BY min(p.id)",
+        )?
+        .query_map(params![task, repo, pr], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for n1 in prs {
+        let failed = own_failed_heads(c, repo, n1)?;
+        if !failed.is_empty() {
+            out.push((n1, failed));
+        }
+    }
+    Ok(out)
+}
+
+/// What `pr_before_ci` let through.
+pub(in crate::daemon) struct Passed {
+    /// `head` is a merge commit of the base onto the head recorded last (Issues 358, 1194).
+    pub(in crate::daemon) base_merge: bool,
+    /// Issue 2375: the pull request replaced and the test commit whose failed run there is the
+    /// proof taken.
+    pub(in crate::daemon) replaces: Option<(i64, String)>,
 }
 
 /// Issue 307, before `pr opened|pushed` is recorded (outside the door's lock: it reads GitHub and
@@ -827,20 +926,27 @@ pub(crate) fn failed_heads(
 /// `gate::before_ci` judges the head against the failed runs recorded for this pull request; what
 /// cannot be read refuses. Let through, the answer says whether `head` is a merge commit of the
 /// base onto `prev`, the head recorded last (Issues 358, 1194: also one that resolved a
-/// conflict); unchecked, it is not.
+/// conflict); unchecked, it is not. Issue 2375: a test commit with no failed run of this pull
+/// request's own is taken from the first of `replaced` (`replaced_candidates`) that failed there
+/// and whose head branch at GitHub is this pull request's; one whose branch differs or cannot be
+/// read is passed over. The one taken is in the answer.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::daemon) fn pr_before_ci(
     projects: &[(String, Option<String>)],
     failed: &std::collections::BTreeSet<String>,
+    replaced: &[(i64, std::collections::BTreeSet<String>)],
     repo: &str,
     pr: i64,
     head: &str,
     prev: Option<&str>,
     mine: Option<&str>,
-) -> Result<bool, Before> {
+) -> Result<Passed, Before> {
     use super::gate;
     let Some(clone) = read_clone(projects, repo) else {
-        return Ok(false);
+        return Ok(Passed {
+            base_merge: false,
+            replaces: None,
+        });
     };
     let why = |e: gate::Reject| {
         Before::Ci(format!(
@@ -877,15 +983,34 @@ pub(in crate::daemon) fn pr_before_ci(
             )));
         }
     }
-    gate::before_ci(
-        &clone,
-        &base,
-        head,
-        &|sha| failed.contains(sha),
-        &format!("for {repo}#{pr}"),
-    )
-    .map_err(|e| Before::Ci(e.0))?;
-    Ok(prev.is_some_and(|p| p != head && gate::merge_of_base_onto(&clone, &base, p, head)))
+    let taken: std::cell::RefCell<Option<(i64, String)>> = std::cell::RefCell::new(None);
+    let proof = |sha: &str| {
+        if failed.contains(sha) {
+            return true;
+        }
+        // Issue 2375: a closed pull request of the task, from this head branch, that failed here.
+        let found = replaced
+            .iter()
+            .filter(|(_, heads)| heads.contains(sha))
+            .find(|(n1, _)| {
+                gate::pr_view_branch_read(&program, repo, *n1)
+                    .is_ok_and(|(_, _, _, branch)| branch == head_branch)
+            });
+        match found {
+            Some((n1, _)) => {
+                *taken.borrow_mut() = Some((*n1, sha.to_string()));
+                true
+            }
+            None => false,
+        }
+    };
+    gate::before_ci(&clone, &base, head, &proof, &format!("for {repo}#{pr}"))
+        .map_err(|e| Before::Ci(e.0))?;
+    Ok(Passed {
+        base_merge: prev
+            .is_some_and(|p| p != head && gate::merge_of_base_onto(&clone, &base, p, head)),
+        replaces: taken.into_inner(),
+    })
 }
 
 /// Why `pr` was refused by what it read outside the door's lock.

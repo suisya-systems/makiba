@@ -224,13 +224,14 @@ fn check_pushed(open: &Open, branch: &str, head: &str) -> std::result::Result<bo
         match pr_before_ci(
             &open.projects,
             &open.failed,
+            &[],
             &open.repo,
             open.pr,
             head,
             open.head.as_deref(),
             Some(branch),
         ) {
-            Ok(base_merge) => return Ok(base_merge),
+            Ok(passed) => return Ok(passed.base_merge),
             Err(Before::Branch(b)) => {
                 return Err(format!(
                     "the head branch of {}#{} at GitHub is {b}, not {branch}",
