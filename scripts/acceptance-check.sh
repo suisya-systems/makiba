@@ -78,7 +78,8 @@
 # in a place this checker cannot classify (Issue 2272): no test target it can run (since Issue 2308
 # a Go or Vitest/Jest test runs; a Ruby spec/a_spec.rb does not), or a file under tests/ outside
 # tests/common/ and tests/fixtures/ that is no target, left to CI and named on the line before the
-# last; helpers by place alone are still refused. A Go or JS run that could not start (no go or
+# last; helpers by place alone are still refused, and so (Issue 2379) is a declared path that is
+# no test at all (not a test by the gate's rule, outside tests/), as in the main mode. A Go or JS run that could not start (no go or
 # node on PATH, no runner installed) is unjudged too. makibad runs this mode before it pushes a
 # head of a branch with a test commit; the main mode is unchanged.
 #   bash scripts/acceptance-check.sh --classify
@@ -502,7 +503,9 @@ envfail() { if [ -n "$side" ]; then echo "acceptance-check: $*"; unjudged=1; els
 # Issue 2272: under --side, a declared or kept path in a place this checker cannot classify (not a
 # Cargo or pytest target, and not a test helper by place) is unjudged and left to CI, whatever its
 # language; finish names them all on the line before "ACCEPTANCE: unjudged". In the main mode
-# nothing is gathered here and such a path fails as before.
+# nothing is gathered here and such a path fails as before. Issue 2379: a declared path that is no
+# test at all (not a test by the gate's rule, outside tests/) is refused under --side as in the
+# main mode, not left to CI.
 unclassified=()
 WHERE='a test place this checker knows (Cargo tests/<name>.rs or tests/<name>/main.rs, Python tests/**/test_*.py, Go *_test.go in a module, Vitest or Jest *.test.<ext>, *.spec.<ext> or __tests__/ in a package); CI judges it'
 left_to_ci() { # left_to_ci <what> <path> [why]: under --side only; each path is named once
@@ -747,15 +750,10 @@ while IFS= read -r line; do
       if [ -n "$side" ] && ! by_place "$rest"; then left_to_ci "declared path" "$rest"
       else echo "acceptance-check: $rest is a declared test helper (protected, not run)"
       fi ;;
-    bad)
-      case $rest in
-        "declared path "*" is not a test target")
-          dp=${rest#declared path }; dp=${dp% is not a test target}
-          if [ -n "$side" ] && ! by_place "$dp"; then left_to_ci "declared path" "$dp"
-          else no "$rest"
-          fi ;;
-        *) no "$rest" ;;
-      esac ;;
+    # Issue 2379: "declared path <p> is not a test target" is a path no rule of the gate takes for
+    # a test, outside tests/ (a unit-test module src/a/tests.rs). The tree alone decides it, and CI
+    # refuses it, so under --side it is refused too, never left to CI.
+    bad) no "$rest" ;;
   esac
 done < <(classify "$work/t")
 tests=$(printf '%s' "$tests" | sed '/^$/d')
