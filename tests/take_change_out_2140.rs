@@ -292,7 +292,7 @@ fn the_installed_rules_name_both_forms() {
         "take it out in Bash calls of their own, in this order: \
          `git reset -q -- <the change's paths>`",
         "`git add -N <path>` for each new file of the change",
-        "`git diff --binary -- <the change's paths> > .makiba-keep/change.patch`",
+        "call `keep` with the change's paths, and makibad writes `.makiba-keep/change.patch`",
         "then `git apply -R .makiba-keep/change.patch` with nothing else in the call",
         "then `git reset -q -- <path>` for each new file of the change",
         "Put the change back with `git apply .makiba-keep/change.patch`, alone",
@@ -331,7 +331,19 @@ fn the_rules_take_out_leaves_the_tree_at_the_commit() {
     for line in [
         format!("git reset -q -- {CHANGE}"),
         format!("git add -N {NEW}"),
-        format!("git diff --binary -- {CHANGE} > .makiba-keep/change.patch"),
+    ] {
+        let out = r.bash(&line);
+        assert!(out.passed(), "{line}: {out:?}");
+    }
+    // Issue 2368: the patch is written by makibad's `keep`, not by a Bash call of the worker; a
+    // stand-in writes the same `git diff --binary` of the change's paths into the kept folder.
+    let mut diff = run_repo::git(&r.gitdir, &r.tree);
+    diff.args(["diff", "--binary", "--"])
+        .args(CHANGE.split(' '));
+    let patch = diff.output().unwrap();
+    assert!(patch.status.success(), "{patch:?}");
+    std::fs::write(r.path(".makiba-keep/change.patch"), &patch.stdout).unwrap();
+    for line in [
         "git apply -R .makiba-keep/change.patch".to_string(),
         format!("git reset -q -- {NEW}"),
     ] {
