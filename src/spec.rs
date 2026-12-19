@@ -1231,8 +1231,8 @@ pub const NEXT_WORK_FIELDS: &[(&str, &str)] = &[
     ),
     (
         "next_work.candidates[].blocked_by[].alone",
-        "whether it is the one open blocker and nothing else holds the Issue (never, for a \
-         candidate)",
+        "as for left_out: the one open blocker with nothing else the scan reads holding the \
+         Issue; always false here, a candidate has no open blocker",
     ),
     (
         "next_work.candidates_not_recorded",
