@@ -249,11 +249,20 @@ fn reads_place(tokens: proc_macro2::TokenStream) -> bool {
                 if let Some(TokenTree::Group(g)) = trees.get(at)
                     && g.delimiter() == Delimiter::Bracket
                 {
-                    let name = match g.stream().into_iter().next() {
+                    // The attribute is a built-in one only when its name stands alone: followed by
+                    // nothing, `=` or its arguments, never by `::` (`#[doc::here]` is a path to a
+                    // macro).
+                    let inner: Vec<TokenTree> = g.stream().into_iter().take(2).collect();
+                    let name = match inner.first() {
                         Some(TokenTree::Ident(n)) => n.to_string(),
                         _ => String::new(),
                     };
-                    if !PLACELESS_ATTRIBUTES.contains(&name.as_str()) {
+                    let alone = match inner.get(1) {
+                        None | Some(TokenTree::Group(_)) => true,
+                        Some(TokenTree::Punct(p)) => p.as_char() == '=',
+                        _ => false,
+                    };
+                    if !alone || !PLACELESS_ATTRIBUTES.contains(&name.as_str()) {
                         return true;
                     }
                 }
@@ -354,6 +363,12 @@ mod tests {
             "#[derive(Here)] struct S;",
             "#[crate::here] fn f() {}",
             "#[cfg_attr(test, here)] fn f() {}",
+            // A path that starts with a built-in name is a macro's path.
+            "#[doc::here] fn f() {}",
+            "#[allow::here(x)] fn f() {}",
+            "#![doc::here] fn f() {}",
+            // A built-in attribute's value may itself call a macro.
+            "#[doc = here!()] fn f() {}",
         ] {
             let moved = format!("// A comment that moves it.\n{body}");
             assert_eq!(same_tokens(body, &moved), None, "{body}");
