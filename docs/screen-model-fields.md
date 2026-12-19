@@ -1,0 +1,104 @@
+# Screen-model fields an outside reader may rely on
+
+`makiba screen model` prints one JSON object, `{"interface": N, "model": {...}}`
+(`src/screen.rs`, `screen::INTERFACE`). A reader outside makiba, such as the screen mod
+(makiba-screen) or kureha, may rely on the fields listed here, and on no others: the model holds
+more (the words, the rows' look, the controls' lines), and those may change without notice.
+
+Interface: 3
+
+## The promise
+
+- Every field in the table below is sent, under that name and place, for as long as
+  `interface` is the number above. A field may be added beside the others without a bump.
+- A field of the table is removed or renamed only together with a raise of `screen::INTERFACE`
+  and a change of this page (its `Interface:` line and its table).
+- A list's entries (`[]` in a path) may be few or none; where a field is named, the entries that
+  exist carry it. A value may be `null` where nothing is known; its being sent is the promise.
+- The test `tests/screen_model_fields_doc_2389.rs` reads this page. It fails when a listed field is
+  no longer sent, and when the `Interface:` line is not `screen::INTERFACE`.
+
+## Left out on purpose
+
+The model's words (every `*_words` and `words` field, in the person's language), its controls and
+typed-confirmation lines (`controls`, `lines`, `line`, `confirm`, `approve`), the rows' look
+beyond the state key (`row.bar`, `row.detail`, `age_words`), and the parts of the screen's own
+layout (`headings`, `views`, `conv`, `band.shown`, `others`, `settings`, `update`, `setups`,
+`hand_merges`, `ranges[].terms`, `ranges[].proposal`, `ranges[].groups`) are not promised: they
+serve the screen's drawing and may change without a bump. An outside reader that needs one of them
+asks for it to be listed here.
+
+## The fields
+
+Paths are from `model`; `[]` stands for each entry of a list.
+
+| Path | What it holds |
+|---|---|
+| `top.organization` | the organization's name |
+| `top.running` | whether makibad runs |
+| `top.needs_you` | how many things wait for the person |
+| `top.failed` | how many tasks failed |
+| `top.unattended` | how many failed or stuck tasks nobody attends to |
+| `top.heartbeat_age_s` | seconds since makibad's last heartbeat |
+| `top.tiles` | the large numbers |
+| `top.tiles[].key` | the tile's key |
+| `top.tiles[].count` | the tile's count |
+| `answers.entries` | the questions that wait for the person |
+| `answers.entries[].id` | the pending entry's id |
+| `answers.entries[].task_id` | its task, or null |
+| `answers.entries[].project` | its project |
+| `answers.entries[].question` | the question, as asked |
+| `answers.entries[].asked_at` | when it was asked (Issue 2387) |
+| `answers.entries[].version` | a version that changes when the question changes (Issue 2387) |
+| `answers.entries[].age_s` | seconds since it was asked |
+| `answers.entries[].row` | the entry's row (title, detail, state, bar) |
+| `answers.entries[].row.title` | the row's title |
+| `answers.entries[].row.state` | the row's state key |
+| `merges` | the merges that wait for the person's approval |
+| `merges[].id` | the pending entry's id |
+| `merges[].repo` | the repository |
+| `merges[].pr` | the pull request's number |
+| `merges[].head` | the head commit the approval is bound to |
+| `merges[].method` | the merge method |
+| `merges[].verdict` | the gate's verdict |
+| `merges[].warnings` | the warnings, in English |
+| `merges[].asked_at` | when it was asked (Issue 2387) |
+| `merges[].version` | its question's version (Issue 2387) |
+| `band.rows` | the tasks that need attention now |
+| `failures.rows` | the failed tasks |
+| `failures.rows[].task_id` | the task |
+| `failures.rows[].project` | its project |
+| `failures.rows[].kind` | what kind of failure |
+| `failures.rows[].row.state` | the row's state key |
+| `ranges` | the ranges of work |
+| `ranges[].id` | the range's id |
+| `ranges[].project` | its project |
+| `ranges[].status` | its status |
+| `ranges[].items` | its Issues |
+| `ranges[].items[].issue` | the Issue's number |
+| `ranges[].items[].place` | where the Issue is (landed, closed, waiting_person, review, in_work, not_in, skipped) |
+| `ranges[].items[].task_id` | the task working on it, or null |
+| `ranges[].items[].pr` | its pull request, or null |
+| `ranges[].items[].row.state` | the row's state key |
+| `ready.rows` | the Issues makiba could start next |
+| `ready.rows[].ref` | the Issue as `repo#N` |
+| `ready.rows[].issue` | the Issue's number |
+| `ready.rows[].repo` | the repository |
+| `ready.not_ready` | the Issues the scan left out |
+| `ready.not_ready[].ref` | the Issue as `repo#N` |
+| `ready.not_ready[].kind` | why it was left out, as a key |
+| `ready.not_ready[].reason` | the reason, as recorded |
+| `ready.not_ready[].blocked_by` | the Issues it waits for, as `{repo, issue, open, alone}`, or null (interface 3, Issue 2386) |
+| `one_off` | the tasks that belong to no range |
+| `one_off[].task_id` | the task |
+| `one_off[].project` | its project |
+| `one_off[].status` | its status |
+| `pull_requests` | the pull requests makiba watches |
+| `pull_requests[].repo` | the repository |
+| `pull_requests[].pr` | the number |
+| `pull_requests[].task_id` | the task |
+| `pull_requests[].ci` | the CI result, or null |
+| `pull_requests[].state` | open, merged or closed |
+| `projects` | the projects |
+| `projects[].slug` | the project's slug |
+| `projects[].repo` | its repository, or null |
