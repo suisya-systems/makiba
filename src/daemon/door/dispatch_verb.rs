@@ -122,8 +122,9 @@ pub(super) fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRea
     let refs = super::belt::named::refs(body, n);
     let asks = super::belt::named::asks_ledger(body);
     if !refs.is_empty() || asks {
-        let (mut read, mut unread) = (Vec::new(), Vec::new());
-        for m in refs.into_iter().take(super::belt::named::MAX_NAMED) {
+        let mut read = Vec::new();
+        let (refs, mut unread) = super::belt::named::limit(refs);
+        for m in refs {
             let left = ISSUE_READ_TIMEOUT.saturating_sub(started.elapsed());
             let got = if left.is_zero() {
                 Err("gh timed out".to_string())

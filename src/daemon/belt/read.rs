@@ -903,8 +903,9 @@ pub(super) fn read(
         if refs.is_empty() && !asks {
             continue;
         }
-        let (mut read, mut unread) = (Vec::new(), Vec::new());
-        for n in refs.into_iter().take(crate::daemon::belt::named::MAX_NAMED) {
+        let mut read = Vec::new();
+        let (refs, mut unread) = crate::daemon::belt::named::limit(refs);
+        for n in refs {
             let found = snapshot.iter().find(|o| o["number"].as_i64() == Some(n));
             let v = match found {
                 Some(v) => Some(v.clone()),

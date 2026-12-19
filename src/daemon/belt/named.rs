@@ -62,21 +62,37 @@ pub(in crate::daemon) fn gh_comments(v: &Value) -> Vec<Value> {
             cs.iter()
                 .map(|c| {
                     json!({"author": c["author"]["login"].as_str().unwrap_or("-"),
-                           "at": c["createdAt"], "body": cut(c["body"].as_str().unwrap_or(""))})
+                           "at": c["createdAt"], "body": c["body"]})
                 })
                 .collect()
         })
         .unwrap_or_default()
 }
 
-/// Issue `n` of a `gh` read (`title`, `body`, `comments`) as a brief carries an Issue.
+/// Issue `n` of a `gh` read (`title`, `body`, `comments`) as a brief carries an Issue named by
+/// another: its body and each comment cut at `MAX_TEXT` (the dispatched Issue's own text is not).
 pub(in crate::daemon) fn issue_of(n: i64, v: &Value) -> String {
+    let mut comments = gh_comments(v);
+    for c in &mut comments {
+        c["body"] = Value::String(cut(c["body"].as_str().unwrap_or("")));
+    }
     super::fill::issue_text(
         n,
         v["title"].as_str().unwrap_or(""),
         &cut(v["body"].as_str().unwrap_or("")),
-        &gh_comments(v),
+        &comments,
     )
+}
+
+/// The first `MAX_NAMED` of `refs` to be read, and the rest as unread with the limit said.
+pub(in crate::daemon) fn limit(mut refs: Vec<i64>) -> (Vec<i64>, Vec<(i64, String)>) {
+    let rest = if refs.len() > MAX_NAMED {
+        refs.split_off(MAX_NAMED)
+    } else {
+        Vec::new()
+    };
+    let why = format!("a brief carries at most {MAX_NAMED} named Issues");
+    (refs, rest.into_iter().map(|n| (n, why.clone())).collect())
 }
 
 /// The goal ledger's text for a brief: `Ok(text)`, or why makibad has none.
@@ -154,6 +170,27 @@ mod tests {
         let long = "x".repeat(MAX_TEXT + 5);
         assert!(cut(&long).ends_with("ask the secretary for the rest]"));
         assert_eq!(cut("short"), "short");
+    }
+
+    #[test]
+    fn a_thirteenth_reference_is_named_as_unread() {
+        let (read, unread) = limit((1..=13).collect());
+        assert_eq!(read.len(), MAX_NAMED);
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].0, 13);
+        assert!(unread[0].1.contains("at most 12"));
+    }
+
+    #[test]
+    fn the_dispatched_issues_own_comments_are_not_cut_but_a_named_ones_are() {
+        let long = "y".repeat(MAX_TEXT + 5);
+        let v = json!({"title": "t", "body": "b", "comments": [{"author": {"login": "a"},
+                       "createdAt": "x", "body": long}]});
+        assert_eq!(
+            gh_comments(&v)[0]["body"].as_str().unwrap().len(),
+            MAX_TEXT + 5
+        );
+        assert!(issue_of(3, &v).contains("ask the secretary for the rest"));
     }
 
     #[test]
