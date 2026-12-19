@@ -699,6 +699,26 @@ fn excluded_note(issue: &Value, open_blocking: &[QualRef], collapse: Option<&str
     format!("{} still open", refs.join(", "))
 }
 
+/// What would still hold a blocked Issue back once its blockers are closed, of the reasons the
+/// scan reads after its blockers (Issue 2386), by name: a blocked or on-hold label (`label`), a
+/// `Test only:` line (`test_only`), and, when the scan ranks by goal ledgers, a goal clause it
+/// cannot read (`goal_clause_unreadable`). Reasons of the whole repository (no goal ledger) are
+/// not the Issue's and are not named here.
+fn held_besides(issue: &Value, by_goals: bool) -> Vec<&'static str> {
+    let body = issue.get("body").and_then(Value::as_str).unwrap_or("");
+    let mut held = Vec::new();
+    if has_block_label(issue) {
+        held.push("label");
+    }
+    if test_only_line(body).is_some() {
+        held.push("test_only");
+    }
+    if by_goals && goals::goal_clause_unreadable(body).is_some() {
+        held.push("goal_clause_unreadable");
+    }
+    held
+}
+
 fn merged_note(d: &Done, collapse: Option<&str>) -> String {
     format!(
         "{} merged into {} (a merge outside the default branch fires no GitHub auto-close, so the Issue stays open)",
@@ -960,6 +980,10 @@ pub fn scan_repos_with(
                     "issue": number,
                     "title": issue.get("title").cloned().unwrap_or(Value::Null),
                     "blocking_refs": open_blocking.iter().map(|r| ref_to_json(r, collapse_repo)).collect::<Vec<_>>(),
+                    // Issue 2386: every ref, open or not, and what else would hold it back once
+                    // its blockers are closed.
+                    "all_blocking_refs": all.iter().map(|r| ref_to_json(r, collapse_repo)).collect::<Vec<_>>(),
+                    "held_besides": held_besides(issue, goals.is_some()),
                     "note": excluded_note(issue, &open_blocking, collapse_repo),
                 }));
                 continue;
