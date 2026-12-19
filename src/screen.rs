@@ -2918,9 +2918,48 @@ fn ready(c: &Ctx) -> Value {
         add_words(&mut entry, own, &k["title"]);
         rows.push(entry);
     }
+    // Issue 2397: the Issues no lane or range takes while their `Needs the person` line stands,
+    // counted apart from the not ready ones, with what each needs. It is read from the newest
+    // scan's record, so it stays across a renewal of the secretary.
+    // One Issue of a repository shared by several projects is one Issue: its projects are listed.
+    let mut person_issues: Vec<(String, &Value, Vec<String>)> = Vec::new();
+    for e in arr(&nw["left_out"])
+        .iter()
+        .filter(|e| e["kind"] == "needs_person" && e["issue"].is_i64())
+    {
+        let key = format!(
+            "{}#{}",
+            str_of(&e["repo"]).unwrap_or("").to_ascii_lowercase(),
+            e["issue"]
+        );
+        let project = str_of(&e["project"]).map(String::from);
+        match person_issues.iter_mut().find(|(k, _, _)| *k == key) {
+            Some((_, _, ps)) => ps.extend(project),
+            None => person_issues.push((key, e, project.into_iter().collect())),
+        }
+    }
+    let needs_person: Vec<Value> = person_issues
+        .into_iter()
+        .map(|(_, e, mut ps)| {
+            ps.sort();
+            ps.dedup();
+            let own = c.words(str_of(&e["repo"]), &e["issue"], &e["title"]);
+            let reference = match (ps.first(), str_of(&e["repo"])) {
+                (Some(p), _) => format!("{p}#{}", e["issue"]),
+                (None, Some(r)) => format!("{r}#{}", e["issue"]),
+                _ => String::new(),
+            };
+            let mut entry = json!({
+                "ref": reference, "project": ps.first(), "projects": ps, "repo": e["repo"],
+                "issue": e["issue"], "title": own_title(own, &e["title"]), "what": e["what"],
+            });
+            add_words(&mut entry, own, &e["title"]);
+            entry
+        })
+        .collect();
     let with_issue: Vec<&Value> = arr(&nw["left_out"])
         .iter()
-        .filter(|e| !e["issue"].is_null())
+        .filter(|e| !e["issue"].is_null() && e["kind"] != "needs_person")
         .collect();
     let without: Vec<&Value> = arr(&nw["left_out"])
         .iter()
@@ -2956,6 +2995,7 @@ fn ready(c: &Ctx) -> Value {
     json!({
         "state": state, "words": words, "rows": rows, "held": held,
         "not_listed": not_listed, "not_listed_words": listed_words(not_listed),
+        "needs_person_count": needs_person.len(), "needs_person": needs_person,
         "not_ready": merged_left_out(c, &with_issue),
         "left_out_not_listed": lo_not_listed, "left_out_not_listed_words": listed_words(lo_not_listed),
         "unranked": merged_left_out(c, &without),

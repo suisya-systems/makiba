@@ -59,7 +59,9 @@ name differs only in case (`Example-Org/Repo.md`) is reported as an error, not r
    first, then those with no such line (or another word), then those with `Triage: backlog`. An
    Issue with a line starting `Test only:` is no candidate while that line stands: it waits for the
    owner's decision on test-only changes, and the scan lists it in `excluded_test_only` with the
-   line.
+   line. An Issue with a line starting `Needs the person:` (Issue 2397) is no candidate either, and
+   no triage lane or range dispatches it: the scan lists it in `excluded_needs_person` with what the
+   line says it waits for.
 3. Within one of these, candidates are ordered by that clause (those naming `G1` first), and within
    one clause by the carried order (priority label, follow-up of a recent merge, parallelizable when workers are
    free, smaller effort, milestone, most recently updated). The order is made over all candidates

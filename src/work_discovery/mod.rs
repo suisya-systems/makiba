@@ -514,6 +514,19 @@ pub fn test_only_line(body: &str) -> Option<&str> {
     line_of(body, "test only:").map(|(l, _)| l)
 }
 
+/// What a `Needs the person:` line of an Issue body says its work waits for, whole and trimmed
+/// ("(not said)" when the line says nothing): while the line stands, the Issue waits for an input
+/// only the person can give, and no lane, range or scan takes it (Issue 2397).
+pub fn needs_person_line(body: &str) -> Option<String> {
+    line_of(body, "needs the person:").map(|(_, what)| {
+        if what.is_empty() {
+            "(not said)".to_string()
+        } else {
+            what.to_string()
+        }
+    })
+}
+
 /// Sort by the triage tier, then `sort_key`, number them from 1 and keep `top_n` (all when
 /// negative): `(top, cut)`.
 pub fn rank_candidates(
@@ -877,6 +890,7 @@ pub fn scan_repos_with(
     let mut excluded_merged = Vec::new();
     let mut excluded_unreadable = Vec::new();
     let mut excluded_test_only = Vec::new();
+    let mut excluded_needs_person = Vec::new();
     let mut warnings = Vec::new();
     let mut seen: HashSet<QualRef> = HashSet::new();
     for b in bundles {
@@ -899,6 +913,17 @@ pub fn scan_repos_with(
                     }));
                     continue;
                 }
+            }
+            // An Issue whose work waits on an input only the person can give (Issue 2397) is
+            // listed for that, before any other reason (a dependency, a label) can hide it.
+            if let Some(what) =
+                needs_person_line(issue.get("body").and_then(Value::as_str).unwrap_or(""))
+            {
+                excluded_needs_person.push(json!({
+                    "repo": disp_repo(repo, collapse_repo), "issue": number, "line": what,
+                    "title": issue.get("title").cloned().unwrap_or(Value::Null),
+                }));
+                continue;
             }
             if let Some(line) = unparsed_dependency_line(&dependency_text(issue)) {
                 warnings.push(json!({
@@ -990,6 +1015,7 @@ pub fn scan_repos_with(
     excluded_merged.sort_by_cached_key(excl_key);
     excluded_unreadable.sort_by_cached_key(excl_key);
     excluded_test_only.sort_by_cached_key(excl_key);
+    excluded_needs_person.sort_by_cached_key(excl_key);
     excluded_clause.sort_by_cached_key(excl_key);
     let t = truncated.copied().unwrap_or_default();
     json!({
@@ -1005,6 +1031,7 @@ pub fn scan_repos_with(
         "excluded_dependency_unreadable": excluded_unreadable,
         "excluded_goal_clause_unreadable": excluded_clause,
         "excluded_test_only": excluded_test_only,
+        "excluded_needs_person": excluded_needs_person,
         "dependency_warnings": warnings,
         "excluded_merged": excluded_merged,
         "base_branch_scan": base_branch_scan,
