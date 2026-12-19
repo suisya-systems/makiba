@@ -384,7 +384,17 @@ fn paths(v: &Value, prefix: &str, out: &mut BTreeSet<String>) {
 
 #[test]
 fn the_next_work_table_of_the_spec_is_what_is_printed() {
-    let found = Org::scanned("shape", true, &[issue(81, "One", NAMES_G1)]);
+    // Issue 2386: #83 waits for #81, open, and #84 for #70, not open, so that both lists print
+    // their `blocked_by` entries.
+    let found = Org::scanned(
+        "shape",
+        true,
+        &[
+            issue(81, "One", NAMES_G1),
+            issue(83, "Three", &format!("Depends on #81\n\n{NAMES_G1}")),
+            issue(84, "Four", &format!("Depends on #70\n\n{NAMES_G1}")),
+        ],
+    );
     let none = Org::scanned("shapeless", false, &[issue(82, "Two", "x")]);
     let mut printed = BTreeSet::new();
     paths(&found.next_work(), "next_work", &mut printed);

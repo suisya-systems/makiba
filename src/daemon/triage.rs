@@ -1706,7 +1706,8 @@ fn shown(o: &Outcome, goals: &Path) -> Value {
                    "why": why.join("; "), "size": c["effort"],
                    "size_estimated": c["effort_estimated"],
                    "recommended": rec["repo"] == c["repo"] && rec["issue"] == c["issue"],
-                   "forwarded": forwarded.iter().any(|f| f["repo"] == c["repo"] && f["issue"] == c["issue"])});
+                   "forwarded": forwarded.iter().any(|f| f["repo"] == c["repo"] && f["issue"] == c["issue"]),
+                   "blocked_by": blocked_by(&c["repo"], &c["blocking_refs"], &json!([]), false)});
             if say_facts {
                 row["why_facts"] = json!({"priority": c["priority"],
                     "recent_merge": c["unblocked_by_recent_merge"],
@@ -1842,6 +1843,43 @@ fn shown(o: &Outcome, goals: &Path) -> Value {
         v.truncate(RECORD_MAX);
         n
     };
+    // Issue 2386: the blockers of each entry whose blockers the scan read, null for every other
+    // entry. A repository whose goal ledger is missing or cannot be used ranks none of its
+    // Issues, so no blocker of one is the last thing holding it back. Matched by the repository's
+    // name; the error of an unknown repository (no name) holds only an entry with no name.
+    let ledger_holds = |repo: &Value| {
+        ["goal_unset_repos", "goal_errors"].iter().any(|k| {
+            arr(&gr[*k])
+                .iter()
+                .any(|u| match (u["repo"].as_str(), repo.as_str()) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    (None, None) => true,
+                    _ => false,
+                })
+        })
+    };
+    let find = |list: &str, e: &Value| {
+        arr(&scan[list])
+            .into_iter()
+            .find(|b| b["repo"] == e["repo"] && b["issue"] == e["issue"])
+    };
+    for e in &mut left_out {
+        e["blocked_by"] = match e["kind"].as_str() {
+            Some("blocked" | "put_aside") => find("excluded_blocked", e).map(|b| {
+                let held = !arr(&b["held_besides"]).is_empty() || ledger_holds(&b["repo"]);
+                blocked_by(
+                    &b["repo"],
+                    &b["all_blocking_refs"],
+                    &b["blocking_refs"],
+                    held,
+                )
+            }),
+            Some("goal_clause_unreadable") => find("excluded_goal_clause_unreadable", e)
+                .map(|b| blocked_by(&b["repo"], &b["blocking_refs"], &json!([]), true)),
+            _ => None,
+        }
+        .unwrap_or(Value::Null);
+    }
     // What a `needs_person` entry waits for, apart from its sentence, for the screen's count.
     for e in left_out.iter_mut().filter(|e| e["kind"] == "needs_person") {
         e["what"] = json!(
@@ -1854,6 +1892,37 @@ fn shown(o: &Outcome, goals: &Path) -> Value {
     let (nc, nl) = (over(&mut candidates), over(&mut left_out));
     json!({"candidates": candidates, "left_out": left_out, "input_truncated": input.join(","),
            "candidates_not_recorded": nc, "left_out_not_recorded": nl})
+}
+
+/// The blockers of an Issue of `repo` as the read surface shows them (Issue 2386): each ref of
+/// `refs` (a bare number, of `repo`, or `"owner/name#N"`) as `{repo, issue, open, alone}`. `open`:
+/// it is among `open_refs`, the blockers the scan read as open. `alone`: it is the Issue's one open
+/// blocker and nothing else the scan reads from the Issue or its repository's goal ledger holds
+/// the Issue back (`held`: a label, a `Test only:` line, a goal clause it cannot read, a missing or
+/// unusable goal ledger). Not foreseen: a merged pull request that already built the Issue, which
+/// `scan` searches for only among the candidates.
+fn blocked_by(repo: &Value, refs: &Value, open_refs: &Value, held: bool) -> Value {
+    let open_refs = open_refs.as_array().map_or(&[][..], Vec::as_slice);
+    let open_count = open_refs.len();
+    let rows: Vec<Value> = refs
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|r| {
+            let (owner_repo, issue) = match (r.as_i64(), r.as_str()) {
+                (Some(n), _) => (repo.clone(), n),
+                (None, Some(s)) => {
+                    let (o, n) = s.rsplit_once('#')?;
+                    (json!(o), n.parse().ok()?)
+                }
+                _ => return None,
+            };
+            let open = open_refs.contains(r);
+            Some(json!({"repo": owner_repo, "issue": issue, "open": open,
+                        "alone": open && open_count == 1 && !held}))
+        })
+        .collect();
+    json!(rows)
 }
 
 /// The start of the reason of a `needs_person` entry (Issue 2397); what follows is what it needs.

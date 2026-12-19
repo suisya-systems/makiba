@@ -42,7 +42,13 @@ use std::collections::{BTreeMap, HashSet};
 /// 2, added (Issue 2174): `answers.explain_words`, and of each answer and merge entry `explain`
 /// and, where it takes the person's explain, `lines.explain`.
 /// 2, filled (Issue 1272): `row.age_words` and `top.updated_words`, null before.
-pub const INTERFACE: i64 = 2;
+/// 3 (Issue 2386): each row of `ready.not_ready` and `ready.held` carries `blocked_by`, the Issues
+/// its dependency lines name as `{repo, issue, open, alone}`, null when the scan did not read
+/// them; `alone` marks the one open blocker of a row that nothing else the scan reads holds back
+/// (no label, `Test only:` line, unreadable goal clause or missing goal ledger; a merged pull
+/// request that already built the Issue is not foreseen).
+/// Nothing else is renamed or removed.
+pub const INTERFACE: i64 = 3;
 
 /// The places of a range's items, in the order the band and the counts show them (screen.md 3.3).
 pub const PLACE_ORDER: [&str; 7] = [
@@ -2821,9 +2827,27 @@ fn merged_left_out(c: &Ctx, entries: &[&Value]) -> Vec<Value> {
                 "title": own_title(own, &e["title"]),
                 "kind": kind, "words": notready_words(c, kind), "reason": e["reason"],
                 "projects": ps,
+                // Issue 2386: as the scan recorded them, null where it did not read them.
+                "blocked_by": blockers_of(e),
             });
             add_words(&mut entry, own, &e["title"]);
             entry
+        })
+        .collect()
+}
+
+/// The blockers of a scan entry (Issue 2386), each `{repo, issue, open, alone}` as the scan
+/// recorded them (`alone`: the one open blocker nothing else the scan reads holds the Issue
+/// beside, `triage::blocked_by`);
+/// null when the scan did not read them, also for a scan recorded before Issue 2386.
+fn blockers_of(e: &Value) -> Value {
+    let Some(list) = e["blocked_by"].as_array() else {
+        return Value::Null;
+    };
+    list.iter()
+        .map(|b| {
+            json!({"repo": b["repo"], "issue": b["issue"],
+                        "open": b["open"] == true, "alone": b["alone"] == true})
         })
         .collect()
 }
@@ -2882,7 +2906,8 @@ fn ready(c: &Ctx) -> Value {
         if let Some(r) = holder {
             let p = str_of(&r["project"]).unwrap_or("");
             let mut entry = json!({"ref": format!("{p}#{issue}"), "range_id": r["id"],
-                                   "project": p, "issue": issue, "title": title});
+                                   "project": p, "issue": issue, "title": title,
+                                   "blocked_by": blockers_of(k)});
             add_words(&mut entry, own, &k["title"]);
             held.push(entry);
             continue;

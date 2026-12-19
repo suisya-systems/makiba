@@ -293,7 +293,7 @@ fn a5_nothing_else_of_the_model_changes() {
     }
     assert_eq!(removed, 4, "two entries of each task with an Issue");
     assert_eq!(with, model(&before));
-    assert_eq!(screen::INTERFACE, 2);
+    assert_eq!(screen::INTERFACE, 3);
 }
 
 #[test]

@@ -316,7 +316,7 @@ fn the_model_lists_the_entry_with_its_fields_from_the_record() {
         json!(Words::new("en").get("merge.approve")),
         "{ctl}"
     );
-    assert_eq!(screen::INTERFACE, 2);
+    assert_eq!(screen::INTERFACE, 3);
 }
 
 #[test]

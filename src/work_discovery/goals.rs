@@ -376,6 +376,8 @@ pub fn goal_rank(
             excluded.push(json!({
                 "repo": field("repo"), "issue": field("issue"), "title": field("title"),
                 "line": line,
+                // Issue 2386: the refs its dependency lines name, every one read as not open.
+                "blocking_refs": field("blocking_refs"),
             }));
             continue;
         }

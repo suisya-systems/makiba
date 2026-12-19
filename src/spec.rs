@@ -1221,6 +1221,23 @@ pub const NEXT_WORK_FIELDS: &[(&str, &str)] = &[
         "whether the notice lists it",
     ),
     (
+        "next_work.candidates[].blocked_by[].repo",
+        "the repository of an Issue its dependency lines name",
+    ),
+    (
+        "next_work.candidates[].blocked_by[].issue",
+        "that Issue's number",
+    ),
+    (
+        "next_work.candidates[].blocked_by[].open",
+        "whether the scan read it as open (never, for a candidate)",
+    ),
+    (
+        "next_work.candidates[].blocked_by[].alone",
+        "as for left_out: the one open blocker with nothing else the scan reads holding the \
+         Issue; always false here, a candidate has no open blocker",
+    ),
+    (
         "next_work.candidates_not_recorded",
         "the candidates past the recorded bound",
     ),
@@ -1242,6 +1259,28 @@ pub const NEXT_WORK_FIELDS: &[(&str, &str)] = &[
     ),
     ("next_work.left_out[].kind", "the kind of reason"),
     ("next_work.left_out[].reason", "what to do about it"),
+    (
+        "next_work.left_out[].blocked_by",
+        "the Issues its dependency lines name, null when the scan did not read them",
+    ),
+    (
+        "next_work.left_out[].blocked_by[].repo",
+        "the repository of such an Issue",
+    ),
+    (
+        "next_work.left_out[].blocked_by[].issue",
+        "that Issue's number",
+    ),
+    (
+        "next_work.left_out[].blocked_by[].open",
+        "whether the scan read it as open",
+    ),
+    (
+        "next_work.left_out[].blocked_by[].alone",
+        "whether it is the one open blocker and nothing else the scan reads holds the Issue: no \
+         label, Test only: line, unreadable goal clause or missing goal ledger; a merged pull \
+         request that already built the Issue is not foreseen",
+    ),
     (
         "next_work.left_out_not_recorded",
         "the entries past the recorded bound",
