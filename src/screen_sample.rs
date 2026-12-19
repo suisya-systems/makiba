@@ -339,6 +339,10 @@ mod tests {
             "/ready/needs_person",
             "/ranges[]/proposal/would_start",
             "/ranges[]/items",
+            "/ranges[]/statement/lines",
+            "/ranges[]/report/landed",
+            "/ranges[]/report/unlanded",
+            "/ranges[]/report/waiting",
         ] {
             assert!(full.contains(part), "no entry under {part}");
         }
