@@ -17,8 +17,9 @@
 //! - A word file is a path a word list entry covers whose extension is one of `WORD_EXTS`.
 //! - A comment-only change is decided for Rust alone: both blobs lex as `proc_macro2` tokens, which
 //!   drop plain comments and whitespace and keep doc comments as `#[doc]` attributes, and print
-//!   the same; when a token moved, the file must also call no macro outside `PLACELESS_MACROS`
-//!   and name no `Location`, since those can read a token's place as a value. A place reported
+//!   the same; when a token moved, the file must also call no macro at all, carry no attribute
+//!   outside `PLACELESS_ATTRIBUTES` and name no `Location`, since those can read a token's place
+//!   as a value. A place reported
 //!   through a `#[track_caller]` function is where a log records its source location, which is not
 //!   behaviour by that alone. Any other file is code.
 
@@ -199,55 +200,62 @@ fn places(tokens: proc_macro2::TokenStream) -> Vec<(usize, usize, usize, usize)>
     out
 }
 
-/// The macros of the standard library (and `serde_json::json`) whose expansion reads no place in
-/// the source as a value; a panic's reported place is where a log records its source location,
-/// which is not behaviour by that alone.
-const PLACELESS_MACROS: &[&str] = &[
-    "format",
-    "format_args",
-    "write",
-    "writeln",
-    "print",
-    "println",
-    "eprint",
-    "eprintln",
-    "vec",
-    "matches",
-    "assert",
-    "assert_eq",
-    "assert_ne",
-    "debug_assert",
-    "debug_assert_eq",
-    "debug_assert_ne",
-    "panic",
-    "unreachable",
-    "todo",
-    "unimplemented",
-    "concat",
-    "stringify",
-    "json",
+/// The built-in attributes that read no place in the source: a macro of the crate cannot take
+/// these names, and none of them expands to code that reads a span. Any other attribute (a
+/// `derive`, `cfg_attr`, a procedural attribute) may run a macro that reads a span's line.
+const PLACELESS_ATTRIBUTES: &[&str] = &[
+    "doc",
+    "allow",
+    "warn",
+    "deny",
+    "forbid",
+    "expect",
+    "cfg",
+    "inline",
+    "must_use",
+    "non_exhaustive",
+    "repr",
+    "deprecated",
+    "test",
 ];
 
-/// Whether `tokens` may read a place in their source as a value: any `Location`
-/// (`std::panic::Location::caller()` and the like), or any macro call (a name, `!`, then a group)
-/// other than `PLACELESS_MACROS`, such as `line!`, `column!` or a macro of the crate that wraps
-/// them, at any depth.
+/// Whether `tokens` may read a place in their source as a value, at any depth: any `Location`
+/// (`std::panic::Location::caller()` and the like); any macro call (a name, `!`, then a group),
+/// whatever its name, since a macro of the crate may take any name and wrap `line!()`; or any
+/// attribute other than `PLACELESS_ATTRIBUTES`.
 fn reads_place(tokens: proc_macro2::TokenStream) -> bool {
-    use proc_macro2::TokenTree;
+    use proc_macro2::{Delimiter, TokenTree};
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     for (i, t) in trees.iter().enumerate() {
         match t {
             TokenTree::Group(g) if reads_place(g.stream()) => return true,
             TokenTree::Ident(id) => {
-                let name = id.to_string();
-                if name == "Location" {
+                if *id == "Location" {
                     return true;
                 }
                 let bang =
                     matches!(trees.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
                 let call = matches!(trees.get(i + 2), Some(TokenTree::Group(_)));
-                if bang && call && !PLACELESS_MACROS.contains(&name.as_str()) {
+                if bang && call {
                     return true;
+                }
+            }
+            TokenTree::Punct(p) if p.as_char() == '#' => {
+                // `#[...]` or `#![...]`: the attribute's first name.
+                let at = match trees.get(i + 1) {
+                    Some(TokenTree::Punct(b)) if b.as_char() == '!' => i + 2,
+                    _ => i + 1,
+                };
+                if let Some(TokenTree::Group(g)) = trees.get(at)
+                    && g.delimiter() == Delimiter::Bracket
+                {
+                    let name = match g.stream().into_iter().next() {
+                        Some(TokenTree::Ident(n)) => n.to_string(),
+                        _ => String::new(),
+                    };
+                    if !PLACELESS_ATTRIBUTES.contains(&name.as_str()) {
+                        return true;
+                    }
                 }
             }
             _ => {}
@@ -337,9 +345,15 @@ mod tests {
             "fn f() -> u32 { core::column!() }",
             "fn f() -> u32 { std::panic::Location::caller().line() }",
             "mod m { fn f() -> u32 { [line ! ()][0] } }",
-            // A macro of the crate, defined elsewhere, may wrap `line!()`.
+            // A macro of the crate, defined elsewhere, may wrap `line!()`, whatever its name.
             "fn f() -> u32 { here!() }",
             "fn f() -> u32 { crate::here![] }",
+            "use crate::println; fn f() { println!(\"x\") }",
+            "fn f() -> u32 { json!({}) }",
+            // A derive or a procedural attribute may read a span's line.
+            "#[derive(Here)] struct S;",
+            "#[crate::here] fn f() {}",
+            "#[cfg_attr(test, here)] fn f() {}",
         ] {
             let moved = format!("// A comment that moves it.\n{body}");
             assert_eq!(same_tokens(body, &moved), None, "{body}");
@@ -355,8 +369,9 @@ mod tests {
 
     #[test]
     fn a_comment_elsewhere_is_the_same_tokens() {
-        let a = "// one\nfn line_count(line: u32) -> String { format!(\"{line}\") }";
-        let b = "// two\n/* more */\nfn line_count(line: u32) -> String { format!(\"{line}\") }";
+        let a =
+            "// one\n/// Counts.\n#[allow(dead_code)]\nfn line_count(line: u32) -> u32 { line }";
+        let b = "// two\n/* more */\n/// Counts.\n#[allow(dead_code)]\nfn line_count(line: u32) -> u32 { line }";
         assert_eq!(same_tokens(a, b), Some(true));
         let c = "// one\nfn f(a: u32, b: u32) -> bool { a != (b) }";
         assert_eq!(same_tokens(c, &format!("// two\n{c}")), Some(true));
