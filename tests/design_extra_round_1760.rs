@@ -1,8 +1,10 @@
 //! Issue 1760: when the third design round left no Blocker, the design states a fix for each Major
 //! left (under `Fixes:`), and its `Files:` touch no trust boundary and no existing test, makibad
 //! runs one more design round itself, past the cap of 3, and records why. A Blocker, a Major with
-//! no stated fix, a file on a trust path or an existing test, or a second extra round is asked as
-//! today: the round is refused with REVIEW_ROUND_DENIED and the design goes to the person.
+//! no stated fix, or a second extra round is asked as today: the round is refused with
+//! REVIEW_ROUND_DENIED and the design goes to the person. A file on a trust path or an existing
+//! test, or a Major the extra round left, with each fix stated, gets no round either: the call
+//! answers `fix-unread` (Issue 2417), and the design still goes to the person for its approval.
 //!
 //! The door runs in this process on the stand-in base and is called as a tool, as an agent's MCP
 //! call is. No model is called: the readers are stand-in scripts this test writes (the same shape
@@ -419,8 +421,11 @@ fn an_extra_round_that_leaves_a_major_is_put_to_the_person() {
     o.extra(&fixed(), 0, 1);
     let v = o.escalate_design();
     assert_eq!(v["status"], "escalated", "{v}");
-    denied(&o.design(&fixed()));
+    // Issue 2417: with the Major's fix stated, the call answers `fix-unread`; no round runs.
+    let v = o.design(&fixed()).unwrap();
+    assert_eq!(v["verdict"], "fix-unread", "{v}");
     assert_eq!(o.started().len(), 4);
+    assert_eq!(reviews(&o.other), 4);
 }
 
 #[test]
@@ -436,6 +441,14 @@ fn a_design_on_a_trust_path_or_an_existing_test_is_put_to_the_person() {
             &["src/plain.rs", file],
             &["the Major on the missing case: the test adds that case"],
         );
+        // Issue 2417: no extra round runs; the call answers `fix-unread` once, and the design
+        // goes to the person for its approval.
+        let v = o.design(&n).unwrap();
+        assert_eq!(v["verdict"], "fix-unread", "{v}");
+        assert_eq!(o.started().len(), 3);
+        assert_eq!(reviews(&o.other), 3);
+        let v = o.escalate_design();
+        assert_eq!(v["status"], "escalated", "{v}");
         o.refused_as_today(&n);
     }
 }
