@@ -82,11 +82,11 @@ Paths are from `model`; `[]` stands for each entry of a list.
 | `ranges[].items[].pr` | its pull request, or null |
 | `ranges[].items[].row.state` | the row's state key |
 | `ready.rows` | the Issues makiba could start next |
-| `ready.rows[].ref` | the Issue as `repo#N` |
+| `ready.rows[].ref` | the Issue as `<project slug>#N`, or `<repo>#N` where it has no project |
 | `ready.rows[].issue` | the Issue's number |
 | `ready.rows[].repo` | the repository |
 | `ready.not_ready` | the Issues the scan left out |
-| `ready.not_ready[].ref` | the Issue as `repo#N` |
+| `ready.not_ready[].ref` | the Issue as `<project slug>#N`, or `<repo>#N` where it has no project |
 | `ready.not_ready[].kind` | why it was left out, as a key |
 | `ready.not_ready[].reason` | the reason, as recorded |
 | `ready.not_ready[].blocked_by` | the Issues it waits for, as `{repo, issue, open, alone}`, or null (interface 3, Issue 2386) |
