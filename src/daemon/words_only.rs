@@ -17,7 +17,10 @@
 //! - A word file is a path a word list entry covers whose extension is one of `WORD_EXTS`.
 //! - A comment-only change is decided for Rust alone: both blobs lex as `proc_macro2` tokens, which
 //!   drop plain comments and whitespace and keep doc comments as `#[doc]` attributes, and print
-//!   the same. Any other file is code.
+//!   the same; when a token moved, the file must also call no macro outside `PLACELESS_MACROS`
+//!   and name no `Location`, since those can read a token's place as a value. A place reported
+//!   through a `#[track_caller]` function is where a log records its source location, which is not
+//!   behaviour by that alone. Any other file is code.
 
 use super::design_approval;
 use super::gate;
@@ -159,45 +162,95 @@ fn classify_inner(
     Some(out)
 }
 
-/// Whether two Rust sources lex to the same tokens; `None` when either does not lex, or when
-/// either reads its own place in the source (`reads_place`): there a moved line is a changed value.
+/// Whether two Rust sources lex to the same tokens; `None` when either does not lex, or when the
+/// tokens moved (a line or column of one differs) and either may read its place in the source
+/// (`reads_place`): there a moved token can be a changed value. Tokens that keep every place read
+/// the same places as before.
 fn same_tokens(old: &str, new: &str) -> Option<bool> {
     let a = old.parse::<proc_macro2::TokenStream>().ok()?;
     let b = new.parse::<proc_macro2::TokenStream>().ok()?;
-    if reads_place(a.clone()) || reads_place(b.clone()) {
+    if a.to_string() != b.to_string() {
+        return Some(false);
+    }
+    if places(a.clone()) != places(b.clone()) && (reads_place(a) || reads_place(b)) {
         return None;
     }
-    Some(a.to_string() == b.to_string())
+    Some(true)
 }
 
-/// Whether `tokens` read a place in their source as a value: the macros `line!` and `column!`, or
-/// any `Location` (`std::panic::Location::caller()` and the like), at any depth. A comment or a
-/// blank line added above them changes what they give, though the tokens stay the same.
-fn reads_place(tokens: proc_macro2::TokenStream) -> bool {
+/// The start and end of every token and group delimiter of `tokens`, in order.
+fn places(tokens: proc_macro2::TokenStream) -> Vec<(usize, usize, usize, usize)> {
     use proc_macro2::TokenTree;
-    let mut prev: Option<String> = None;
+    let at = |s: proc_macro2::Span| {
+        let (a, b) = (s.start(), s.end());
+        (a.line, a.column, b.line, b.column)
+    };
+    let mut out = Vec::new();
     for t in tokens {
         match t {
             TokenTree::Group(g) => {
-                if reads_place(g.stream()) {
-                    return true;
-                }
-                prev = None;
+                out.push(at(g.span_open()));
+                out.extend(places(g.stream()));
+                out.push(at(g.span_close()));
             }
-            TokenTree::Ident(i) => {
-                let name = i.to_string();
+            other => out.push(at(other.span())),
+        }
+    }
+    out
+}
+
+/// The macros of the standard library (and `serde_json::json`) whose expansion reads no place in
+/// the source as a value; a panic's reported place is where a log records its source location,
+/// which is not behaviour by that alone.
+const PLACELESS_MACROS: &[&str] = &[
+    "format",
+    "format_args",
+    "write",
+    "writeln",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "vec",
+    "matches",
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "panic",
+    "unreachable",
+    "todo",
+    "unimplemented",
+    "concat",
+    "stringify",
+    "json",
+];
+
+/// Whether `tokens` may read a place in their source as a value: any `Location`
+/// (`std::panic::Location::caller()` and the like), or any macro call (a name, `!`, then a group)
+/// other than `PLACELESS_MACROS`, such as `line!`, `column!` or a macro of the crate that wraps
+/// them, at any depth.
+fn reads_place(tokens: proc_macro2::TokenStream) -> bool {
+    use proc_macro2::TokenTree;
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    for (i, t) in trees.iter().enumerate() {
+        match t {
+            TokenTree::Group(g) if reads_place(g.stream()) => return true,
+            TokenTree::Ident(id) => {
+                let name = id.to_string();
                 if name == "Location" {
                     return true;
                 }
-                prev = Some(name);
-            }
-            TokenTree::Punct(p) => {
-                if p.as_char() == '!' && matches!(prev.as_deref(), Some("line" | "column")) {
+                let bang =
+                    matches!(trees.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
+                let call = matches!(trees.get(i + 2), Some(TokenTree::Group(_)));
+                if bang && call && !PLACELESS_MACROS.contains(&name.as_str()) {
                     return true;
                 }
-                prev = None;
             }
-            TokenTree::Literal(_) => prev = None,
+            _ => {}
         }
     }
     false
@@ -284,6 +337,9 @@ mod tests {
             "fn f() -> u32 { core::column!() }",
             "fn f() -> u32 { std::panic::Location::caller().line() }",
             "mod m { fn f() -> u32 { [line ! ()][0] } }",
+            // A macro of the crate, defined elsewhere, may wrap `line!()`.
+            "fn f() -> u32 { here!() }",
+            "fn f() -> u32 { crate::here![] }",
         ] {
             let moved = format!("// A comment that moves it.\n{body}");
             assert_eq!(same_tokens(body, &moved), None, "{body}");
@@ -291,10 +347,19 @@ mod tests {
     }
 
     #[test]
-    fn a_comment_elsewhere_is_the_same_tokens() {
-        let a = "// one\nfn line_count(line: u32) -> u32 { line }";
-        let b = "// two\n/* more */\nfn line_count(line: u32) -> u32 { line }";
+    fn a_comment_that_moves_no_token_is_decided_whatever_the_file_reads() {
+        let a = "fn f() -> u32 { here!() + line!() } // one";
+        let b = "fn f() -> u32 { here!() + line!() } // two, longer";
         assert_eq!(same_tokens(a, b), Some(true));
+    }
+
+    #[test]
+    fn a_comment_elsewhere_is_the_same_tokens() {
+        let a = "// one\nfn line_count(line: u32) -> String { format!(\"{line}\") }";
+        let b = "// two\n/* more */\nfn line_count(line: u32) -> String { format!(\"{line}\") }";
+        assert_eq!(same_tokens(a, b), Some(true));
+        let c = "// one\nfn f(a: u32, b: u32) -> bool { a != (b) }";
+        assert_eq!(same_tokens(c, &format!("// two\n{c}")), Some(true));
         assert_eq!(same_tokens(a, "fn line_count() -> u32 { 2 }"), Some(false));
     }
 }
