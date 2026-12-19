@@ -107,6 +107,10 @@ pub const ANSWER_MAX: usize = 64 * 1024;
 /// without that document.
 const CUT: &str = "Also check the design's cut against the signals of a split: (1) two behaviours a user would notice that could each land and be useful alone; (2) groups of assertions in the declared test that could fail for separate causes in other modules; (3) two existing owners of separate duties extended, not one owner and its callers; (4) a part that waits for another open task or carries a risk another task closes, while the rest does not; (5) a part that must change a test helper, `.github/`, the merge gate or the acceptance checker while the rest does not. These are judgments found in the code, not counts. A part that no declared test of its own can show, or that is useful only with the rest, stays with it. When the design carries more than one such concern without saying why they stay together, list it as a [Major] finding that names the concerns.";
 
+/// Issue 2429: the design reader's question on a new place that writes a pending entry, for a tree
+/// that holds the test listing them; the check of the door sees only the files a design lists.
+const PENDING_WRITERS: &str = "If this tree holds `tests/entry_words_2138.rs`, also check whether the design adds a place that writes a pending entry (an insert into the `pending` table outside test modules, a new stop line or `makiba up` subject, or a new case of an existing writer's words). If it does, the design must name that test with the place's row and samples of its entries, and the screen words of each new case in both `roles/locale/screen/en.tsv` and `roles/locale/screen/ja.tsv`; a design that does not, or whose note says `Pending writers: none` while it adds such a place, is a [Major] finding.";
+
 /// Issue 1889: the reader is told what `snapshot` leaves out of its tree, so that a file the head
 /// records there is not taken for a missing one.
 const LEFT_OUT: &str = "This folder leaves out the folders `.claude/` and `.codex/` that the head may record, so that no agent program reads them as its own settings: a path under them that is missing here is no finding. A change to a file there is in MAKIBA_REVIEW.diff, and a design says in its note what it relies on there.";
@@ -1473,25 +1477,31 @@ fn prompt(
     extension: Option<&str>,
 ) -> String {
     if design {
-        // Issue 1758: the verdicts on the tests the design edits.
-        let same = match design_held.filter(|_| same_checks) {
-            Some(held) => format!(" {DESIGN_SAME_CHECKS} {}.", held.join(", ")),
-            None => String::new(),
-        };
-        // Issue 1045: the rules of the files the design names, as a diff round gets them.
-        let rules = if rules {
-            format!(
-                " The repository's path rules that apply to the files this design names or its committed change touches (the rules an agent reading or editing those files is given) are in {RULES_FILE} here: read it, and list as a finding any part of the design that breaks one."
-            )
-        } else {
-            String::new()
-        };
-        format!(
-            "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {LEFT_OUT}{rules}{same} {CUT} {FORM}"
-        )
+        design_prompt(rules, design_held.filter(|_| same_checks))
     } else {
         diff_prompt_with(question, rules, refactor, accepted, same_checks, extension)
     }
+}
+
+/// The reader's prompt for a design round: the text `prompt` gives when `design` is true; `held`
+/// names the files that held tests (Issue 1758), when the round asks the `SAME-CHECKS:` line.
+pub fn design_prompt(rules: bool, held: Option<Vec<String>>) -> String {
+    // Issue 1758: the verdicts on the tests the design edits.
+    let same = match held {
+        Some(held) => format!(" {DESIGN_SAME_CHECKS} {}.", held.join(", ")),
+        None => String::new(),
+    };
+    // Issue 1045: the rules of the files the design names, as a diff round gets them.
+    let rules = if rules {
+        format!(
+            " The repository's path rules that apply to the files this design names or its committed change touches (the rules an agent reading or editing those files is given) are in {RULES_FILE} here: read it, and list as a finding any part of the design that breaks one."
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {LEFT_OUT}{rules}{same} {CUT} {PENDING_WRITERS} {FORM}"
+    )
 }
 
 /// What a refactor-only diff round tells its reader counts as observable (Issue 2261), in words
