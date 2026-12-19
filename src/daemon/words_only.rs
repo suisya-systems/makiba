@@ -159,11 +159,48 @@ fn classify_inner(
     Some(out)
 }
 
-/// Whether two Rust sources lex to the same tokens; `None` when either does not lex.
+/// Whether two Rust sources lex to the same tokens; `None` when either does not lex, or when
+/// either reads its own place in the source (`reads_place`): there a moved line is a changed value.
 fn same_tokens(old: &str, new: &str) -> Option<bool> {
     let a = old.parse::<proc_macro2::TokenStream>().ok()?;
     let b = new.parse::<proc_macro2::TokenStream>().ok()?;
+    if reads_place(a.clone()) || reads_place(b.clone()) {
+        return None;
+    }
     Some(a.to_string() == b.to_string())
+}
+
+/// Whether `tokens` read a place in their source as a value: the macros `line!` and `column!`, or
+/// any `Location` (`std::panic::Location::caller()` and the like), at any depth. A comment or a
+/// blank line added above them changes what they give, though the tokens stay the same.
+fn reads_place(tokens: proc_macro2::TokenStream) -> bool {
+    use proc_macro2::TokenTree;
+    let mut prev: Option<String> = None;
+    for t in tokens {
+        match t {
+            TokenTree::Group(g) => {
+                if reads_place(g.stream()) {
+                    return true;
+                }
+                prev = None;
+            }
+            TokenTree::Ident(i) => {
+                let name = i.to_string();
+                if name == "Location" {
+                    return true;
+                }
+                prev = Some(name);
+            }
+            TokenTree::Punct(p) => {
+                if p.as_char() == '!' && matches!(prev.as_deref(), Some("line" | "column")) {
+                    return true;
+                }
+                prev = None;
+            }
+            TokenTree::Literal(_) => prev = None,
+        }
+    }
+    false
 }
 
 /// One entry of `git diff --raw -z --abbrev=40`.
@@ -234,4 +271,30 @@ fn declared(run: &dyn Fn(&[&str]) -> Option<Vec<u8>>, base: &str, to: &str) -> O
             .map(String::from)
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_tokens;
+
+    #[test]
+    fn a_comment_above_a_place_reading_macro_is_not_decided() {
+        for body in [
+            "fn f() -> u32 { line!() }",
+            "fn f() -> u32 { core::column!() }",
+            "fn f() -> u32 { std::panic::Location::caller().line() }",
+            "mod m { fn f() -> u32 { [line ! ()][0] } }",
+        ] {
+            let moved = format!("// A comment that moves it.\n{body}");
+            assert_eq!(same_tokens(body, &moved), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_comment_elsewhere_is_the_same_tokens() {
+        let a = "// one\nfn line_count(line: u32) -> u32 { line }";
+        let b = "// two\n/* more */\nfn line_count(line: u32) -> u32 { line }";
+        assert_eq!(same_tokens(a, b), Some(true));
+        assert_eq!(same_tokens(a, "fn line_count() -> u32 { 2 }"), Some(false));
+    }
 }
