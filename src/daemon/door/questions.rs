@@ -593,6 +593,120 @@ pub(super) fn rounds_shown(
     ))
 }
 
+/// Issue 2418: refuses an add after which an entry of `task` asking for review rounds would not
+/// show the person the open findings the task's denial of that kind carries: each line of the
+/// newest `codex_round_denied` of the task and the entry's `review_kind` (none is diff) occurs
+/// whole in the question or the background. A denial after which a round of that kind started is
+/// stale and asks nothing. `open` is the entry the add fills in, whose stored parts count where the
+/// add gives none, as in `rounds_shown`.
+pub(super) fn findings_shown(
+    c: &Connection,
+    task: &str,
+    open: Option<i64>,
+    question: &str,
+    context: &Value,
+) -> Result<(), DoorError> {
+    let (mut rounds, mut kind, mut background) = (None, None, None);
+    if let Some(id) = open {
+        (rounds, kind, background) = c
+            .query_row(
+                "SELECT CAST(json_extract(context_json, '$.review_rounds') AS TEXT),
+                        json_extract(context_json, '$.review_kind'),
+                        json_extract(context_json, '$.background')
+                 FROM pending WHERE id = ?1",
+                [id],
+                |r| <(Option<String>, Option<String>, Option<String>)>::try_from(r),
+            )
+            .map_err(internal)?;
+    }
+    if context.get("review_rounds").is_some() {
+        rounds = Some(String::new());
+    }
+    if let Some(given) = context["review_kind"].as_str() {
+        kind = Some(given.to_string());
+    }
+    if let Some(given) = context["background"].as_str() {
+        background = Some(given.to_string());
+    }
+    if rounds.is_none() {
+        return Ok(());
+    }
+    let mode = kind.unwrap_or_else(|| "diff".into());
+    let denial: Option<(i64, String)> = c
+        .query_row(
+            "SELECT id, payload_json FROM events WHERE kind = 'codex_round_denied'
+               AND json_extract(payload_json, '$.task') = ?1
+               AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![task, mode],
+            |r| r.try_into(),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((denied, payload)) = denial else {
+        return Ok(());
+    };
+    // Both are the door's own records, so their ids give the order they were written in.
+    let stale: bool = c
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'codex_round_started' AND id > ?3
+               AND json_extract(payload_json, '$.task') = ?1
+               AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = ?2)",
+            params![task, mode, denied],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if stale {
+        return Ok(());
+    }
+    let payload: Value = serde_json::from_str(&payload).unwrap_or_default();
+    let background = background.unwrap_or_default();
+    let missing = payload["open"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .find(|line| !question.contains(line) && !background.contains(line));
+    let Some(line) = missing else {
+        return Ok(());
+    };
+    let round = payload["open_round"]
+        .as_i64()
+        .map_or_else(String::new, |n| format!(" {n}"));
+    Err(refuse(
+        ErrorKind::Usage,
+        format!(
+            "the entry does not hold the open findings of the task's last {mode} round{round}, which the person reads before more rounds: {line}"
+        ),
+        "put each line of the REVIEW_ROUND_DENIED answer's open findings, as written, in the question or the background",
+    ))
+}
+
+/// Issue 2418: `findings_shown` for the open entry `id` as it is stored, before `pending escalate`
+/// puts it to the person: an entry added before the denial passed its add with nothing to hold.
+pub(super) fn findings_held(c: &Connection, id: i64) -> Result<(), DoorError> {
+    let entry: Option<(String, String)> = c
+        .query_row(
+            "SELECT r.task_id, p.question FROM pending p JOIN runs r ON r.id = p.run_id
+             WHERE p.id = ?1 AND p.status = 'open' AND json_valid(p.context_json)
+               AND json_extract(p.context_json, '$.review_rounds') IS NOT NULL",
+            [id],
+            |r| r.try_into(),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((task, question)) = entry else {
+        return Ok(());
+    };
+    findings_shown(c, &task, Some(id), &question, &json!({})).map_err(|e| {
+        refuse(
+            ErrorKind::Usage,
+            format!("pending entry {id} cannot be escalated: {}", e.message),
+            "add the lines with pending add of the same task and question (it fills in the open entry's background), then escalate it again",
+        )
+    })
+}
+
 /// Issue 843: `pending add`'s `edits_tests`, an array of non-blank paths, each of which the
 /// question's first line holds as a whole path; `None` when it is not given.
 pub(super) fn edits_tests_arg(

@@ -2732,6 +2732,8 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 .optional()
                 .map_err(internal)?;
             rounds_shown(c, open, q, &context)?;
+            // Issue 2418: an entry for more rounds shows the open findings of the denial.
+            findings_shown(c, task, open, q, &context)?;
             if let Some(id) = open {
                 c.execute(
                     "UPDATE pending SET context_json = json_patch(context_json, ?1) WHERE id = ?2",
@@ -2804,6 +2806,9 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             }
             if action == "escalate" {
                 missing_context(c, id)?;
+                // Issue 2418: an entry for more rounds is put to the person only with the open
+                // findings of the denial in force now.
+                findings_held(c, id)?;
                 // A range task's stop is recorded with its kind and the recommended answer
                 // (belt.md 5.2): whether the person takes the recommendation is counted from them.
                 let missing = super::belt::stop_parts_missing(c, id).map_err(internal)?;

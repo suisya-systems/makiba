@@ -271,16 +271,32 @@ fn fix_verdict(text: &str, name: &str) -> &'static str {
 type Carried = Vec<(String, String)>;
 
 /// Issue 2414: the task's last counted diff round before an extension: its head, and the
-/// findings it carries (`carried_lines` of its answer). The round is the newest counted
-/// `codex_round_started` of mode diff; its answer is the passed, counted answer of the worker
-/// `actor` that names that round and head, as `Door::review` records it. A round with no such
-/// answer (stopped, cut, not established) carries nothing, so an older round's findings are never
-/// paired with a newer head. `None` when the task has had no counted diff round.
+/// findings it carries (`carried_lines` of its answer). `None` when the task has had no counted
+/// diff round.
 fn last_round(
     w: &StateWriter,
     actor: &str,
     task: &str,
 ) -> rusqlite::Result<Option<(String, Carried)>> {
+    Ok(
+        last_answer(w, actor, task, "diff")?.map(|(_, head, answer)| {
+            let text = answer.as_ref().and_then(|a| a["text"].as_str());
+            (head, text.map(carried_lines).unwrap_or_default())
+        }),
+    )
+}
+
+/// Issues 2414, 2418: the task's last counted round of `mode`: its number, its head, and the
+/// passed, counted answer of the worker `actor` that names that round and head, as `Door::review`
+/// records it. The round is the newest counted `codex_round_started` of the mode. A round with no
+/// such answer (stopped, cut, not established) has none, so an older round's findings are never
+/// paired with a newer head. `None` when the task has had no counted round of the mode.
+fn last_answer(
+    w: &StateWriter,
+    actor: &str,
+    task: &str,
+    mode: &str,
+) -> rusqlite::Result<Option<(i64, String, Option<Value>)>> {
     let last: Option<(i64, String)> = w
         .conn()
         .query_row(
@@ -288,39 +304,87 @@ fn last_round(
                 "SELECT json_extract(payload_json, '$.round'), json_extract(payload_json, '$.head')
                  FROM events WHERE kind = 'codex_round_started'
                    AND json_extract(payload_json, '$.task') = ?1
-                   AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = 'diff'
+                   AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = ?2
                    AND json_extract(payload_json, '$.round') IS NOT NULL
                    AND json_extract(payload_json, '$.head') IS NOT NULL
                    AND id NOT IN ({UNCOUNTED})
                  ORDER BY id DESC LIMIT 1"
             ),
-            [task],
+            params![task, mode],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
     let Some((round, head)) = last else {
         return Ok(None);
     };
-    let text: Option<String> = w
+    let answer: Option<String> = w
         .conn()
         .query_row(
-            "SELECT json_extract(result_json, '$.result.text') FROM commands
+            "SELECT json_extract(result_json, '$.result') FROM commands
              WHERE verb = 'review' AND actor = ?1 AND status = 'done'
-               AND json_extract(result_json, '$.result.kind') = 'diff'
+               AND json_extract(result_json, '$.result.kind') = ?4
                AND json_extract(result_json, '$.result.round') = ?2
                AND json_extract(result_json, '$.result.head') = ?3
                AND json_extract(result_json, '$.result.verdict') = 'passed'
                AND COALESCE(json_extract(result_json, '$.result.counted'), 1) != 0
              ORDER BY id DESC LIMIT 1",
-            params![actor, round, head],
+            params![actor, round, head, mode],
             |r| r.get(0),
         )
         .optional()?
         .flatten();
-    Ok(Some((
-        head,
-        text.as_deref().map(carried_lines).unwrap_or_default(),
-    )))
+    let answer = answer.and_then(|a| serde_json::from_str::<Value>(&a).ok());
+    Ok(Some((round, head, answer)))
+}
+
+/// Issue 2418: a denial's words for the open findings of round `open` (its number and lines):
+/// nothing when none is open.
+fn open_words(open: Option<&(i64, Vec<String>)>) -> String {
+    match open {
+        Some((n, lines)) if !lines.is_empty() => {
+            let mut s = format!(
+                "\nopen findings of round {n} (the person's entry for more rounds holds each line):"
+            );
+            for l in lines {
+                s.push_str("\n- ");
+                s.push_str(l);
+            }
+            s
+        }
+        _ => String::new(),
+    }
+}
+
+/// Issue 2418: the open findings of the task's last counted round of `mode`, which a denial
+/// carries to the person's entry: its number, and the `[Blocker]` and `[Major]` lines of its
+/// answer (`carried_lines`), then each finding an extension round carried whose verdict is not
+/// `answered`; each text once. `None` when the task has had no counted round of the mode.
+fn open_findings(
+    w: &StateWriter,
+    actor: &str,
+    task: &str,
+    mode: &str,
+) -> rusqlite::Result<Option<(i64, Vec<String>)>> {
+    let Some((round, _, answer)) = last_answer(w, actor, task, mode)? else {
+        return Ok(None);
+    };
+    let Some(answer) = answer else {
+        return Ok(Some((round, Vec::new())));
+    };
+    let mut open: Vec<String> = Vec::new();
+    let written = carried_lines(answer["text"].as_str().unwrap_or_default());
+    let carried = answer["extension"]["carried"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["verdict"] != "answered")
+        .filter_map(|c| c["finding"].as_str().map(String::from));
+    for line in written.into_iter().map(|(_, l)| l).chain(carried) {
+        if !open.contains(&line) {
+            open.push(line);
+        }
+    }
+    Ok(Some((round, open)))
 }
 
 /// A task's allowance of `mode` (`diff` or `design`): the last `codex_round_cap_changed` of that
@@ -1070,10 +1134,27 @@ impl Door {
             } else {
                 None
             };
+            // Issue 2418: a denial carries the open findings of the last counted round of its
+            // kind, which the person's entry for more rounds then holds.
+            let open = if over {
+                match open_findings(&w, actor, &task, mode) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let _ = w.rollback();
+                        return Err(internal(e));
+                    }
+                }
+            } else {
+                None
+            };
             let mut payload = json!({"task": task, "mode": mode, "allowed": allowed_json(allowed),
                                      "base": snap.base, "head": snap.head});
             if over {
                 payload["used"] = json!(used);
+                payload["open"] = json!(open.as_ref().map(|(_, o)| o.clone()).unwrap_or_default());
+                if let Some((n, _)) = &open {
+                    payload["open_round"] = json!(n);
+                }
             } else {
                 payload["round"] = json!(used + 1);
                 // Issue 2342: this round writes a `codex_round_ended`; one with none is a round
@@ -1103,8 +1184,9 @@ impl Door {
                 Err(refuse(
                     ErrorKind::Conflict,
                     format!(
-                        "REVIEW_ROUND_DENIED (kind={mode} used={used} allowed={}): do not call review again; report the remaining findings and your judgment to the secretary and stop",
-                        allowed_json(allowed)
+                        "REVIEW_ROUND_DENIED (kind={mode} used={used} allowed={}): do not call review again; report the remaining findings and your judgment to the secretary and stop{}",
+                        allowed_json(allowed),
+                        open_words(open.as_ref())
                     ),
                     if design && used >= super::review::DESIGN_CAP {
                         "no more design rounds without the person's yes: report to the secretary with your design and findings"
