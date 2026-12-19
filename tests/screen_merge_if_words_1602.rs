@@ -53,7 +53,7 @@ fn sends_the_labels(lang: &str, if_yes: &str, if_no: &str) {
 #[test]
 fn t1_the_model_sends_the_labels_in_english() {
     sends_the_labels("en", "If you approve", "If you refuse");
-    assert_eq!(screen::INTERFACE, 2);
+    assert_eq!(screen::INTERFACE, 3);
 }
 
 /// The Japanese is written as escapes: tools/check_language.py allows no Japanese under tests/

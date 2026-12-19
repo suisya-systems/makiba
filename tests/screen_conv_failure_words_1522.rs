@@ -150,5 +150,5 @@ fn t2_the_model_sends_the_new_and_the_kept_words_in_every_state() {
             }
         }
     }
-    assert_eq!(screen::INTERFACE, 2);
+    assert_eq!(screen::INTERFACE, 3);
 }

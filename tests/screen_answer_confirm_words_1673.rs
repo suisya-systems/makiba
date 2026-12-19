@@ -150,7 +150,7 @@ fn sends_the_words(lang: &str) {
 #[test]
 fn t1_the_model_sends_the_words_in_english() {
     sends_the_words("en");
-    assert_eq!(screen::INTERFACE, 2);
+    assert_eq!(screen::INTERFACE, 3);
 }
 
 #[test]

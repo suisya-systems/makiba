@@ -343,8 +343,9 @@ fn a1_the_words_sent_today_are_unchanged() {
         lost.is_empty(),
         "the model differs from the base: {lost:#?}"
     );
-    // The interface stays 2: the fields are additions an installed screen may ignore.
-    assert_eq!(screen::INTERFACE, 2);
+    // The fields of Issue 1262 are additions an installed screen may ignore; the interface is 3
+    // since Issue 2386.
+    assert_eq!(screen::INTERFACE, 3);
 }
 
 #[test]
