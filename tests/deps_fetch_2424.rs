@@ -23,7 +23,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(60);
@@ -38,21 +38,38 @@ code=$(cat "$dir/exit" 2>/dev/null || echo 0)
 exit "$code"
 "#;
 
-static INIT: Once = Once::new();
-static BIN: OnceLock<tempfile::TempDir> = OnceLock::new();
+/// Set in the child process of `in_child_with_cargo`: the folder of the stand-in `cargo`.
+const CHILD_ENV: &str = "MAKIBA_TEST_CARGO_CHILD_2447";
 
-/// The folder of the stand-in `cargo`, put first on PATH once, before any test starts a thread.
-fn cargo_dir() -> PathBuf {
-    INIT.call_once(|| {
-        let bin = BIN.get_or_init(|| tempfile::tempdir().unwrap());
-        let dir = std::fs::canonicalize(bin.path()).unwrap();
-        common::exe::write(&dir.join("cargo"), STAND_IN);
-        let path = std::env::var("PATH").unwrap_or_default();
-        // SAFETY: called once, before any test of this file reads PATH from another thread of its
-        // own; the tests of this file only start processes after it.
-        unsafe { std::env::set_var("PATH", format!("{}:{path}", dir.display())) };
-    });
-    std::fs::canonicalize(BIN.get().unwrap().path()).unwrap()
+/// No test of this file writes the environment of its own process: the test that needs the
+/// stand-in `cargo` first on PATH runs in a child of this test binary whose PATH is set with
+/// `Command::env`. `test` is the calling test's name. In the parent it runs the test in the child,
+/// checks that the child ran that one test and it passed, and returns None (the caller returns);
+/// in the child it returns the folder of the stand-in (the caller runs its body).
+fn in_child_with_cargo(test: &str) -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os(CHILD_ENV) {
+        return Some(PathBuf::from(dir));
+    }
+    let bin = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(bin.path()).unwrap();
+    common::exe::write(&dir.join("cargo"), STAND_IN);
+    let mut paths = vec![dir.clone()];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env(CHILD_ENV, &dir)
+        .output()
+        .unwrap();
+    let said =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && said.contains(&format!("test {test} ... ok")),
+        "the child did not run {test} and pass: {said}"
+    );
+    None
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -99,7 +116,6 @@ struct Org {
 
 impl Org {
     fn new() -> Org {
-        cargo_dir();
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         for d in ["repos", "work", "stand-ins"] {
@@ -460,6 +476,11 @@ fn a_failed_fetch_is_told_once_and_holds_launches() {
 /// `cargo fetch --locked`.
 #[test]
 fn only_the_person_sets_deps_fetch_and_rust_defaults_to_cargo_fetch_locked() {
+    let Some(cargo_dir) = in_child_with_cargo(
+        "only_the_person_sets_deps_fetch_and_rust_defaults_to_cargo_fetch_locked",
+    ) else {
+        return;
+    };
     let mut org = Org::new();
     org.project("defp", true);
     let refused = org.set(&org.secretary, "defp", "off");
@@ -484,7 +505,7 @@ fn only_the_person_sets_deps_fetch_and_rust_defaults_to_cargo_fetch_locked() {
     org.landing("defp", &[("Cargo.lock", "lock default")]);
     org.until("the check", |o| !o.checks("defp").is_empty());
     assert_eq!(org.outcomes("defp"), ["fetched"]);
-    let calls: Vec<String> = log(&cargo_dir())
+    let calls: Vec<String> = log(&cargo_dir)
         .into_iter()
         .filter(|l| l.ends_with("|lock default"))
         .collect();
