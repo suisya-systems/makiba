@@ -389,6 +389,11 @@ own.tracked_write.if_yes	The secretary ends the task and starts it again. Its co
 own.tracked_write.if_no	The task goes on from its state now. A commit that holds the change is still not pushed.
 own.tracked_write.recommend	No recommendation.
 own.tracked_write.why	makiba cannot tell whether the change is harmless.
+own.starved.question	Project {project} has no Issue makiba can start and no work under way (its open Issues by reason are shown below). Should work be planned for it?
+own.starved.if_yes	The secretary plans work for the project: it files a design Issue.
+own.starved.if_no	The project stays idle. makiba does not ask again until the project has had an Issue to start or work under way and is empty again.
+own.starved.recommend	Plan work.
+own.starved.why	Nothing moves in the project until work is proposed.
 own.permission.question	A worker asks your permission for one step of its work (task {task}). The step is not shown here: read the whole request in that worker's terminal first. Do you allow it?
 own.permission.if_yes	That one step is allowed, this time only. If the request has changed by then, nothing is pressed.
 own.permission.if_no	makiba presses the key that cancels the request, and does not check what the worker does next. If the request has changed by then, nothing is pressed.

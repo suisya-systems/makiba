@@ -88,6 +88,16 @@ struct Outcome {
     issues: Vec<OpenIssue>,
     /// The repositories whose open Issues were not read whole, or whose ledger cannot be used.
     unread: BTreeSet<String>,
+    /// The repositories with a usable ledger, read whole, no Issue to start in them (Issue 2399).
+    starved: Vec<Starved>,
+}
+
+/// A repository with a readable goal ledger and no Issue makibad can start (Issue 2399).
+struct Starved {
+    repo: String,
+    /// Its open Issues read, and of them by reason: backlog, blocked, test-only, no clause.
+    open: usize,
+    by_reason: [usize; 4],
 }
 
 /// An open Issue as the scan read it (Issue 1454).
@@ -655,6 +665,7 @@ fn scan(
     }
     let mut built = Vec::new();
     let (mut issues, mut unread) = (Vec::new(), BTreeSet::new());
+    let mut ledgered = BTreeSet::<String>::new();
     let mut run = |f: &mut GhFetch| -> std::result::Result<(Value, Value), String> {
         let (mut bundles, mut t) = (Vec::new(), Truncation::default());
         for r in &repos {
@@ -788,6 +799,7 @@ fn scan(
             let repo = b.repo.clone().unwrap_or_default();
             match wd::goals::load_goals(goals, &repo).status {
                 wd::goals::GoalStatus::Ok => {
+                    ledgered.insert(repo.clone());
                     issues.extend(b.issues.iter().filter_map(|i| open_issue(&repo, &of, i)));
                 }
                 wd::goals::GoalStatus::Unset => {}
@@ -815,7 +827,13 @@ fn scan(
     if f.cancel.load(Ordering::SeqCst) {
         return None;
     }
+    let starved = if scan.is_ok() {
+        starved_repos(&every, &repos, &ledgered, &unread, &issues)
+    } else {
+        Vec::new()
+    };
     Some(Outcome {
+        starved,
         scan,
         repos,
         norepo,
@@ -1334,6 +1352,178 @@ fn ci_line(f: &Value) -> String {
     )
 }
 
+/// The repositories of `ledgered` not in `unread` that hold no candidate to start (Issue 2399): a
+/// candidate of a backlog Issue is none, the person's own line having put it behind everything.
+fn starved_repos(
+    every: &Value,
+    repos: &[String],
+    ledgered: &BTreeSet<String>,
+    unread: &BTreeSet<String>,
+    issues: &[OpenIssue],
+) -> Vec<Starved> {
+    let single = (repos.len() == 1).then(|| repos[0].as_str());
+    let arr = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    // `repo#n` in lower case, the repository being that of the entry or the only one scanned.
+    let key = |e: &Value| -> Option<String> {
+        let repo = e["repo"].as_str().or(single)?;
+        Some(format!("{repo}#{}", e["issue"].as_i64()?).to_lowercase())
+    };
+    let keys =
+        |field: &str| -> BTreeSet<String> { arr(&every[field]).iter().filter_map(key).collect() };
+    let (test_only, blocked, no_clause) = (
+        keys("excluded_test_only"),
+        keys("excluded_blocked"),
+        keys("excluded_goal_clause_unreadable"),
+    );
+    let candidates: Vec<String> = arr(&every["candidates"]).iter().filter_map(key).collect();
+    let mut out = Vec::new();
+    for repo in ledgered.iter().filter(|r| !unread.contains(*r)) {
+        let prefix = format!("{}#", repo.to_lowercase());
+        let own = |k: &&String| k.starts_with(&prefix);
+        let mine: Vec<&OpenIssue> = issues
+            .iter()
+            .filter(|i| i.reference.to_lowercase().starts_with(&prefix))
+            .collect();
+        let backlog: BTreeSet<String> = mine
+            .iter()
+            .filter(|i| i.backlog)
+            .map(|i| i.reference.to_lowercase())
+            .collect();
+        if candidates.iter().filter(own).any(|c| !backlog.contains(c)) {
+            continue;
+        }
+        let mut by_reason = [0; 4];
+        for i in &mine {
+            let k = i.reference.to_lowercase();
+            let slot = if i.backlog {
+                0
+            } else if test_only.contains(&k) {
+                2
+            } else if blocked.contains(&k) {
+                1
+            } else if no_clause.contains(&k) {
+                3
+            } else {
+                continue;
+            };
+            by_reason[slot] += 1;
+        }
+        out.push(Starved {
+            repo: repo.clone(),
+            open: mine.len(),
+            by_reason,
+        });
+    }
+    out
+}
+
+/// The line of the pending entry of a project with nothing to start (`context_json` `stop_line`).
+const STARVED_LINE: &str = "starved_project";
+
+/// The projects starved now, as the scan event records them, with the entries this scan raises
+/// and withdraws (Issue 2399). A project is starved when its repository is, and no run of it is
+/// open. It is told when it was not starved at the newest scan that could tell; a project whose
+/// repository could not be read whole keeps its state from that scan. `None` for a failed scan.
+fn starvation(w: &StateWriter, o: &Outcome) -> Result<Option<Vec<String>>> {
+    if o.scan.is_err() {
+        return Ok(None);
+    }
+    let before: Option<String> = w
+        .conn()
+        .query_row(
+            "SELECT json_extract(payload_json, '$.starved') FROM events
+             WHERE kind = 'work_discovery_scanned'
+               AND json_type(payload_json, '$.starved') = 'array'
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let before: Vec<String> = before
+        .and_then(|b| serde_json::from_str(&b).ok())
+        .unwrap_or_default();
+    let mut open_run = w.conn().prepare(
+        "SELECT EXISTS (SELECT 1 FROM runs r JOIN projects p ON p.id = r.project_id
+                        WHERE p.slug = ?1 AND r.status NOT IN ('completed', 'failed', 'abandoned'))",
+    )?;
+    let mut now = Vec::new();
+    for (slug, repo) in &o.projects {
+        if o.unread.contains(repo) {
+            if before.contains(slug) {
+                now.push(slug.clone());
+            }
+            continue;
+        }
+        let starved = o.starved.iter().find(|s| s.repo.eq_ignore_ascii_case(repo));
+        let running: bool = open_run.query_row([slug], |r| r.get(0))?;
+        match starved {
+            Some(s) if !running => {
+                now.push(slug.clone());
+                if !before.contains(slug) {
+                    raise_starved(w, slug, s)?;
+                }
+            }
+            _ => {
+                w.conn().execute(
+                    "UPDATE pending SET status = 'withdrawn',
+                       context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
+                     WHERE run_id IS NULL AND status IN ('open', 'escalated', 'set_aside')
+                       AND json_extract(context_json, '$.stop_line') = ?1
+                       AND json_extract(context_json, '$.project') = ?2",
+                    rusqlite::params![STARVED_LINE, slug],
+                )?;
+            }
+        }
+    }
+    now.sort();
+    now.dedup();
+    Ok(Some(now))
+}
+
+/// The entry for the person that `slug` has nothing to start, and the notice to the secretary,
+/// who puts it to them. A yes plans work, a no leaves the project idle.
+fn raise_starved(w: &StateWriter, slug: &str, s: &Starved) -> Result<()> {
+    let [backlog, blocked, test_only, no_clause] = s.by_reason;
+    let question = format!(
+        "{slug} has no Issue makibad can start and no run open ({} open Issues in {}: backlog \
+         {backlog}, blocked {blocked}, test-only {test_only}, no clause {no_clause}). Plan work \
+         (yes: the secretary files a design Issue for it) or leave it idle (no)?",
+        s.open, s.repo
+    );
+    let context = json!({
+        "by": "makibad", "to": crate::spec::AGENT_PERSON, "stop_line": STARVED_LINE,
+        "project": slug, "repo": s.repo, "owner": true,
+        "counts": format!(
+            "{} open Issues in {}: backlog {backlog}, blocked {blocked}, test-only {test_only}, \
+             no clause {no_clause}",
+            s.open, s.repo
+        ),
+        "background": "makibad's scan found a readable goal ledger, no Issue it can start and no \
+                       run open for this project. Nothing moves until work is proposed.",
+        "if_yes": "the secretary plans work for the project: it files a design Issue for it",
+        "if_no": "the project stays idle; makibad does not ask again until it has had a candidate \
+                  or a run and is empty again",
+        "recommend": "Plan work.", "why": "an empty belt should be said the same day",
+        "recommend_answer": "yes",
+    });
+    w.conn().execute(
+        "INSERT INTO pending (run_id, kind, question, context_json, status)
+         VALUES (NULL, 'question', ?1, ?2, 'escalated')",
+        rusqlite::params![question, context.to_string()],
+    )?;
+    let id = w.conn().last_insert_rowid();
+    super::door::notice_untasked(
+        w,
+        AGENT_SECRETARY,
+        &format!(
+            "{slug} has no Issue makibad can start and no run open; pending entry {id} is \
+             escalated for the person: plan work or leave it idle. Put it to the person with its \
+             link; the answer comes back to you."
+        ),
+    )?;
+    Ok(())
+}
+
 fn record(
     w: &StateWriter,
     due: &Due,
@@ -1404,6 +1594,10 @@ fn record(
         let backlog = o.issues.iter().filter(|i| i.backlog);
         payload["backlog_refs"] = json!(backlog.map(|i| &i.reference).collect::<Vec<_>>());
         payload["project_repos"] = json!(o.projects);
+        // Written with the entries it raises, so a restart tells nothing twice (Issue 2399).
+        if let Some(starved) = starvation(w, o)? {
+            payload["starved"] = json!(starved);
+        }
         write_event(w, "work_discovery_scanned", "makibad", None, &payload)?;
         if notify && let Ok(scan) = &o.scan {
             let seen: BTreeSet<&str> = last_diag

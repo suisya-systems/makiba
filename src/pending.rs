@@ -218,6 +218,8 @@ impl PendingContext {
             | "auto_secretary_again" => question.lines().map(String::from).collect(),
             // Issue 2138: what changed, which the question does not name.
             "tracked_write" => vec![self.str("why")?.to_string()],
+            // Issue 2399: the open Issues of the project by reason.
+            "starved" => vec![self.str("counts")?.to_string()],
             // Issue 2185: every file the yes lets through, and the secretary's reason.
             "admit" => {
                 let a = self.admit()?;
@@ -228,6 +230,9 @@ impl PendingContext {
         let mut fixed = serde_json::json!({"case": case, "n": n, "pr": pr, "id": id});
         if case == "read_path" {
             fixed["path"] = self.str("read_path")?.into();
+            fixed["project"] = self.str("project")?.into();
+        }
+        if case == "starved" {
             fixed["project"] = self.str("project")?.into();
         }
         // Issue 2139: what a transfer copies, and to which task.
@@ -332,6 +337,8 @@ impl PendingContext {
             // Issue 2138: the stops of a task with a range and with none.
             crate::daemon::read_extend::LINE => "read_path",
             crate::daemon::tracked_files::LINE => "tracked_write",
+            // Issue 2399: a project with nothing to start and no run open.
+            "starved_project" => "starved",
             _ => return None,
         })
     }

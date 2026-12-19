@@ -423,6 +423,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.start",
     "$.started",
     "$.started_at",
+    "$.starved",
     "$.state",
     "$.status",
     "$.stay",
