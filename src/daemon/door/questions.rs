@@ -504,12 +504,13 @@ fn names_rounds(line: &str, rounds: &str) -> bool {
 
 /// Issue 1394: refuses an add after which an entry would ask for review rounds that the person is
 /// not shown: `question`'s first line names them, and so does the plain question when the entry
-/// has one. The number is above the cap of its kind. For design rounds (Issue 1651) the first line
+/// has one. The number is above `task`'s maximum of its kind (Issue 2419). For design rounds (Issue 1651) the first line
 /// also says design, and the entry is no design stop: a yes to more rounds must never read as the
 /// person's approval of the design. `open` is the entry the add fills in, whose stored parts count
 /// where the add gives none.
 pub(super) fn rounds_shown(
     c: &Connection,
+    task: &str,
     open: Option<i64>,
     question: &str,
     context: &Value,
@@ -558,7 +559,9 @@ pub(super) fn rounds_shown(
         };
     };
     let design = kind.as_deref() == Some("design");
-    let cap = super::review::cap_of(if design { "design" } else { "diff" });
+    // Issue 2419: the task's maximum of the kind, the person's setting.
+    let cap = super::review::rounds_max(c, task, if design { "design" } else { "diff" })
+        .map_err(internal)?;
     if rounds != "unlimited" && rounds.parse::<i64>().map_or(true, |n| n <= cap) {
         return Err(usage(format!(
             "review_rounds is a whole number above {cap}, or \"unlimited\""

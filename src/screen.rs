@@ -1776,15 +1776,17 @@ fn config_line(key: &str, word: &str, project: Option<&str>) -> String {
 
 /// The line that sets a setting the person types (Issue 1729) to `typed`, as one shell word; the
 /// door checks the value. Null for any other setting, for a project where it has none or the other
-/// way round, and for a value that would not arrive as it was typed.
+/// way round (a setting with the organization's as its default has both), and for a value that
+/// would not arrive as it was typed.
 fn typed_setting(k: &Value, typed: &str) -> Value {
     let Some(s) = str_of(&k["key"]).and_then(settings::find) else {
         return Value::Null;
     };
     let project = str_of(&k["project"]);
+    // Issue 2419: a setting with the organization's as its default takes both.
     let scope = match project {
         Some(p) => s.per_project && project_ok(p),
-        None => !s.per_project && k["project"].is_null(),
+        None => (!s.per_project || s.org_default) && k["project"].is_null(),
     };
     let plain = !typed.starts_with('-') && !typed.chars().any(char::is_control);
     let typable = match s.kind {

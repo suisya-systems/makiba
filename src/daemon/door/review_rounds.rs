@@ -192,14 +192,14 @@ fn end_stopped(w: &StateWriter, actor: &str, task: &str) -> crate::db::Result<()
 }
 
 /// Issue 1936: when a head no diff round has read gets its round past the allowance, as the
-/// review admission below decides it (Issue 1029, capped at `DIFF_CAP` by Issue 1394). The merge
-/// gate's `review_missing` refusal and makibad's notice to the worker both say it.
-pub(super) fn unread_round_rule() -> String {
+/// review admission below decides it (Issue 1029, capped by Issue 1394 at the task's diff
+/// maximum `max`, Issue 2419). The merge gate's `review_missing` refusal and makibad's notice to
+/// the worker both say it.
+pub(super) fn unread_round_rule(max: i64) -> String {
     format!(
         "a head no diff round has read gets one round even past the allowance, while the task has \
-         had fewer than {} diff rounds; past that only an allowance the person said yes to lets \
-         it run",
-        super::review::DIFF_CAP
+         had fewer than {max} diff rounds; past that only an allowance the person said yes to lets \
+         it run"
     )
 }
 
@@ -604,9 +604,11 @@ fn fix_verdicts(
 }
 
 /// A task's allowance of `mode` (`diff` or `design`): the last `codex_round_cap_changed` of that
-/// mode (a row without a mode is `diff`), else the mode's default; `None` is unlimited. A design
-/// allowance above `DESIGN_CAP` counts only when the person set it or it names their yes
-/// (`pending`); any other reads as the cap (Issue 1651).
+/// mode (a row without a mode is `diff`), else the mode's default (design: the task's maximum;
+/// diff: `DIFF_ALLOWED`, held to the maximum); `None` is unlimited. An allowance above the task's
+/// maximum of the mode (`review::rounds_max`) counts only when the person set it or it names their
+/// yes (`pending`); any other reads as the maximum (Issues 1651, 2419), so a lowered maximum binds
+/// an allowance granted before.
 pub(super) fn rounds_allowed(
     w: &StateWriter,
     task: &str,
@@ -633,14 +635,16 @@ pub(super) fn rounds_allowed(
         )
         .optional()?
         .filter(|(v, _)| !v.is_null());
+    let set = super::review::rounds_max_set(w.conn(), task, mode)?;
+    let max = set.unwrap_or(super::review::max_setting(mode).1);
     let design = mode == "design";
+    // A diff allowance stored before the cap (Issue 1394) stays while the person sets no maximum.
+    let held = design || set.is_some();
     Ok(match last {
-        None if design => Some(super::review::DESIGN_ALLOWED),
-        None => Some(super::review::DIFF_ALLOWED),
+        None if design => Some(max),
+        None => Some(super::review::DIFF_ALLOWED.min(max)),
         Some((v, persons)) => match v.as_i64() {
-            a if design && !persons && a.is_none_or(|a| a > super::review::DESIGN_CAP) => {
-                Some(super::review::DESIGN_CAP)
-            }
+            a if held && !persons && a.is_none_or(|a| a > max) => Some(max),
             a => a,
         },
     })
@@ -730,7 +734,7 @@ fn cap_passed(
         ErrorKind::Denied,
         format!(
             "a {mode} allowance past {} {mode} rounds needs the person's yes: {why}",
-            super::review::cap_of(mode)
+            super::review::rounds_max(w.conn(), task, mode).map_err(internal)?
         ),
         "add a pending entry of the task with review_rounds (the rounds in all, or unlimited) and, for design rounds, review_kind design; escalate it; the person's own yes to it raises the allowance to its number by itself",
     ))
@@ -769,8 +773,8 @@ pub(super) fn review_allowance(w: &StateWriter, actor: &str, args: &Value) -> Re
                 .ok_or_else(|| usage("pending is a pending entry's id"))?,
         ),
     };
-    let capped = actor != crate::spec::AGENT_PERSON
-        && allowed.is_none_or(|a| a > super::review::cap_of(mode));
+    let max = super::review::rounds_max(w.conn(), task, mode).map_err(internal)?;
+    let capped = actor != crate::spec::AGENT_PERSON && allowed.is_none_or(|a| a > max);
     if capped {
         cap_passed(w, task, mode, allowed, pending)?;
     }
@@ -1319,15 +1323,17 @@ impl Door {
                 let _ = w.rollback();
                 return Err(internal(e));
             }
-            let counted = (|| -> rusqlite::Result<(i64, Option<i64>, bool)> {
+            let counted = (|| -> rusqlite::Result<(i64, Option<i64>, bool, i64)> {
                 let used = rounds_used(&w, &task, mode)?;
                 let allowed = rounds_allowed(&w, &task, mode)?;
                 // Issue 1029: a diff round on a head no round has read is run past the
-                // allowance, once; Issue 1394: not past `DIFF_CAP` rounds in all.
+                // allowance, once; Issue 1394: not past the task's diff maximum in all (Issue
+                // 2419: the person's setting, `review::rounds_max`).
                 let unread = !design && !head_read(&w, &task, &snap.head)?;
-                Ok((used, allowed, unread))
+                let max = super::review::rounds_max(w.conn(), &task, mode)?;
+                Ok((used, allowed, unread, max))
             })();
-            let (used, allowed, unread) = match counted {
+            let (used, allowed, unread, max) = match counted {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = w.rollback();
@@ -1335,8 +1341,7 @@ impl Door {
                 }
             };
             // Issue 1394: an allowance above the cap is where the rounds stop.
-            let mut over =
-                allowed.is_some_and(|a| used >= a && (!unread || used >= super::review::DIFF_CAP));
+            let mut over = allowed.is_some_and(|a| used >= a && (!unread || used >= max));
             // Issue 1760: one extra design round makibad runs itself past the cap.
             let mut extra = None;
             if over && design {
@@ -1506,11 +1511,11 @@ impl Door {
                         allowed_json(allowed),
                         open_words(open.as_ref())
                     ),
-                    if design && used >= super::review::DESIGN_CAP {
+                    if design && used >= max {
                         "no more design rounds without the person's yes: report to the secretary with your design and findings"
                     } else if design {
                         "only the secretary raises the allowance"
-                    } else if used >= super::review::DIFF_CAP {
+                    } else if used >= max {
                         "no more diff rounds without the person's yes: report to the secretary with your findings so far"
                     } else {
                         "only the secretary raises the allowance; a new commit no diff round has read gets one more round"
@@ -1532,7 +1537,7 @@ impl Door {
                             .map(|(name, finding)| json!({"name": name, "finding": finding}))
                             .collect::<Vec<_>>(),
                         "fix": {"from": from, "to": snap.head},
-                        "cap": super::review::DIFF_CAP,
+                        "cap": max,
                         "allowed": allowed_json(allowed),
                     }),
                 )
@@ -1549,7 +1554,7 @@ impl Door {
                             "carried": [],
                             "fix": {"from": from, "to": snap.head},
                             "paths": paths_json(paths),
-                            "cap": super::review::DIFF_CAP,
+                            "cap": max,
                             "allowed": allowed_json(allowed),
                         }),
                     )

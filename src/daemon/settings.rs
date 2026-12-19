@@ -62,6 +62,9 @@ pub struct Setting {
     pub key: &'static str,
     /// A project's, else the organization's.
     pub per_project: bool,
+    /// Issue 2419: a project's that the organization also sets, as the default of the projects
+    /// that set none: a row of the organization's and a row per project.
+    pub org_default: bool,
     pub kind: Kind,
     /// One a person really changes, apart from the rest.
     pub main: bool,
@@ -72,10 +75,18 @@ const fn setting(key: &'static str, per_project: bool, kind: Kind, main: bool) -
     Setting {
         key,
         per_project,
+        org_default: false,
         kind,
         main,
         loosens: Loosens::Nothing,
     }
+}
+
+/// Issue 2419: a setting of each project with the organization's as its default.
+const fn with_org_default(mut s: Setting) -> Setting {
+    s.per_project = true;
+    s.org_default = true;
+    s
 }
 
 const fn loosening(mut s: Setting, loosens: Loosens) -> Setting {
@@ -109,7 +120,7 @@ fn on_off() -> Vec<&'static str> {
 const LANG: &str = "settings.lang.";
 
 /// Every setting `config` knows (spec section 12).
-pub static SETTINGS: [Setting; 15] = [
+pub static SETTINGS: [Setting; 17] = [
     setting(
         CAPACITY_KEY,
         false,
@@ -192,6 +203,26 @@ pub static SETTINGS: [Setting; 15] = [
         ),
         Loosens::Values(&["on"]),
     ),
+    // Issue 2419: the most review rounds of a task without the person's yes; raising one asks
+    // the person less.
+    loosening(
+        with_org_default(setting(
+            super::review::DIFF_MAX_KEY,
+            true,
+            Kind::Number("settings.hint.number"),
+            false,
+        )),
+        Loosens::Any,
+    ),
+    loosening(
+        with_org_default(setting(
+            super::review::DESIGN_MAX_KEY,
+            true,
+            Kind::Number("settings.hint.number"),
+            false,
+        )),
+        Loosens::Any,
+    ),
     // The paths the person named for the secretary to read (Issue 2011); no screen row yet.
     setting(
         crate::hooks::secretary_reads::PATHS_KEY,
@@ -234,6 +265,11 @@ pub fn read(
 ) -> rusqlite::Result<Vec<Value>> {
     let mut out = Vec::new();
     let shown = |s: &&Setting| !matches!(s.kind, Kind::Hidden);
+    for s in SETTINGS.iter().filter(shown).filter(|s| s.org_default) {
+        let stored = super::language::get(c, "", s.key)?;
+        let set = stored.is_some();
+        out.push(json!({"project": null, "key": s.key, "value": stored, "set": set}));
+    }
     for s in SETTINGS.iter().filter(shown).filter(|s| !s.per_project) {
         let stored = super::language::get(c, "", s.key)?;
         let set = stored.is_some();
@@ -251,6 +287,15 @@ pub fn read(
                 let own = super::gate::set_mode(c, p)?;
                 let level = own.or(mode).map(|m| asking_level(c, p, m)).transpose()?;
                 (json!(level), own.is_some())
+            } else if s.org_default {
+                // The project's own, else the organization's, which it does not set by itself.
+                let own = super::language::get(c, p, s.key)?;
+                let set = own.is_some();
+                let value = match own {
+                    Some(v) => Some(v),
+                    None => super::language::get(c, "", s.key)?,
+                };
+                (json!(value), set)
             } else {
                 let stored = super::language::get(c, p, s.key)?;
                 let set = stored.is_some();

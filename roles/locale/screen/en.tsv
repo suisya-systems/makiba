@@ -583,6 +583,12 @@ setting.network_hosts.confirm	Workers can then reach the sites you add without a
 setting.required_checks	Checks GitHub must require
 setting.required_checks.does	makiba does not merge anything into the default branch that GitHub was last seen not to guard with these checks.
 setting.required_checks.confirm	makiba no longer stops merging because GitHub does not require a check you take off this list.
+setting.review_diff_rounds_max	Most code reviews of a task
+setting.review_diff_rounds_max.does	A task's change is read by a second reviewer at most this many times before makiba asks you for more (5 when not set). A project's own number holds over the organization's.
+setting.review_diff_rounds_max.confirm	With a higher number, tasks get more code reviews before you are asked.
+setting.review_design_rounds_max	Most design reviews of a task
+setting.review_design_rounds_max.does	A task's design is read by a second reviewer at most this many times before makiba asks you for more (3 when not set). A project's own number holds over the organization's.
+setting.review_design_rounds_max.confirm	With a higher number, tasks get more design reviews before you are asked.
 setup.req.line	{name}: {state}
 setup.req.line.loss	{name}: {state}. Lost without it: {loss}
 setup.req.line.ask	{name}: {state}. If not: {loss}
