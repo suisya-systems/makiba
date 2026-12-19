@@ -23,6 +23,14 @@ pub const TRIAGE_LANE_KEY: &str = "triage_lane";
 /// Its value when never set.
 pub const TRIAGE_LANE_DEFAULT: &str = "off";
 
+/// How many runs of a project's triage lane count at once (Issue 2403): a whole number from 1 to
+/// `max_concurrent_workers`, 1 when never set. The person's alone; the lane the setting
+/// `triage_lane` keeps runs with that `at_once`. `config` takes it before the list below, as it
+/// does a project's generators: it has no screen row yet.
+pub const TRIAGE_LANES_KEY: &str = "triage_lanes";
+/// Its value when never set.
+pub const TRIAGE_LANES_DEFAULT: i64 = 1;
+
 /// Issue 2327: whether makiba proposes changes to a project's repository settings (`adapt`) or
 /// works within what they are (`limits`). Never inferred: unset until the person chooses.
 pub const REPOSITORY_MODE_KEY: &str = "repository_mode";

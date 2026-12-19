@@ -248,8 +248,8 @@ use self::fill::{
 };
 pub(crate) use self::fill::{current_pr_sql, pr_ci, pr_closed_sql, pr_head_sql};
 pub use self::lane::{
-    LANE_TRIAGE, SETTING_LANE_BUDGET, end_setting_lanes, keep_setting_lanes, setting_held,
-    setting_lane_head,
+    LANE_TRIAGE, SETTING_LANE_BUDGET, end_setting_lanes, keep_setting_lanes, lanes_set,
+    setting_held, setting_lane_head,
 };
 use self::lane::{lane_count_in, setting_of};
 pub(crate) use self::lane::{lane_run_sql, lane_sql};
