@@ -219,6 +219,110 @@ fn head_read(w: &StateWriter, task: &str, head: &str) -> rusqlite::Result<bool> 
     )
 }
 
+/// Issue 2414: the most findings an extension round carries, and the most bytes of each.
+const CARRIED_MAX: usize = 20;
+const CARRIED_BYTES: usize = 400;
+
+/// Issue 2414: an extension round's form: `carried-findings` when the last round left Blockers or
+/// Majors, else `unread-head`.
+const CARRIED_FORM: &str = "carried-findings";
+const UNREAD_FORM: &str = "unread-head";
+
+/// Issue 2414: the `[Blocker]` and `[Major]` lines of a round's answer `text`, each as written
+/// after leading whitespace, `-`, `*` and backticks (and without trailing backticks), cut to
+/// `CARRIED_BYTES`, at most `CARRIED_MAX`, named `F1`.. in order.
+fn carried_lines(text: &str) -> Carried {
+    text.lines()
+        .map(|l| {
+            l.trim_start_matches(|c: char| c.is_whitespace() || "-*`".contains(c))
+                .trim_end_matches(|c: char| c.is_whitespace() || c == '`')
+        })
+        .filter(|l| l.starts_with("[Blocker]") || l.starts_with("[Major]"))
+        .take(CARRIED_MAX)
+        .enumerate()
+        .map(|(i, l)| {
+            let mut end = l.len().min(CARRIED_BYTES);
+            while !l.is_char_boundary(end) {
+                end -= 1;
+            }
+            (format!("F{}", i + 1), l[..end].to_string())
+        })
+        .collect()
+}
+
+/// Issue 2414: the reader's verdict on the carried finding `name` in its answer `text`:
+/// `answered` or `open` from its one line `FIX <name>: ...`; `none` when it wrote no such line,
+/// more than one, or another word.
+fn fix_verdict(text: &str, name: &str) -> &'static str {
+    let head = format!("FIX {name}:");
+    let said: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix(head.as_str()))
+        .collect();
+    // The whole word: `answered` alone, `open` alone or followed by its reason (` - <why>`).
+    match said[..] {
+        [one] if one.trim() == "answered" => "answered",
+        [one] if one.trim() == "open" || one.trim_start().starts_with("open -") => "open",
+        _ => "none",
+    }
+}
+
+/// Issue 2414: findings carried by name: `F1` and its line, ...
+type Carried = Vec<(String, String)>;
+
+/// Issue 2414: the task's last counted diff round before an extension: its head, and the
+/// findings it carries (`carried_lines` of its answer). The round is the newest counted
+/// `codex_round_started` of mode diff; its answer is the passed, counted answer of the worker
+/// `actor` that names that round and head, as `Door::review` records it. A round with no such
+/// answer (stopped, cut, not established) carries nothing, so an older round's findings are never
+/// paired with a newer head. `None` when the task has had no counted diff round.
+fn last_round(
+    w: &StateWriter,
+    actor: &str,
+    task: &str,
+) -> rusqlite::Result<Option<(String, Carried)>> {
+    let last: Option<(i64, String)> = w
+        .conn()
+        .query_row(
+            &format!(
+                "SELECT json_extract(payload_json, '$.round'), json_extract(payload_json, '$.head')
+                 FROM events WHERE kind = 'codex_round_started'
+                   AND json_extract(payload_json, '$.task') = ?1
+                   AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = 'diff'
+                   AND json_extract(payload_json, '$.round') IS NOT NULL
+                   AND json_extract(payload_json, '$.head') IS NOT NULL
+                   AND id NOT IN ({UNCOUNTED})
+                 ORDER BY id DESC LIMIT 1"
+            ),
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((round, head)) = last else {
+        return Ok(None);
+    };
+    let text: Option<String> = w
+        .conn()
+        .query_row(
+            "SELECT json_extract(result_json, '$.result.text') FROM commands
+             WHERE verb = 'review' AND actor = ?1 AND status = 'done'
+               AND json_extract(result_json, '$.result.kind') = 'diff'
+               AND json_extract(result_json, '$.result.round') = ?2
+               AND json_extract(result_json, '$.result.head') = ?3
+               AND json_extract(result_json, '$.result.verdict') = 'passed'
+               AND COALESCE(json_extract(result_json, '$.result.counted'), 1) != 0
+             ORDER BY id DESC LIMIT 1",
+            params![actor, round, head],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(Some((
+        head,
+        text.as_deref().map(carried_lines).unwrap_or_default(),
+    )))
+}
+
 /// A task's allowance of `mode` (`diff` or `design`): the last `codex_round_cap_changed` of that
 /// mode (a row without a mode is `diff`), else the mode's default; `None` is unlimited. A design
 /// allowance above `DESIGN_CAP` counts only when the person set it or it names their yes
@@ -894,7 +998,7 @@ impl Door {
             }
         }
         // Admission: count and record the round, or refuse it, in one short transaction.
-        let (round, allowed, extra, started) = {
+        let (round, allowed, extra, started, extension) = {
             let w = self.writer();
             if let Err(e) = begin_as(&w, "door review") {
                 return Err(internal(e));
@@ -943,6 +1047,29 @@ impl Door {
                 };
                 over = extra.is_none();
             }
+            // Issue 2414: a diff round that runs past the allowance (on a head no round has read)
+            // is an extension makibad grants by itself: its last round, read before this round's
+            // start is written, gives its form.
+            let extension = if !over && !design && allowed.is_some_and(|a| used >= a) {
+                match last_round(&w, actor, &task) {
+                    Ok(last) => {
+                        let (from, carried) =
+                            last.map_or((None, Vec::new()), |(h, c)| (Some(h), c));
+                        let form = if carried.is_empty() {
+                            UNREAD_FORM
+                        } else {
+                            CARRIED_FORM
+                        };
+                        Some((form, carried, from))
+                    }
+                    Err(e) => {
+                        let _ = w.rollback();
+                        return Err(internal(e));
+                    }
+                }
+            } else {
+                None
+            };
             let mut payload = json!({"task": task, "mode": mode, "allowed": allowed_json(allowed),
                                      "base": snap.base, "head": snap.head});
             if over {
@@ -992,15 +1119,41 @@ impl Door {
             } else {
                 Ok(Value::Null)
             };
+            // Issue 2414: the extension's record, with its round's start.
+            let extended = match (&written, &extension) {
+                (Ok(_), Some((form, carried, from))) => write_event(
+                    &w,
+                    "review_round_extended",
+                    actor,
+                    Some(&task),
+                    &json!({
+                        "task": task, "round": used + 1, "form": form,
+                        "carried": carried.iter()
+                            .map(|(name, finding)| json!({"name": name, "finding": finding}))
+                            .collect::<Vec<_>>(),
+                        "fix": {"from": from, "to": snap.head},
+                        "cap": super::review::DIFF_CAP,
+                        "allowed": allowed_json(allowed),
+                    }),
+                )
+                .is_ok(),
+                _ => true,
+            };
             let recorded = r.is_ok() || record(&w, actor, "review", args, idem, &r);
             let started = written.as_ref().ok().copied();
-            if written.is_err() || !recorded || w.commit().is_err() {
+            if written.is_err() || !extended || !recorded || w.commit().is_err() {
                 let _ = w.rollback();
                 return Err(internal("the round could not be recorded; nothing was run"));
             }
             r?;
-            (used + 1, allowed, extra, started)
+            (used + 1, allowed, extra, started, extension)
         };
+        // Issue 2414: an extension that carries the last round's findings tells its reader them,
+        // and where the worker's proposed fix lives, in the snapshot already written at the head
+        // the admission recorded.
+        if let Some((CARRIED_FORM, carried, Some(from))) = &extension {
+            super::review::extend(&snap, &places, &task, &run.workplace, carried, from);
+        }
         let a = super::review::run(
             &plan,
             &places,
@@ -1087,6 +1240,17 @@ impl Door {
         }
         if a.cut {
             answer["cut"] = json!(true);
+        }
+        // Issue 2414: an extension's form, and the reader's verdict on each finding it carried.
+        if let Some((form, carried, _)) = &extension {
+            let carried: Vec<Value> = carried
+                .iter()
+                .map(|(name, finding)| {
+                    json!({"name": name, "finding": finding,
+                           "verdict": fix_verdict(&a.text, name)})
+                })
+                .collect();
+            answer["extension"] = json!({"form": form, "carried": carried});
         }
         if let Some(e) = extra {
             answer["extra"] = e["reason"].clone();

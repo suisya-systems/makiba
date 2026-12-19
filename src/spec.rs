@@ -111,6 +111,7 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "crosscheck_ended",
     "codex_round_unavailable",
     "codex_round_ended",
+    "review_round_extended",
 ];
 
 /// Event kinds spec section 10 names in its prose and keeps out of the folder `spec/events/`
@@ -512,7 +513,9 @@ pub const COMMAND_RESULT_PATHS: &[&str] = &[
     "$.result.old",
     "$.result.pending_id",
     "$.result.repo",
+    "$.result.round",
     "$.result.status",
+    "$.result.text",
     "$.result.verdict",
     "$.skipped",
 ];
