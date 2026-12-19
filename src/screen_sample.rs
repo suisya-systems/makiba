@@ -212,7 +212,41 @@ pub fn status() -> Value {
         "ranges": [r1, r2, r3, r4, r5],
         "belt": [],
         "next_work": next_work(),
+        "setups": [setup()],
+        "settings": settings(&["sample-a", "sample-b", "sample-c", "sample-d", "sample-e",
+                               "sample-f"]),
     })
+}
+
+/// A kept setup proposal that waits for the person: a repository that is not a project yet.
+fn setup() -> Value {
+    json!({"repo": "sample-org/sample-g", "slug": "sample-g", "read": 1, "blocked": null,
+           "add_owner": true, "register": true, "asked_by": "secretary",
+           "hosts": [{"host": "example.com",
+                      "sources": [{"kind": "crates", "path": "Cargo.toml", "n": 1}]}],
+           "hosts_read": "example.org",
+           "reads": [{"group": "cargo", "sources": ["Cargo.toml"]}],
+           "notes": [{"kind": "cut", "x": "", "path": ""}],
+           "checks": {"value": "ci"}, "ruleset": true,
+           "pull": {"line": "unknown", "trust_list": []}})
+}
+
+/// The settings the screen shows, as `daemon::settings::read` gives them for a state where none
+/// is set: each of the organization's, and each per-project one of every project in `slugs`.
+fn settings(slugs: &[&str]) -> Value {
+    use crate::daemon::settings::{Kind, SETTINGS};
+    let entry = |project: Option<&str>, key: &str| json!({"project": project, "key": key, "value": null, "set": false});
+    let shown = || SETTINGS.iter().filter(|s| !matches!(s.kind, Kind::Hidden));
+    let mut out = Vec::new();
+    for s in shown().filter(|s| s.org_default || !s.per_project) {
+        out.push(entry(None, s.key));
+    }
+    for p in slugs {
+        for s in shown().filter(|s| s.per_project) {
+            out.push(entry(Some(p), s.key));
+        }
+    }
+    json!(out)
 }
 
 /// The newest scan: a candidate an active range holds, two ready ones (one shared by two
