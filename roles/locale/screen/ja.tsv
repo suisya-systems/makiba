@@ -270,6 +270,8 @@ pr.open	オープン
 pr.reopened	再オープン・CI 未監視
 range.change_input	まとめて任せた仕事 #{n} について:
 ready.all_held	着手できる Issue はすべて、まとめて任せた仕事に入っている
+ready.needs_person.heading	あなたの対応待ち {n} 件
+ready.needs_person.line	{ref}: {what} が必要
 ready.not_recorded	{n} 件見つかったが詳細は未記録。次の確認で一覧に出る
 shared.ask_for	{x} 向け
 shared.heading	{repo}（{x} と共有）

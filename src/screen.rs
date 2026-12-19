@@ -2970,6 +2970,13 @@ fn ready(c: &Ctx) -> Value {
                 "ref": reference, "project": ps.first(), "projects": ps, "repo": e["repo"],
                 "issue": e["issue"], "title": own_title(own, &e["title"]), "what": e["what"],
             });
+            entry["words"] = json!(c.w.fill(
+                "ready.needs_person.line",
+                &[
+                    ("ref", reference.clone()),
+                    ("what", str_of(&e["what"]).unwrap_or("").to_string()),
+                ],
+            ));
             add_words(&mut entry, own, &e["title"]);
             entry
         })
@@ -3013,6 +3020,7 @@ fn ready(c: &Ctx) -> Value {
         "state": state, "words": words, "rows": rows, "held": held,
         "not_listed": not_listed, "not_listed_words": listed_words(not_listed),
         "needs_person_count": needs_person.len(), "needs_person": needs_person,
+        "heading_words": c.w.fill("ready.needs_person.heading", &[n(needs_person.len())]),
         "not_ready": merged_left_out(c, &with_issue),
         "left_out_not_listed": lo_not_listed, "left_out_not_listed_words": listed_words(lo_not_listed),
         "unranked": merged_left_out(c, &without),
