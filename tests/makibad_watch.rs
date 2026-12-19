@@ -317,17 +317,28 @@ struct Server {
     child: Child,
     _stdin: ChildStdin,
     notes: Receiver<String>,
+    /// The server's standard error, so that a failure says why the server ended (Issue 2425).
+    stderr: tempfile::NamedTempFile,
+}
+
+/// What the channel server did within a time: sent a notification, stayed silent, or ended.
+enum Event {
+    Note(String),
+    Quiet,
+    /// Its output ended; the text is its standard error.
+    Ended(String),
 }
 
 impl Server {
     fn start(door: &str, token: &str) -> Server {
+        let stderr = tempfile::NamedTempFile::new().unwrap();
         let mut child = Command::new(MAKIBA)
             .args(["channel", "--door", door, "--token", token])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(stderr.reopen().unwrap())
             .spawn()
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
@@ -360,22 +371,36 @@ impl Server {
             child,
             _stdin: stdin,
             notes,
+            stderr,
         }
     }
 
-    /// The next notification within `within`, if any.
-    fn next(&self, within: Duration) -> Option<String> {
+    /// What the server did within `within`.
+    fn event(&mut self, within: Duration) -> Event {
         match self.notes.recv_timeout(within) {
-            Ok(n) => Some(n),
-            Err(RecvTimeoutError::Timeout) => None,
+            Ok(n) => Event::Note(n),
+            Err(RecvTimeoutError::Timeout) => Event::Quiet,
             Err(RecvTimeoutError::Disconnected) => {
-                panic!("the channel server's output ended")
+                let said = fs::read_to_string(self.stderr.path()).unwrap_or_default();
+                Event::Ended(said)
+            }
+        }
+    }
+
+    /// The next notification within `within`, if any; an end of the server is a failure that
+    /// says what the server wrote to its standard error.
+    fn next(&mut self, within: Duration) -> Option<String> {
+        match self.event(within) {
+            Event::Note(n) => Some(n),
+            Event::Quiet => None,
+            Event::Ended(said) => {
+                panic!("the channel server's output ended; its standard error: {said:?}")
             }
         }
     }
 
     /// The next `watch` notice within `within`; any other notification is a failure.
-    fn next_watch(&self, within: Duration) -> Option<String> {
+    fn next_watch(&mut self, within: Duration) -> Option<String> {
         let n = self.next(within)?;
         assert!(n.contains("kind=\"watch\""), "not a watch notice: {n}");
         Some(n)
@@ -403,7 +428,7 @@ fn a_makibad_whose_tick_stops_is_reported_stale_to_the_secretary_within_the_boun
         org.state().join("makibad.held").exists().then_some(())
     });
     wait("the dispatcher row", Duration::from_secs(20), || org.row());
-    let server = Server::start(&org.door(), SECRETARY_TOKEN);
+    let mut server = Server::start(&org.door(), SECRETARY_TOKEN);
 
     let notice = server
         .next_watch(Duration::from_secs(60))
@@ -467,7 +492,7 @@ fn a_killed_makibad_is_reported_stale_to_the_secretary_within_the_bound() {
         org.row().filter(|r| r.3 == 1)
     });
     org.message("secretary", "sync-563");
-    let server = Server::start(&org.door(), SECRETARY_TOKEN);
+    let mut server = Server::start(&org.door(), SECRETARY_TOKEN);
     // A completed answer: the server has heard from the door before it goes.
     let first = server
         .next(Duration::from_secs(30))
@@ -509,7 +534,7 @@ fn a_worker_channel_server_does_not_watch() {
         org.row().filter(|r| r.3 == 1)
     });
     org.message("w-t1", "sync-563");
-    let server = Server::start(&org.door(), WORKER_TOKEN);
+    let mut server = Server::start(&org.door(), WORKER_TOKEN);
     let first = server
         .next(Duration::from_secs(30))
         .expect("the queued message never reached the channel server");
@@ -520,11 +545,18 @@ fn a_worker_channel_server_does_not_watch() {
 
     org.children[d].kill().unwrap();
     org.children[d].wait().unwrap();
-    assert_eq!(
-        server.next(Duration::from_secs(35)),
-        None,
-        "a worker's channel server sent a notification after makibad was killed"
-    );
+    // The freed port may be taken by another test's door, which refuses this token (401) and so
+    // ends the server (exit 3): that is no notification (Issue 2425). Any other end is a failure.
+    match server.event(Duration::from_secs(35)) {
+        Event::Quiet => {}
+        Event::Note(n) => {
+            panic!("a worker's channel server sent a notification after makibad was killed: {n}")
+        }
+        Event::Ended(said) => assert!(
+            said.contains("the door refused the token"),
+            "a worker's channel server ended after makibad was killed, not by a refused token: {said:?}"
+        ),
+    }
 }
 
 #[test]
