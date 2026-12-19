@@ -77,6 +77,7 @@ pub use project::{hosts_of, reads_of};
 pub use push::sync_request;
 pub use triage::owner_repo_from_url;
 mod verify;
+pub mod words_only;
 
 use self::anomalies::Anomalies;
 use self::delivery::Delivery;

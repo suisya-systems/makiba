@@ -270,17 +270,30 @@ fn fix_verdict(text: &str, name: &str) -> &'static str {
 /// Issue 2414: findings carried by name: `F1` and its line, ...
 type Carried = Vec<(String, String)>;
 
-/// Issue 2414: the task's last counted diff round before an extension: its head, and the
-/// findings it carries (`carried_lines` of its answer). The round is the newest counted
-/// `codex_round_started` of mode diff; its answer is the passed, counted answer of the worker
-/// `actor` that names that round and head, as `Door::review` records it. A round with no such
-/// answer (stopped, cut, not established) carries nothing, so an older round's findings are never
-/// paired with a newer head. `None` when the task has had no counted diff round.
-fn last_round(
+/// Issue 2431: a short round's form, on a change makibad found holds only words or comments.
+const WORDS_FORM: &str = "words-only";
+/// Issue 2431: the most short rounds a task has, so that no worker loops on them without end.
+pub(super) const SHORT_MAX: i64 = 3;
+
+/// Issue 2431: the short rounds `task` has had (`review_round_extended` of form `words-only`).
+fn short_rounds(w: &StateWriter, task: &str) -> rusqlite::Result<i64> {
+    w.conn().query_row(
+        "SELECT COUNT(*) FROM events WHERE kind = 'review_round_extended'
+           AND json_extract(payload_json, '$.task') = ?1
+           AND json_extract(payload_json, '$.form') = ?2",
+        params![task, WORDS_FORM],
+        |r| r.get(0),
+    )
+}
+
+/// Issue 2431: the task's last counted diff round, its number and head, when the worker `actor`'s
+/// answer of that round and head passed, counted, with no Blocker and no Major; `None` otherwise
+/// (no such round, or one not established, cut, stopped, or with a Blocker or a Major).
+fn last_clear_round(
     w: &StateWriter,
     actor: &str,
     task: &str,
-) -> rusqlite::Result<Option<(String, Carried)>> {
+) -> rusqlite::Result<Option<(i64, String)>> {
     let last: Option<(i64, String)> = w
         .conn()
         .query_row(
@@ -301,10 +314,10 @@ fn last_round(
     let Some((round, head)) = last else {
         return Ok(None);
     };
-    let text: Option<String> = w
+    let answer: Option<String> = w
         .conn()
         .query_row(
-            "SELECT json_extract(result_json, '$.result.text') FROM commands
+            "SELECT json_extract(result_json, '$.result') FROM commands
              WHERE verb = 'review' AND actor = ?1 AND status = 'done'
                AND json_extract(result_json, '$.result.kind') = 'diff'
                AND json_extract(result_json, '$.result.round') = ?2
@@ -317,10 +330,168 @@ fn last_round(
         )
         .optional()?
         .flatten();
-    Ok(Some((
-        head,
-        text.as_deref().map(carried_lines).unwrap_or_default(),
-    )))
+    let findings = answer
+        .and_then(|a| serde_json::from_str::<Value>(&a).ok())
+        .map(|a| a["findings"].clone())
+        .unwrap_or(Value::Null);
+    let clear = findings["blocker"] == json!(0) && findings["major"] == json!(0);
+    Ok(clear.then_some((round, head)))
+}
+
+/// Issue 2431: a words-or-comments short round's paths in the ledger's and the answer's form.
+fn paths_json(paths: &[(String, super::super::words_only::Kind)]) -> Value {
+    json!(
+        paths
+            .iter()
+            .map(|(p, k)| json!({"path": p, "kind": k.as_str()}))
+            .collect::<Vec<_>>()
+    )
+}
+
+/// Issue 2431: a diff round of `task` that would be refused runs as one short round when the task
+/// has had fewer than `SHORT_MAX` of them, its last counted diff round is clear
+/// (`last_clear_round`), and the change from that round's head to `snap`'s head holds only words or
+/// comments (`words_only::classify`, at the snapshot's base): that round's number and head and the
+/// paths, else `None`.
+#[allow(clippy::type_complexity)]
+fn short_round(
+    w: &StateWriter,
+    actor: &str,
+    task: &str,
+    places: &super::prepare::Places,
+    run: &ReviewRun,
+    snap: &super::review::Snapshot,
+) -> rusqlite::Result<Option<(i64, String, Vec<(String, super::super::words_only::Kind)>)>> {
+    if short_rounds(w, task)? >= SHORT_MAX {
+        return Ok(None);
+    }
+    let Some((round, from)) = last_clear_round(w, actor, task)? else {
+        return Ok(None);
+    };
+    let gitdir = super::run_repo::dir(&places.settings, task);
+    let clone = places.repos.join(&run.project);
+    let git = || super::run_repo::git(&gitdir, &run.workplace);
+    Ok(
+        super::super::words_only::classify(&clone, &git, &snap.base, &from, &snap.head)
+            .map(|paths| (round, from, paths)),
+    )
+}
+
+/// Issue 2414: the task's last counted diff round before an extension: its head, and the
+/// findings it carries (`carried_lines` of its answer). `None` when the task has had no counted
+/// diff round.
+fn last_round(
+    w: &StateWriter,
+    actor: &str,
+    task: &str,
+) -> rusqlite::Result<Option<(String, Carried)>> {
+    Ok(
+        last_answer(w, actor, task, "diff")?.map(|(_, head, answer)| {
+            let text = answer.as_ref().and_then(|a| a["text"].as_str());
+            (head, text.map(carried_lines).unwrap_or_default())
+        }),
+    )
+}
+
+/// Issues 2414, 2418: the task's last counted round of `mode`: its number, its head, and the
+/// passed, counted answer of the worker `actor` that names that round and head, as `Door::review`
+/// records it. The round is the newest counted `codex_round_started` of the mode. A round with no
+/// such answer (stopped, cut, not established) has none, so an older round's findings are never
+/// paired with a newer head. `None` when the task has had no counted round of the mode.
+fn last_answer(
+    w: &StateWriter,
+    actor: &str,
+    task: &str,
+    mode: &str,
+) -> rusqlite::Result<Option<(i64, String, Option<Value>)>> {
+    let last: Option<(i64, String)> = w
+        .conn()
+        .query_row(
+            &format!(
+                "SELECT json_extract(payload_json, '$.round'), json_extract(payload_json, '$.head')
+                 FROM events WHERE kind = 'codex_round_started'
+                   AND json_extract(payload_json, '$.task') = ?1
+                   AND COALESCE(json_extract(payload_json, '$.mode'), 'diff') = ?2
+                   AND json_extract(payload_json, '$.round') IS NOT NULL
+                   AND json_extract(payload_json, '$.head') IS NOT NULL
+                   AND id NOT IN ({UNCOUNTED})
+                 ORDER BY id DESC LIMIT 1"
+            ),
+            params![task, mode],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((round, head)) = last else {
+        return Ok(None);
+    };
+    let answer: Option<String> = w
+        .conn()
+        .query_row(
+            "SELECT json_extract(result_json, '$.result') FROM commands
+             WHERE verb = 'review' AND actor = ?1 AND status = 'done'
+               AND json_extract(result_json, '$.result.kind') = ?4
+               AND json_extract(result_json, '$.result.round') = ?2
+               AND json_extract(result_json, '$.result.head') = ?3
+               AND json_extract(result_json, '$.result.verdict') = 'passed'
+               AND COALESCE(json_extract(result_json, '$.result.counted'), 1) != 0
+             ORDER BY id DESC LIMIT 1",
+            params![actor, round, head, mode],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let answer = answer.and_then(|a| serde_json::from_str::<Value>(&a).ok());
+    Ok(Some((round, head, answer)))
+}
+
+/// Issue 2418: a denial's words for the open findings of round `open` (its number and lines):
+/// nothing when none is open.
+fn open_words(open: Option<&(i64, Vec<String>)>) -> String {
+    match open {
+        Some((n, lines)) if !lines.is_empty() => {
+            let mut s = format!(
+                "\nopen findings of round {n} (the person's entry for more rounds holds each line):"
+            );
+            for l in lines {
+                s.push_str("\n- ");
+                s.push_str(l);
+            }
+            s
+        }
+        _ => String::new(),
+    }
+}
+
+/// Issue 2418: the open findings of the task's last counted round of `mode`, which a denial
+/// carries to the person's entry: its number, and the `[Blocker]` and `[Major]` lines of its
+/// answer (`carried_lines`), then each finding an extension round carried whose verdict is not
+/// `answered`; each text once. `None` when the task has had no counted round of the mode.
+fn open_findings(
+    w: &StateWriter,
+    actor: &str,
+    task: &str,
+    mode: &str,
+) -> rusqlite::Result<Option<(i64, Vec<String>)>> {
+    let Some((round, _, answer)) = last_answer(w, actor, task, mode)? else {
+        return Ok(None);
+    };
+    let Some(answer) = answer else {
+        return Ok(Some((round, Vec::new())));
+    };
+    let mut open: Vec<String> = Vec::new();
+    let written = carried_lines(answer["text"].as_str().unwrap_or_default());
+    let carried = answer["extension"]["carried"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["verdict"] != "answered")
+        .filter_map(|c| c["finding"].as_str().map(String::from));
+    for line in written.into_iter().map(|(_, l)| l).chain(carried) {
+        if !open.contains(&line) {
+            open.push(line);
+        }
+    }
+    Ok(Some((round, open)))
 }
 
 /// Issue 2417: the answer to a design call past the last round that `design_approval::fix_unread`
@@ -1138,7 +1309,7 @@ impl Door {
             }
         }
         // Admission: count and record the round, or refuse it, in one short transaction.
-        let (round, allowed, extra, started, extension, carry) = {
+        let (round, allowed, extra, started, extension, short, carry) = {
             let w = self.writer();
             if let Err(e) = begin_as(&w, "door review") {
                 return Err(internal(e));
@@ -1230,8 +1401,23 @@ impl Door {
                     return r;
                 }
             }
-            // Issue 2417: a diff round asks a verdict on each design fix not yet answered.
-            let carry = if !over && !design {
+            // Issue 2431: a diff round refused past the allowance or the cap runs as one short
+            // round when makibad finds by program that the change since the last round's clear
+            // head holds only words or comments.
+            let mut short = None;
+            if over && !design {
+                short = match short_round(&w, actor, &task, &places, &run, &snap) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = w.rollback();
+                        return Err(internal(e));
+                    }
+                };
+                over = short.is_none();
+            }
+            // Issue 2417: a diff round asks a verdict on each design fix not yet answered; a short
+            // round reads its words-or-comments diff alone, and the fixes wait for the next round.
+            let carry = if !over && !design && short.is_none() {
                 match design_fixes_due(&w, actor, &task) {
                     Ok(c) => c,
                     Err(e) => {
@@ -1245,7 +1431,8 @@ impl Door {
             // Issue 2414: a diff round that runs past the allowance (on a head no round has read)
             // is an extension makibad grants by itself: its last round, read before this round's
             // start is written, gives its form.
-            let extension = if !over && !design && allowed.is_some_and(|a| used >= a) {
+            let extend = short.is_none() && !over && !design && allowed.is_some_and(|a| used >= a);
+            let extension = if extend {
                 match last_round(&w, actor, &task) {
                     Ok(last) => {
                         let (from, carried) =
@@ -1265,10 +1452,27 @@ impl Door {
             } else {
                 None
             };
+            // Issue 2418: a denial carries the open findings of the last counted round of its
+            // kind, which the person's entry for more rounds then holds.
+            let open = if over {
+                match open_findings(&w, actor, &task, mode) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let _ = w.rollback();
+                        return Err(internal(e));
+                    }
+                }
+            } else {
+                None
+            };
             let mut payload = json!({"task": task, "mode": mode, "allowed": allowed_json(allowed),
                                      "base": snap.base, "head": snap.head});
             if over {
                 payload["used"] = json!(used);
+                payload["open"] = json!(open.as_ref().map(|(_, o)| o.clone()).unwrap_or_default());
+                if let Some((n, _)) = &open {
+                    payload["open_round"] = json!(n);
+                }
             } else {
                 payload["round"] = json!(used + 1);
                 // Issue 2342: this round writes a `codex_round_ended`; one with none is a round
@@ -1298,8 +1502,9 @@ impl Door {
                 Err(refuse(
                     ErrorKind::Conflict,
                     format!(
-                        "REVIEW_ROUND_DENIED (kind={mode} used={used} allowed={}): do not call review again; report the remaining findings and your judgment to the secretary and stop",
-                        allowed_json(allowed)
+                        "REVIEW_ROUND_DENIED (kind={mode} used={used} allowed={}): do not call review again; report the remaining findings and your judgment to the secretary and stop{}",
+                        allowed_json(allowed),
+                        open_words(open.as_ref())
                     ),
                     if design && used >= super::review::DESIGN_CAP {
                         "no more design rounds without the person's yes: report to the secretary with your design and findings"
@@ -1332,6 +1537,25 @@ impl Door {
                     }),
                 )
                 .is_ok(),
+                // Issue 2431: a short round's record, with its round's start.
+                (Ok(_), None) => match &short {
+                    Some((_, from, paths)) => write_event(
+                        &w,
+                        "review_round_extended",
+                        actor,
+                        Some(&task),
+                        &json!({
+                            "task": task, "round": used + 1, "form": WORDS_FORM,
+                            "carried": [],
+                            "fix": {"from": from, "to": snap.head},
+                            "paths": paths_json(paths),
+                            "cap": super::review::DIFF_CAP,
+                            "allowed": allowed_json(allowed),
+                        }),
+                    )
+                    .is_ok(),
+                    None => true,
+                },
                 _ => true,
             };
             let recorded = r.is_ok() || record(&w, actor, "review", args, idem, &r);
@@ -1341,8 +1565,14 @@ impl Door {
                 return Err(internal("the round could not be recorded; nothing was run"));
             }
             r?;
-            (used + 1, allowed, extra, started, extension, carry)
+            (used + 1, allowed, extra, started, extension, short, carry)
         };
+        // Issue 2431: a short round reads the words-or-comments diff alone, in its set form.
+        if let Some((last, from, paths)) = &short {
+            let named: Vec<(String, &str)> =
+                paths.iter().map(|(p, k)| (p.clone(), k.as_str())).collect();
+            super::review::short(&snap, &places, &task, &run.workplace, from, *last, &named);
+        }
         // Issue 2417: the design fixes this round asks a verdict on, beside its tree.
         if let Some((fixes, files)) = &carry {
             super::review::design_fixes(&snap, fixes, files);
@@ -1451,6 +1681,11 @@ impl Door {
                 .collect();
             answer["extension"] = json!({"form": form, "carried": carried});
         }
+        // Issue 2431: a short round's form and the paths makibad found hold only words or comments.
+        if let Some((_, _, paths)) = &short {
+            answer["extension"] =
+                json!({"form": WORDS_FORM, "carried": [], "paths": paths_json(paths)});
+        }
         // Issue 2417: the reader's verdict on each design fix the round asked about; a round with
         // no reading gives none, and its fixes are asked again.
         if let Some((fixes, _)) = carry.as_ref().filter(|_| a.established) {
@@ -1472,12 +1707,15 @@ impl Door {
             }
             answer["fallback_reason"] = json!(f);
         }
-        // Issue 1427: a passed diff round says whether its reader ran the tests.
-        if let Some(t) = a.tests.filter(|_| !design) {
+        // Issue 1427: a passed diff round says whether its reader ran the tests. Issue 2431: a
+        // short round's reader was asked about its diff alone, so it says nothing of the tests,
+        // the tests' checks or a refactor-only claim.
+        let whole = short.is_none();
+        if let Some(t) = a.tests.filter(|_| !design && whole) {
             answer["tests"] = json!(t);
         }
         // Issue 1694: the reader's verdict on the tests the change touches.
-        if let Some(same) = a.same_checks {
+        if let Some(same) = a.same_checks.filter(|_| whole) {
             answer["same_checks"] = json!(same);
         }
         // Issue 1758: a design round's verdict on words the person reads.
@@ -1485,7 +1723,7 @@ impl Door {
             answer["adds_words"] = json!(adds);
         }
         // Issue 1103: the reader of this diff round was asked to check a refactor-only claim.
-        if !design && snap.refactor.is_some() {
+        if !design && whole && snap.refactor.is_some() {
             answer["refactor_claimed"] = json!(true);
         }
         if let Some(r) = &a.reason {

@@ -2732,6 +2732,8 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 .optional()
                 .map_err(internal)?;
             rounds_shown(c, open, q, &context)?;
+            // Issue 2418: an entry for more rounds shows the open findings of the denial.
+            findings_shown(c, task, open, q, &context)?;
             if let Some(id) = open {
                 c.execute(
                     "UPDATE pending SET context_json = json_patch(context_json, ?1) WHERE id = ?2",
@@ -2804,6 +2806,9 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             }
             if action == "escalate" {
                 missing_context(c, id)?;
+                // Issue 2418: an entry for more rounds is put to the person only with the open
+                // findings of the denial in force now.
+                findings_held(c, id)?;
                 // A range task's stop is recorded with its kind and the recommended answer
                 // (belt.md 5.2): whether the person takes the recommendation is counted from them.
                 let missing = super::belt::stop_parts_missing(c, id).map_err(internal)?;
@@ -2836,6 +2841,9 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                         let context = PendingContext::lossy(&context);
                         asked_already(c, &task, context.value(), Some(id))?;
                     }
+                    // Issue 2429: a design that lists a place writing a pending entry names the
+                    // entry-words test and both screen word files before it is put forward.
+                    missing_entry_words(c, id)?;
                 }
                 // Issue 1422: a design whose review passed and whose files touch no trust
                 // boundary is approved by makibad itself, on the review it rests on.
@@ -8419,7 +8427,8 @@ fn merge_hold(
                 )));
             }
             if role == Role::Secretary
-                && let Err(e) = missing_plain(w.conn(), id)
+                && let Err(e) =
+                    missing_plain(w.conn(), id).and_then(|()| missing_entry_words(w.conn(), id))
             {
                 return Ok(Err(e));
             }

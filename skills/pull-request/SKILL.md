@@ -14,7 +14,7 @@ If your `gh` fails to authenticate, tell the person the `gh` commands to run.
 
 You raise a task's diff allowance up to 5 rounds in all on your own, when a worker out of rounds has a reason to go on: mcp__makiba__review with `task`, `allowed` and `reason`. Past that, or to `unlimited`, `makibad` needs the person's yes:
 
-1. mcp__makiba__pending `add` with the task, `review_rounds` (the rounds in all, or `unlimited`), the number also on the question's first line and in the plain question, `owner` true, and the context: what the extra rounds are for in `background`, and in `if_no` landing it with its known limits. Escalate it.
+1. mcp__makiba__pending `add` with the task, `review_rounds` (the rounds in all, or `unlimited`), the number also on the question's first line and in the plain question, `owner` true, and the context: what the extra rounds are for in `background`, with each open finding line of the worker's `REVIEW_ROUND_DENIED` answer as written (makibad refuses the add, and the escalate, of an entry without them), and in `if_no` landing it with its known limits. Escalate it.
 2. The person answers it themself (`makiba answer <id> yes` in their own shell, or the screen). An answer you enter with mcp__makiba__answer does not count and closes the entry: add a new one.
 
 Design rounds past 3 take the same steps with `review_kind` `design` in the `add`, the word design on the question's first line, and no `stop_kind` `design` (a range task's takes `other`: a yes to more rounds does not approve the design). A design with a Blocker or Major left after round 3 goes to the person as a design entry (`makiba:escalation`).

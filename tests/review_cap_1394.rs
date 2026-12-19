@@ -511,7 +511,12 @@ fn no_sixth_round_starts_without_the_persons_yes() {
     assert_eq!(reviews(&o.other).len(), 5);
     assert_eq!(o.started("diff"), 5);
 
-    let yes = o.ask(&k, &o.task, json!(6), "the new commit");
+    let yes = o.ask(
+        &k,
+        &o.task,
+        json!(6),
+        "the new commit; open: [Major] file.txt:1 - a finding - a fix",
+    );
     o.answer(&k.person, false, yes, "yes");
     o.set(&k.secretary, json!(6), Some(yes)).unwrap();
     let v = o.diff().unwrap();
