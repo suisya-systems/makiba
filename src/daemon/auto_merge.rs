@@ -26,12 +26,15 @@
 //! A head whose newest request the gate refused as `tests_edited` (Issue 2252) is asked for again
 //! once the yes to pending entries of its task names every edited test the refusal named, read by
 //! the gate's own reader (`door::tests_yeses`: the person's yes, or the operator's where it counts):
-//! once per newest such entry (`tests_idem`), under every other condition above.
+//! once per newest such entry (`tests_idem`), under every other condition above. Issue 2406: the
+//! person's yes to the `tests` stop makibad wrote for that head (the gate's `tests_answer`, the
+//! newest answer of the pull request) counts the same; a no or another head asks nothing.
 
 use super::door::{self, Door};
 use super::prwatch::ReadyCounted;
 use crate::db::Result;
 use crate::db::writer::{StateWriter, write_event};
+use crate::pending::PendingContext;
 use crate::spec::AGENT_SECRETARY;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -344,19 +347,31 @@ fn tests_yes_due(
         return Ok(None);
     }
     let yeses = door::tests_yeses(c, task)?;
-    if !paths
+    let mut entries: Vec<i64> = Vec::new();
+    if paths
         .iter()
         .all(|p| yeses.iter().any(|(_, l)| l.contains(p)))
     {
-        return Ok(None);
+        entries = yeses
+            .iter()
+            .filter(|(_, l)| paths.iter().any(|p| l.contains(p)))
+            .map(|(id, _)| *id)
+            .collect();
     }
-    let entries: Vec<i64> = yeses
-        .iter()
-        .filter(|(_, l)| paths.iter().any(|p| l.contains(p)))
-        .map(|(id, _)| *id)
-        .collect();
-    let Some(&entry) = entries.iter().max() else {
-        return Ok(None);
+    // Issue 2406: or the yes to the `tests` stop makibad wrote for this head (the gate's own
+    // reader, `tests_answer`): the newest answer decides, and it is the stop's of this head.
+    let stop = tests_stop_yes(c, task, (repo, pr, head), &paths)?;
+    let entry = match (entries.iter().max().copied(), stop) {
+        (Some(e), Some(s)) if s > e => {
+            entries = vec![s];
+            s
+        }
+        (Some(e), _) => e,
+        (None, Some(s)) => {
+            entries = vec![s];
+            s
+        }
+        (None, None) => return Ok(None),
     };
     let asked: bool = c.query_row(
         "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'merge' AND actor = 'makibad'
@@ -370,6 +385,51 @@ fn tests_yes_due(
         entries,
         paths,
     }))
+}
+
+/// Issue 2406: the newest `tests` stop makibad wrote for `repo#pr` on the run of `task`, when the
+/// person (or the operator) answered it yes, it was asked at `head`, and it names every one of
+/// `paths`: its id. The gate reads the same entry (`gate_rows`' `tests_answer`) and lets those
+/// edits through at that head; a no, a withdrawal or another head gives `None`.
+fn tests_stop_yes(
+    c: &Connection,
+    task: &str,
+    (repo, pr, head): (&str, i64, &str),
+    paths: &[String],
+) -> Result<Option<i64>> {
+    let newest: Option<(i64, Option<String>, Option<String>, PendingContext)> = c
+        .query_row(
+            "SELECT p.id, p.answer, p.answered_by, p.context_json FROM pending p
+               JOIN runs r ON r.id = p.run_id
+             WHERE r.task_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
+               AND json_extract(p.context_json, '$.by') = 'makibad'
+               AND json_extract(p.context_json, '$.stop_line') = 'tests'
+               AND json_extract(p.context_json, '$.pr') = ?2
+             ORDER BY p.id DESC LIMIT 1",
+            params![task, format!("{}#{pr}", repo.to_lowercase())],
+            |q| {
+                Ok((
+                    q.get(0)?,
+                    q.get(1)?,
+                    q.get(2)?,
+                    q.get::<_, PendingContext>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, answer, by, context)) = newest else {
+        return Ok(None);
+    };
+    let covers = context
+        .tests()
+        .is_some_and(|t| paths.iter().all(|p| t.contains(p)));
+    Ok((answer.as_deref() == Some("yes")
+        && by
+            .as_deref()
+            .is_some_and(crate::spec::approved_for_the_person)
+        && context.head() == Some(head)
+        && covers)
+        .then_some(id))
 }
 
 /// The kept hold of `task` that stands, if any (Issue 1556, section 4): its ordinary hold
@@ -1403,7 +1463,7 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
                 .join(", ")
         };
         format!(
-            "the gate refused that head for the existing tests it edits ({}), and the yes to pending entries {} names them all",
+            "the gate refused that head for the existing tests it edits ({}), and the yes to pending entries {} covers them",
             list(&auto["tests_paths"]),
             list(&auto["tests_entries"])
         )
