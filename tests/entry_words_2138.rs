@@ -30,10 +30,11 @@ const NOW_MS: i64 = 1_797_206_400_000;
 /// `src/daemon/door.rs` has two whose words are an agent's (`pending add` and a merge hold, which
 /// refuse to escalate without them), two of `makibad`'s own (`makiba up`, a merge), and the step
 /// for the person's own shell (Issue 2176), whose words are built from its parts.
-const INSERTS: [(&str, usize); 7] = [
+const INSERTS: [(&str, usize); 8] = [
     ("daemon/admit.rs", 1),
     ("daemon/auto_refused.rs", 1),
     ("daemon/belt.rs", 2),
+    ("daemon/deps_fetch.rs", 1),
     ("daemon/door.rs", 5),
     ("daemon/prompts.rs", 1),
     ("daemon/tracked_files.rs", 1),
@@ -192,6 +193,22 @@ fn samples() -> Vec<(&'static str, &'static str, &'static str, Value)> {
             q,
             json!({"by": "makibad", "stop_line": "starved_project", "project": "p",
                    "counts": "3 open Issues in o/p: backlog 3, blocked 0, test-only 0, no clause 0"}),
+        ),
+        // Issue 2424: a failed dependency fetch, and a landing not scanned yet.
+        (
+            "deps_fetch",
+            "question",
+            q,
+            json!({"by": "makibad", "stop_line": "deps_fetch", "project": "p",
+                   "reason": "failed", "command": "cargo fetch --locked",
+                   "output": "error: failed to download crate x v1.0.0"}),
+        ),
+        (
+            "deps_unscanned",
+            "question",
+            q,
+            json!({"by": "makibad", "stop_line": "deps_fetch", "project": "p",
+                   "reason": "unscanned", "key": "unscanned:0123456"}),
         ),
         (
             "transfer",

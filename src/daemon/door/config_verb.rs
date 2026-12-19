@@ -87,6 +87,14 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
         }
         return triage_lanes_setting(w, actor, action, args);
     }
+    // Issue 2424: a project's dependency fetch command, with no screen row yet.
+    if key == crate::daemon::deps_fetch::KEY {
+        let action = str_arg(args, "action")?;
+        if !["get", "set"].contains(&action) {
+            return Err(usage(format!("action is get or set, not {action:?}")));
+        }
+        return deps_fetch_setting(w, actor, action, args);
+    }
     if super::settings::find(key).is_none() {
         return Err(usage(format!(
             "no setting {key:?}; the settings are {}",
@@ -353,6 +361,43 @@ fn generators(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Respo
         "at the next launch of each worker of the project (makiba down, then makiba up, relaunches running ones)"
     );
     Ok(v)
+}
+
+/// `config get|set deps_fetch --project <slug>` (Issue 2424): the command makibad runs on the host
+/// after a landing changes a lock file, or `off`. Unset, each lock file's default runs
+/// (`deps_fetch::LOCKS`), which a get shows. Only the person's own key sets it: makibad runs it
+/// outside every sandbox.
+fn deps_fetch_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = crate::daemon::deps_fetch::KEY;
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    if action == "get" {
+        let v = super::language::get(w.conn(), project, key).map_err(internal)?;
+        return Ok(json!({"key": key, "project": project, "value": v,
+                         "default": crate::daemon::deps_fetch::defaults()}));
+    }
+    if actor != crate::spec::AGENT_PERSON {
+        return Err(refuse(
+            ErrorKind::Denied,
+            format!("only the person sets {key}, with the person key"),
+            format!("the person runs makiba config set {key} in their own shell"),
+        ));
+    }
+    let value = crate::daemon::deps_fetch::value(str_arg(args, "value")?).map_err(usage)?;
+    active_project(w, project)?;
+    write_event(
+        w,
+        "config_set",
+        actor,
+        None,
+        &json!({"project": project, "key": key, "value": value}),
+    )
+    .map_err(internal)?;
+    Ok(json!({"key": key, "project": project, "value": value}))
 }
 
 /// `config get read_paths --project <slug>` (Issue 1996): the project's kept list of folders under
