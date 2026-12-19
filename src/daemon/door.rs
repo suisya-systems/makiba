@@ -2836,6 +2836,9 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                         let context = PendingContext::lossy(&context);
                         asked_already(c, &task, context.value(), Some(id))?;
                     }
+                    // Issue 2429: a design that lists a place writing a pending entry names the
+                    // entry-words test and both screen word files before it is put forward.
+                    missing_entry_words(c, id)?;
                 }
                 // Issue 1422: a design whose review passed and whose files touch no trust
                 // boundary is approved by makibad itself, on the review it rests on.
@@ -8419,7 +8422,8 @@ fn merge_hold(
                 )));
             }
             if role == Role::Secretary
-                && let Err(e) = missing_plain(w.conn(), id)
+                && let Err(e) =
+                    missing_plain(w.conn(), id).and_then(|()| missing_entry_words(w.conn(), id))
             {
                 return Ok(Err(e));
             }
