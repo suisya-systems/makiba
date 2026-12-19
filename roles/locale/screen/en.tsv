@@ -394,6 +394,16 @@ own.starved.if_yes	The secretary plans work for the project: it files a design I
 own.starved.if_no	The project stays idle. makiba does not ask again until the project has had an Issue to start or work under way and is empty again.
 own.starved.recommend	Plan work.
 own.starved.why	Nothing moves in the project until work is proposed.
+own.deps_fetch.question	After a change landed in project {project}, makiba could not download the libraries it needs on this computer (the command and its last lines are shown below). New tasks of the project wait until the download succeeds. Will you fix this computer so that it succeeds?
+own.deps_fetch.if_yes	makiba tries the download again every few minutes. New tasks of the project start once it succeeds.
+own.deps_fetch.if_no	To let new tasks start without the download, use the command makiba config set deps_fetch off --project {project} yourself. They may then fail to build.
+own.deps_fetch.recommend	Fix this computer.
+own.deps_fetch.why	A task started now cannot build the project.
+own.deps_unscanned.question	A change landed in project {project}, but makiba has not been able to read it from the repository for an hour, so it cannot download the libraries it may need. New tasks of the project wait. Will you fix the repository's download so that makiba can read it?
+own.deps_unscanned.if_yes	New tasks of the project wait until makiba has read the change and downloaded what it needs.
+own.deps_unscanned.if_no	To let new tasks start without the check, use the command makiba config set deps_fetch off --project {project} yourself.
+own.deps_unscanned.recommend	Fix the repository's download.
+own.deps_unscanned.why	A task started now may not be able to build the project.
 own.permission.question	A worker asks your permission for one step of its work (task {task}). The step is not shown here: read the whole request in that worker's terminal first. Do you allow it?
 own.permission.if_yes	That one step is allowed, this time only. If the request has changed by then, nothing is pressed.
 own.permission.if_no	makiba presses the key that cancels the request, and does not check what the worker does next. If the request has changed by then, nothing is pressed.

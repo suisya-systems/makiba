@@ -108,11 +108,23 @@ fn lane_has_room(c: &rusqlite::Connection, run: i64) -> rusqlite::Result<bool> {
 
 pub struct Dispatch {
     capacity: usize,
+    /// The repositories folder (Issue 2424): a project never scanned waits for its first landing's
+    /// scan only when its clone is there.
+    repos: Option<std::path::PathBuf>,
 }
 
 impl Dispatch {
     pub fn new(capacity: usize) -> Dispatch {
-        Dispatch { capacity }
+        Dispatch {
+            capacity,
+            repos: None,
+        }
+    }
+
+    /// The dispatch that reads the project clones of `repos` (Issue 2424, `deps_fetch::held`).
+    pub fn with_repos(mut self, repos: std::path::PathBuf) -> Dispatch {
+        self.repos = Some(repos);
+        self
     }
 
     /// One pass: returns the task ids taken, oldest first.
@@ -134,10 +146,11 @@ impl Dispatch {
         let lanes_only = busy(w)? >= capacity;
         // The oldest queued run whose newest launch is `planned` and not taken yet; a run that
         // waits only for the person is not launched while it waits, and a lane's run only while
-        // its lane has room (`lane_has_room`).
-        let rows: Vec<(i64, String, String, bool)> = {
+        // its lane has room (`lane_has_room`), nor a run of a project whose landed dependencies
+        // are not fetched yet (Issue 2424, `deps_fetch::held`).
+        let rows: Vec<(i64, String, String, bool, i64)> = {
             let mut st = w.conn().prepare(&format!(
-                "SELECT r.id, r.task_id, l.spawn_id, {lane} FROM runs r
+                "SELECT r.id, r.task_id, l.spawn_id, {lane}, r.project_id FROM runs r
                  JOIN run_launch l ON l.id = (SELECT max(id) FROM run_launch WHERE run_id = r.id)
                  WHERE r.status = 'queued' AND l.stage = 'planned' AND NOT {TAKEN} AND NOT {}
                    AND (?1 = 0 OR {lane})
@@ -149,7 +162,10 @@ impl Dispatch {
                 .collect::<rusqlite::Result<_>>()?
         };
         let mut next = None;
-        for (id, task, spawn, lane) in rows {
+        for (id, task, spawn, lane, project) in rows {
+            if super::deps_fetch::held(w.conn(), project, self.repos.as_deref())? {
+                continue;
+            }
             if !lane || lane_has_room(w.conn(), id)? {
                 next = Some((task, spawn));
                 break;

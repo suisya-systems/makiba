@@ -38,6 +38,7 @@ impl PendingContext {
         "background",
         "by",
         "cause",
+        "command",
         "done_at",
         "edits_tests",
         "hand",
@@ -47,6 +48,7 @@ impl PendingContext {
         "if_yes",
         "key",
         "method",
+        "output",
         "pass",
         "plain",
         "pr",
@@ -220,6 +222,20 @@ impl PendingContext {
             "tracked_write" => vec![self.str("why")?.to_string()],
             // Issue 2399: the open Issues of the project by reason.
             "starved" => vec![self.str("counts")?.to_string()],
+            // Issue 2424: the command and the last lines of its output.
+            "deps_fetch" => std::iter::once(self.str("command")?.to_string())
+                .chain(
+                    self.str("output")
+                        .unwrap_or_default()
+                        .lines()
+                        .rev()
+                        .take(5)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .map(String::from),
+                )
+                .collect(),
             // Issue 2185: every file the yes lets through, and the secretary's reason.
             "admit" => {
                 let a = self.admit()?;
@@ -232,7 +248,7 @@ impl PendingContext {
             fixed["path"] = self.str("read_path")?.into();
             fixed["project"] = self.str("project")?.into();
         }
-        if case == "starved" {
+        if matches!(case, "starved" | "deps_fetch" | "deps_unscanned") {
             fixed["project"] = self.str("project")?.into();
         }
         // Issue 2139: what a transfer copies, and to which task.
@@ -339,6 +355,11 @@ impl PendingContext {
             crate::daemon::tracked_files::LINE => "tracked_write",
             // Issue 2399: a project with nothing to start and no run open.
             "starved_project" => "starved",
+            // Issue 2424: a failed dependency fetch, and a landing not scanned yet.
+            crate::daemon::deps_fetch::LINE if self.str("reason") == Some("unscanned") => {
+                "deps_unscanned"
+            }
+            crate::daemon::deps_fetch::LINE => "deps_fetch",
             _ => return None,
         })
     }

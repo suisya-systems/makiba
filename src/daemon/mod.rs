@@ -20,6 +20,7 @@ pub(crate) mod crash;
 pub mod crosscheck;
 pub mod curator;
 pub mod delivery;
+pub mod deps_fetch;
 pub mod design_approval;
 mod dialogs;
 pub mod dispatch;
@@ -541,7 +542,8 @@ fn serve_until(
     // Issue 726: the emptier publishes the holding folders it cannot read or list; the pass raises.
     let failing: run_repo::Failing = Default::default();
     let mut anomalies = Anomalies::new().with_holding(Arc::clone(&failing));
-    let dispatch = Dispatch::new(dispatch::capacity_from_env());
+    let dispatch =
+        Dispatch::new(dispatch::capacity_from_env()).with_repos(Places::from_env(dir).repos);
     let prepare = Prepare::new(Places::from_env(dir), events_base.worker_denies());
     if let Err(e) = prepare.sweep(&w) {
         eprintln!("makibad: the temporary folders of launches that are over: {e}");
@@ -597,6 +599,8 @@ fn serve_until(
     let mut prwatch = prwatch::PrWatch::from_env();
     let mut belt = belt::Belt::from_env(Places::from_env(dir).repos);
     let mut landing = landing::Landing::from_env(Places::from_env(dir).repos);
+    // Issue 2424: a landed lock file's dependencies fetched on the host before the next launch.
+    let mut deps = deps_fetch::DepsFetch::new(Places::from_env(dir).repos, dir.join("deps-fetch"));
     // Issue 2078: the other open tasks' declared tests on the tree a waiting head would land.
     let mut crosscheck = crosscheck::Crosscheck::new(Places::from_env(dir));
     let mut behind = behind::Behind::from_env(Places::from_env(dir).repos);
@@ -839,6 +843,11 @@ fn serve_until(
             clock.time("landing", || {
                 if let Err(e) = landing.pass(&w) {
                     eprintln!("makibad: landing: {e}");
+                }
+            });
+            clock.time("deps_fetch", || {
+                if let Err(e) = deps.pass(&w) {
+                    eprintln!("makibad: deps fetch: {e}");
                 }
             });
             clock.time("crosscheck", || {
