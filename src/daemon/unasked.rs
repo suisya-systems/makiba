@@ -14,7 +14,8 @@
 //! prompt before them to the last of them, by the conversation's own times, so the next turn's
 //! prompt or calls are not counted.
 //! The secretary's final words are what its terminal shows the person: workers are written to
-//! through `send`. They ask when a question mark, outside code, ends a sentence (`question`).
+//! through `send`. They ask when a question mark, outside code, ends a sentence, or when they
+//! offer the person a choice in prose, with no question mark (Issue 2392) (`question`).
 //!
 //! The cursor is the highest `events.id` this pass has looked at: each pass reads only the turn
 //! ends recorded since, whoever wrote them. At start it is the turn of the newest read, or, with
@@ -356,10 +357,13 @@ fn run_before(upto: &[&TurnLine], closed: usize, after: Option<i64>) -> Option<R
 
 /// The first line of `text` that asks, trimmed and cut to `QUESTION_CHARS`: a line where a
 /// question mark (`?` or `？`) is followed by white space, a closing or ending mark, or the end of
-/// the line; code (fenced blocks and inline spans) is not read. A question mark followed by
-/// anything else (a URL's query) does not ask.
+/// the line, or a line that offers the person a choice in prose (`offers`, Issue 2392); code
+/// (fenced blocks and inline spans) is not read. A question mark followed by anything else (a
+/// URL's query) does not ask.
 pub fn question(text: &str) -> Option<String> {
+    // Each line outside a fenced block, with the words of it outside inline code.
     let mut fenced = false;
+    let mut prose: Vec<(&str, String)> = Vec::new();
     for line in text.lines() {
         let t = line.trim_start();
         if t.starts_with("```") || t.starts_with("~~~") {
@@ -380,6 +384,10 @@ pub fn question(text: &str) -> Option<String> {
                 !in_code
             })
             .collect();
+        prose.push((line, words));
+    }
+    for (n, (line, words)) in prose.iter().enumerate() {
+        let next = prose.get(n + 1).map(|(_, w)| w.as_str());
         let chars: Vec<char> = words.chars().collect();
         let asks = chars.iter().enumerate().any(|(i, ch)| {
             matches!(ch, '?' | '？')
@@ -406,11 +414,92 @@ pub fn question(text: &str) -> Option<String> {
                         )
                 })
         });
-        if asks {
+        if asks || offers(words, next) {
             return Some(line.trim().chars().take(QUESTION_CHARS).collect());
         }
     }
     None
+}
+
+/// Words that put a choice to the person wherever they stand in a line (Issue 2392).
+const CHOICE_WORDS: &[&str] = &[
+    "shall i ",
+    "shall we ",
+    "should i ",
+    "should we ",
+    "would you like",
+    "do you want",
+    "if you want",
+    "if you'd like",
+    "if you prefer",
+    "let me know",
+    "tell me which",
+    "tell me whether",
+    "tell me if",
+    "your call",
+    "up to you",
+    "which one",
+    "which of ",
+    "which do you",
+    "which would you",
+    "which you prefer",
+    "whichever you",
+    "\u{3057}\u{307e}\u{3057}\u{3087}\u{3046}\u{304b}", // shimashouka
+    "\u{3069}\u{3061}\u{3089}\u{306b}",                 // dochira ni
+    "\u{3069}\u{3061}\u{3089}\u{3092}",                 // dochira wo
+    "\u{3069}\u{3061}\u{3089}\u{304c}",                 // dochira ga
+];
+
+/// Words that offer what the agent may do; with a later " or " on the line, they offer a choice
+/// ("I can draft X or put Y on screen"). Alone, they may only report ("I can see #13 merged").
+/// "Either" counts only before the agent itself ("either I draft X or ..."): "either CI passes or
+/// fails" only reports.
+const OFFER_WORDS: &[&str] = &[
+    "i can ",
+    "i could ",
+    "we can ",
+    "we could ",
+    "either i ",
+    "either we ",
+];
+
+/// Whether a line, its code already left out, offers the person a choice in prose, with or
+/// without a question mark (Issue 2392): one of `CHOICE_WORDS`, or one of `OFFER_WORDS` with
+/// " or " after it, on the line or where the line meets the next line of prose (`next`: a
+/// choice wrapped just before or just after its "or"). It leans to alarm: a report worded like
+/// an offer ("I can see CI passed or failed") flags too, and the secretary clears it with
+/// not_pending; a lost choice costs the person a decision. An English phrase counts only as
+/// whole words ("your call", not "your callback"); words of a language written without spaces
+/// count anywhere. Words a report also uses ("your choice of backend", "Supported options:")
+/// are not choice words.
+fn offers(words: &str, next: Option<&str>) -> bool {
+    let line = words.to_lowercase().replace('\u{2019}', "'");
+    let wrapped = next.is_some_and(|n| {
+        let n = n.trim_start().to_lowercase();
+        let end = line.trim_end();
+        n == "or" || n.starts_with("or ") || end == "or" || end.ends_with(" or")
+    });
+    let at = |w: &str| -> Option<usize> {
+        line.match_indices(w)
+            .find(|(i, _)| {
+                !w.is_ascii()
+                    || (line[..*i]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !c.is_alphanumeric())
+                        && (!w.ends_with(|c: char| c.is_alphanumeric())
+                            || line[*i + w.len()..]
+                                .chars()
+                                .next()
+                                .is_none_or(|c| !c.is_alphanumeric())))
+            })
+            .map(|(i, _)| i + w.len())
+    };
+    CHOICE_WORDS.iter().any(|w| at(w).is_some())
+        || OFFER_WORDS
+            .iter()
+            .filter_map(|w| at(w))
+            .any(|end| wrapped || line[end..].contains(" or "))
 }
 
 #[cfg(test)]
@@ -421,6 +510,79 @@ mod tests {
         TurnLine {
             at: format!("2026-12-09T10:00:{at}.000Z"),
             what,
+        }
+    }
+
+    /// Diff review round 1 (Issue 2392): a report that says "either ... or", or a word that only
+    /// begins like a choice phrase, offers nothing.
+    #[test]
+    fn a_report_with_either_or_or_a_longer_word_offers_nothing() {
+        assert_eq!(question("Either CI passes or fails within the hour."), None);
+        assert_eq!(question("Fixed your callback in #12."), None);
+        assert_eq!(question("Merged #12, which only adds options."), None);
+        // Diff review round 2: words a report uses too, and a choice wrapped before its "or".
+        assert_eq!(question("Implemented your choice of backend."), None);
+        assert_eq!(question("Supported options: JSON and YAML."), None);
+        assert_eq!(
+            question("Filed #1.\nI can draft the range,\nor turn the lane on.").as_deref(),
+            Some("I can draft the range,")
+        );
+        assert_eq!(question("I can see #13 merged.\nOrders run."), None);
+        // Diff review round 3: a wrap just after "or".
+        assert_eq!(
+            question("I can draft the range or\nturn the lane on.").as_deref(),
+            Some("I can draft the range or")
+        );
+        for offer in [
+            "Either I draft the range or I turn the lane on.",
+            "It is your call.",
+            "Your call: merge or wait.",
+        ] {
+            assert_eq!(question(offer).as_deref(), Some(offer), "{offer}");
+        }
+    }
+
+    /// Issue 2392, the person's choice of leaning to alarm: an offer word with a later "or"
+    /// flags whatever word follows it, a report worded like an offer included.
+    #[test]
+    fn an_offer_word_with_a_later_or_flags_whatever_follows_it() {
+        for offer in [
+            "I can verify the fix or draft the release notes.",
+            "I can now draft the range or turn the lane on.",
+            "I can see CI passed or failed in the dashboard.",
+        ] {
+            assert_eq!(question(offer).as_deref(), Some(offer), "{offer}");
+        }
+    }
+
+    /// Issue 2392: each Japanese form, with a sentence it flags and a near one it does not.
+    #[test]
+    fn each_japanese_form_flags_its_sentence_and_not_a_near_one() {
+        // "maaji shimashouka." / "maaji shimashita."
+        let pairs = [
+            (
+                "\u{30de}\u{30fc}\u{30b8}\u{3057}\u{307e}\u{3057}\u{3087}\u{3046}\u{304b}\u{3002}",
+                "\u{30de}\u{30fc}\u{30b8}\u{3057}\u{307e}\u{3057}\u{305f}\u{3002}",
+            ),
+            // "dochira ni shimasuka." / "dochira mo maaji shimashita."
+            (
+                "\u{3069}\u{3061}\u{3089}\u{306b}\u{3057}\u{307e}\u{3059}\u{304b}\u{3002}",
+                "\u{3069}\u{3061}\u{3089}\u{3082}\u{30de}\u{30fc}\u{30b8}\u{3057}\u{307e}\u{3057}\u{305f}\u{3002}",
+            ),
+            // "dochira wo maaji shimasuka." / "dochiraka wo maaji shimashita."
+            (
+                "\u{3069}\u{3061}\u{3089}\u{3092}\u{30de}\u{30fc}\u{30b8}\u{3057}\u{307e}\u{3059}\u{304b}\u{3002}",
+                "\u{3069}\u{3061}\u{3089}\u{304b}\u{3092}\u{30de}\u{30fc}\u{30b8}\u{3057}\u{307e}\u{3057}\u{305f}\u{3002}",
+            ),
+            // "dochira ga yoi desuka." / "dochiraka ga ochimashita."
+            (
+                "\u{3069}\u{3061}\u{3089}\u{304c}\u{3088}\u{3044}\u{3067}\u{3059}\u{304b}\u{3002}",
+                "\u{3069}\u{3061}\u{3089}\u{304b}\u{304c}\u{843d}\u{3061}\u{307e}\u{3057}\u{305f}\u{3002}",
+            ),
+        ];
+        for (flags, near) in pairs {
+            assert_eq!(question(flags).as_deref(), Some(flags), "{flags}");
+            assert_eq!(question(near), None, "{near}");
         }
     }
 
