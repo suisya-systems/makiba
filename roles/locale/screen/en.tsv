@@ -195,6 +195,7 @@ active.title	Active now
 active.stuck_first	stuck ones first
 list.more	{n} more
 list.close	close
+row.review_extensions	review extended by makibad {n}×
 list.not_recorded	{n} more entries not listed
 shared.also	also under {x}
 shared.heading	{repo}, shared with {x}

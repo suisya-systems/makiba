@@ -891,6 +891,14 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
         "its newest recorded title, null when none",
     ),
     (
+        "review_extensions[].count",
+        "how many review_round_extended and design_fix_unread events the task has",
+    ),
+    (
+        "review_extensions[].task_id",
+        "a listed task makibad extended review rounds for by itself",
+    ),
+    (
         "runs[].failed_reason",
         "why the newest launch failed, null unless it did",
     ),

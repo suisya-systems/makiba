@@ -159,6 +159,13 @@ fn org() -> Org {
         Some("t1"),
         json!({"task_id": "t1", "rule": "blocked_question"}),
     );
+    // Issue 2420: an extension makibad granted by itself, counted in `review_extensions`.
+    event(
+        "review_round_extended",
+        "makibad",
+        Some("t1"),
+        json!({"task": "t1", "round": 4, "form": "unread-head", "carried": []}),
+    );
     // A message between the secretary and the worker, typed onto the worker's screen.
     let sent = event("message_sent", "secretary", Some("t1"), json!({}));
     c.execute(

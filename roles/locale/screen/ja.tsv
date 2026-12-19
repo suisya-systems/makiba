@@ -159,6 +159,7 @@ active.title	作業中
 active.stuck_first	止まっているものを先に
 list.more	ほか {n} 件
 list.close	閉じる
+row.review_extensions	makibad がレビューを延長 {n} 回
 hist.started.makiba	makiba が開始
 hist.started.secretary	窓口が開始
 hist.began	作業開始

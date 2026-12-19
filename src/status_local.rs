@@ -408,6 +408,7 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
     }
     v["ranges"] = Value::Array(ranges);
     v["task_states"] = json!(task_states(&conn, &v).map_err(sql)?);
+    v["review_extensions"] = json!(review_extensions(&conn, &v).map_err(sql)?);
     v["belt"] = Value::Array(crate::daemon::belt::read_belt(&conn).map_err(sql)?);
     v["next_work"] = next_work(&conn).map_err(sql)?;
     // Issue 1782: the secretary's open duties, absent when there are none.
@@ -706,6 +707,39 @@ fn state_of(kind: &str, payload: &Value) -> Option<&'static str> {
         "pr_merged" => Some("merged"),
         _ => None,
     }
+}
+
+/// Issue 2420: how often makibad extended review rounds by itself for each task this read lists
+/// (in `runs[]` or in `ranges[].items[]`): its `review_round_extended` and `design_fix_unread`
+/// events, as `[{"task_id", "count"}]` by task id; a task with none has no entry. The events are
+/// read from their side and joined to their run by its key.
+fn review_extensions(conn: &Connection, read: &Value) -> rusqlite::Result<Vec<Value>> {
+    let listed = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e["task_id"].as_str().map(String::from))
+            .collect()
+    };
+    let mut tasks = listed(&read["runs"]);
+    for r in read["ranges"].as_array().into_iter().flatten() {
+        tasks.extend(listed(&r["items"]));
+    }
+    tasks.sort();
+    tasks.dedup();
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let counts = rows(
+        conn,
+        "SELECT r.task_id, COUNT(*) AS count FROM events e
+         JOIN runs r ON r.id = e.run_id
+         WHERE e.kind IN ('review_round_extended', 'design_fix_unread')
+           AND r.task_id IN (SELECT value FROM json_each(?1))
+         GROUP BY r.task_id ORDER BY r.task_id",
+        [json!(tasks).to_string()],
+    )?;
+    Ok(counts)
 }
 
 /// Issue 1406: the changes of state of each task this read lists (in `runs[]` or in
