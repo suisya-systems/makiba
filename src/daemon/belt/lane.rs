@@ -173,13 +173,8 @@ pub(super) fn live_lane(c: &Connection, project: i64) -> rusqlite::Result<Option
 /// once per setting and reason (`triage_lane_held`).
 pub fn keep_setting_lanes(w: &StateWriter) -> Result<()> {
     for on in settings_on(w.conn())? {
-        if let Some((id, true)) = live_lane(w.conn(), on.project)? {
-            // Issue 2403: a lane the setting started follows the number the person set; runs
-            // above a lowered number finish and are not replaced.
-            w.conn().execute(
-                "UPDATE ranges SET at_once = ?2 WHERE id = ?1 AND at_once != ?2",
-                params![id, lanes_wanted(w.conn(), &on.slug)?],
-            )?;
+        if let Some((_, true)) = live_lane(w.conn(), on.project)? {
+            sync_lane_limit(w, &on)?;
             continue;
         }
         if live_lane(w.conn(), on.project)?.is_some() {
@@ -235,6 +230,27 @@ pub fn keep_setting_lanes(w: &StateWriter) -> Result<()> {
             continue;
         }
         start_setting_lane(w, &on, follows)?;
+    }
+    Ok(())
+}
+
+/// Issue 2403: the live lane the setting `on` started takes the number the person set, within
+/// `max_concurrent_workers`; runs above a lowered number finish and are not replaced.
+fn sync_lane_limit(w: &StateWriter, on: &SettingOn) -> Result<()> {
+    if let Some((id, true)) = live_lane(w.conn(), on.project)? {
+        w.conn().execute(
+            "UPDATE ranges SET at_once = ?2 WHERE id = ?1 AND at_once != ?2",
+            params![id, lanes_wanted(w.conn(), &on.slug)?],
+        )?;
+    }
+    Ok(())
+}
+
+/// `sync_lane_limit` for each project the setting is on for: the start of every fill, so that a
+/// number or a capacity changed since the last fill holds before this one dispatches.
+pub fn sync_lane_limits(w: &StateWriter) -> Result<()> {
+    for on in settings_on(w.conn())? {
+        sync_lane_limit(w, &on)?;
     }
     Ok(())
 }
