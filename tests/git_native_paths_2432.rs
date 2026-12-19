@@ -26,7 +26,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
 
 /// A hang watchdog only.
@@ -38,20 +37,38 @@ echo "$*" >> "$(dirname "$0")/log"
 exit 0
 "#;
 
-static INIT: Once = Once::new();
-static BIN: OnceLock<tempfile::TempDir> = OnceLock::new();
+/// Set in the child process of `in_child_with_cargo`.
+const CHILD_ENV: &str = "MAKIBA_TEST_CARGO_CHILD_2447";
 
-/// The folder of the stand-in `cargo`, put first on PATH once.
-fn cargo_dir() -> PathBuf {
-    INIT.call_once(|| {
-        let bin = BIN.get_or_init(|| tempfile::tempdir().unwrap());
-        let dir = std::fs::canonicalize(bin.path()).unwrap();
-        common::exe::write(&dir.join("cargo"), STAND_IN);
-        let path = std::env::var("PATH").unwrap_or_default();
-        // SAFETY: called once, before any test of this file starts a process.
-        unsafe { std::env::set_var("PATH", format!("{}:{path}", dir.display())) };
-    });
-    std::fs::canonicalize(BIN.get().unwrap().path()).unwrap()
+/// No test of this file writes the environment of its own process: a test that needs the stand-in
+/// `cargo` first on PATH runs in a child of this test binary whose PATH is set with `Command::env`.
+/// `test` is the calling test's name. In the parent it runs the test in the child, checks that the
+/// child ran that one test and it passed, and returns false (the caller returns); in the child it
+/// returns true (the caller runs its body).
+fn in_child_with_cargo(test: &str) -> bool {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return true;
+    }
+    let bin = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(bin.path()).unwrap();
+    common::exe::write(&dir.join("cargo"), STAND_IN);
+    let mut paths = vec![dir.clone()];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env(CHILD_ENV, &dir)
+        .output()
+        .unwrap();
+    let said =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && said.contains(&format!("test {test} ... ok")),
+        "the child did not run {test} and pass: {said}"
+    );
+    false
 }
 
 /// A folder whose name is not UTF-8, in a temporary folder.
@@ -196,7 +213,11 @@ fn the_landing_scan_records_with_the_clone_under_a_folder_that_is_not_utf8() {
 /// under such a folder.
 #[test]
 fn the_dependency_check_records_with_its_folders_under_a_folder_that_is_not_utf8() {
-    cargo_dir();
+    if !in_child_with_cargo(
+        "the_dependency_check_records_with_its_folders_under_a_folder_that_is_not_utf8",
+    ) {
+        return;
+    }
     let (_tmp, root) = odd_root();
     let (repos, work) = (root.join("repos"), root.join("work"));
     std::fs::create_dir_all(&repos).unwrap();
