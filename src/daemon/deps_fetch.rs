@@ -861,6 +861,81 @@ fn sweep(w: &StateWriter, repos: &Path, hold_tell: Duration) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::writer::RunUpsert;
+
+    /// A landing of `slug` recorded and scanned at `tip` from `from`.
+    fn scanned(w: &StateWriter, slug: &str, task: &str, from: &str, tip: &str) {
+        w.upsert_run(&RunUpsert {
+            task_id: task,
+            project_slug: slug,
+            status: Some("completed"),
+            ..Default::default()
+        })
+        .unwrap();
+        let landed = w
+            .append_event(&NewEvent {
+                kind: "pr_merged",
+                actor: Some("makibad"),
+                run_task_id: Some(task),
+                payload: Some(&json!({"merge_commit": tip})),
+                ..Default::default()
+            })
+            .unwrap();
+        w.append_event(&NewEvent {
+            kind: "landing_scanned",
+            actor: Some("makibad"),
+            run_task_id: Some(task),
+            payload: Some(&json!({"landed_event": landed, "base_head": tip, "from": from})),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
+    /// The first pass ever writes one baseline at each scanned project's newest tip, which holds
+    /// nothing and is the range's start of the next check; a restart writes none again.
+    #[test]
+    fn the_first_pass_ever_writes_a_baseline_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        w.ensure_project("p", None, Some("https://github.com/o/p"))
+            .unwrap();
+        scanned(&w, "p", "t1", "a0", "a1");
+        let p: i64 = w
+            .conn()
+            .query_row("SELECT id FROM projects WHERE slug = 'p'", [], |r| r.get(0))
+            .unwrap();
+        assert!(held(w.conn(), p, None).unwrap(), "scanned, not checked");
+        let repos = dir.path().join("repos");
+        let mut pass = DepsFetch::new(repos.clone(), dir.path().join("work"));
+        pass.pass(&w).unwrap();
+        let last = newest(w.conn(), p).unwrap().unwrap();
+        assert_eq!((last.2.as_str(), last.3.as_deref()), ("none", Some("a1")));
+        assert!(
+            !held(w.conn(), p, None).unwrap(),
+            "the baseline holds nothing"
+        );
+        let count = |w: &StateWriter| -> i64 {
+            w.conn()
+                .query_row(
+                    "SELECT count(*) FROM events WHERE kind = 'deps_checked'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let before = count(&w);
+        drop(pass);
+        DepsFetch::new(repos, dir.path().join("work"))
+            .pass(&w)
+            .unwrap();
+        assert_eq!(count(&w), before, "a restart writes no baseline again");
+        // The next scan's check reads its range from the baseline's tip.
+        scanned(&w, "p", "t2", "a1", "a2");
+        let due = due(w.conn()).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].good.as_deref(), Some("a1"));
+        assert_eq!(due[0].fallback.as_deref(), Some("a1"));
+    }
 
     #[test]
     fn the_value_is_off_or_plain_words() {
