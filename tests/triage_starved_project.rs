@@ -314,3 +314,44 @@ fn an_open_run_keeps_a_project_from_being_starved() {
     assert_eq!(status, "review");
     assert!(world.entries().is_empty(), "{:?}", world.entries());
 }
+
+#[test]
+fn a_no_is_kept_with_the_open_issues_and_asked_again_only_when_they_change() {
+    let world = World::new("noask", "noidle");
+    world.open_issues("noask", &[World::issue(1, &[], "Do it.")]);
+    world.open_issues("noidle", &[World::issue(7, &["backlog"], "Later.")]);
+    let _d = world.start();
+    world.scan();
+    assert_eq!(world.entries().len(), 1);
+    world
+        .db()
+        .execute(
+            "UPDATE pending SET status = 'answered', answer = 'no', answered_by = 'person'
+             WHERE json_extract(context_json, '$.stop_line') = 'starved_project'",
+            [],
+        )
+        .unwrap();
+
+    // A task runs and ends with the same open Issues: nothing is raised.
+    for status in ["review", "completed"] {
+        world
+            .w
+            .upsert_run(&RunUpsert {
+                task_id: "small",
+                project_slug: "noidle",
+                title: Some("A run"),
+                status: Some(status),
+                ..Default::default()
+            })
+            .unwrap();
+        world.scan();
+    }
+    assert_eq!(world.entries().len(), 1, "{:?}", world.entries());
+
+    // An Issue moves from backlog to blocked: still starved, but the set changed.
+    world.open_issues("noidle", &[World::issue(7, &["blocked"], "Held.")]);
+    world.scan();
+    let entries = world.entries();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(entries[1].1, "escalated");
+}
