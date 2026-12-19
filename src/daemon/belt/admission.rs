@@ -535,6 +535,22 @@ pub(super) fn skipped_in(w: &StateWriter, id: i64, issue: i64) -> Result<bool> {
     )? > 0)
 }
 
+/// The text each admitted candidate's brief carries for the Issues it names (Issue 2454), kept in
+/// the read's record by the candidate's number; a candidate with none is left out.
+fn named_text(cands: &[Candidate], open: &[Value]) -> Value {
+    let mut out = serde_json::Map::new();
+    for c in cands.iter().filter(|c| c.why.is_none()) {
+        let text = open
+            .iter()
+            .find(|i| i["number"].as_i64() == Some(c.issue))
+            .and_then(|i| i[super::read::NAMED_KEY].as_str());
+        if let Some(t) = text {
+            out.insert(c.issue.to_string(), Value::String(t.to_string()));
+        }
+    }
+    Value::Object(out)
+}
+
 /// The loop's side of a read: the candidates and `range_read` (or a failed `range_read`), the
 /// merges found in the clone, then the fill, in the caller's transaction.
 pub(super) fn record(
@@ -602,7 +618,8 @@ pub(super) fn record(
                         json!({"range_id": s.id, "complete": true, "through": through,
                                "activation": activation, "repo": f.repo,
                                "candidate_refs": refs.join(","), "follow_ups": follow_ups,
-                               "design_waits": waits, "follow_up_of": links}),
+                               "design_waits": waits, "follow_up_of": links,
+                               "named_text": named_text(&cands, &f.open)}),
                     )?;
                     w.conn()
                         .execute("DELETE FROM range_candidates WHERE range_id = ?1", [s.id])?;

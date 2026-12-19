@@ -234,6 +234,7 @@ const COUNTED: &str = "(SELECT count(*) FROM runs r WHERE r.range_id = g.id
 mod admission;
 mod fill;
 mod lane;
+pub(in crate::daemon) mod named;
 mod propose;
 mod read;
 mod surface;
@@ -2291,6 +2292,7 @@ pub(in crate::daemon) mod tests {
             waits: None,
             landed: Vec::new(),
             follow_up: false,
+            named: String::new(),
         };
         let first = dispatch(&w, "fake", marked, "p", "h", &next(1)).unwrap();
         let second = dispatch(&w, "fake", plain, "p", "h", &next(2)).unwrap();
