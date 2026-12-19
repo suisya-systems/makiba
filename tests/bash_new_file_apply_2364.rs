@@ -339,9 +339,15 @@ fn a_git_apply_that_makes_a_new_file_passes_only_with_a_file_tools_bytes() {
 }
 
 #[test]
-fn a_new_file_made_and_staged_in_one_call_stops_the_run() {
+fn a_new_file_made_and_staged_in_one_call_is_undone_without_a_stop() {
     let r = run("staged");
     let out = r.bash("printf 'y\\n' > y.txt && git add y.txt");
     assert_eq!(out.code, 2, "{out:?}");
-    assert!(r.stopped(), "staged past the worktree: the run stops");
+    // Issue 2453: staged only, with no commit: taken out of the index too; the run goes on.
+    assert!(
+        !r.stopped(),
+        "an index-only new file is undone without a stop"
+    );
+    assert!(!r.tree.join("y.txt").exists());
+    assert!(git(&r.tree, &["ls-files", "--", "y.txt"]).is_empty());
 }

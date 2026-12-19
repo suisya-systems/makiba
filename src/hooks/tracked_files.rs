@@ -27,7 +27,10 @@
 //! - `certified`: one line per byte string a file tool demonstrably wrote (`raw clean`, and for an
 //!   Edit `raw clean source-raw source-clean`), appended only, read by the push;
 //! - `stops/<stop id>.json`: one file per stop, written without the lock; while one stands every
-//!   call but a blocked report is refused, and makibad asks the person (`daemon::tracked_files`).
+//!   call but a blocked report is refused, and makibad asks the person (`daemon::tracked_files`);
+//! - `undone/<undo id>.json`: Issue 2453, one file per call whose new files, made by Bash and only
+//!   staged (no commit), the hook took out of the index as well as the worktree instead of
+//!   stopping the run; makibad records it and tells the secretary, then removes it.
 //!
 //! Choices of the build, inside the approved design: a forbidden path stops the run when its own
 //! index or HEAD-tree entry changed during the batch (the change may have been staged or
@@ -56,6 +59,8 @@ pub const BLOBS: &str = "blobs";
 pub const INFLIGHT: &str = "inflight";
 pub const DONE: &str = "done";
 pub const STOPS: &str = "stops";
+/// Issue 2453: the folder of the undo records makibad takes in.
+pub const UNDONE: &str = "undone";
 pub const CERTIFIED: &str = "certified";
 pub const LOCK: &str = "lock";
 
@@ -305,17 +310,53 @@ pub fn write_stop(
     paths: &[String],
     calls: &[String],
 ) -> Result<String, String> {
-    let stops = dir.join(STOPS);
-    std::fs::create_dir_all(&stops).map_err(|e| format!("cannot make {}: {e}", stops.display()))?;
+    write_record(
+        dir,
+        STOPS,
+        json!({"cause": cause, "paths": paths, "calls": calls}),
+    )
+}
+
+/// Issue 2453: writes the record of an undo of new files a Bash call made and only staged, which
+/// makibad takes in as the event `tracked_write_undone` and then removes; its id.
+pub fn write_undone(dir: &Path, paths: &[String], calls: &[String]) -> Result<String, String> {
+    write_record(dir, UNDONE, json!({"paths": paths, "calls": calls}))
+}
+
+/// Writes `body`, with an id and a time of its own, as `<sub>/<id>.json` (a temporary name of its
+/// own, then renamed); its id.
+fn write_record(dir: &Path, sub: &str, mut body: Value) -> Result<String, String> {
+    let folder = dir.join(sub);
+    std::fs::create_dir_all(&folder)
+        .map_err(|e| format!("cannot make {}: {e}", folder.display()))?;
     let id = random_id();
-    let body = json!({
-        "id": id, "at_ms": now_ms(), "cause": cause, "paths": paths, "calls": calls,
-    });
-    let tmp = stops.join(format!(".{id}.part"));
+    body["id"] = json!(id);
+    body["at_ms"] = json!(now_ms());
+    let tmp = folder.join(format!(".{id}.part"));
     std::fs::write(&tmp, body.to_string()).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, stops.join(format!("{id}.json")))
-        .map_err(|e| format!("cannot write the stop: {e}"))?;
+    std::fs::rename(&tmp, folder.join(format!("{id}.json")))
+        .map_err(|e| format!("cannot write {}/{id}.json: {e}", folder.display()))?;
     Ok(id)
+}
+
+/// Issue 2453: the undo records in `dir`: each file's id (its name) and its bytes, or the error
+/// that kept them from being read.
+pub fn undone(dir: &Path) -> Vec<(String, std::io::Result<Vec<u8>>)> {
+    let mut out: Vec<(String, std::io::Result<Vec<u8>>)> = std::fs::read_dir(dir.join(UNDONE))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|f| {
+            let name = f.file_name().to_string_lossy().into_owned();
+            let id = name.strip_suffix(".json")?.to_string();
+            if id.starts_with('.') {
+                return None;
+            }
+            Some((id, std::fs::read(f.path())))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 /// The stops standing in `dir`: each file's id (its name) and its record, `None` when it cannot
@@ -2297,16 +2338,42 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
             });
         }
     }
-    let past = past_worktree(p, e, &c, &forbidden)?;
+    let mut past = past_worktree(p, e, &c, &forbidden)?;
+    // Issue 2453: new files no file tool wrote that the batch only staged (no commit) are taken
+    // out of the index too, and the call is refused as one that made them; the run goes on.
+    let staged = if past {
+        staged_new(e, &c, &forbidden, &made)
+    } else {
+        None
+    };
+    let mut unstage_failed: Option<String> = None;
+    if let Some(news) = &staged
+        && let Err(why) = unstage(p, news)
+    {
+        unstage_failed = Some(why);
+    }
     let mut after = State::take(p, Some(&c), &e.generation, &e_paths)?;
     after.keep_added(&added);
+    if staged.is_some() && unstage_failed.is_none() {
+        if after.head != e.head || past_worktree(p, e, &after, &forbidden)? {
+            unstage_failed = Some("the index or HEAD still differs from before the call".into());
+        } else {
+            past = false;
+        }
+    }
     finish(p, after, &done, &stale)?;
     if past {
+        let mut cause = format!(
+            "a Bash call changed what git tracks past the worktree (the index or a commit holds {})",
+            paths.join(", ")
+        );
+        if let Some(why) = unstage_failed {
+            cause.push_str(&format!(
+                "; taking the new files out of the index failed: {why}"
+            ));
+        }
         return Err(Fail::Stop {
-            cause: format!(
-                "a Bash call changed what git tracks past the worktree (the index or a commit holds {})",
-                paths.join(", ")
-            ),
+            cause,
             paths,
             calls: calls_of(&batch),
         });
@@ -2336,6 +2403,17 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
             ". Removed as new files no file tool wrote: {}; if a program you ran made one (a generator, a snapshot test), report blocked naming it, and do not work around the refusal",
             made.join(", ")
         ));
+    }
+    if let Some(news) = &staged {
+        why.push_str(&format!(
+            ". Also taken out of the index: {} (no commit held them); the run goes on. Stage only files the Write tool or the Edit tool wrote",
+            news.join(", ")
+        ));
+        if let Err(e) = write_undone(&p.dir, news, &calls) {
+            why.push_str(&format!(
+                ". The record of this undo could not be written ({e}); say so in your next report"
+            ));
+        }
     }
     Err(Fail::Refuse(refusal(&calls.join("; "), why)))
 }
@@ -2551,6 +2629,53 @@ fn past_worktree(
         }
     }
     Ok(false)
+}
+
+/// Issue 2453: the forbidden paths whose index entry changed between E and C, when HEAD did not
+/// move and each of them is a new file no file tool wrote (`made`) that E's index did not hold
+/// and C's index holds as one stage-0 entry that is not a gitlink: an addition to the index only,
+/// which the hook can take back. `None` when any such path is not of that kind, or none is.
+fn staged_new(
+    e: &State,
+    c: &State,
+    forbidden: &[(String, Target)],
+    made: &[String],
+) -> Option<Vec<String>> {
+    if e.head != c.head {
+        return None;
+    }
+    let changed: Vec<String> = forbidden
+        .iter()
+        .map(|(rel, _)| rel)
+        .filter(|rel| e.index.get(*rel) != c.index.get(*rel))
+        .cloned()
+        .collect();
+    let only_added = |rel: &String| {
+        made.contains(rel)
+            && !e.index.contains_key(rel)
+            && matches!(c.index.get(rel).map(Vec::as_slice),
+                Some([(mode, _, 0)]) if mode != "160000")
+    };
+    (!changed.is_empty() && changed.iter().all(only_added)).then_some(changed)
+}
+
+/// Issue 2453: removes the index entries of `paths`, which `update-index` reads as literal names
+/// (not pathspecs), run with no configuration but the run's own.
+fn unstage(p: &Places, paths: &[String]) -> Result<(), String> {
+    let mut input = Vec::new();
+    for rel in paths {
+        input.extend_from_slice(rel.as_bytes());
+        input.push(0);
+    }
+    match git(
+        p,
+        &["update-index", "--force-remove", "-z", "--stdin"],
+        Some(&input),
+        true,
+    )? {
+        (0, _) => Ok(()),
+        (code, _) => Err(format!("git update-index exited {code}")),
+    }
 }
 
 /// Puts `rel` back to `target`, through folder handles that follow no link.
