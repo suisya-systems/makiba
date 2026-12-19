@@ -79,6 +79,14 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
         }
         return generators(w, actor, action, args);
     }
+    // Issue 2403: how many runs a project's triage lane keeps, with no screen row yet.
+    if key == super::settings::TRIAGE_LANES_KEY {
+        let action = str_arg(args, "action")?;
+        if !["get", "set"].contains(&action) {
+            return Err(usage(format!("action is get or set, not {action:?}")));
+        }
+        return triage_lanes_setting(w, actor, action, args);
+    }
     if super::settings::find(key).is_none() {
         return Err(usage(format!(
             "no setting {key:?}; the settings are {}",

@@ -248,8 +248,8 @@ use self::fill::{
 };
 pub(crate) use self::fill::{current_pr_sql, pr_ci, pr_closed_sql, pr_head_sql};
 pub use self::lane::{
-    LANE_TRIAGE, SETTING_LANE_BUDGET, end_setting_lanes, keep_setting_lanes, setting_held,
-    setting_lane_head,
+    LANE_TRIAGE, SETTING_LANE_BUDGET, end_setting_lanes, keep_setting_lanes, lanes_set,
+    setting_held, setting_lane_head, sync_lane_limits,
 };
 use self::lane::{lane_count_in, setting_of};
 pub(crate) use self::lane::{lane_run_sql, lane_sql};
@@ -1644,6 +1644,8 @@ pub(super) fn index_line() -> String {
 /// a candidate waiting for a dependency or that could not be read whole keeps it open).
 /// Called inside the caller's transaction. Returns the task ids dispatched.
 pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
+    // Issue 2403: a setting lane's count follows the settings before this fill dispatches.
+    sync_lane_limits(w)?;
     let capacity = super::dispatch::capacity(w.conn())?;
     type Row = (
         i64,

@@ -5301,6 +5301,53 @@ fn triage_lane_setting(w: &StateWriter, actor: &str, action: &str, args: &Value)
     Ok(json!({"key": key, "project": project, "value": value, "held": held}))
 }
 
+/// `config get|set triage_lanes --project <slug>` (Issue 2403): how many runs of the project's
+/// triage lane count at once, a whole number from 1 to `max_concurrent_workers` (1 when never
+/// set). As `triage_lane`, only the person's own key sets it. A lane the setting keeps takes the
+/// number in this transaction.
+fn triage_lanes_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = super::settings::TRIAGE_LANES_KEY;
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    if action == "get" {
+        let n = super::belt::lanes_set(w.conn(), project).map_err(internal)?;
+        return Ok(json!({"key": key, "project": project, "value": n.to_string()}));
+    }
+    if actor != crate::spec::AGENT_PERSON {
+        return Err(refuse(
+            ErrorKind::Denied,
+            format!("only the person sets {key}, with the person key"),
+            format!("the person runs makiba config set {key} in their own shell"),
+        ));
+    }
+    let value = str_arg(args, "value")?;
+    let capacity = super::dispatch::capacity(w.conn()).map_err(internal)? as i64;
+    let n = value
+        .parse::<i64>()
+        .ok()
+        .filter(|n| (1..=capacity).contains(n) && n.to_string() == value)
+        .ok_or_else(|| {
+            usage(format!(
+                "{key} is a whole number from 1 to max_concurrent_workers ({capacity}), not {value:?}"
+            ))
+        })?;
+    active_project(w, project)?;
+    write_event(
+        w,
+        "config_set",
+        actor,
+        None,
+        &json!({"project": project, "key": key, "value": n.to_string()}),
+    )
+    .map_err(internal)?;
+    super::belt::keep_setting_lanes(w).map_err(internal)?;
+    Ok(json!({"key": key, "project": project, "value": n.to_string()}))
+}
+
 /// `config get|set merge_approval_mode --project <slug>` (Issue 1547). A project with no setting
 /// answers null and follows makibad's environment.
 fn mode_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {

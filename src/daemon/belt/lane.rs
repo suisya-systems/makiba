@@ -128,6 +128,23 @@ pub(super) fn settings_on(c: &Connection) -> rusqlite::Result<Vec<SettingOn>> {
     .collect()
 }
 
+/// The `triage_lanes` the person set for project `slug` (Issue 2403), 1 when never set.
+pub fn lanes_set(c: &Connection, slug: &str) -> rusqlite::Result<i64> {
+    Ok(
+        crate::daemon::language::get(c, slug, crate::daemon::settings::TRIAGE_LANES_KEY)?
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|n| *n >= 1)
+            .unwrap_or(crate::daemon::settings::TRIAGE_LANES_DEFAULT),
+    )
+}
+
+/// The `at_once` of project `slug`'s setting lane now: `lanes_set`, and at most
+/// `max_concurrent_workers`, which stays the organization's cap over all lanes.
+fn lanes_wanted(c: &Connection, slug: &str) -> rusqlite::Result<i64> {
+    let capacity = crate::daemon::dispatch::capacity(c)? as i64;
+    Ok(lanes_set(c, slug)?.min(capacity).max(1))
+}
+
 /// The triage lane of project `project` that is `active` or `paused`, if any: (id, started by the
 /// setting).
 pub(super) fn live_lane(c: &Connection, project: i64) -> rusqlite::Result<Option<(i64, bool)>> {
@@ -156,6 +173,10 @@ pub(super) fn live_lane(c: &Connection, project: i64) -> rusqlite::Result<Option
 /// once per setting and reason (`triage_lane_held`).
 pub fn keep_setting_lanes(w: &StateWriter) -> Result<()> {
     for on in settings_on(w.conn())? {
+        if let Some((_, true)) = live_lane(w.conn(), on.project)? {
+            sync_lane_limit(w, &on)?;
+            continue;
+        }
         if live_lane(w.conn(), on.project)?.is_some() {
             continue;
         }
@@ -213,6 +234,27 @@ pub fn keep_setting_lanes(w: &StateWriter) -> Result<()> {
     Ok(())
 }
 
+/// Issue 2403: the live lane the setting `on` started takes the number the person set, within
+/// `max_concurrent_workers`; runs above a lowered number finish and are not replaced.
+fn sync_lane_limit(w: &StateWriter, on: &SettingOn) -> Result<()> {
+    if let Some((id, true)) = live_lane(w.conn(), on.project)? {
+        w.conn().execute(
+            "UPDATE ranges SET at_once = ?2 WHERE id = ?1 AND at_once != ?2",
+            params![id, lanes_wanted(w.conn(), &on.slug)?],
+        )?;
+    }
+    Ok(())
+}
+
+/// `sync_lane_limit` for each project the setting is on for: the start of every fill, so that a
+/// number or a capacity changed since the last fill holds before this one dispatches.
+pub fn sync_lane_limits(w: &StateWriter) -> Result<()> {
+    for on in settings_on(w.conn())? {
+        sync_lane_limit(w, &on)?;
+    }
+    Ok(())
+}
+
 /// The one record and notice of a setting held for `reason` (Issue 2151): once per setting.
 pub(super) fn held(w: &StateWriter, on: &SettingOn, reason: &str, body: &str) -> Result<()> {
     let told: bool = w.conn().query_row(
@@ -264,7 +306,7 @@ pub(super) fn start_setting_lane(
             slug: &on.slug,
             issues: &[],
             takes: "",
-            at_once: 1,
+            at_once: lanes_wanted(w.conn(), &on.slug)?,
             budget: SETTING_LANE_BUDGET,
             head: &head,
             replaces: follows,
