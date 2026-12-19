@@ -298,3 +298,53 @@ fn next_work() -> Value {
 pub fn model(words: &Words) -> Value {
     screen::model(&status(), NOW_MS, words)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// The places of every list in `v`, an entry of a list under `[]`, split by whether one
+    /// holds an entry.
+    fn lists(v: &Value, at: &str, full: &mut BTreeSet<String>, all: &mut BTreeSet<String>) {
+        match v {
+            Value::Array(a) => {
+                all.insert(at.to_string());
+                if !a.is_empty() {
+                    full.insert(at.to_string());
+                }
+                a.iter()
+                    .for_each(|e| lists(e, &format!("{at}[]"), full, all));
+            }
+            Value::Object(o) => o
+                .iter()
+                .for_each(|(k, e)| lists(e, &format!("{at}/{k}"), full, all)),
+            _ => {}
+        }
+    }
+
+    /// Issue 2388: a list of the sample model that no entry holds is a list a frame cannot be
+    /// tested on, and a surface taken out of the sample status leaves one.
+    #[test]
+    fn every_list_of_the_sample_model_holds_an_entry_somewhere() {
+        let (mut full, mut all) = (BTreeSet::new(), BTreeSet::new());
+        lists(&model(&Words::new("en")), "", &mut full, &mut all);
+        let empty: Vec<_> = all.difference(&full).collect();
+        assert!(empty.is_empty(), "lists with no entry: {empty:?}");
+        for part in [
+            "/settings/groups",
+            "/setups",
+            "/hand_merges",
+            "/merges",
+            "/ready/needs_person",
+            "/ranges[]/proposal/would_start",
+            "/ranges[]/items",
+        ] {
+            assert!(full.contains(part), "no entry under {part}");
+        }
+        let m = model(&Words::new("en"));
+        let ranges = m["ranges"].as_array().unwrap();
+        assert!(ranges.iter().any(|r| r["statement"].is_object()));
+        assert!(ranges.iter().any(|r| r["report"].is_object()));
+    }
+}
