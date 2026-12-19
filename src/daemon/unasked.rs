@@ -361,7 +361,9 @@ fn run_before(upto: &[&TurnLine], closed: usize, after: Option<i64>) -> Option<R
 /// (fenced blocks and inline spans) is not read. A question mark followed by anything else (a
 /// URL's query) does not ask.
 pub fn question(text: &str) -> Option<String> {
+    // Each line outside a fenced block, with the words of it outside inline code.
     let mut fenced = false;
+    let mut prose: Vec<(&str, String)> = Vec::new();
     for line in text.lines() {
         let t = line.trim_start();
         if t.starts_with("```") || t.starts_with("~~~") {
@@ -382,6 +384,10 @@ pub fn question(text: &str) -> Option<String> {
                 !in_code
             })
             .collect();
+        prose.push((line, words));
+    }
+    for (n, (line, words)) in prose.iter().enumerate() {
+        let next = prose.get(n + 1).map(|(_, w)| w.as_str());
         let chars: Vec<char> = words.chars().collect();
         let asks = chars.iter().enumerate().any(|(i, ch)| {
             matches!(ch, '?' | '？')
@@ -408,7 +414,7 @@ pub fn question(text: &str) -> Option<String> {
                         )
                 })
         });
-        if asks || offers(&words) {
+        if asks || offers(words, next) {
             return Some(line.trim().chars().take(QUESTION_CHARS).collect());
         }
     }
@@ -431,7 +437,6 @@ const CHOICE_WORDS: &[&str] = &[
     "tell me whether",
     "tell me if",
     "your call",
-    "your choice",
     "up to you",
     "which one",
     "which of ",
@@ -439,7 +444,6 @@ const CHOICE_WORDS: &[&str] = &[
     "which would you",
     "which you prefer",
     "whichever you",
-    "options:",
     "\u{3057}\u{307e}\u{3057}\u{3087}\u{3046}\u{304b}", // shimashouka
     "\u{3069}\u{3061}\u{3089}\u{306b}",                 // dochira ni
     "\u{3069}\u{3061}\u{3089}\u{3092}",                 // dochira wo
@@ -461,9 +465,15 @@ const OFFER_WORDS: &[&str] = &[
 
 /// Whether a line, its code already left out, offers the person a choice in prose, with or
 /// without a question mark (Issue 2392): one of `CHOICE_WORDS`, or one of `OFFER_WORDS` with
-/// " or " after it. An English phrase counts only as whole words ("your call", not "your
-/// callback"); words of a language written without spaces count anywhere.
-fn offers(words: &str) -> bool {
+/// " or " after it, on the line or opening the next line of prose (`next`: a choice wrapped
+/// before its "or"). An English phrase counts only as whole words ("your call", not "your
+/// callback"); words of a language written without spaces count anywhere. Words a report also
+/// uses ("your choice of backend", "Supported options:") are not choice words.
+fn offers(words: &str, next: Option<&str>) -> bool {
+    let wrapped = next.is_some_and(|n| {
+        let n = n.trim_start().to_lowercase();
+        n == "or" || n.starts_with("or ")
+    });
     let line = words.to_lowercase().replace('\u{2019}', "'");
     let at = |w: &str| -> Option<usize> {
         line.match_indices(w)
@@ -485,7 +495,7 @@ fn offers(words: &str) -> bool {
         || OFFER_WORDS
             .iter()
             .filter_map(|w| at(w))
-            .any(|end| line[end..].contains(" or "))
+            .any(|end| wrapped || line[end..].contains(" or "))
 }
 
 #[cfg(test)]
@@ -506,6 +516,14 @@ mod tests {
         assert_eq!(question("Either CI passes or fails within the hour."), None);
         assert_eq!(question("Fixed your callback in #12."), None);
         assert_eq!(question("Merged #12, which only adds options."), None);
+        // Diff review round 2: words a report uses too, and a choice wrapped before its "or".
+        assert_eq!(question("Implemented your choice of backend."), None);
+        assert_eq!(question("Supported options: JSON and YAML."), None);
+        assert_eq!(
+            question("Filed #1.\nI can draft the range,\nor turn the lane on.").as_deref(),
+            Some("I can draft the range,")
+        );
+        assert_eq!(question("I can see #13 merged.\nOrders run."), None);
         for offer in [
             "Either I draft the range or I turn the lane on.",
             "It is your call.",
