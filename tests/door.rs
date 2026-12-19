@@ -475,7 +475,8 @@ fn each_role_is_listed_exactly_the_tools_of_its_verbs() {
             "merge",
             "transfer",
             "admit",
-            "rebuild"
+            "rebuild",
+            "mark"
         ])
     );
     let limited = set(&["report", "send", "show", "inbox"]);
