@@ -123,6 +123,7 @@ conv.sent_text	Sent: {text}
 conv.send_failed	Not sent: {text}
 conv.in_terminal	The conversation is in the terminal
 conv.where	terminal {x}
+conv.in_task	In a task: {x}
 conv.no_secretary	No terminal of the secretary is recorded
 band.whole	Whole organization
 fail.title	Failures

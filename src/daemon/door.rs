@@ -2121,6 +2121,7 @@ fn run(
         Verb::Answer => answer(w, actor, role, args),
         Verb::Renew => renew(w, args),
         Verb::Handover => handover(w, args),
+        Verb::Mark => mark(w, args),
         Verb::Send => {
             let to = str_arg(args, "to")?;
             let text = str_arg(args, "text")?;
@@ -2468,6 +2469,65 @@ fn renew(w: &StateWriter, args: &Value) -> Response {
 fn handover(w: &StateWriter, args: &Value) -> Response {
     handover_checks(w, args)?;
     Ok(json!({"handover": "stored"}))
+}
+
+/// `mark` (Issue 2393), the secretary's: `label` marks a multi-step task as under way until it
+/// ends, `end` true ends the mark. Written as `secretary_task_marked` (naming the newest secretary
+/// launch) and `secretary_task_ended`; `secretary::standing_mark` reads them.
+fn mark(w: &StateWriter, args: &Value) -> Response {
+    let end = match args.get("end") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(usage("end is true or false")),
+    };
+    let label = match args.get("label") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim()),
+        Some(_) => return Err(usage("label is text")),
+    };
+    if end {
+        if label.is_some() {
+            return Err(usage("give a label to mark a task, or end true to end it"));
+        }
+        write_event(w, "secretary_task_ended", "secretary", None, &json!({})).map_err(internal)?;
+        return Ok(json!({"mark": "ended"}));
+    }
+    let Some(label) = label.filter(|l| !l.is_empty()) else {
+        return Err(usage(
+            "give a label (a short line naming the task), or end true",
+        ));
+    };
+    if label.contains('\n') || label.len() > super::secretary::MARK_LABEL_MAX {
+        return Err(usage(format!(
+            "the label is one line of at most {} bytes",
+            super::secretary::MARK_LABEL_MAX
+        )));
+    }
+    let spawn: Option<String> = w
+        .conn()
+        .query_row(
+            "SELECT spawn_id FROM run_launch WHERE role = 'secretary' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some(spawn) = spawn else {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            "no secretary launch is recorded",
+            "",
+        ));
+    };
+    write_event(
+        w,
+        "secretary_task_marked",
+        "secretary",
+        None,
+        &json!({"label": label, "spawn": spawn}),
+    )
+    .map_err(internal)?;
+    Ok(json!({"mark": "set", "label": label}))
 }
 
 /// What `renew` and `handover` refuse: a handover that is missing, empty or over `HANDOVER_MAX`

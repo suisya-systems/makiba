@@ -81,6 +81,8 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "test_commit_unproven",
     "run_closed",
     "secretary_renewed",
+    "secretary_task_marked",
+    "secretary_task_ended",
     "curator_started",
     "curator_counted",
     "run_taken",
@@ -1417,6 +1419,7 @@ pub enum Verb {
     Admit,
     Rebuild,
     Keep,
+    Mark,
 }
 
 impl Verb {
@@ -1463,6 +1466,7 @@ impl Verb {
         Verb::Admit,
         Verb::Rebuild,
         Verb::Keep,
+        Verb::Mark,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1509,6 +1513,7 @@ impl Verb {
             Verb::Admit => "admit",
             Verb::Rebuild => "rebuild",
             Verb::Keep => "keep",
+            Verb::Mark => "mark",
         }
     }
 }
@@ -1846,6 +1851,13 @@ pub const VERBS: &[VerbSpec] = &[
         roles: ONLY_WORKER,
         tool: true,
         meaning: "Have makibad write the patch of a worker's uncommitted change to its kept folder, for test-first.",
+    },
+    VerbSpec {
+        verb: Verb::Mark,
+        forms: &["--label <label>", "--end"],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Mark the secretary as in a multi-step task until it ends, or end the mark.",
     },
 ];
 

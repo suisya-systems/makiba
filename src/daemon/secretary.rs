@@ -43,6 +43,13 @@ const DELIVERED_WINDOW_S: f64 = 600.0;
 /// 818: the owner runs the secretary's model with a 1M-token window, and this is the owner's first
 /// trial value).
 const CONTEXT_LIMIT: u64 = 300_000;
+/// Issue 2393: while the secretary marks a multi-step task as under way, makibad does not ask it
+/// to renew below this many tokens, even when it is idle; from it on the ask goes ahead and names
+/// the task. A first guess above `CONTEXT_LIMIT`, for the 1M-token window of Issue 818: makibad
+/// does not know the secretary's window, and a smaller one starts its own compaction first.
+const HARD_CONTEXT_LIMIT: u64 = 500_000;
+/// The longest label of a mark, in bytes.
+pub const MARK_LABEL_MAX: usize = 120;
 /// How often the secretary's context is read, so its transcript is not read on every tick.
 const CONTEXT_EVERY: Duration = Duration::from_secs(5);
 
@@ -197,15 +204,25 @@ impl Secretary {
         if tokens < CONTEXT_LIMIT {
             return Ok(());
         }
+        // Issue 2393: a task the secretary marked is waited for, up to the hard limit.
+        let mark = standing_mark(w.conn())?.map(|(label, _)| label);
+        if mark.is_some() && tokens < HARD_CONTEXT_LIMIT {
+            return Ok(());
+        }
         for t in &ours {
             let state = base.get(&t.id).ok().and_then(|t| t.status).map(|s| s.state);
             if !matches!(state, Some(State::Idle | State::Done)) {
                 return Ok(());
             }
         }
-        let body = format!(
+        let mut body = format!(
             "Your context is large ({tokens} tokens, limit {CONTEXT_LIMIT}). Write a handover of the work in progress and of what the person is waiting for, and call renew with it now; makibad replaces you once you are idle."
         );
+        if let Some(label) = &mark {
+            body.push_str(&format!(
+                " You marked a task as under way: \"{label}\". It was waited for until the hard limit of {HARD_CONTEXT_LIMIT} tokens; the handover must name that task and say how far it got (what is done, with the ids of what you made, and what is left)."
+            ));
+        }
         w.transaction(|w| {
             // The notice (spec section 5.4): the event, the message, the pending delivery.
             let event = w.append_event(&NewEvent {
@@ -219,10 +236,13 @@ impl Secretary {
                 params![event, spec::AGENT_SECRETARY, body],
             )?;
             let message = w.conn().last_insert_rowid();
-            let payload = json!({
+            let mut payload = json!({
                 "message_id": message,
                 "renew_ask": {"spawn": spawn, "tokens": tokens, "limit": CONTEXT_LIMIT},
             });
+            if let Some(label) = &mark {
+                payload["renew_ask"]["mark"] = label.as_str().into();
+            }
             w.conn().execute(
                 "UPDATE events SET payload_json = ?1 WHERE id = ?2",
                 params![payload.to_string(), event],
@@ -541,6 +561,44 @@ impl Secretary {
 
     fn is_ours(&self, t: &Terminal) -> bool {
         t.name == spec::AGENT_SECRETARY && t.tags.get(TAG_ORG) == Some(&self.org)
+    }
+}
+
+/// Issue 2393: the task the newest secretary launch marked as under way, as (label, since), or
+/// none. Read from the newest `secretary_task_marked` or `secretary_task_ended`: a mark stands
+/// only when that one is a mark and the launch that set it is still the newest secretary launch,
+/// so a renewal, a relaunch or a crash ends it without a record of its own. Made by `mark set`
+/// (`door::mark`), withdrawn by `mark end`, by a second `set` (which replaces the label) and by
+/// the next secretary launch; listed by `status` (`secretary_task`) and read by the ask to renew.
+pub fn standing_mark(c: &rusqlite::Connection) -> rusqlite::Result<Option<(String, String)>> {
+    let newest: Option<(String, String, String)> = c
+        .query_row(
+            "SELECT kind, payload_json, occurred_at FROM events
+             WHERE kind IN ('secretary_task_marked', 'secretary_task_ended')
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.try_into(),
+        )
+        .optional()?;
+    let Some((kind, payload, at)) = newest else {
+        return Ok(None);
+    };
+    if kind != "secretary_task_marked" {
+        return Ok(None);
+    }
+    let payload: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+    let launch: Option<String> = c
+        .query_row(
+            "SELECT spawn_id FROM run_launch WHERE role = 'secretary' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match (payload["label"].as_str(), payload["spawn"].as_str(), launch) {
+        (Some(label), Some(spawn), Some(launch)) if spawn == launch => {
+            Ok(Some((label.to_string(), at)))
+        }
+        _ => Ok(None),
     }
 }
 

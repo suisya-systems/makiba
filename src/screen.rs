@@ -898,9 +898,14 @@ fn conv(c: &Ctx, answers: &Value) -> Value {
         Some("working") => Some("in_progress"),
         _ => None,
     };
+    // Issue 2393: the task the secretary marked as under way, until it ends it.
+    let task = match str_of(&c.st["secretary_task"]["label"]) {
+        Some(label) => json!(c.w.fill("conv.in_task", &[("x", label.to_string())])),
+        None => Value::Null,
+    };
     let row = row(
         json!(c.w.get("conv.secretary")),
-        joined(&[json!(where_words), with.clone()]),
+        joined(&[json!(where_words), with.clone(), task]),
         row_state,
         state_words.clone(),
         Value::Null,

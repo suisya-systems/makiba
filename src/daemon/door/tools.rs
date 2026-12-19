@@ -203,6 +203,14 @@ pub(super) fn tool(v: Verb) -> Value {
             Map::from_iter([("handover".into(), text.clone())]),
             &["handover"],
         ),
+        Verb::Mark => (
+            "The secretary: mark that you are in a multi-step task until it ends (filing many Issues, a sequence of calls across turns), or end the mark. label (one line of at most 120 bytes) sets the mark; a second label replaces it; end true ends it, as soon as the task ends. While the mark stands makibad does not ask you to renew for a large context, even when you are idle, until the hard limit of 500000 tokens; past it makibad asks, and your handover must name the task and how far it got. The mark ends by itself with the secretary that set it, so write in the handover what was done (ids of what you made) when you renew. status shows it as secretary_task, and the person's screen shows it.",
+            Map::from_iter([
+                ("label".into(), text.clone()),
+                ("end".into(), json!({"type": "boolean"})),
+            ]),
+            &[],
+        ),
         Verb::Note => (
             "Save a raw note for the curator: makibad writes it to <knowledge>/raw/<date>-<topic>[-n].md with the line Task: <task> first, then the line Issue: <owner/name>#<n> when the run has an Issue on a GitHub project. topic is English kebab-case; text must have the four headings ## Facts, ## Judgment, ## Grounds, ## Where it applies. Returns the file.",
             Map::from_iter([

@@ -657,6 +657,13 @@ pub enum Command {
         #[arg(long)]
         reason: String,
     },
+    /// Mark the secretary as in a multi-step task until it ends, or end the mark.
+    Mark {
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        end: bool,
+    },
     /// Store a handover without replacing the secretary: the one `makiba up` launches next
     /// resumes from it.
     Handover {
@@ -1178,6 +1185,16 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
         }
         Command::Update { task, base } => ("update", json!({"task": task, "base": base})),
         Command::Renew { handover_file } => ("renew", json!({"handover": read(&handover_file)?})),
+        Command::Mark { label, end } => {
+            let mut args = json!({});
+            if let Some(label) = label {
+                args["label"] = label.into();
+            }
+            if end {
+                args["end"] = true.into();
+            }
+            ("mark", args)
+        }
         Command::Handover { handover_file } => {
             ("handover", json!({"handover": read(&handover_file)?}))
         }
