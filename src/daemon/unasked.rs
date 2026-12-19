@@ -463,19 +463,15 @@ const OFFER_WORDS: &[&str] = &[
     "either we ",
 ];
 
-/// Words that, right after an offer word, make it a report of what the agent sees or knows ("I
-/// can see CI passed or failed"), not an offer of what it may do.
-const REPORT_VERBS: &[&str] = &[
-    "see", "confirm", "tell", "find", "verify", "read", "say", "only", "not", "no", "now",
-];
-
 /// Whether a line, its code already left out, offers the person a choice in prose, with or
 /// without a question mark (Issue 2392): one of `CHOICE_WORDS`, or one of `OFFER_WORDS` with
 /// " or " after it, on the line or where the line meets the next line of prose (`next`: a
-/// choice wrapped just before or just after its "or"), unless one of `REPORT_VERBS` follows the
-/// offer word. An English phrase counts only as whole words ("your call", not "your
-/// callback"); words of a language written without spaces count anywhere. Words a report also
-/// uses ("your choice of backend", "Supported options:") are not choice words.
+/// choice wrapped just before or just after its "or"). It leans to alarm: a report worded like
+/// an offer ("I can see CI passed or failed") flags too, and the secretary clears it with
+/// not_pending; a lost choice costs the person a decision. An English phrase counts only as
+/// whole words ("your call", not "your callback"); words of a language written without spaces
+/// count anywhere. Words a report also uses ("your choice of backend", "Supported options:")
+/// are not choice words.
 fn offers(words: &str, next: Option<&str>) -> bool {
     let line = words.to_lowercase().replace('\u{2019}', "'");
     let wrapped = next.is_some_and(|n| {
@@ -483,13 +479,6 @@ fn offers(words: &str, next: Option<&str>) -> bool {
         let end = line.trim_end();
         n == "or" || n.starts_with("or ") || end == "or" || end.ends_with(" or")
     });
-    let reports = |end: usize| {
-        let word: String = line[end..]
-            .chars()
-            .take_while(|c| c.is_alphanumeric())
-            .collect();
-        REPORT_VERBS.contains(&word.as_str())
-    };
     let at = |w: &str| -> Option<usize> {
         line.match_indices(w)
             .find(|(i, _)| {
@@ -510,7 +499,7 @@ fn offers(words: &str, next: Option<&str>) -> bool {
         || OFFER_WORDS
             .iter()
             .filter_map(|w| at(w))
-            .any(|end| !reports(end) && (wrapped || line[end..].contains(" or ")))
+            .any(|end| wrapped || line[end..].contains(" or "))
 }
 
 #[cfg(test)]
@@ -539,11 +528,7 @@ mod tests {
             Some("I can draft the range,")
         );
         assert_eq!(question("I can see #13 merged.\nOrders run."), None);
-        // Diff review round 3: a report of what the agent sees, and a wrap just after "or".
-        assert_eq!(
-            question("I can see CI passed or failed in the dashboard."),
-            None
-        );
+        // Diff review round 3: a wrap just after "or".
         assert_eq!(
             question("I can draft the range or\nturn the lane on.").as_deref(),
             Some("I can draft the range or")
@@ -554,6 +539,50 @@ mod tests {
             "Your call: merge or wait.",
         ] {
             assert_eq!(question(offer).as_deref(), Some(offer), "{offer}");
+        }
+    }
+
+    /// Issue 2392, the person's choice of leaning to alarm: an offer word with a later "or"
+    /// flags whatever word follows it, a report worded like an offer included.
+    #[test]
+    fn an_offer_word_with_a_later_or_flags_whatever_follows_it() {
+        for offer in [
+            "I can verify the fix or draft the release notes.",
+            "I can now draft the range or turn the lane on.",
+            "I can see CI passed or failed in the dashboard.",
+        ] {
+            assert_eq!(question(offer).as_deref(), Some(offer), "{offer}");
+        }
+    }
+
+    /// Issue 2392: each Japanese form, with a sentence it flags and a near one it does not.
+    #[test]
+    fn each_japanese_form_flags_its_sentence_and_not_a_near_one() {
+        // "maaji shimashouka." / "maaji shimashita."
+        let pairs = [
+            (
+                "\u{30de}\u{30fc}\u{30b8}\u{3057}\u{307e}\u{3057}\u{3087}\u{3046}\u{304b}\u{3002}",
+                "\u{30de}\u{30fc}\u{30b8}\u{3057}\u{307e}\u{3057}\u{305f}\u{3002}",
+            ),
+            // "dochira ni shimasuka." / "dochira mo maaji shimashita."
+            (
+                "\u{3069}\u{3061}\u{3089}\u{306b}\u{3057}\u{307e}\u{3059}\u{304b}\u{3002}",
+                "\u{3069}\u{3061}\u{3089}\u{3082}\u{30de}\u{30fc}\u{30b8}\u{3057}\u{307e}\u{3057}\u{305f}\u{3002}",
+            ),
+            // "dochira wo maaji shimasuka." / "dochiraka wo maaji shimashita."
+            (
+                "\u{3069}\u{3061}\u{3089}\u{3092}\u{30de}\u{30fc}\u{30b8}\u{3057}\u{307e}\u{3059}\u{304b}\u{3002}",
+                "\u{3069}\u{3061}\u{3089}\u{304b}\u{3092}\u{30de}\u{30fc}\u{30b8}\u{3057}\u{307e}\u{3057}\u{305f}\u{3002}",
+            ),
+            // "dochira ga yoi desuka." / "dochiraka ga ochimashita."
+            (
+                "\u{3069}\u{3061}\u{3089}\u{304c}\u{3088}\u{3044}\u{3067}\u{3059}\u{304b}\u{3002}",
+                "\u{3069}\u{3061}\u{3089}\u{304b}\u{304c}\u{843d}\u{3061}\u{307e}\u{3057}\u{305f}\u{3002}",
+            ),
+        ];
+        for (flags, near) in pairs {
+            assert_eq!(question(flags).as_deref(), Some(flags), "{flags}");
+            assert_eq!(question(near), None, "{near}");
         }
     }
 
