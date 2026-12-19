@@ -534,7 +534,8 @@ fn a_worker_channel_server_does_not_watch() {
         org.row().filter(|r| r.3 == 1)
     });
     org.message("w-t1", "sync-563");
-    let mut server = Server::start(&org.door(), WORKER_TOKEN);
+    let door = org.door();
+    let mut server = Server::start(&door, WORKER_TOKEN);
     let first = server
         .next(Duration::from_secs(30))
         .expect("the queued message never reached the channel server");
@@ -545,6 +546,15 @@ fn a_worker_channel_server_does_not_watch() {
 
     org.children[d].kill().unwrap();
     org.children[d].wait().unwrap();
+    // Hold the freed port, so that no other test's door takes it: the server finds a door that
+    // does not answer and must still say nothing for the whole 35 s. A bind that loses the race
+    // to another door is left to the refusal case below.
+    let held = std::net::TcpListener::bind(&door).ok();
+    std::thread::spawn(move || {
+        for s in held.iter().flat_map(|l| l.incoming()) {
+            drop(s);
+        }
+    });
     // The freed port may be taken by another test's door, which refuses this token (401) and so
     // ends the server (exit 3): that is no notification (Issue 2425). Any other end is a failure.
     match server.event(Duration::from_secs(35)) {
