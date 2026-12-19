@@ -258,6 +258,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "lines",
     "lines_at",
     "method",
+    "open_set",
     "output",
     "owner",
     "pass",
