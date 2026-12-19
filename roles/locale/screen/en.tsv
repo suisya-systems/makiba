@@ -56,6 +56,8 @@ ready.check_failed	The last check of GitHub failed
 ready.no_check	No check has been made yet
 ready.not_recorded	{n} found; their details were not recorded, the next check will list them
 ready.all_held	Every ready Issue is already in approved work
+ready.needs_person.heading	Waiting for you: {n}
+ready.needs_person.line	{ref} needs: {what}
 notready.title	Not ready yet
 notready.waits	Waits for another Issue
 notready.set_aside	Set aside by a label
