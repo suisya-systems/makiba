@@ -550,6 +550,7 @@ fn a_worker_channel_server_does_not_watch() {
     // does not answer and must still say nothing for the whole 35 s. A bind that loses the race
     // to another door is left to the refusal case below.
     let held = std::net::TcpListener::bind(&door).ok();
+    let lost_the_race = held.is_none();
     std::thread::spawn(move || {
         for s in held.iter().flat_map(|l| l.incoming()) {
             drop(s);
@@ -563,7 +564,7 @@ fn a_worker_channel_server_does_not_watch() {
             panic!("a worker's channel server sent a notification after makibad was killed: {n}")
         }
         Event::Ended(said) => assert!(
-            said.contains("the door refused the token"),
+            lost_the_race && said.contains("the door refused the token"),
             "a worker's channel server ended after makibad was killed, not by a refused token: {said:?}"
         ),
     }
