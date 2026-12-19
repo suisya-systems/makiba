@@ -95,18 +95,22 @@ pub fn status() -> Value {
          "design_only_waits": [9], "left_out_why": null},
         {"issue": 51, "title": "Sample issue 51", "admitted": false,
          "design_only_waits": [], "left_out_why": "Sample reason."}]);
-    let r3 = range(
+    r2["statement"] = json!({"language": "en", "lines": [
+        {"issue": 50, "text": "Sample issue 50", "from": "title"}]});
+    let mut r3 = range(
         3,
         "sample-a",
         "paused",
         vec![item(19, "not_in", None, None)],
     );
-    let r4 = range(
+    r3["report"] = range_report("paused");
+    let mut r4 = range(
         4,
         "sample-b",
         "ended",
         vec![item(20, "landed", Some("r4-20"), None)],
     );
+    r4["report"] = range_report("ended");
     let r5 = range(5, "sample-d", "active", vec![]);
 
     let mut r1_13 = run("r1-13", "sample-a", "failed", "failed", Some(1));
@@ -216,6 +220,14 @@ pub fn status() -> Value {
         "settings": settings(&["sample-a", "sample-b", "sample-c", "sample-d", "sample-e",
                                "sample-f"]),
     })
+}
+
+/// What a range reports when it pauses or ends: an Issue landed, one not, one waiting.
+fn range_report(trigger: &str) -> Value {
+    json!({"trigger": trigger, "at": at(40), "reason": "Sample reason.", "language": "en",
+           "landed": [{"issue": 20, "pr": 105, "text": "Sample issue 20"}],
+           "unlanded": [{"issue": 19, "text": "Sample issue 19", "why": "not started"}],
+           "waiting": [{"issue": 14, "text": "Sample issue 14", "ask": "answer it"}]})
 }
 
 /// A kept setup proposal that waits for the person: a repository that is not a project yet.
