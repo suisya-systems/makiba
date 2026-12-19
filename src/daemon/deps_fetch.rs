@@ -18,7 +18,8 @@
 //! - The command: the setting `deps_fetch` of the project, set by the person alone (`off`, or a
 //!   command line run with no shell); unset, the default of each changed lock file's row of
 //!   `LOCKS`. It runs once per changed lock file, in that file's folder of a checkout of the tip
-//!   written into makibad's own folder (git with a temporary index: the clone is not changed),
+//!   written into makibad's own folder (a repository that borrows the clone's objects: the clone
+//!   is not changed; every git call is killed at the timeout and at makibad's stop),
 //!   with makibad's environment, so it fills the cache the workers read. Its process group is
 //!   killed at the timeout and at makibad's stop.
 //! - A failure raises one escalated entry for the person with the output, and a notice to the
@@ -463,26 +464,22 @@ fn due(c: &Connection) -> Result<Vec<Due>> {
     Ok(out)
 }
 
-/// git in `clone`, hooks off; its trimmed output, or `None`.
-fn git(clone: &Path, args: &[&str], index: Option<&Path>) -> Option<String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(clone)
-        .args([
-            "-c",
-            super::run_repo::HOOKS_OFF,
-            "-c",
-            "core.quotePath=false",
-        ])
-        .args(args)
-        .stdin(Stdio::null());
-    if let Some(i) = index {
-        cmd.env("GIT_INDEX_FILE", i);
-    }
-    let out = cmd.output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+/// git in `repo`, hooks off, killed at `timeout` and at `cancel` (`gh::run_gh_for`): its trimmed
+/// output, or `None`.
+fn git(repo: &Path, args: &[&str], timeout: Duration, cancel: &AtomicBool) -> Option<String> {
+    let dir = repo.display().to_string();
+    let mut all = vec![
+        "-C",
+        dir.as_str(),
+        "-c",
+        super::run_repo::HOOKS_OFF,
+        "-c",
+        "core.quotePath=false",
+    ];
+    all.extend_from_slice(args);
+    super::gh::run_gh_for("git", &all, cancel, timeout)
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
 /// The check on its thread; `None`: nothing to write (git failed or makibad stops).
@@ -493,8 +490,8 @@ fn check(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Option<Found> {
-    let ancestor =
-        |g: &String| git(clone, &["merge-base", "--is-ancestor", g, &d.tip], None).is_some();
+    let git = |repo: &Path, args: &[&str]| git(repo, args, timeout, cancel);
+    let ancestor = |g: &String| git(clone, &["merge-base", "--is-ancestor", g, &d.tip]).is_some();
     let from = d
         .good
         .clone()
@@ -504,7 +501,6 @@ fn check(
     let changed = git(
         clone,
         &["diff", "--name-only", "--no-renames", &from, &d.tip],
-        None,
     )?;
     let mut locks: Vec<String> = changed
         .lines()
@@ -512,7 +508,7 @@ fn check(
             let name = p.rsplit('/').next().unwrap_or(p);
             LOCKS.iter().any(|(l, _)| *l == name)
         })
-        .filter(|p| git(clone, &["cat-file", "-e", &format!("{}:{p}", d.tip)], None).is_some())
+        .filter(|p| git(clone, &["cat-file", "-e", &format!("{}:{p}", d.tip)]).is_some())
         .map(String::from)
         .collect();
     locks.sort();
@@ -527,17 +523,25 @@ fn check(
         return Some(found);
     }
     let _ = std::fs::remove_dir_all(work);
+    // The tip's tree in a repository of makibad's own that borrows the clone's objects: the
+    // clone itself is not changed.
     let tree = work.join("tree");
-    std::fs::create_dir_all(&tree).ok()?;
-    let gitdir = git(clone, &["rev-parse", "--absolute-git-dir"], None)?;
-    let index = work.join("index");
-    let tree_s = tree.display().to_string();
-    let base = ["--git-dir", gitdir.as_str(), "--work-tree", tree_s.as_str()];
-    let mut read = base.to_vec();
-    read.extend(["read-tree", d.tip.as_str()]);
-    let mut out = base.to_vec();
-    out.extend(["checkout-index", "-a", "-f"]);
-    if git(clone, &read, Some(&index)).is_none() || git(clone, &out, Some(&index)).is_none() {
+    std::fs::create_dir_all(work).ok()?;
+    let (clone_s, tree_s) = (clone.display().to_string(), tree.display().to_string());
+    let made = git(
+        work,
+        &[
+            "clone",
+            "-q",
+            "--shared",
+            "--no-checkout",
+            &clone_s,
+            &tree_s,
+        ],
+    )
+    .is_some()
+        && git(&tree, &["checkout", "-q", "--detach", &d.tip]).is_some();
+    if !made {
         let _ = std::fs::remove_dir_all(work);
         return None;
     }
@@ -887,6 +891,22 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+    }
+
+    /// A git call of the check ends at makibad's stop and at its deadline, whatever git does.
+    #[test]
+    fn a_git_call_of_the_check_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = AtomicBool::new(true);
+        let at = Instant::now();
+        assert_eq!(
+            git(dir.path(), &["--version"], Duration::from_secs(60), &stop),
+            None,
+            "a stopped check runs no git"
+        );
+        assert!(at.elapsed() < Duration::from_secs(5));
+        let go = AtomicBool::new(false);
+        assert!(git(dir.path(), &["--version"], Duration::from_secs(60), &go).is_some());
     }
 
     /// A check that writes nothing (its clone cannot be read) waits its retry time, so another
