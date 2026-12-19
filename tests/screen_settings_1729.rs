@@ -280,7 +280,12 @@ fn the_groups_set_apart_what_a_person_changes_and_show_the_values() {
     );
     assert_eq!(
         sorted(&groups[0]["rest"]),
-        ["allowed_repo_owners", "renew_idle_minutes"]
+        [
+            "allowed_repo_owners",
+            "renew_idle_minutes",
+            "review_design_rounds_max",
+            "review_diff_rounds_max"
+        ]
     );
     for g in &groups[1..] {
         assert_eq!(
@@ -292,7 +297,15 @@ fn the_groups_set_apart_what_a_person_changes_and_show_the_values() {
                 "triage_lane"
             ]
         );
-        assert_eq!(sorted(&g["rest"]), ["network_hosts", "required_checks"]);
+        assert_eq!(
+            sorted(&g["rest"]),
+            [
+                "network_hosts",
+                "required_checks",
+                "review_design_rounds_max",
+                "review_diff_rounds_max"
+            ]
+        );
     }
 
     let e = org.entry("en", None, "conversation_language");
@@ -477,6 +490,8 @@ fn what_loosens_what_is_asked_is_marked_with_its_words() {
         "asking flagged",
         "network_hosts",
         "required_checks",
+        "review_design_rounds_max",
+        "review_diff_rounds_max",
         "triage_lane on",
     ];
     assert_eq!(marked, want.map(String::from).into());

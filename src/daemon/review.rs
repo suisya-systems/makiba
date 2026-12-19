@@ -41,24 +41,82 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// The design review's rounds per task without anyone asked (Issue 1651).
-pub const DESIGN_ALLOWED: i64 = 3;
-/// The most design rounds of a task without the person's yes (Issue 1651), as `DIFF_CAP` is for
-/// diff rounds.
-pub const DESIGN_CAP: i64 = DESIGN_ALLOWED;
-/// The diff review's rounds per task until the secretary or the person changes it (carried).
+/// The most design rounds of a task without the person's yes (Issue 1651) when the person set no
+/// `review_design_rounds_max` (Issue 2419); a task's design allowance is its maximum until the
+/// secretary or the person changes it.
+pub const DESIGN_CAP: i64 = 3;
+/// The diff review's rounds per task until the secretary or the person changes it (carried), held
+/// to the task's maximum.
 pub const DIFF_ALLOWED: i64 = 3;
-/// The most diff rounds of a task without the person's yes (Issue 1394): past it no round starts
-/// without an allowance above it, and only the person, or the secretary naming the person's yes,
-/// sets one.
+/// The most diff rounds of a task without the person's yes (Issue 1394) when the person set no
+/// `review_diff_rounds_max` (Issue 2419): past it no round starts without an allowance above it,
+/// and only the person, or the secretary naming the person's yes, sets one.
 pub const DIFF_CAP: i64 = 5;
-/// The cap of `mode` (`diff` or `design`).
-pub fn cap_of(mode: &str) -> i64 {
+/// Issue 2419: the person's setting of the most diff rounds of a task without their yes.
+pub const DIFF_MAX_KEY: &str = "review_diff_rounds_max";
+/// Issue 2419: the person's setting of the most design rounds of a task without their yes.
+pub const DESIGN_MAX_KEY: &str = "review_design_rounds_max";
+
+/// Issue 2419: the setting of `mode` (`diff` or `design`) and its value when the person set none.
+pub fn max_setting(mode: &str) -> (&'static str, i64) {
     if mode == "design" {
-        DESIGN_CAP
+        (DESIGN_MAX_KEY, DESIGN_CAP)
     } else {
-        DIFF_CAP
+        (DIFF_MAX_KEY, DIFF_CAP)
     }
+}
+
+/// Issue 2419: the maximum of `mode` the person set for `project` (`""`: the organization): the
+/// project's setting, else the organization's; `None` when neither is set. A stored value that is
+/// not a whole number from 1 is passed over (`config` stores none such).
+pub fn project_max_set(
+    c: &rusqlite::Connection,
+    project: &str,
+    mode: &str,
+) -> rusqlite::Result<Option<i64>> {
+    let (key, _) = max_setting(mode);
+    let read = |of: &str| -> rusqlite::Result<Option<i64>> {
+        Ok(super::language::get(c, of, key)?
+            .and_then(|v| super::dispatch::capacity_value(&v))
+            .map(|n| n as i64))
+    };
+    if !project.is_empty()
+        && let Some(n) = read(project)?
+    {
+        return Ok(Some(n));
+    }
+    read("")
+}
+
+/// Issue 2419: the maximum of `mode` that applies to `project`: [`project_max_set`], else the
+/// default.
+pub fn project_max(c: &rusqlite::Connection, project: &str, mode: &str) -> rusqlite::Result<i64> {
+    Ok(project_max_set(c, project, mode)?.unwrap_or(max_setting(mode).1))
+}
+
+/// Issue 2419: the maximum of `mode` the person set for `task`'s project (or the organization's
+/// when the task has no run), `None` when they set none.
+pub fn rounds_max_set(
+    c: &rusqlite::Connection,
+    task: &str,
+    mode: &str,
+) -> rusqlite::Result<Option<i64>> {
+    use rusqlite::OptionalExtension;
+    let project: Option<String> = c
+        .query_row(
+            "SELECT p.slug FROM runs r JOIN projects p ON p.id = r.project_id
+             WHERE r.task_id = ?1 ORDER BY r.id DESC LIMIT 1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()?;
+    project_max_set(c, project.as_deref().unwrap_or(""), mode)
+}
+
+/// Issue 2419: the most rounds of `mode` that `task` has without the person's yes, read at each
+/// use: [`rounds_max_set`], else the default.
+pub fn rounds_max(c: &rusqlite::Connection, task: &str, mode: &str) -> rusqlite::Result<i64> {
+    Ok(rounds_max_set(c, task, mode)?.unwrap_or(max_setting(mode).1))
 }
 /// A reader still running after this is stopped; the round is not established. The tool call's
 /// own timeout (`agents::mcp_config`) is above it.

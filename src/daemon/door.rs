@@ -2687,7 +2687,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             {
                 // Checked against what the entry holds, not the rounds this call gives: only the
                 // words are kept.
-                rounds_shown(c, Some(id), q, &json!({"plain": plain}))?;
+                rounds_shown(c, task, Some(id), q, &json!({"plain": plain}))?;
                 c.execute(
                     "UPDATE pending SET context_json = json_set(context_json, '$.plain', json(?1))
                      WHERE id = ?2",
@@ -2731,7 +2731,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 )
                 .optional()
                 .map_err(internal)?;
-            rounds_shown(c, open, q, &context)?;
+            rounds_shown(c, task, open, q, &context)?;
             // Issue 2418: an entry for more rounds shows the open findings of the denial.
             findings_shown(c, task, open, q, &context)?;
             if let Some(id) = open {
@@ -2985,7 +2985,13 @@ fn explained(w: &StateWriter, role: Role, args: &Value) -> Response {
     };
     if let Some(plain) = &plain {
         // The new words show the review rounds a yes grants, as a renewal's must (Issue 1394).
-        rounds_shown(c, Some(id), &entry.question, &json!({"plain": plain}))?;
+        rounds_shown(
+            c,
+            entry.task.as_deref().unwrap_or(""),
+            Some(id),
+            &entry.question,
+            &json!({"plain": plain}),
+        )?;
         c.execute(
             "UPDATE pending SET context_json = json_set(context_json, '$.plain', json(?1))
              WHERE id = ?2",
@@ -4033,7 +4039,7 @@ impl Door {
                 verdict = "review_missing".into();
                 reason = format!(
                     "{line}; an unreviewed head is not merged under either merge_approval_mode: have the worker run a diff review round at this head ({}) ({reason})",
-                    unread_round_rule()
+                    unread_round_rule(diff_max_words(w, now.task.as_deref()))
                 );
             } else if allow && bad && mode == "acceptance" {
                 allow = false;
@@ -4566,7 +4572,7 @@ impl Door {
                         "The merge gate refused {repo}#{pr} at {head} only because no diff round \
                          has read that head. Run one diff round at this head with the review \
                          tool ({}), then report done.",
-                        unread_round_rule()
+                        unread_round_rule(diff_max_words(w, Some(t)))
                     ),
                 ) {
                     Ok(told) => told,
@@ -5189,6 +5195,14 @@ fn phase_seen(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Respo
     )
     .map_err(internal)?;
     Ok(json!({"key": key, "project": project, "value": value}))
+}
+
+/// Issue 2419: the diff maximum of `task` that words about the unread-head round name
+/// (`unread_round_rule`); the default when there is no task or it cannot be read, since only
+/// words take it.
+fn diff_max_words(w: &StateWriter, task: Option<&str>) -> i64 {
+    task.and_then(|t| super::review::rounds_max(w.conn(), t, "diff").ok())
+        .unwrap_or(super::review::DIFF_CAP)
 }
 
 /// Refuses a `project` that is not active: a mistyped one would look set while the real one keeps

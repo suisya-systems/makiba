@@ -582,6 +582,12 @@ setting.network_hosts.confirm	追加したサイトには、ワーカーがあ�
 setting.required_checks	GitHub で必須にするチェック
 setting.required_checks.does	これらのチェックが GitHub で必須でないと分かっている間、makiba は既定のブランチに何もマージしません。
 setting.required_checks.confirm	一覧から外したチェックが GitHub で必須でなくても、makiba はマージを止めなくなります。
+setting.review_diff_rounds_max	1 つのタスクのコードレビューの上限
+setting.review_diff_rounds_max.does	タスクの変更を別のレビュアーが読むのはこの回数までで、それを超えるときは makiba があなたに確認します（未設定なら 5 回）。プロジェクトに設定した値は組織の値より優先されます。
+setting.review_diff_rounds_max.confirm	値を大きくすると、あなたに確認するまでのコードレビューの回数が増えます。
+setting.review_design_rounds_max	1 つのタスクの設計レビューの上限
+setting.review_design_rounds_max.does	タスクの設計を別のレビュアーが読むのはこの回数までで、それを超えるときは makiba があなたに確認します（未設定なら 3 回）。プロジェクトに設定した値は組織の値より優先されます。
+setting.review_design_rounds_max.confirm	値を大きくすると、あなたに確認するまでの設計レビューの回数が増えます。
 setup.req.line	{name}: {state}
 setup.req.line.loss	{name}: {state}。これが無いと失うもの: {loss}
 setup.req.line.ask	{name}: {state}。「いいえ」の場合: {loss}

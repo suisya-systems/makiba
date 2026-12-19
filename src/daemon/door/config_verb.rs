@@ -138,6 +138,9 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if key == super::settings::TRIAGE_LANE_KEY {
         return triage_lane_setting(w, actor, action, args);
     }
+    if key == super::review::DIFF_MAX_KEY || key == super::review::DESIGN_MAX_KEY {
+        return review_max_setting(w, key, actor, action, args);
+    }
     if key == super::settings::CAPACITY_KEY || key == super::settings::RENEW_IDLE_KEY {
         return number_setting(w, key, actor, action, args);
     }
@@ -260,6 +263,70 @@ fn number_setting(w: &StateWriter, key: &str, actor: &str, action: &str, args: &
     )
     .map_err(internal)?;
     Ok(shown(Some(&value)))
+}
+
+/// `config get|set review_diff_rounds_max|review_design_rounds_max [--project <slug>]` (Issue
+/// 2419): the most review rounds of a task without the person's yes, a whole number from 1; without
+/// `--project` the organization's, with it an active project's, which holds over the
+/// organization's. Stored as `config_set`; the review door reads it at each use
+/// (`review::rounds_max`). Only the person's own key sets it. A get answers the value stored at
+/// the scope asked and `effective`, the one that applies there (5 and 3 when none is set).
+fn review_max_setting(
+    w: &StateWriter,
+    key: &str,
+    actor: &str,
+    action: &str,
+    args: &Value,
+) -> Response {
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty());
+    if let Some(p) = project {
+        plain_name("project", p)?;
+    }
+    let scope = project.unwrap_or("");
+    let mode = if key == super::review::DESIGN_MAX_KEY {
+        "design"
+    } else {
+        "diff"
+    };
+    let shown = |v: Option<&str>| -> Response {
+        let effective = super::review::project_max(w.conn(), scope, mode).map_err(internal)?;
+        Ok(json!({"key": key, "project": scope, "value": v, "effective": effective}))
+    };
+    if action == "get" {
+        let v = super::language::get(w.conn(), scope, key).map_err(internal)?;
+        return shown(v.as_deref());
+    }
+    if actor != crate::spec::AGENT_PERSON {
+        return Err(refuse(
+            ErrorKind::Denied,
+            format!("only the person sets {key}, with the person key"),
+            format!("the person runs makiba config set {key} in their own shell"),
+        ));
+    }
+    let value = str_arg(args, "value")?;
+    let Some(n) = super::dispatch::capacity_value(value) else {
+        return Err(usage(format!(
+            "{key} is a whole number from 1, not {value:?}"
+        )));
+    };
+    if let Some(p) = project {
+        active_project(w, p)?;
+    }
+    let value = n.to_string();
+    write_event(
+        w,
+        "config_set",
+        actor,
+        None,
+        &json!({"project": scope, "key": key, "value": value}),
+    )
+    .map_err(internal)?;
+    let mut v = shown(Some(&value))?;
+    v["applies"] = json!("to each task's next review call");
+    Ok(v)
 }
 
 /// `config get|set allowed_repo_owners` (Issue 184): the organization's, a comma list of GitHub

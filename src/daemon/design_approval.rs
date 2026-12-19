@@ -748,8 +748,8 @@ pub fn fix_unread(
 }
 
 /// Issue 1760: whether the design round `task` asks for now, past the cap, is the one extra round
-/// makibad runs itself: `used` is the cap and so is the allowance; the newest answered design round
-/// is that third round and passed with no blocker and at least one major; `note` states at least
+/// makibad runs itself: `used` is the cap (the task's design maximum, Issue 2419) and so is the
+/// allowance; the newest answered design round is that last round and passed with no blocker and at least one major; `note` states at least
 /// as many fixes as majors (`fixes_of`); and its files (`files_of`) touch no trust boundary at
 /// `base` in the project's clone. Its reason and the command id of the round it follows, or `None`
 /// (the round is refused as before).
@@ -764,7 +764,8 @@ pub fn extra_round(
     used: i64,
     allowed: Option<i64>,
 ) -> rusqlite::Result<Option<Value>> {
-    let cap = super::review::DESIGN_CAP;
+    // Issue 2419: the task's design maximum, the person's setting.
+    let cap = super::review::rounds_max(c, task, "design")?;
     if used != cap || allowed != Some(cap) {
         return Ok(None);
     }
