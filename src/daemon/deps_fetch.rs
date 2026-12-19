@@ -498,9 +498,18 @@ fn check(
         .filter(ancestor)
         .or_else(|| d.fallback.clone())
         .unwrap_or_else(|| d.tip.clone());
+    // The paths changed and still there at the tip (`d`: not the deleted), in one git call, so a
+    // git that fails or is stopped writes nothing rather than a range with a lock file left out.
     let changed = git(
         clone,
-        &["diff", "--name-only", "--no-renames", &from, &d.tip],
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=d",
+            &from,
+            &d.tip,
+        ],
     )?;
     let mut locks: Vec<String> = changed
         .lines()
@@ -508,7 +517,6 @@ fn check(
             let name = p.rsplit('/').next().unwrap_or(p);
             LOCKS.iter().any(|(l, _)| *l == name)
         })
-        .filter(|p| git(clone, &["cat-file", "-e", &format!("{}:{p}", d.tip)]).is_some())
         .map(String::from)
         .collect();
     locks.sort();
@@ -891,6 +899,67 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+    }
+
+    /// The changed lock files are read in one git call: a deleted one is left out, and a check
+    /// stopped before it writes nothing (never a range with a lock file left out).
+    #[test]
+    fn the_changed_lock_files_are_read_in_one_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let clone = dir.path().join("clone");
+        std::fs::create_dir_all(clone.join("a")).unwrap();
+        std::fs::create_dir_all(clone.join("b")).unwrap();
+        let git_ok = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&clone)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git_ok(&["init", "-q"]);
+        std::fs::write(clone.join("a/Cargo.lock"), "a1").unwrap();
+        std::fs::write(clone.join("b/Cargo.lock"), "b1").unwrap();
+        git_ok(&["add", "."]);
+        git_ok(&["commit", "-q", "-m", "one"]);
+        let one = git_ok(&["rev-parse", "HEAD"]);
+        std::fs::write(clone.join("a/Cargo.lock"), "a2").unwrap();
+        git_ok(&["rm", "-q", "b/Cargo.lock"]);
+        git_ok(&["commit", "-q", "-am", "two"]);
+        let two = git_ok(&["rev-parse", "HEAD"]);
+        let d = Due {
+            project: 1,
+            slug: "p".into(),
+            landed: 1,
+            tip: two,
+            good: Some(one),
+            fallback: None,
+            command: Some(vec!["true".into()]),
+        };
+        let work = dir.path().join("work");
+        let go = AtomicBool::new(false);
+        let f = check(&clone, &work, &d, Duration::from_secs(60), &go).unwrap();
+        assert_eq!(
+            f.locks,
+            ["a/Cargo.lock"],
+            "the deleted lock file is left out"
+        );
+        assert!(!f.failed);
+        assert_eq!(f.runs.len(), 1);
+        let stop = AtomicBool::new(true);
+        assert!(
+            check(&clone, &work, &d, Duration::from_secs(60), &stop).is_none(),
+            "a stopped check writes nothing"
+        );
     }
 
     /// A git call of the check ends at makibad's stop and at its deadline, whatever git does.
