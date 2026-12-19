@@ -224,8 +224,6 @@ struct Due {
     fallback: Option<String>,
     /// The person's command, split; `None`: the defaults.
     command: Option<Vec<String>>,
-    /// Whether the newest record is `failed` (a retry).
-    retry: bool,
 }
 
 /// One run of the command.
@@ -323,7 +321,9 @@ impl DepsFetch {
         }
         let now = Instant::now();
         for due in due(w.conn())? {
-            if due.retry && self.not_before.get(&due.project).is_some_and(|t| *t > now) {
+            // A failed check, or one that wrote nothing, waits its retry time: it does not hold
+            // the one job slot from the other projects.
+            if self.not_before.get(&due.project).is_some_and(|t| *t > now) {
                 continue;
             }
             if due.command.as_ref().is_some_and(|c| c == &[OFF]) {
@@ -458,7 +458,6 @@ fn due(c: &Connection) -> Result<Vec<Due>> {
             good,
             fallback,
             command,
-            retry: !fresh,
         });
     }
     Ok(out)
@@ -790,22 +789,21 @@ fn sweep(w: &StateWriter, repos: &Path, hold_tell: Duration) -> Result<()> {
         let off = setting(w.conn(), &slug)?.as_deref() == Some(OFF);
         if off {
             let last = newest(w.conn(), project)?;
-            if let Some((_, landed, outcome, tip)) = last
-                && outcome == "failed"
+            // `off` over a failure, at the newest scan (a later one than the failed check's
+            // too), so the failure does not stand while another project's check runs.
+            if last.is_some_and(|l| l.2 == "failed")
+                && let Some((landed, tip, _)) = newest_scan(w.conn(), project)?
             {
                 let d = Due {
                     project,
                     slug: slug.clone(),
                     landed,
-                    tip: tip.unwrap_or_default(),
+                    tip,
                     good: None,
                     fallback: None,
                     command: None,
-                    retry: true,
                 };
-                if newest_scan(w.conn(), project)?.is_some_and(|s| s.0 == landed) {
-                    record(w, &d, None)?;
-                }
+                record(w, &d, None)?;
             }
             if withdraw(w, &slug, None)? > 0 {
                 super::door::notice_untasked(
@@ -889,6 +887,72 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+    }
+
+    /// A check that writes nothing (its clone cannot be read) waits its retry time, so another
+    /// project's check is not starved behind it.
+    #[test]
+    fn a_check_that_writes_nothing_does_not_starve_another_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        let repos = dir.path().join("repos");
+        let mut pass = DepsFetch::new(repos.clone(), dir.path().join("work")).times(
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            Duration::from_secs(3600),
+        );
+        pass.pass(&w).unwrap();
+        for slug in ["a", "b"] {
+            w.ensure_project(slug, None, Some(&format!("https://github.com/o/{slug}")))
+                .unwrap();
+        }
+        // b's clone: two commits, the second changing only a source file.
+        let b = repos.join("b");
+        std::fs::create_dir_all(&b).unwrap();
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&b)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(ok.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&ok.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(b.join("x.rs"), "1").unwrap();
+        git(&["add", "x.rs"]);
+        git(&["commit", "-q", "-m", "one"]);
+        let one = git(&["rev-parse", "HEAD"]);
+        std::fs::write(b.join("x.rs"), "2").unwrap();
+        git(&["commit", "-q", "-am", "two"]);
+        let two = git(&["rev-parse", "HEAD"]);
+        // a has no clone: its check writes nothing.
+        scanned(&w, "a", "ta", "a0", "a1");
+        scanned(&w, "b", "tb", &one, &two);
+        let checked = |w: &StateWriter| -> bool {
+            w.conn()
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM events e JOIN projects p ON p.id = e.project_id
+                     WHERE e.kind = 'deps_checked' AND p.slug = 'b')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let end = Instant::now() + Duration::from_secs(30);
+        while !checked(&w) {
+            assert!(Instant::now() < end, "b was never checked");
+            pass.pass(&w).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The first pass ever writes one baseline at each scanned project's newest tip, which holds
