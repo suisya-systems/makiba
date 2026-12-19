@@ -14,7 +14,8 @@
 //! prompt before them to the last of them, by the conversation's own times, so the next turn's
 //! prompt or calls are not counted.
 //! The secretary's final words are what its terminal shows the person: workers are written to
-//! through `send`. They ask when a question mark, outside code, ends a sentence (`question`).
+//! through `send`. They ask when a question mark, outside code, ends a sentence, or when they
+//! offer the person a choice in prose, with no question mark (Issue 2392) (`question`).
 //!
 //! The cursor is the highest `events.id` this pass has looked at: each pass reads only the turn
 //! ends recorded since, whoever wrote them. At start it is the turn of the newest read, or, with
@@ -356,8 +357,9 @@ fn run_before(upto: &[&TurnLine], closed: usize, after: Option<i64>) -> Option<R
 
 /// The first line of `text` that asks, trimmed and cut to `QUESTION_CHARS`: a line where a
 /// question mark (`?` or `？`) is followed by white space, a closing or ending mark, or the end of
-/// the line; code (fenced blocks and inline spans) is not read. A question mark followed by
-/// anything else (a URL's query) does not ask.
+/// the line, or a line that offers the person a choice in prose (`offers`, Issue 2392); code
+/// (fenced blocks and inline spans) is not read. A question mark followed by anything else (a
+/// URL's query) does not ask.
 pub fn question(text: &str) -> Option<String> {
     let mut fenced = false;
     for line in text.lines() {
@@ -406,11 +408,70 @@ pub fn question(text: &str) -> Option<String> {
                         )
                 })
         });
-        if asks {
+        if asks || offers(&words) {
             return Some(line.trim().chars().take(QUESTION_CHARS).collect());
         }
     }
     None
+}
+
+/// Words that put a choice to the person wherever they stand in a line (Issue 2392).
+const CHOICE_WORDS: &[&str] = &[
+    "shall i ",
+    "shall we ",
+    "should i ",
+    "should we ",
+    "would you like",
+    "do you want",
+    "if you want",
+    "if you'd like",
+    "if you prefer",
+    "let me know",
+    "tell me which",
+    "tell me whether",
+    "tell me if",
+    "your call",
+    "your choice",
+    "up to you",
+    "which one",
+    "which of ",
+    "which do you",
+    "which would you",
+    "which you prefer",
+    "whichever you",
+    "options:",
+    "\u{3057}\u{307e}\u{3057}\u{3087}\u{3046}\u{304b}", // shimashouka
+    "\u{3069}\u{3061}\u{3089}\u{306b}",                 // dochira ni
+    "\u{3069}\u{3061}\u{3089}\u{3092}",                 // dochira wo
+    "\u{3069}\u{3061}\u{3089}\u{304c}",                 // dochira ga
+];
+
+/// Words that offer what the agent may do; with a later " or " on the line, they offer a choice
+/// ("I can draft X or put Y on screen"). Alone, they may only report ("I can see #13 merged").
+const OFFER_WORDS: &[&str] = &["i can ", "i could ", "we can ", "we could ", "either "];
+
+/// Whether a line, its code already left out, offers the person a choice in prose, with or
+/// without a question mark (Issue 2392): one of `CHOICE_WORDS`, or one of `OFFER_WORDS` with
+/// " or " after it. An English word counts only where it starts a word; words of a language
+/// written without spaces count anywhere.
+fn offers(words: &str) -> bool {
+    let line = words.to_lowercase().replace('\u{2019}', "'");
+    let at = |w: &str| -> Option<usize> {
+        line.match_indices(w)
+            .find(|(i, _)| {
+                !w.is_ascii()
+                    || line[..*i]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !c.is_alphanumeric())
+            })
+            .map(|(i, _)| i + w.len())
+    };
+    CHOICE_WORDS.iter().any(|w| at(w).is_some())
+        || OFFER_WORDS
+            .iter()
+            .filter_map(|w| at(w))
+            .any(|end| line[end..].contains(" or "))
 }
 
 #[cfg(test)]

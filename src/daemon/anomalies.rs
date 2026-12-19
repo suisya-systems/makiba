@@ -903,7 +903,7 @@ fn secretary_scene(w: &StateWriter, launched: i64, spawn: Option<&str>) -> Resul
 /// line, and the two calls that settle it.
 pub fn unasked_notice(key: &str, about: &Value) -> String {
     format!(
-        "Anomaly unasked_question: your turn {} ended at {} with a question to the person and no \
+        "Anomaly unasked_question: your turn {} ended at {} with a question or a choice to the person and no \
          pending entry was added or escalated in it: \"{}\". A question reaches the person only as \
          a pending entry: add it with pending add and escalate it, with covers \"{key}\"; if an \
          entry already holds it, call pending escalate with that id and covers \"{key}\". If no \
