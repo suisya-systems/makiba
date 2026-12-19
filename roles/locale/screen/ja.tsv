@@ -394,12 +394,12 @@ own.starved.recommend	作業を計画してください。
 own.starved.why	作業が提案されるまで、このプロジェクトでは何も進みません。
 own.deps_fetch.question	プロジェクト {project} に変更が入ったあと、必要なライブラリをこのコンピューターにダウンロードできませんでした（コマンドと出力の最後の行は下にあります）。ダウンロードが成功するまで、このプロジェクトの新しいタスクは始まりません。成功するように、このコンピューターを直しますか?
 own.deps_fetch.if_yes	makiba は数分ごとにダウンロードをやり直します。成功すると、このプロジェクトの新しいタスクが始まります。
-own.deps_fetch.if_no	makiba config set deps_fetch off --project {project} を実行してください。新しいタスクはダウンロードなしで始まり、ビルドに失敗することがあります。
+own.deps_fetch.if_no	ダウンロードなしで新しいタスクを始めるには、ご自身で makiba config set deps_fetch off --project {project} を実行してください。その場合、ビルドに失敗することがあります。
 own.deps_fetch.recommend	このコンピューターを直してください。
 own.deps_fetch.why	いま始めたタスクは、このプロジェクトをビルドできません。
 own.deps_unscanned.question	プロジェクト {project} に変更が入りましたが、makiba は 1 時間たってもリポジトリからそれを読めていないため、必要なライブラリをダウンロードできません。このプロジェクトの新しいタスクは待っています。makiba が読めるように、リポジトリのダウンロードを直しますか?
 own.deps_unscanned.if_yes	makiba が変更を読み、必要なものをダウンロードするまで、このプロジェクトの新しいタスクは待ちます。
-own.deps_unscanned.if_no	makiba config set deps_fetch off --project {project} を実行してください。新しいタスクは確認なしで始まります。
+own.deps_unscanned.if_no	確認なしで新しいタスクを始めるには、ご自身で makiba config set deps_fetch off --project {project} を実行してください。
 own.deps_unscanned.recommend	リポジトリのダウンロードを直してください。
 own.deps_unscanned.why	いま始めたタスクは、このプロジェクトをビルドできないかもしれません。
 own.permission.question	作業者が、作業中の一つの操作について許可を求めています（タスク {task}）。操作の内容はここには出ません。先に、その作業者の端末で要求の全文を確認してください。許可しますか?
