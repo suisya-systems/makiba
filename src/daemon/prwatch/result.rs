@@ -614,6 +614,7 @@ pub(super) fn record_result_lines(
                 reason: "not followed",
                 gate_event: None,
                 after_prs: &[],
+                detail: None,
             };
             // Issue 1938: the notice names the person's merge orders not yet landed, as the
             // gate's request does.

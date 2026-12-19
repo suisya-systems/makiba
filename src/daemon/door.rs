@@ -4050,6 +4050,11 @@ impl Door {
             .as_ref()
             .map(|v| v.edited_tests.clone())
             .unwrap_or_default();
+        // Issue 2410: what changed in each edited test (`<path>: <what>`).
+        let edited_lines: Vec<(String, String)> = event
+            .as_ref()
+            .map(|v| v.edited_lines.clone())
+            .unwrap_or_default();
         let (lists, list_parts): (Vec<String>, Vec<Value>) = event
             .as_ref()
             .map(|v| helper_warnings(&v.helpers_changed, &v.merged_tests))
@@ -4631,6 +4636,13 @@ impl Door {
         }
         if !edited.is_empty() {
             payload["edited_tests"] = json!(edited);
+            let lines: serde_json::Map<String, Value> = edited_lines
+                .iter()
+                .map(|(p, w)| (p.clone(), json!(w)))
+                .collect();
+            if !lines.is_empty() {
+                payload["edited_lines"] = Value::Object(lines);
+            }
         }
         if !failures.is_empty() {
             payload["acceptance_failures"] = json!(failures);
@@ -4771,6 +4783,12 @@ impl Door {
             }
         });
         let after_prs: Vec<i64> = order.waits_for.iter().map(|w| w.pr).collect();
+        // Issue 2410: a request for edited tests says what changed in them.
+        let edited_detail: String = edited_lines
+            .iter()
+            .map(|(_, w)| w.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
         let hand = match (now.task.as_deref(), cause) {
             (Some(task), Some(cause)) => Some(super::belt::HandMerge {
                 task,
@@ -4781,6 +4799,8 @@ impl Door {
                 reason: &reason,
                 gate_event: Some(event_id),
                 after_prs: &after_prs,
+                detail: Some(edited_detail.as_str())
+                    .filter(|d| cause == "tests_edited" && !d.is_empty()),
             }),
             _ => None,
         };
@@ -4833,6 +4853,7 @@ impl Door {
                 unavailable: verdict == "unavailable",
                 reason: &reason,
                 edited_tests: stop_edited,
+                edited_lines: &edited_lines,
                 helpers: stop_lists,
             };
             // A refusal for the language check asks the gate's own question (Issue 339), so the
@@ -8527,6 +8548,7 @@ fn merge_hold(
                     reason: reason.as_deref().unwrap_or_default(),
                     gate_event: None,
                     after_prs: &[],
+                    detail: None,
                 };
                 let (id, _) = super::belt::hand_merge(w, &h, json!({}))?;
                 return Ok(Ok(answer(

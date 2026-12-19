@@ -644,16 +644,22 @@ pub(super) struct HandMerge<'a> {
     pub(super) gate_event: Option<i64>,
     /// The pull requests the gate's merge order waits for (Issue 1574).
     pub(super) after_prs: &'a [i64],
+    /// Issue 2410: what changed in the edited tests of a `tests_edited` request, each
+    /// `<path>: <what>`, joined by `; `.
+    pub(super) detail: Option<&'a str>,
 }
 
 impl HandMerge<'_> {
     /// The line every view of the entry shows.
     fn question(&self) -> String {
-        let why = if self.cause == "told" {
+        let mut why = if self.cause == "told" {
             sentence(self.reason)
         } else {
             crate::screen::Words::new("en").get(&format!("hand.{}", self.cause))
         };
+        if let Some(d) = self.detail {
+            why = format!("{why} What changed: {d}.");
+        }
         format!(
             "Merge {repo}#{pr} at {} yourself on GitHub: {why} https://github.com/{repo}/pull/{pr}",
             &self.head[..self.head.len().min(12)],
@@ -1026,6 +1032,9 @@ pub(super) struct GateStop<'a> {
     pub unavailable: bool,
     pub reason: &'a str,
     pub edited_tests: &'a [String],
+    /// Issue 2410: what changed in each edited test, `(path, "<path>: <what>")`; the question
+    /// names the words of each of `edited_tests` that has some.
+    pub edited_lines: &'a [(String, String)],
     /// The gate's Issue 513 warnings (helpers changed, declared tests merged from the base,
     /// helpers the base changed): a stop of line `tests` as edited tests are.
     pub helpers: &'a [String],
@@ -1127,7 +1136,23 @@ fn gate_stop_with(
     }
     let subject = format!("{}#{}", s.repo.to_lowercase(), s.pr);
     let short = &s.head[..s.head.len().min(12)];
-    let tests = s.edited_tests.join(", ");
+    // Issue 2410: each edited test with what changed in it, as the gate read it.
+    let tests = s
+        .edited_tests
+        .iter()
+        .map(|p| {
+            let what = s
+                .edited_lines
+                .iter()
+                .find(|(q, _)| q == p)
+                .and_then(|(_, w)| w.strip_prefix(&format!("{p}: ")));
+            match what {
+                Some(w) => format!("{p} ({w})"),
+                None => p.clone(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let more = json!({"pr": subject, "head": s.head});
     // Issue 663: a `tests` stop records what it asks (the edited tests and the Issue 513 lines),
     // so that the person's yes to it can be carried to a later head that asks the same.
@@ -3121,6 +3146,7 @@ pub(in crate::daemon) mod tests {
                 unavailable: false,
                 reason: "no passed CI",
                 edited_tests: &[],
+                edited_lines: &[],
                 helpers: &[],
             },
         )
@@ -3333,6 +3359,7 @@ pub(in crate::daemon) mod tests {
                 unavailable: false,
                 reason: "passed",
                 edited_tests: &tests,
+                edited_lines: &[],
                 helpers: &[],
             },
         )
@@ -3406,6 +3433,7 @@ pub(in crate::daemon) mod tests {
                 unavailable: false,
                 reason: "tests edited",
                 edited_tests: &tests,
+                edited_lines: &[],
                 helpers: &[],
             },
         )
@@ -3453,6 +3481,7 @@ pub(in crate::daemon) mod tests {
                     unavailable: false,
                     reason: "passed",
                     edited_tests: &tests,
+                    edited_lines: &[],
                     helpers,
                 },
             )

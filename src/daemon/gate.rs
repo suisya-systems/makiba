@@ -1872,6 +1872,9 @@ pub struct Verdict {
     /// (Issue 1233) the declared tests that were there before it and that it changed
     /// (`edited_tests`); the door decides what they mean under the mode.
     pub edited_tests: Vec<String>,
+    /// Issue 2410: for each of `edited_tests`, the words that say what changed in it
+    /// (`edited_test_lines`): `<path>: <what>`.
+    pub edited_lines: Vec<(String, String)>,
     /// Issue 513 (docs/design/helper-fix.md, option D): test helpers changed after the test commit
     /// (ids at the test commit and at head), declared paths the base merged in cleanly (ids at the
     /// test commit, the base and head), and helpers the base changed after the test commit's
@@ -2148,6 +2151,8 @@ pub fn is_native_test_name(name: &str) -> bool {
 /// unchanged: its key (`test_item_key`) is among `moved` (`moved_test_items`), so head holds it,
 /// indentation outside literals aside, in some `.rs` file as often as the merge base does. A line
 /// of any other test item still counts. When the file is not UTF-8, no item of it is moved.
+/// Issue 2410: the answer is the lines of the merge base's file that count (`None`: none does);
+/// an unreadable hunk header is an empty list.
 fn unit_tests_edited(
     repo: &Path,
     mb: &str,
@@ -2155,11 +2160,11 @@ fn unit_tests_edited(
     head: &str,
     path: &str,
     moved: &BTreeSet<ItemKey>,
-) -> Result<bool, Reject> {
+) -> Result<Option<Vec<usize>>, Reject> {
     let text = git(repo, &["cat-file", "blob", &old.1])?;
     let items = test_items(&text);
     if items.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     // The items read from the strict text only: `git` decodes lossily, and two blobs that differ
     // in a byte that is not UTF-8 must never share a key.
@@ -2197,11 +2202,12 @@ fn unit_tests_edited(
     // `\ No newline` mark does not move it. The lines before the first hunk are the file's header.
     // An unreadable hunk header counts as a removal there: never let it pass unseen.
     let mut line: Option<usize> = None;
+    let mut hits = Vec::new();
     for l in diff.lines() {
         if let Some(h) = l.strip_prefix("@@ -") {
             match h.split([',', ' ']).next().map(str::parse::<usize>) {
                 Some(Ok(s)) => line = Some(s),
-                _ => return Ok(true),
+                _ => return Ok(Some(Vec::new())),
             }
             continue;
         }
@@ -2212,14 +2218,386 @@ fn unit_tests_edited(
             let within = |list: &[(usize, usize)]| list.iter().any(|(s, e)| (*s..=*e).contains(n));
             // Inside a test item, and inside none that is moved unchanged.
             if within(&items) && !within(&unchanged) {
-                return Ok(true);
+                hits.push(*n);
             }
             *n += 1;
         } else if !l.starts_with('+') && !l.starts_with('\\') {
             *n += 1;
         }
     }
-    Ok(false)
+    Ok((!hits.is_empty()).then_some(hits))
+}
+
+// ---- what a pull request did to an existing test (Issue 2410) ----------------------------------
+
+/// The lines of a pull request's own diff of one file (`own_diff`): the merge base's lines it
+/// removes (or rewrites), head's lines it adds, and whether a hunk header could not be read.
+#[derive(Debug, Default)]
+struct DiffLines {
+    removed: Vec<usize>,
+    added: Vec<usize>,
+    unreadable: bool,
+}
+
+/// Issue 2410: `git diff -U0` of `path` from `mb` to `head`, in the exact form the gate reads
+/// (no colour, no external diff or text conversion, no joined hunks, whatever the configuration
+/// says), walked hunk by hunk: `@@ -a[,b] +c[,d] @@` sets the old and the new line; a `-` line is
+/// a removed one, a `+` line an added one, a `\ No newline` mark neither. Only the lines are
+/// counted, never the hunk ranges; a header that cannot be read makes `unreadable`.
+fn own_diff(repo: &Path, mb: &str, head: &str, path: &str) -> Result<DiffLines, Reject> {
+    let spec = format!(":(literal){path}");
+    let diff = git(
+        repo,
+        &[
+            "diff",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--text",
+            "--no-color",
+            "-U0",
+            "--inter-hunk-context=0",
+            mb,
+            head,
+            "--",
+            &spec,
+        ],
+    )?;
+    let mut out = DiffLines::default();
+    let mut at: Option<(usize, usize)> = None;
+    let start = |s: &str| s.split([',', ' ']).next().map(str::parse::<usize>);
+    for l in diff.lines() {
+        if let Some(h) = l.strip_prefix("@@ -") {
+            let new = h.split_once(" +").map(|(_, n)| n);
+            match (start(h), new.map(start)) {
+                (Some(Ok(o)), Some(Some(Ok(n)))) => at = Some((o, n)),
+                _ => {
+                    out.unreadable = true;
+                    return Ok(out);
+                }
+            }
+            continue;
+        }
+        let Some((o, n)) = at.as_mut() else {
+            continue;
+        };
+        if l.starts_with('-') {
+            out.removed.push(*o);
+            *o += 1;
+        } else if l.starts_with('+') {
+            out.added.push(*n);
+            *n += 1;
+        } else if !l.starts_with('\\') {
+            *o += 1;
+            *n += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// `line 9`, or `lines 9-11, 40` for several: runs of lines joined, at most 20 runs and then how
+/// many more.
+fn line_runs(lines: &[usize]) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &l in lines {
+        match runs.last_mut() {
+            Some((_, e)) if *e + 1 == l => *e = l,
+            _ => runs.push((l, l)),
+        }
+    }
+    let shown: Vec<String> = runs
+        .iter()
+        .take(20)
+        .map(|&(s, e)| {
+            if s == e {
+                s.to_string()
+            } else {
+                format!("{s}-{e}")
+            }
+        })
+        .collect();
+    let mut text = shown.join(", ");
+    if runs.len() > 20 {
+        text.push_str(&format!(" and {} more", runs.len() - 20));
+    }
+    if lines.len() == 1 {
+        format!("line {text}")
+    } else {
+        format!("lines {text}")
+    }
+}
+
+/// Issue 2410: what the pull request's own change did to the existing test `path`, read against
+/// each merge base `own` (its id and tree) of the base and `head` (`th`, head's tree): `None`
+/// when, against every one, it only adds new items (`only_new_items`) to a Rust source file, a
+/// regular file of one mode at both ends whose diff (`own_diff`) has no removed line; else the
+/// words of the first merge base it is more against.
+fn test_file_change(
+    repo: &Path,
+    own: &[(String, Tree)],
+    th: &Tree,
+    head: &str,
+    path: &str,
+) -> Result<Option<String>, Reject> {
+    let regular = |e: &(String, String)| e.0 == "100644" || e.0 == "100755";
+    if own.is_empty() {
+        return Ok(Some(
+            "no merge base with the base, so its change is not read as added lines".into(),
+        ));
+    }
+    for (mb, at) in own {
+        let (old, new) = match (at.get(path), th.get(path)) {
+            (_, None) => return Ok(Some("deleted or moved".into())),
+            (None, Some(_)) => {
+                return Ok(Some(
+                    "not held by a merge base with the base, so its change is not read as added lines"
+                        .into(),
+                ));
+            }
+            (Some(o), Some(n)) => (o, n),
+        };
+        if !regular(old) || !regular(new) || old.0 != new.0 {
+            return Ok(Some(
+                "no longer a regular file of the same mode (its mode changed)".into(),
+            ));
+        }
+        if old.1 == new.1 {
+            continue;
+        }
+        let d = own_diff(repo, mb, head, path)?;
+        if d.unreadable {
+            return Ok(Some("its diff could not be read".into()));
+        }
+        if !d.removed.is_empty() {
+            return Ok(Some(format!(
+                "{} removed or changed",
+                line_runs(&d.removed)
+            )));
+        }
+        let added = line_runs(&d.added);
+        if !path.ends_with(".rs") {
+            return Ok(Some(format!(
+                "only lines added ({added}); a file the gate does not read item by item"
+            )));
+        }
+        let (Some(a), Some(b)) = (blob_text(repo, &old.1), blob_text(repo, &new.1)) else {
+            return Ok(Some(format!(
+                "only lines added ({added}), but the file is not UTF-8"
+            )));
+        };
+        if let Err(why) = only_new_items(&a, &b) {
+            return Ok(Some(format!("only lines added ({added}), but {why}")));
+        }
+    }
+    Ok(None)
+}
+
+/// The Rust source `text` parsed by syn as a file, with the text its spans count from: a byte
+/// order mark and a shebang line are cut first, as `syn::parse_file` cuts them, so that each
+/// span's `byte_range` is a range of the text returned. `None` when it does not parse, or holds a
+/// frontmatter block.
+fn parse_rust(text: &str) -> Option<(Option<&str>, &str, syn::File)> {
+    let mut body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut shebang = None;
+    if body.starts_with("#!") && !body[2..].trim_start().starts_with('[') {
+        let end = body.find('\n').unwrap_or(body.len());
+        shebang = Some(&body[..end]);
+        body = &body[end..];
+    }
+    let file: syn::File = syn::parse_str(body).ok()?;
+    file.frontmatter.is_none().then_some((shebang, body, file))
+}
+
+/// The source text of `node` in `body` (the text it was parsed from): from its first token,
+/// outer attributes and doc comments included, to its last; `""` for a node with no tokens.
+fn span_text<'b, T: syn::spanned::Spanned>(body: &'b str, node: &T) -> Option<&'b str> {
+    body.get(node.span().byte_range())
+}
+
+/// Every identifier among the tokens of `body`, inside macro calls too, without a raw `r#`.
+fn identifiers(body: &str) -> BTreeSet<String> {
+    use proc_macro2::{TokenStream, TokenTree};
+    fn walk(s: TokenStream, out: &mut BTreeSet<String>) {
+        for tt in s {
+            match tt {
+                TokenTree::Ident(i) => {
+                    let s = i.to_string();
+                    out.insert(s.strip_prefix("r#").unwrap_or(&s).to_string());
+                }
+                TokenTree::Group(g) => walk(g.stream(), out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    if let Ok(s) = body.parse::<TokenStream>() {
+        walk(s, &mut out);
+    }
+    out
+}
+
+/// How an item is named in the gate's words: `fn first`, `mod tests`, `an impl`.
+fn item_name(item: &syn::Item) -> String {
+    use syn::Item as I;
+    match item {
+        I::Fn(x) => format!("fn {}", x.sig.ident),
+        I::Const(x) => format!("const {}", x.ident),
+        I::Static(x) => format!("static {}", x.ident),
+        I::Struct(x) => format!("struct {}", x.ident),
+        I::Enum(x) => format!("enum {}", x.ident),
+        I::Type(x) => format!("type {}", x.ident),
+        I::Mod(x) => format!("mod {}", x.ident),
+        I::Trait(x) => format!("trait {}", x.ident),
+        I::Union(x) => format!("union {}", x.ident),
+        I::Impl(_) => "an impl".into(),
+        I::Use(_) => "a use".into(),
+        I::Macro(_) => "a macro item".into(),
+        _ => "an item".into(),
+    }
+}
+
+/// The words of a new item that may change what the old items' names or methods mean.
+const NEW_KIND: &str = "they add a use, impl, trait, extern, union or macro item (or a module kept in another file), which can change what the existing tests' names or methods mean";
+
+/// Issue 2410: `new` holds the items of `old`, each in its place and byte for byte the same (no
+/// line added inside one), and adds only items `new_item` lets through; the file's shebang and
+/// inner attributes are the same. Else the words of why not.
+fn only_new_items(old: &str, new: &str) -> Result<(), String> {
+    let (Some((os, ob, of)), Some((ns, nb, nf))) = (parse_rust(old), parse_rust(new)) else {
+        return Err("the file does not parse".into());
+    };
+    let attrs = |b: &str, f: &syn::File| -> Option<Vec<String>> {
+        f.attrs
+            .iter()
+            .map(|a| span_text(b, a).map(String::from))
+            .collect()
+    };
+    let (oa, na) = (attrs(ob, &of), attrs(nb, &nf));
+    if os != ns || oa.is_none() || oa != na {
+        return Err("they change the file's inner attributes".into());
+    }
+    let names = identifiers(ob);
+    same_items(ob, nb, &of.items, &nf.items, &names)
+}
+
+/// The old items `old` (of `ob`) come through in `new` (of `nb`) in order, each byte for byte the
+/// same, or (an inline module whose head is the same) gaining items by this same rule; every
+/// other item of `new` passes `new_item`.
+fn same_items(
+    ob: &str,
+    nb: &str,
+    old: &[syn::Item],
+    new: &[syn::Item],
+    names: &BTreeSet<String>,
+) -> Result<(), String> {
+    let mut j = 0;
+    for o in old {
+        let ot = span_text(ob, o);
+        loop {
+            let Some(n) = new.get(j) else {
+                return Err(format!("they change the existing item {}", item_name(o)));
+            };
+            j += 1;
+            if ot.is_some() && span_text(nb, n) == ot {
+                break;
+            }
+            if let (syn::Item::Mod(om), syn::Item::Mod(nm)) = (o, n)
+                && let (Some((_, oi)), Some((_, ni))) = (&om.content, &nm.content)
+                && same_mod_head(ob, nb, om, nm)
+            {
+                same_items(ob, nb, oi, ni, names)?;
+                break;
+            }
+            if item_name(n) == item_name(o) {
+                return Err(format!("they change the existing item {}", item_name(o)));
+            }
+            new_item(n, names)?;
+        }
+    }
+    for n in &new[j..] {
+        new_item(n, names)?;
+    }
+    Ok(())
+}
+
+/// Two inline modules of one head: the same attributes (outer and inner), visibility, `unsafe`
+/// and name.
+fn same_mod_head(ob: &str, nb: &str, o: &syn::ItemMod, n: &syn::ItemMod) -> bool {
+    let attrs = |b: &str, m: &syn::ItemMod| -> Option<Vec<String>> {
+        m.attrs
+            .iter()
+            .map(|a| span_text(b, a).map(String::from))
+            .collect()
+    };
+    let (oa, na) = (attrs(ob, o), attrs(nb, n));
+    oa.is_some()
+        && oa == na
+        && span_text(ob, &o.vis) == span_text(nb, &n.vis)
+        && o.unsafety.is_some() == n.unsafety.is_some()
+        && o.ident == n.ident
+}
+
+/// A new item that cannot change what an old one means: a `fn`, `const`, `static`, `struct`,
+/// `enum`, `type` or inline `mod` (whose items are again such), named by no identifier of the old
+/// file (`names`), holding at no depth (a function body, an initializer, a block) an `impl`, a
+/// `trait`, an `extern` block or crate, or a macro item or `macro_rules!`.
+fn new_item(item: &syn::Item, names: &BTreeSet<String>) -> Result<(), String> {
+    use syn::Item as I;
+    use syn::visit::{self, Visit};
+    let ident = match item {
+        I::Fn(x) => &x.sig.ident,
+        I::Const(x) => &x.ident,
+        I::Static(x) => &x.ident,
+        I::Struct(x) => &x.ident,
+        I::Enum(x) => &x.ident,
+        I::Type(x) => &x.ident,
+        I::Mod(x) if x.content.is_some() => &x.ident,
+        _ => return Err(NEW_KIND.into()),
+    };
+    let name = ident.to_string();
+    let name = name.strip_prefix("r#").unwrap_or(&name);
+    if names.contains(name) {
+        return Err(format!(
+            "they add an item named {name}, a name the file already used"
+        ));
+    }
+    if let I::Mod(m) = item
+        && let Some((_, items)) = &m.content
+    {
+        for i in items {
+            new_item(i, names)?;
+        }
+        return Ok(());
+    }
+    /// Whether a nested item or statement macro that may reach outside is found.
+    struct Deep(bool);
+    impl<'a> Visit<'a> for Deep {
+        fn visit_item(&mut self, i: &'a syn::Item) {
+            use syn::Item as I;
+            match i {
+                I::Impl(_)
+                | I::Trait(_)
+                | I::TraitAlias(_)
+                | I::ForeignMod(_)
+                | I::ExternCrate(_)
+                | I::Macro(_)
+                | I::Verbatim(_) => self.0 = true,
+                _ => visit::visit_item(self, i),
+            }
+        }
+        fn visit_stmt_macro(&mut self, s: &'a syn::StmtMacro) {
+            if s.mac.path.is_ident("macro_rules") {
+                self.0 = true;
+            }
+            visit::visit_stmt_macro(self, s);
+        }
+    }
+    let mut deep = Deep(false);
+    deep.visit_item(item);
+    if deep.0 {
+        return Err(NEW_KIND.into());
+    }
+    Ok(())
 }
 
 /// Issue 2260: what a test item is compared by when it moves: its text, and its tokens when the
@@ -2983,6 +3361,9 @@ fn lex_test_items(text: &str) -> Option<Vec<(usize, usize)>> {
 /// holds, whose entry the test commit changes, that `head` does not hold as `base` does and that
 /// the pull request's own change does not leave alone, is an edited test too, as a whole file; a
 /// declared file the test commit adds is not.
+/// Issue 2410: a file of either list that the pull request's own change (against each merge base)
+/// only adds new items to is no edited test (`test_file_change`); a Rust source file outside the test
+/// places that the Issue 694 rule reads keeps that rule. The paths of `edited_test_lines`.
 pub fn edited_tests(
     repo: &Path,
     base: &str,
@@ -2990,6 +3371,23 @@ pub fn edited_tests(
     msha: Option<&str>,
     manifest: &[String],
 ) -> Result<Vec<String>, Reject> {
+    Ok(edited_test_lines(repo, base, head, msha, manifest)?
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect())
+}
+
+/// Issue 2410: `edited_tests` with, for each path, the words of what changed in it
+/// (`<path>: <what>`): the lines of the merge base it removed or changed, that it was deleted or
+/// its mode changed, or why lines only added still count (`test_file_change`); for a Rust source file
+/// read by the Issue 694 rule, the lines removed or changed inside a test item.
+pub fn edited_test_lines(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    msha: Option<&str>,
+    manifest: &[String],
+) -> Result<Vec<(String, String)>, Reject> {
     let (before, by_test_commit) = match msha {
         Some(m) => (
             git(repo, &["rev-parse", &format!("{m}^")])?,
@@ -3002,7 +3400,13 @@ pub fn edited_tests(
         tree(repo, head)?,
         tree(repo, base)?,
     );
-    let bases = merge_base_trees(repo, base, head)?;
+    // Issue 2410: each merge base with its tree, which the pull request's own change is read
+    // against.
+    let own: Vec<(String, Tree)> = git(repo, &["merge-base", "--all", base, head])?
+        .split_whitespace()
+        .map(|b| Ok((b.to_string(), tree(repo, b)?)))
+        .collect::<Result<_, Reject>>()?;
+    let bases: Vec<Tree> = own.iter().map(|(_, t)| t.clone()).collect();
     let tm = match msha {
         Some(m) => tree(repo, m)?,
         None => Tree::new(),
@@ -3039,26 +3443,50 @@ pub fn edited_tests(
             let Some((mb, at_mb, moved)) = mb_tree.as_ref() else {
                 continue;
             };
-            match at_mb.get(p) {
-                Some(old) if unit_tests_edited(repo, mb, old, head, p, moved)? => {}
-                _ => continue,
-            }
+            let Some(old) = at_mb.get(p) else {
+                continue;
+            };
+            let Some(lines) = unit_tests_edited(repo, mb, old, head, p, moved)? else {
+                continue;
+            };
+            let what = if lines.is_empty() {
+                "its diff could not be read".to_string()
+            } else {
+                format!(
+                    "{} removed or changed inside a test item",
+                    line_runs(&lines)
+                )
+            };
+            out.push((p.clone(), format!("{p}: {what}")));
+            continue;
         }
-        out.push(p.clone());
+        // Issue 2410: lines only added, as new items, are no edit.
+        if let Some(what) = test_file_change(repo, &own, &th, head, p)? {
+            out.push((p.clone(), format!("{p}: {what}")));
+        }
     }
     // Issue 1233: a declared path the test commit's parent held and the test commit itself
     // changed (edited, rewritten or deleted) is an existing test edited, as a whole file, unless
-    // head holds it as the base does. A declared file the test commit adds is not.
+    // head holds it as the base does. A declared file the test commit adds is not. Issue 2410:
+    // nor is one the pull request's own change only adds new items to.
     if msha.is_some() {
-        out.extend(
-            tp.iter()
-                .filter(|(p, _)| manifest.iter().any(|d| under(p, d)))
-                .filter(|(p, e)| tm.get(*p) != Some(*e) && th.get(*p) != tb.get(*p))
-                .filter(|(p, _)| !left_by_pr(&bases, p, th.get(*p)))
-                .map(|(p, _)| p.clone()),
-        );
+        let declared_edits: Vec<&String> = tp
+            .iter()
+            .filter(|(p, _)| manifest.iter().any(|d| under(p, d)))
+            .filter(|(p, e)| tm.get(*p) != Some(*e) && th.get(*p) != tb.get(*p))
+            .filter(|(p, _)| !left_by_pr(&bases, p, th.get(*p)))
+            .map(|(p, _)| p)
+            .collect();
+        for p in declared_edits {
+            if out.iter().any(|(q, _)| q == p) {
+                continue;
+            }
+            if let Some(what) = test_file_change(repo, &own, &th, head, p)? {
+                out.push((p.clone(), format!("{p}: {what}")));
+            }
+        }
         out.sort();
-        out.dedup();
+        out.dedup_by(|a, b| a.0 == b.0);
     }
     Ok(out)
 }

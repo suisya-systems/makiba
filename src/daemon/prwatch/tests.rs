@@ -847,6 +847,7 @@ fn hand_for_5(w: &StateWriter, head: &str) {
         reason: "the person merges it",
         gate_event: None,
         after_prs: &[],
+        detail: None,
     };
     super::super::belt::hand_merge(w, &h, json!({})).unwrap();
 }
