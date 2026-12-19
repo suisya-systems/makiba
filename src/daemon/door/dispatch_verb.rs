@@ -90,44 +90,58 @@ pub(super) fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRea
         return Err("gh timed out".into());
     }
     let program = super::gh::program();
-    let never = std::sync::atomic::AtomicBool::new(false);
-    let text = super::gh::run_gh_for(
-        &program,
-        &[
-            "issue",
-            "view",
-            &n.to_string(),
-            "--repo",
-            &format!("github.com/{repo}"),
-            "--json",
-            "title,body,comments",
-        ],
-        &never,
-        left,
-    )
-    .map_err(|e| match e {
-        super::gh::GhError::Missing => format!("{program} not found"),
-        super::gh::GhError::Cancelled => "cancelled".into(),
-        super::gh::GhError::Failed(f) => f.message,
-    })?;
-    let v: Value =
-        serde_json::from_str(&text).map_err(|_| "gh issue view wrote no JSON".to_string())?;
-    let comments: Vec<Value> = v["comments"]
-        .as_array()
-        .map(|cs| {
-            cs.iter()
-                .map(|c| {
-                    json!({"author": c["author"]["login"].as_str().unwrap_or("-"),
-                           "at": c["createdAt"], "body": c["body"]})
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let view = |n: i64, left: Duration| -> Result<Value, String> {
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let text = super::gh::run_gh_for(
+            &program,
+            &[
+                "issue",
+                "view",
+                &n.to_string(),
+                "--repo",
+                &format!("github.com/{repo}"),
+                "--json",
+                "title,body,comments",
+            ],
+            &never,
+            left,
+        )
+        .map_err(|e| match e {
+            super::gh::GhError::Missing => format!("{program} not found"),
+            super::gh::GhError::Cancelled => "cancelled".into(),
+            super::gh::GhError::Failed(f) => f.message,
+        })?;
+        serde_json::from_str(&text).map_err(|_| "gh issue view wrote no JSON".to_string())
+    };
+    let v = view(n, left)?;
+    let comments = super::belt::named::gh_comments(&v);
     let title = v["title"].as_str().unwrap_or("");
     let body = v["body"].as_str().unwrap_or("");
+    // Issue 2454: the text of the Issues it names and the ledger it asks for, read here too.
+    let mut text = super::belt::issue_text(n, title, body, &comments);
+    let refs = super::belt::named::refs(body, n);
+    let asks = super::belt::named::asks_ledger(body);
+    if !refs.is_empty() || asks {
+        let mut read = Vec::new();
+        let (refs, mut unread) = super::belt::named::limit(refs);
+        for m in refs {
+            let left = ISSUE_READ_TIMEOUT.saturating_sub(started.elapsed());
+            let got = if left.is_zero() {
+                Err("gh timed out".to_string())
+            } else {
+                view(m, left)
+            };
+            match got {
+                Ok(v) => read.push(super::belt::named::issue_of(m, &v)),
+                Err(why) => unread.push((m, why)),
+            }
+        }
+        let ledger = asks.then(|| (repo.as_str(), super::belt::named::ledger_text(&repo)));
+        text.push_str(&super::belt::named::section(&read, &unread, ledger));
+    }
     Ok(ReadIssue {
         title: title.to_string(),
-        text: super::belt::issue_text(n, title, body, &comments),
+        text,
         model: super::belt::issue_model(body),
     })
 }
