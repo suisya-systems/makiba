@@ -392,7 +392,7 @@ own.tracked_write.recommend	No recommendation.
 own.tracked_write.why	makiba cannot tell whether the change is harmless.
 own.starved.question	Project {project} has no Issue makiba can start and no work under way (its open Issues by reason are shown below). Should work be planned for it?
 own.starved.if_yes	The secretary plans work for the project: it files a design Issue.
-own.starved.if_no	The project stays idle. makiba does not ask again until the project has had an Issue to start or work under way and is empty again.
+own.starved.if_no	The project stays idle. makiba does not ask again while the project's open Issues stay as they are now.
 own.starved.recommend	Plan work.
 own.starved.why	Nothing moves in the project until work is proposed.
 own.deps_fetch.question	After a change landed in project {project}, makiba could not download the libraries it needs on this computer (the command and its last lines are shown below). New tasks of the project wait until the download succeeds. Will you fix this computer so that it succeeds?

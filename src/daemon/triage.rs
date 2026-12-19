@@ -98,6 +98,8 @@ struct Starved {
     /// Its open Issues read, and of them by reason: backlog, blocked, test-only, no clause.
     open: usize,
     by_reason: [usize; 4],
+    /// Each open Issue with what left it out, sorted (Issue 2445): a no is kept with this set.
+    open_set: Vec<String>,
 }
 
 /// An open Issue as the scan read it (Issue 1454).
@@ -1393,6 +1395,7 @@ fn starved_repos(
             continue;
         }
         let mut by_reason = [0; 4];
+        let mut open_set = Vec::new();
         for i in &mine {
             let k = i.reference.to_lowercase();
             let slot = if i.backlog {
@@ -1404,14 +1407,21 @@ fn starved_repos(
             } else if no_clause.contains(&k) {
                 3
             } else {
+                open_set.push(format!("{k}:other"));
                 continue;
             };
+            open_set.push(format!(
+                "{k}:{}",
+                ["backlog", "blocked", "test-only", "no-clause"][slot]
+            ));
             by_reason[slot] += 1;
         }
+        open_set.sort();
         out.push(Starved {
             repo: repo.clone(),
             open: mine.len(),
             by_reason,
+            open_set,
         });
     }
     out
@@ -1459,7 +1469,16 @@ fn starvation(w: &StateWriter, o: &Outcome) -> Result<Option<Vec<String>>> {
         match starved {
             Some(s) if !running => {
                 now.push(slug.clone());
-                if !before.contains(slug) {
+                let now_set = json!(s.open_set).to_string();
+                let declined = declined_set(w, slug)?;
+                // Newly starved: told, unless a no stands on this very set. Still starved: told
+                // only when the Issues changed under a no (Issue 2445).
+                let ask = match (before.contains(slug), declined) {
+                    (false, d) => d.as_deref() != Some(now_set.as_str()),
+                    (true, Some(d)) => !d.is_empty() && d != now_set,
+                    (true, None) => false,
+                };
+                if ask {
                     raise_starved(w, slug, s)?;
                 }
             }
@@ -1480,6 +1499,27 @@ fn starvation(w: &StateWriter, o: &Outcome) -> Result<Option<Vec<String>>> {
     Ok(Some(now))
 }
 
+/// The open Issues (as JSON text) the newest entry of `slug` was answered no on (Issue 2445), or
+/// none when it was not answered no. An entry from before the set was kept gives an empty text,
+/// which no set equals, so it is asked again on a new starvation and never on a standing one.
+fn declined_set(w: &StateWriter, slug: &str) -> Result<Option<String>> {
+    let last: Option<(String, Option<String>, Option<String>)> = w
+        .conn()
+        .query_row(
+            "SELECT status, answer, json_extract(context_json, '$.open_set') FROM pending
+             WHERE run_id IS NULL AND json_extract(context_json, '$.stop_line') = ?1
+               AND json_extract(context_json, '$.project') = ?2
+             ORDER BY id DESC LIMIT 1",
+            rusqlite::params![STARVED_LINE, slug],
+            |r| r.try_into(),
+        )
+        .optional()?;
+    Ok(match last {
+        Some((st, Some(a), set)) if st == "answered" && a == "no" => Some(set.unwrap_or_default()),
+        _ => None,
+    })
+}
+
 /// The entry for the person that `slug` has nothing to start, and the notice to the secretary,
 /// who puts it to them. A yes plans work, a no leaves the project idle.
 fn raise_starved(w: &StateWriter, slug: &str, s: &Starved) -> Result<()> {
@@ -1492,7 +1532,7 @@ fn raise_starved(w: &StateWriter, slug: &str, s: &Starved) -> Result<()> {
     );
     let context = json!({
         "by": "makibad", "to": crate::spec::AGENT_PERSON, "stop_line": STARVED_LINE,
-        "project": slug, "repo": s.repo, "owner": true,
+        "project": slug, "repo": s.repo, "owner": true, "open_set": s.open_set,
         "counts": format!(
             "{} open Issues in {}: backlog {backlog}, blocked {blocked}, test-only {test_only}, \
              no clause {no_clause}",
@@ -1501,8 +1541,8 @@ fn raise_starved(w: &StateWriter, slug: &str, s: &Starved) -> Result<()> {
         "background": "makibad's scan found a readable goal ledger, no Issue it can start and no \
                        run open for this project. Nothing moves until work is proposed.",
         "if_yes": "the secretary plans work for the project: it files a design Issue for it",
-        "if_no": "the project stays idle; makibad does not ask again until it has had a candidate \
-                  or a run and is empty again",
+        "if_no": "the project stays idle; makibad does not ask again while its open Issues and what \
+                  left each out stay as they are now",
         "recommend": "Plan work.", "why": "an empty belt should be said the same day",
         "recommend_answer": "yes",
     });
