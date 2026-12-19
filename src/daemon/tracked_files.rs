@@ -8,6 +8,10 @@
 //!   withdrawn is asked again, with no second event. The person's no lifts the stop: the hook's
 //!   state goes first and the stop file last, then `tracked_write_answered` is recorded. A yes is
 //!   recorded only: the stop stays until the secretary's abandon close.
+//! - Issue 2453: it takes each undo record (`undone/<undo id>.json`: new files a Bash call made
+//!   and only staged, which the hook took out of the index and the worktree without stopping the
+//!   run) in as the event `tracked_write_undone` with a notice to the secretary, and removes the
+//!   file only once they are committed. No pending entry is made.
 //! - `push_refusal` is the push's check of the content leaving the run: while a stop stands, or
 //!   its entry is open, nothing goes; else each regular-file blob of every commit the push would
 //!   send (Issue 2132: reachable from the head and from no trusted commit: the base, the branch
@@ -102,10 +106,35 @@ impl TrackedFiles {
                 continue;
             }
             let d = f.path();
-            let stops = match hook::lock(&d, PASS_WAIT) {
-                Ok(_lock) => hook::stops(&d),
+            let (stops, undone) = match hook::lock(&d, PASS_WAIT) {
+                Ok(_lock) => (hook::stops(&d), hook::undone(&d)),
                 Err(_) => continue,
             };
+            for (id, read) in undone {
+                if !plain(&id) {
+                    continue;
+                }
+                let bytes = match read {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!(
+                            "makibad: the undo record {id} of {task} cannot be read ({e}); it is kept"
+                        );
+                        continue;
+                    }
+                };
+                let record = serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                w.transaction(|w| record_undone(w, &task, &id, &record))?;
+                let file = d.join(hook::UNDONE).join(format!("{id}.json"));
+                if let Err(e) = std::fs::remove_file(&file)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("makibad: the undo record {id} of {task} cannot be removed: {e}");
+                }
+            }
             for (id, record) in stops {
                 if record.is_none() {
                     eprintln!(
@@ -267,6 +296,51 @@ fn ask(w: &StateWriter, task: &str, id: &str, record: &Value) -> Result<()> {
          only the person answers it, and the answer comes back to you. A withdrawn entry is asked \
          again while the stop stands.",
         super::door::abandon_question(task)
+    );
+    super::door::notice(w, crate::spec::AGENT_SECRETARY, task, &body)?;
+    Ok(())
+}
+
+/// Issue 2453: the undo `id` of `task` as the event `tracked_write_undone` and a notice to the
+/// secretary, unless an event of that undo is there already.
+fn record_undone(w: &StateWriter, task: &str, id: &str, record: &Value) -> Result<()> {
+    let known: bool = w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'tracked_write_undone'
+                          AND json_extract(payload_json, '$.undo_id') = ?1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    if known {
+        return Ok(());
+    }
+    let list = |k: &str| -> Vec<String> {
+        record[k]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    };
+    let paths = list("paths");
+    write_event(
+        w,
+        "tracked_write_undone",
+        "makibad",
+        Some(task),
+        &json!({
+            "task_id": task, "undo_id": id, "paths": paths, "calls": list("calls"),
+        }),
+    )?;
+    let shown = if paths.is_empty() {
+        "no path named (the record cannot be read)".to_string()
+    } else {
+        paths.join(", ")
+    };
+    let body = format!(
+        "{task}'s Bash call made and staged new files no file tool wrote: {shown}. The check after \
+         the call took them out of the index and the worktree (no commit held them) and refused the \
+         call; the run goes on. Nothing is asked of the person or of you."
     );
     super::door::notice(w, crate::spec::AGENT_SECRETARY, task, &body)?;
     Ok(())

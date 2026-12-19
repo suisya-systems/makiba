@@ -1922,6 +1922,12 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/tracked_files_after_2006.rs",
                 func: None,
             },
+            // Issue 2453: a new file a Bash call made and only staged is taken out of the index
+            // and the worktree by the check itself, and the run goes on.
+            Holder::Test {
+                file: "tests/tracked_unstage_2453.rs",
+                func: None,
+            },
             // Issue 2185: the push records what it refused; only the person's own yes to the
             // secretary's admit lets those blob ids through for the task.
             Holder::Test {
