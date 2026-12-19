@@ -250,6 +250,9 @@ pub(super) struct Next {
     pub(super) landed: Vec<Landed>,
     /// Taken only as a follow-up inside the range: its run does not count toward `budget_tasks`.
     pub(super) follow_up: bool,
+    /// The text of the Issues the candidate names and the ledger it asks for, as its read kept it
+    /// (Issue 2454); empty when there is none.
+    pub(super) named: String,
 }
 
 /// A dependency's merge seen in the project's clone, which a ready candidate's worktree starts
@@ -426,7 +429,9 @@ pub(super) fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>
         "{CHAIN} SELECT c.issue, c.title, c.body, c.comments_json, c.waits_json,
                 coalesce((SELECT 1 FROM events rd JOIN json_each(rd.payload_json, '$.follow_ups') f
                           WHERE rd.id = c.read_id AND rd.kind = 'range_read'
-                            AND f.value = c.issue), 0) = 1
+                            AND f.value = c.issue), 0) = 1,
+                (SELECT json_extract(rd.payload_json, '$.named_text')
+                 FROM events rd WHERE rd.id = c.read_id AND rd.kind = 'range_read')
          FROM range_candidates c
          WHERE c.range_id = ?1 AND c.admitted = 1
            AND {NOT_TAKEN}
@@ -436,7 +441,15 @@ pub(super) fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>
                  WHERE o.status NOT IN ('completed', 'abandoned') AND j.value = ?2 || '#' || c.issue)
          ORDER BY c.waits_json IS NOT NULL, c.position"
     );
-    type Row = (i64, String, String, String, Option<String>, bool);
+    type Row = (
+        i64,
+        String,
+        String,
+        String,
+        Option<String>,
+        bool,
+        Option<String>,
+    );
     let rows: Vec<Row> = w
         .conn()
         .prepare(&sql)?
@@ -448,10 +461,16 @@ pub(super) fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>
                 r.get(3)?,
                 r.get(4)?,
                 r.get(5)?,
+                r.get(6)?,
             ))
         })?
         .collect::<std::result::Result<_, _>>()?;
-    for (issue, title, body, comments, waits, follow_up) in rows {
+    for (issue, title, body, comments, waits, follow_up, named_all) in rows {
+        // Issue 2454: the text the read kept for this candidate, by its number.
+        let named = named_all
+            .and_then(|j| serde_json::from_str::<Value>(&j).ok())
+            .and_then(|v| v[issue.to_string()].as_str().map(str::to_string))
+            .unwrap_or_default();
         let mut landed = Vec::new();
         let waits = match waits {
             None => {
@@ -488,6 +507,7 @@ pub(super) fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>
                 waits,
                 landed,
                 follow_up,
+                named,
             }),
             held,
         ));
@@ -515,6 +535,7 @@ pub(super) fn brief(head: &str, n: &Next, early: &str) -> String {
         head.trim_end(),
         issue_text(n.issue, &n.title, &n.body, &comments)
     );
+    b.push_str(&n.named);
     if let Some((issues, _)) = &n.waits {
         let (what, verb) = if issues.len() == 1 {
             (named(issues), "has")

@@ -274,6 +274,14 @@ pub(super) const BUILT_KEY: &str = "makibaBuiltByMergedPr";
 /// or `{"error": <why the lookup failed>}`. It is makiba's, not a field GitHub answers.
 pub(super) const OTHERS_KEY: &str = "makibaOtherDependencies";
 
+/// The key `read` adds to an open Issue the range could admit that names other Issues or asks to
+/// read the goal ledger (Issue 2454): the text its brief carries after the Issue's own, read by
+/// makibad. It is makiba's, not a field GitHub answers.
+pub(super) const NAMED_KEY: &str = "makibaNamedText";
+
+/// The most Issues one read looks up by itself for the text of the Issues named.
+const NAMED_VIEWS: usize = 20;
+
 /// The answers of the read's search by an Issue's number among the merged pull requests (Issue
 /// 1071), kept from one read to the next (Issue 1088), by repository (lowercased `owner/name`):
 /// the window of the newest merged pull requests they were taken under, and the rows each search
@@ -878,6 +886,64 @@ pub(super) fn read(
         }
         if !states.is_empty() {
             i[OTHERS_KEY] = Value::Object(states);
+        }
+    }
+    // Issue 2454: the text of the Issues each admissible Issue names, and the ledger it asks for.
+    let snapshot = open.clone();
+    let mut looked: BTreeMap<i64, Option<Value>> = BTreeMap::new();
+    let mut ledger: Option<std::result::Result<String, String>> = None;
+    for i in &mut open {
+        if !admissible(i) {
+            continue;
+        }
+        let own = i["number"].as_i64().unwrap_or(0);
+        let body = i["body"].as_str().unwrap_or("");
+        let refs = crate::daemon::belt::named::refs(body, own);
+        let asks = crate::daemon::belt::named::asks_ledger(body);
+        if refs.is_empty() && !asks {
+            continue;
+        }
+        let (mut read, mut unread) = (Vec::new(), Vec::new());
+        for n in refs.into_iter().take(crate::daemon::belt::named::MAX_NAMED) {
+            let found = snapshot.iter().find(|o| o["number"].as_i64() == Some(n));
+            let v = match found {
+                Some(v) => Some(v.clone()),
+                None => {
+                    if !looked.contains_key(&n) && looked.len() < NAMED_VIEWS {
+                        let v = gh_json(
+                            gh,
+                            &[
+                                "issue",
+                                "view",
+                                &n.to_string(),
+                                "--repo",
+                                &host,
+                                "--json",
+                                "number,title,state,body,comments",
+                            ],
+                            cancel,
+                        )
+                        .ok();
+                        if cancel.load(Ordering::SeqCst) {
+                            return Err(("cancelled".into(), false));
+                        }
+                        looked.insert(n, v);
+                    }
+                    looked.get(&n).cloned().flatten()
+                }
+            };
+            match v {
+                Some(v) => read.push(crate::daemon::belt::named::issue_of(n, &v)),
+                None => unread.push((n, "it could not be read".to_string())),
+            }
+        }
+        let led = asks.then(|| {
+            let l = ledger.get_or_insert_with(|| crate::daemon::belt::named::ledger_text(&repo));
+            (repo.as_str(), l.clone())
+        });
+        let text = crate::daemon::belt::named::section(&read, &unread, led);
+        if !text.is_empty() {
+            i[NAMED_KEY] = Value::String(text);
         }
     }
     let view = |n: i64| -> Option<Value> {

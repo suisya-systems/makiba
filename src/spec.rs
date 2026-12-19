@@ -331,6 +331,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.design_first",
     "$.design_only",
     "$.design_waits",
+    "$.named_text",
     "$.diagnostics",
     "$.ended_recorded",
     "$.error",
