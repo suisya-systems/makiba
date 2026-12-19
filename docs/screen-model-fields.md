@@ -16,7 +16,8 @@ Interface: 3
 - A list's entries (`[]` in a path) may be few or none; where a field is named, the entries that
   exist carry it. A value may be `null` where nothing is known; its being sent is the promise.
 - The test `tests/screen_model_fields_doc_2389.rs` reads this page. It fails when a listed field is
-  no longer sent, and when the `Interface:` line is not `screen::INTERFACE`.
+  no longer sent by at least one entry of a fixture's list (it does not check every entry), and
+  when the `Interface:` line is not `screen::INTERFACE`.
 
 ## Left out on purpose
 
