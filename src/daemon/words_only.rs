@@ -17,11 +17,11 @@
 //! - A word file is a path a word list entry covers whose extension is one of `WORD_EXTS`.
 //! - A comment-only change is decided for Rust alone: both blobs lex as `proc_macro2` tokens, which
 //!   drop plain comments and whitespace and keep doc comments as `#[doc]` attributes, and print
-//!   the same; when a token moved, the file must also call no macro at all, carry no attribute
-//!   outside `PLACELESS_ATTRIBUTES` and name no `Location`, since those can read a token's place
-//!   as a value. A place reported
-//!   through a `#[track_caller]` function is where a log records its source location, which is not
-//!   behaviour by that alone. Any other file is code.
+//!   the same; and neither end calls a macro at all, carries an attribute outside
+//!   `PLACELESS_ATTRIBUTES` or names a `Location`, since a macro can read a span's line or its
+//!   source text (comments included) and `Location` reads a line. A line read through a
+//!   `#[track_caller]` function or an alias defined elsewhere cannot be seen from the file: the
+//!   short round's reader is asked to check for it. Any other file is code.
 
 use super::design_approval;
 use super::gate;
@@ -163,46 +163,26 @@ fn classify_inner(
     Some(out)
 }
 
-/// Whether two Rust sources lex to the same tokens; `None` when either does not lex, or when the
-/// tokens moved (a line or column of one differs) and either may read its place in the source
-/// (`reads_place`): there a moved token can be a changed value. Tokens that keep every place read
-/// the same places as before.
+/// Whether two Rust sources lex to the same tokens; `None` when either does not lex, or when
+/// either may read its own source (`reads_place`): a macro may read a span's line or its source
+/// text, comments included, so there a changed comment can be a changed value even where no token
+/// moved.
 fn same_tokens(old: &str, new: &str) -> Option<bool> {
     let a = old.parse::<proc_macro2::TokenStream>().ok()?;
     let b = new.parse::<proc_macro2::TokenStream>().ok()?;
     if a.to_string() != b.to_string() {
         return Some(false);
     }
-    if places(a.clone()) != places(b.clone()) && (reads_place(a) || reads_place(b)) {
+    if reads_place(a) || reads_place(b) {
         return None;
     }
     Some(true)
 }
 
-/// The start and end of every token and group delimiter of `tokens`, in order.
-fn places(tokens: proc_macro2::TokenStream) -> Vec<(usize, usize, usize, usize)> {
-    use proc_macro2::TokenTree;
-    let at = |s: proc_macro2::Span| {
-        let (a, b) = (s.start(), s.end());
-        (a.line, a.column, b.line, b.column)
-    };
-    let mut out = Vec::new();
-    for t in tokens {
-        match t {
-            TokenTree::Group(g) => {
-                out.push(at(g.span_open()));
-                out.extend(places(g.stream()));
-                out.push(at(g.span_close()));
-            }
-            other => out.push(at(other.span())),
-        }
-    }
-    out
-}
-
 /// The built-in attributes that read no place in the source: a macro of the crate cannot take
 /// these names, and none of them expands to code that reads a span. Any other attribute (a
-/// `derive`, `cfg_attr`, a procedural attribute) may run a macro that reads a span's line.
+/// `derive`, `cfg_attr`, a procedural attribute) may run a macro that reads a span's line or
+/// source text.
 const PLACELESS_ATTRIBUTES: &[&str] = &[
     "doc",
     "allow",
@@ -376,10 +356,17 @@ mod tests {
     }
 
     #[test]
-    fn a_comment_that_moves_no_token_is_decided_whatever_the_file_reads() {
-        let a = "fn f() -> u32 { here!() + line!() } // one";
-        let b = "fn f() -> u32 { here!() + line!() } // two, longer";
-        assert_eq!(same_tokens(a, b), Some(true));
+    fn a_comment_that_moves_no_token_is_not_decided_where_a_macro_may_read_it() {
+        // A procedural attribute may read the body's source text, comments included.
+        let a = "#[here] fn f() -> u32 { /* one */ 1 }";
+        let b = "#[here] fn f() -> u32 { /* two */ 1 }";
+        assert_eq!(same_tokens(a, b), None);
+        let a = "fn f() -> u32 { here!(/* one */ 1) }";
+        let b = "fn f() -> u32 { here!(/* two */ 1) }";
+        assert_eq!(same_tokens(a, b), None);
+        let a = "fn f() -> u32 { line!() } // one";
+        let b = "fn f() -> u32 { line!() } // two";
+        assert_eq!(same_tokens(a, b), None);
     }
 
     #[test]
