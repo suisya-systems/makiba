@@ -1219,6 +1219,7 @@ fn answers(c: &Ctx) -> Value {
                 "lines": lines,
                 "shell": shell_part(&p["shell"]),
             });
+            add_asked(&mut entry, p);
             add_words(&mut entry, words, &original);
             plain_words(c.w, &mut entry, p);
             offer_resume(c, &mut entry, p);
@@ -1352,6 +1353,20 @@ const ANSWER_CONFIRM: [&str; 16] = [
     "ok_no",
     "failed",
 ];
+
+/// Issue 2387: a version of the question an entry shows: the first 16 hex digits of the SHA-256 of
+/// its question text, the same for the same text and another for another text.
+fn question_version(p: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(p["question"].as_str().unwrap_or("").as_bytes());
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Issue 2387: the time the entry was asked (`asked_at`) and the version of its question.
+fn add_asked(entry: &mut Value, p: &Value) {
+    entry["asked_at"] = p["created_at"].clone();
+    entry["version"] = json!(question_version(p));
+}
 
 /// Issue 1414: an entry of `pending[]` that is a merge the person can approve.
 fn is_merge(p: &Value) -> bool {
@@ -1491,6 +1506,7 @@ fn merges(c: &Ctx) -> Value {
                 "approval": m["approval"], "age_s": c.age_s(&p["created_at"]),
                 "approve": approve,
             });
+            add_asked(&mut entry, p);
             // Issue 1603: the warnings in the model's language, for an entry that keeps their
             // parts; `warnings` stays the English the approval is bound to.
             if m["warning_parts"].is_array() {
@@ -1660,6 +1676,7 @@ fn hand_merges(c: &Ctx) -> Vec<Value> {
                 "link": link, "cause": m["cause"], "reason": reason,
                 "age_s": c.age_s(&p["created_at"]),
             });
+            add_asked(&mut entry, p);
             add_words(&mut entry, words, &original);
             yes_no_words(c.w, p, &mut entry);
             entry
