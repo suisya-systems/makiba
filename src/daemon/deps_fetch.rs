@@ -467,6 +467,11 @@ fn due(c: &Connection) -> Result<Vec<Due>> {
 /// git in `repo`, hooks off, killed at `timeout` and at `cancel` (`gh::run_gh_for`): its trimmed
 /// output, or `None`.
 fn git(repo: &Path, args: &[&str], timeout: Duration, cancel: &AtomicBool) -> Option<String> {
+    git_raw(repo, args, timeout, cancel).map(|s| s.trim().to_string())
+}
+
+/// `git` with its output as it is, for paths that may begin or end with white space.
+fn git_raw(repo: &Path, args: &[&str], timeout: Duration, cancel: &AtomicBool) -> Option<String> {
     let dir = repo.display().to_string();
     let mut all = vec![
         "-C",
@@ -477,9 +482,7 @@ fn git(repo: &Path, args: &[&str], timeout: Duration, cancel: &AtomicBool) -> Op
         "core.quotePath=false",
     ];
     all.extend_from_slice(args);
-    super::gh::run_gh_for("git", &all, cancel, timeout)
-        .ok()
-        .map(|s| s.trim().to_string())
+    super::gh::run_gh_for("git", &all, cancel, timeout).ok()
 }
 
 /// The check on its thread; `None`: nothing to write (git failed or makibad stops).
@@ -499,20 +502,24 @@ fn check(
         .or_else(|| d.fallback.clone())
         .unwrap_or_else(|| d.tip.clone());
     // The paths changed and still there at the tip (`d`: not the deleted), in one git call, so a
-    // git that fails or is stopped writes nothing rather than a range with a lock file left out.
-    let changed = git(
+    // git that fails or is stopped writes nothing rather than a range with a lock file left out;
+    // `-z`: each path as it is, never quoted.
+    let changed = git_raw(
         clone,
         &[
             "diff",
             "--name-only",
+            "-z",
             "--no-renames",
             "--diff-filter=d",
             &from,
             &d.tip,
         ],
+        timeout,
+        cancel,
     )?;
     let mut locks: Vec<String> = changed
-        .lines()
+        .split('\0')
         .filter(|p| {
             let name = p.rsplit('/').next().unwrap_or(p);
             LOCKS.iter().any(|(l, _)| *l == name)
@@ -909,6 +916,9 @@ mod tests {
         let clone = dir.path().join("clone");
         std::fs::create_dir_all(clone.join("a")).unwrap();
         std::fs::create_dir_all(clone.join("b")).unwrap();
+        // A folder whose name git would quote, and whose first byte trimming would drop.
+        let odd = " c\td";
+        std::fs::create_dir_all(clone.join(odd)).unwrap();
         let git_ok = |args: &[&str]| {
             let out = Command::new("git")
                 .arg("-C")
@@ -929,10 +939,13 @@ mod tests {
         git_ok(&["init", "-q"]);
         std::fs::write(clone.join("a/Cargo.lock"), "a1").unwrap();
         std::fs::write(clone.join("b/Cargo.lock"), "b1").unwrap();
-        git_ok(&["add", "."]);
+        std::fs::write(clone.join(odd).join("Cargo.lock"), "c1").unwrap();
+        let odd_lock = format!("{odd}/Cargo.lock");
+        git_ok(&["add", "a/Cargo.lock", "b/Cargo.lock", &odd_lock]);
         git_ok(&["commit", "-q", "-m", "one"]);
         let one = git_ok(&["rev-parse", "HEAD"]);
         std::fs::write(clone.join("a/Cargo.lock"), "a2").unwrap();
+        std::fs::write(clone.join(&odd_lock), "c2").unwrap();
         git_ok(&["rm", "-q", "b/Cargo.lock"]);
         git_ok(&["commit", "-q", "-am", "two"]);
         let two = git_ok(&["rev-parse", "HEAD"]);
@@ -950,11 +963,11 @@ mod tests {
         let f = check(&clone, &work, &d, Duration::from_secs(60), &go).unwrap();
         assert_eq!(
             f.locks,
-            ["a/Cargo.lock"],
-            "the deleted lock file is left out"
+            [odd_lock.as_str(), "a/Cargo.lock"],
+            "the deleted lock file is left out, an oddly named folder's is kept"
         );
         assert!(!f.failed);
-        assert_eq!(f.runs.len(), 1);
+        assert_eq!(f.runs.len(), 2);
         let stop = AtomicBool::new(true);
         assert!(
             check(&clone, &work, &d, Duration::from_secs(60), &stop).is_none(),
