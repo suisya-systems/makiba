@@ -381,7 +381,7 @@ pub fn touches(path: &str, list: &[String], existing_test: &dyn Fn(&str) -> bool
 /// Whether `path` is a test the gate counts as one that `base` holds, or, for a folder (ending in
 /// `/`), whether `base` holds such a test under it. A tree that cannot be read counts as holding
 /// one (the person is asked).
-fn existing_test(repo: &Path, base: &str, path: &str) -> bool {
+pub(crate) fn existing_test(repo: &Path, base: &str, path: &str) -> bool {
     match path.strip_suffix('/') {
         None => {
             gate::is_test(path)
