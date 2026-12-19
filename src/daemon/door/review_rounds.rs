@@ -259,9 +259,10 @@ fn fix_verdict(text: &str, name: &str) -> &'static str {
         .lines()
         .filter_map(|l| l.trim().strip_prefix(head.as_str()))
         .collect();
+    // The whole word: `answered` alone, `open` alone or followed by its reason (` - <why>`).
     match said[..] {
-        [one] if one.trim_start().starts_with("answered") => "answered",
-        [one] if one.trim_start().starts_with("open") => "open",
+        [one] if one.trim() == "answered" => "answered",
+        [one] if one.trim() == "open" || one.trim_start().starts_with("open -") => "open",
         _ => "none",
     }
 }

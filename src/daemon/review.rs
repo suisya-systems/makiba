@@ -91,6 +91,11 @@ pub const ACCEPTED_FILE: &str = "MAKIBA_ACCEPTED.md";
 pub const FIX_FILE: &str = "MAKIBA_FIX.diff";
 /// Issue 2414: the mark, in a round's folder, holding an extension round's words to its reader.
 const EXTENSION_WORDS: &str = "extension-words";
+/// Issue 2414: the most file names, and bytes of them, an extension's words give of the fix diff;
+/// the carried findings are bounded where they are read (at most 20 of 400 bytes), so the words
+/// stay far below the argument cap with the note's `QUESTION_MAX` beside them.
+const FIX_NAMES_MAX: usize = 50;
+const FIX_NAMES_BYTES: usize = 4 * 1024;
 /// The longest note a diff round takes, in bytes: the note goes into the reader's prompt, which
 /// codex takes as one argument, and Linux refuses an argument over 128 KiB (`MAX_ARG_STRLEN`).
 pub const QUESTION_MAX: usize = 32 * 1024;
@@ -645,11 +650,23 @@ pub fn extend(
                         .and_then(|mut f| f.write_all(&d))
                         .is_ok();
                 if written {
-                    let files: Vec<String> = String::from_utf8_lossy(&names)
-                        .lines()
-                        .filter(|l| !l.is_empty())
-                        .map(|l| format!("`{l}`"))
-                        .collect();
+                    // The prompt is one argument of the reader's program, which Linux caps
+                    // (`QUESTION_MAX`'s reason): the names given are bounded, the rest counted.
+                    let names = String::from_utf8_lossy(&names);
+                    let all: Vec<&str> = names.lines().filter(|l| !l.is_empty()).collect();
+                    let mut files: Vec<String> = Vec::new();
+                    let mut bytes = 0;
+                    for l in &all {
+                        if files.len() >= FIX_NAMES_MAX || bytes + l.len() > FIX_NAMES_BYTES {
+                            break;
+                        }
+                        bytes += l.len();
+                        files.push(format!("`{l}`"));
+                    }
+                    let more = all.len() - files.len();
+                    if more > 0 {
+                        files.push(format!("and {more} more (every one is in {FIX_FILE})"));
+                    }
                     format!(
                         "The commits {commits} are the worker's proposed fix: their diff is {FIX_FILE} here, touching {}.",
                         files.join(", ")
