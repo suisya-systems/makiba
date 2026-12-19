@@ -323,6 +323,115 @@ fn last_round(
     )))
 }
 
+/// Issue 2417: the answer to a design call past the last round that `design_approval::fix_unread`
+/// lets go on (`f`, its value): no round ran; the round it stands for, its findings and the fixes.
+fn fix_unread_answer(f: &Value, allowed: Option<i64>, base: &str, head: &str) -> Value {
+    let n = f["fixes"].as_array().map_or(0, Vec::len);
+    json!({
+        "verdict": "fix-unread",
+        "kind": "design",
+        "reader": f["reader"],
+        "round": f["round"],
+        "allowed": allowed_json(allowed),
+        "base": base,
+        "head": head,
+        "findings": f["findings"],
+        "fixes": f["fixes"],
+        "text": format!(
+            "No round ran. Round {} left no Blocker and {} Major(s), and the design states {n} \
+             fix(es) under Fixes: makibad records design_fix_unread. Go on with this design as \
+             after a round with neither Blocker nor Major: each diff round asks its reader a \
+             FIX D<n> verdict on each fix until one answers it.",
+            f["round"], f["majors"]
+        ),
+    })
+}
+
+/// Issue 2417: the design fixes of `task` a diff round asks a verdict on, with the design's files:
+/// each fix of its `design_fix_unread` that no done diff `review` of the worker `actor` answered
+/// `passed`, counted, with that fix's verdict `answered`. `None` when there is no such record or
+/// every fix is answered.
+fn design_fixes_due(
+    w: &StateWriter,
+    actor: &str,
+    task: &str,
+) -> rusqlite::Result<Option<(Carried, Vec<String>)>> {
+    let Some((fixes, files)) = design_fix_record(w.conn(), task)? else {
+        return Ok(None);
+    };
+    let verdicts = fix_verdicts(w.conn(), actor)?;
+    let due: Carried = fixes
+        .into_iter()
+        .filter(|(name, _)| verdicts.get(name).map(String::as_str) != Some("answered"))
+        .collect();
+    Ok((!due.is_empty()).then_some((due, files)))
+}
+
+/// Issue 2417: the fixes (name, text) and files of `task`'s `design_fix_unread`, if any.
+fn design_fix_record(
+    c: &rusqlite::Connection,
+    task: &str,
+) -> rusqlite::Result<Option<(Carried, Vec<String>)>> {
+    let p: Option<String> = c
+        .query_row(
+            "SELECT payload_json FROM events WHERE kind = 'design_fix_unread'
+               AND json_extract(payload_json, '$.task') = ?1 ORDER BY id LIMIT 1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(p) = p else { return Ok(None) };
+    let p: Value = serde_json::from_str(&p).unwrap_or(Value::Null);
+    let fixes: Carried = p["fixes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            Some((
+                f["name"].as_str()?.to_string(),
+                f["fix"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    let files: Vec<String> = p["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.as_str().map(String::from))
+        .collect();
+    Ok(Some((fixes, files)))
+}
+
+/// Issue 2417: each design fix's newest verdict from the passed, counted diff `review` answers of
+/// the worker `actor` that asked about it.
+fn fix_verdicts(
+    c: &rusqlite::Connection,
+    actor: &str,
+) -> rusqlite::Result<std::collections::HashMap<String, String>> {
+    let mut q = c.prepare(
+        "SELECT json_extract(result_json, '$.result.design_fixes') FROM commands
+         WHERE verb = 'review' AND actor = ?1 AND status = 'done'
+           AND json_extract(result_json, '$.result.kind') = 'diff'
+           AND json_extract(result_json, '$.result.verdict') = 'passed'
+           AND COALESCE(json_extract(result_json, '$.result.counted'), 1) != 0
+           AND json_type(result_json, '$.result.design_fixes') = 'array'
+         ORDER BY id",
+    )?;
+    let rows = q
+        .query_map([actor], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = std::collections::HashMap::new();
+    for row in rows {
+        let fixes: Value = serde_json::from_str(&row).unwrap_or(Value::Null);
+        for f in fixes.as_array().into_iter().flatten() {
+            if let (Some(n), Some(v)) = (f["name"].as_str(), f["verdict"].as_str()) {
+                out.insert(n.to_string(), v.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// A task's allowance of `mode` (`diff` or `design`): the last `codex_round_cap_changed` of that
 /// mode (a row without a mode is `diff`), else the mode's default; `None` is unlimited. A design
 /// allowance above `DESIGN_CAP` counts only when the person set it or it names their yes
@@ -638,6 +747,18 @@ pub(super) fn review_state(
         }
         r["reviewed_head"] = l["head"].clone();
     }
+    // Issue 2417: each design fix of the task with its newest verdict (`none` when no passed,
+    // counted diff round gave one).
+    if let Some((fixes, _)) = design_fix_record(w.conn(), task).map_err(internal)? {
+        let verdicts = fix_verdicts(w.conn(), actor).map_err(internal)?;
+        r["design_fixes"] = json!(
+            fixes
+                .iter()
+                .map(|(name, fix)| json!({"name": name, "fix": fix,
+                    "verdict": verdicts.get(name).map_or("none", String::as_str)}))
+                .collect::<Vec<_>>()
+        );
+    }
     Ok(Some(r))
 }
 
@@ -649,7 +770,25 @@ pub(super) fn review_line(r: &Value) -> String {
             .unwrap_or_default()
     };
     let head = short(&r["head"]);
-    match r["state"].as_str().unwrap_or_default() {
+    // Issue 2417: the verdicts on the design's fixes, after the line.
+    let fixes: Vec<String> = r["design_fixes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| {
+            format!(
+                "{} {}",
+                f["name"].as_str().unwrap_or("?"),
+                f["verdict"].as_str().unwrap_or("none")
+            )
+        })
+        .collect();
+    let fixes = if fixes.is_empty() {
+        String::new()
+    } else {
+        format!("; design fixes: {}", fixes.join(", "))
+    };
+    let line = match r["state"].as_str().unwrap_or_default() {
         "passed" => format!(
             "review of {head}: passed by {} (round {} of {}), findings {}{}",
             r["reader"].as_str().unwrap_or("?"),
@@ -671,7 +810,8 @@ pub(super) fn review_line(r: &Value) -> String {
             "review of {head}: not established ({})",
             r["reason"].as_str().unwrap_or("no reason")
         ),
-    }
+    };
+    format!("{line}{fixes}")
 }
 
 /// What a worker's review needs of its run.
@@ -998,7 +1138,7 @@ impl Door {
             }
         }
         // Admission: count and record the round, or refuse it, in one short transaction.
-        let (round, allowed, extra, started, extension) = {
+        let (round, allowed, extra, started, extension, carry) = {
             let w = self.writer();
             if let Err(e) = begin_as(&w, "door review") {
                 return Err(internal(e));
@@ -1047,6 +1187,61 @@ impl Door {
                 };
                 over = extra.is_none();
             }
+            // Issue 2417: past the last design round, with no Blocker left and a fix stated for
+            // each Major, the call is answered `fix-unread`: no round runs, and the task goes on.
+            if over && design {
+                let fixed = match super::design_approval::fix_unread(
+                    w.conn(),
+                    &task,
+                    note.unwrap_or_default(),
+                    used,
+                    allowed,
+                ) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = w.rollback();
+                        return Err(internal(e));
+                    }
+                };
+                if let Some(f) = fixed {
+                    let answer = fix_unread_answer(&f, allowed, &snap.base, &snap.head);
+                    let written = write_event(
+                        &w,
+                        "design_fix_unread",
+                        actor,
+                        Some(&task),
+                        &json!({
+                            "task": task, "round": f["round"], "fixes": f["fixes"],
+                            "files": f["files"], "after": f["after"], "base": snap.base,
+                            "head": snap.head,
+                            "note_sha256": sha256_hex(note.unwrap_or_default()),
+                        }),
+                    );
+                    let r: Response = Ok(answer);
+                    if written.is_err()
+                        || !record(&w, actor, "review", args, idem, &r)
+                        || w.commit().is_err()
+                    {
+                        let _ = w.rollback();
+                        return Err(internal(
+                            "the answer could not be recorded; nothing was run",
+                        ));
+                    }
+                    return r;
+                }
+            }
+            // Issue 2417: a diff round asks a verdict on each design fix not yet answered.
+            let carry = if !over && !design {
+                match design_fixes_due(&w, actor, &task) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = w.rollback();
+                        return Err(internal(e));
+                    }
+                }
+            } else {
+                None
+            };
             // Issue 2414: a diff round that runs past the allowance (on a head no round has read)
             // is an extension makibad grants by itself: its last round, read before this round's
             // start is written, gives its form.
@@ -1146,8 +1341,12 @@ impl Door {
                 return Err(internal("the round could not be recorded; nothing was run"));
             }
             r?;
-            (used + 1, allowed, extra, started, extension)
+            (used + 1, allowed, extra, started, extension, carry)
         };
+        // Issue 2417: the design fixes this round asks a verdict on, beside its tree.
+        if let Some((fixes, files)) = &carry {
+            super::review::design_fixes(&snap, fixes, files);
+        }
         // Issue 2414: an extension that carries the last round's findings tells its reader them,
         // and where the worker's proposed fix lives, in the snapshot already written at the head
         // the admission recorded.
@@ -1251,6 +1450,17 @@ impl Door {
                 })
                 .collect();
             answer["extension"] = json!({"form": form, "carried": carried});
+        }
+        // Issue 2417: the reader's verdict on each design fix the round asked about; a round with
+        // no reading gives none, and its fixes are asked again.
+        if let Some((fixes, _)) = carry.as_ref().filter(|_| a.established) {
+            answer["design_fixes"] = json!(
+                fixes
+                    .iter()
+                    .map(|(name, fix)| json!({"name": name, "fix": fix,
+                                              "verdict": fix_verdict(&a.text, name)}))
+                    .collect::<Vec<_>>()
+            );
         }
         if let Some(e) = extra {
             answer["extra"] = e["reason"].clone();

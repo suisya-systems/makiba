@@ -10,6 +10,11 @@
 //! a trust boundary (`touches`), read at the round's base in the project's clone. Anything else
 //! escalates as before.
 //!
+//! Issue 2417: the newest design answer may also be `fix-unread` (`fix_unread`): the design
+//! states a fix for each Major its last round left, and no Blocker was left. It stands for that
+//! round, Majors and all, under every other condition above; the approval says `fix_unread`, and
+//! the task's diff rounds read each fix.
+//!
 //! Issue 1758: a design whose listed files that touch, and whose `edits_tests`, are all everyday
 //! existing tests (`everyday_test`) is approved too, when that round's reader also said
 //! `SAME-CHECKS: yes` and `PERSON-WORDS: none` of the design (`same_checks` true, `adds_words`
@@ -371,12 +376,15 @@ pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<
     let result: Value = serde_json::from_str(&result).unwrap_or(Value::Null);
     let r = &result["result"];
     let zero = |k: &str| r["findings"][k].as_i64() == Some(0);
+    // Issue 2417: a `fix-unread` answer stands for its round, whose Majors the design states
+    // fixed (the door checked their count); its diff rounds read the fixes.
+    let fix_unread = r["verdict"] == json!("fix-unread");
     // Issue 2342: an answer the ledger did not count (a cut round, or the late answer of a round
     // makibad's stop had already ended) is no round to approve on: the person is asked.
-    if r["verdict"] != json!("passed")
+    if !(r["verdict"] == json!("passed") || fix_unread)
         || r["counted"] == json!(false)
         || !zero("blocker")
-        || !zero("major")
+        || !(zero("major") || fix_unread)
     {
         return Ok(None);
     }
@@ -447,6 +455,9 @@ pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<
         on["adds_words"] = r["adds_words"].clone();
         on["everyday_tests"] = json!(everyday_tests);
     }
+    if fix_unread {
+        on["fix_unread"] = json!(true);
+    }
     Ok(Some(on))
 }
 
@@ -475,20 +486,121 @@ pub fn everyday_tests(c: &Connection, task: &str) -> rusqlite::Result<Vec<String
 /// `Fixes:` alone, then one or more lines `- <text>` (text not blank) up to the first blank line or
 /// the end. Any other shape is `None` (Issue 1760).
 pub fn fixes_of(note: &str) -> Option<usize> {
+    fix_lines(note).map(|f| f.len())
+}
+
+/// Issue 2417: the fixes a design note states, each line's text after `- `, in the strict form
+/// `fixes_of` counts; `None` for any other shape.
+pub fn fix_lines(note: &str) -> Option<Vec<String>> {
     let lines: Vec<&str> = note.lines().collect();
     let heads: Vec<usize> = (0..lines.len()).filter(|i| lines[*i] == "Fixes:").collect();
     let [head] = heads[..] else { return None };
-    let mut n = 0;
+    let mut out = Vec::new();
     for line in &lines[head + 1..] {
         if line.is_empty() {
             break;
         }
-        if line.strip_prefix("- ")?.trim().is_empty() {
+        let text = line.strip_prefix("- ")?;
+        if text.trim().is_empty() {
             return None;
         }
-        n += 1;
+        out.push(text.to_string());
     }
-    (n > 0).then_some(n)
+    (!out.is_empty()).then_some(out)
+}
+
+/// Issue 2417: the most fixes a `fix-unread` answer takes, and the most bytes of each: the
+/// bounds of the findings an extension round carries (Issue 2414), which keep the reader's prompt
+/// far below the argument cap. A note past them is refused as before; nothing is cut.
+pub const FIXES_MAX: usize = 20;
+pub const FIX_BYTES: usize = 400;
+
+/// The newest answered design round of `task` that counted: its command id and result. A round
+/// whose reader was unavailable, or that was answered as not counted, is passed over.
+fn last_counted_design(c: &Connection, task: &str) -> rusqlite::Result<Option<(i64, Value)>> {
+    // Issue 2214: a round whose reader was unavailable was not counted; the round before it is
+    // the one judged. Issue 2342: so is any other round answered as not counted (cut short, or
+    // ended by makibad's stop before its late answer).
+    let round: Option<(i64, String)> = c
+        .query_row(
+            "SELECT id, result_json FROM commands
+             WHERE verb = 'review' AND actor = ?1 AND status = 'done'
+               AND json_extract(result_json, '$.result.kind') = 'design'
+               AND COALESCE(json_extract(result_json, '$.result.verdict'), '') != 'unavailable'
+               AND COALESCE(json_extract(result_json, '$.result.counted'), 1) != 0
+             ORDER BY id DESC LIMIT 1",
+            [crate::spec::worker_agent_id(task)],
+            |r| r.try_into(),
+        )
+        .optional()?;
+    Ok(round.map(|(id, result)| {
+        let result: Value = serde_json::from_str(&result).unwrap_or(Value::Null);
+        (id, result["result"].clone())
+    }))
+}
+
+/// Issue 2417: whether a design round `task` asks for past its allowance (`used` rounds, of
+/// `allowed`), where no extra round runs, is answered `fix-unread`: the task has had none yet;
+/// its last counted design round is round `used`, passed with no Blocker and at least one Major;
+/// and `note` states at least as many fixes (`fix_lines`), at most `FIXES_MAX`, none over
+/// `FIX_BYTES` or holding a control character. Its value: that round's number, command id,
+/// reader, findings, base and head, the fixes named `D1`.. with their text, and the note's files
+/// (`files_of`, none when not in the strict form). `None`: the round is refused as before.
+pub fn fix_unread(
+    c: &Connection,
+    task: &str,
+    note: &str,
+    used: i64,
+    allowed: Option<i64>,
+) -> rusqlite::Result<Option<Value>> {
+    if allowed.is_none_or(|a| used < a) {
+        return Ok(None);
+    }
+    let had: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'design_fix_unread'
+                        AND json_extract(payload_json, '$.task') = ?1)",
+        [task],
+        |r| r.get(0),
+    )?;
+    if had {
+        return Ok(None);
+    }
+    let Some((command, r)) = last_counted_design(c, task)? else {
+        return Ok(None);
+    };
+    let majors = r["findings"]["major"].as_i64().unwrap_or(0);
+    if r["verdict"] != json!("passed")
+        || r["round"].as_i64() != Some(used)
+        || r["findings"]["blocker"].as_i64() != Some(0)
+        || majors < 1
+    {
+        return Ok(None);
+    }
+    let Some(fixes) = fix_lines(note) else {
+        return Ok(None);
+    };
+    if (fixes.len() as i64) < majors
+        || fixes.len() > FIXES_MAX
+        || fixes
+            .iter()
+            .any(|f| f.len() > FIX_BYTES || f.chars().any(char::is_control))
+    {
+        return Ok(None);
+    }
+    let fixes: Vec<Value> = fixes
+        .iter()
+        .enumerate()
+        .map(|(i, f)| json!({"name": format!("D{}", i + 1), "fix": f}))
+        .collect();
+    Ok(Some(json!({
+        "round": used,
+        "after": command,
+        "reader": r["reader"],
+        "findings": r["findings"],
+        "majors": majors,
+        "fixes": fixes,
+        "files": files_of(note).unwrap_or_default(),
+    })))
 }
 
 /// Issue 1760: whether the design round `task` asks for now, past the cap, is the one extra round
@@ -512,26 +624,10 @@ pub fn extra_round(
     if used != cap || allowed != Some(cap) {
         return Ok(None);
     }
-    // Issue 2214: a round whose reader was unavailable was not counted; the round before it is
-    // the one judged. Issue 2342: so is any other round answered as not counted (cut short, or
-    // ended by makibad's stop before its late answer).
-    let round: Option<(i64, String)> = c
-        .query_row(
-            "SELECT id, result_json FROM commands
-             WHERE verb = 'review' AND actor = ?1 AND status = 'done'
-               AND json_extract(result_json, '$.result.kind') = 'design'
-               AND COALESCE(json_extract(result_json, '$.result.verdict'), '') != 'unavailable'
-               AND COALESCE(json_extract(result_json, '$.result.counted'), 1) != 0
-             ORDER BY id DESC LIMIT 1",
-            [crate::spec::worker_agent_id(task)],
-            |r| r.try_into(),
-        )
-        .optional()?;
-    let Some((command, result)) = round else {
+    let Some((command, result)) = last_counted_design(c, task)? else {
         return Ok(None);
     };
-    let result: Value = serde_json::from_str(&result).unwrap_or(Value::Null);
-    let r = &result["result"];
+    let r = &result;
     let majors = r["findings"]["major"].as_i64().unwrap_or(0);
     if r["verdict"] != json!("passed")
         || r["round"].as_i64() != Some(cap)

@@ -112,6 +112,7 @@ pub const EVENT_KINDS_NEW: &[&str] = &[
     "codex_round_unavailable",
     "codex_round_ended",
     "review_round_extended",
+    "design_fix_unread",
 ];
 
 /// Event kinds spec section 10 names in its prose and keeps out of the folder `spec/events/`
@@ -509,6 +510,7 @@ pub const COMMAND_RESULT_PATHS: &[&str] = &[
     "$.result",
     "$.result.closed",
     "$.result.counted",
+    "$.result.design_fixes",
     "$.result.findings.blocker",
     "$.result.head",
     "$.result.kind",
