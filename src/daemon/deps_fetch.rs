@@ -42,6 +42,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -467,11 +468,13 @@ fn due(c: &Connection) -> Result<Vec<Due>> {
 /// git in `repo`, hooks off, killed at `timeout` and at `cancel` (`gh::run_gh_for`): its trimmed
 /// output, or `None`.
 fn git(repo: &Path, args: &[&str], timeout: Duration, cancel: &AtomicBool) -> Option<String> {
-    git_raw(repo, args, timeout, cancel).map(|s| s.trim().to_string())
+    let out = git_raw(repo, args, timeout, cancel)?;
+    Some(String::from_utf8_lossy(&out).trim().to_string())
 }
 
-/// `git` with its output as it is, for paths that may begin or end with white space.
-fn git_raw(repo: &Path, args: &[&str], timeout: Duration, cancel: &AtomicBool) -> Option<String> {
+/// `git` with its output as bytes, as it is: a path may begin or end with white space, and need
+/// not be UTF-8.
+fn git_raw(repo: &Path, args: &[&str], timeout: Duration, cancel: &AtomicBool) -> Option<Vec<u8>> {
     let dir = repo.display().to_string();
     let mut all = vec![
         "-C",
@@ -482,7 +485,7 @@ fn git_raw(repo: &Path, args: &[&str], timeout: Duration, cancel: &AtomicBool) -
         "core.quotePath=false",
     ];
     all.extend_from_slice(args);
-    super::gh::run_gh_for("git", &all, cancel, timeout).ok()
+    super::gh::run_bounded("git", &all, None, cancel, timeout, "git").ok()
 }
 
 /// The check on its thread; `None`: nothing to write (git failed or makibad stops).
@@ -518,18 +521,22 @@ fn check(
         timeout,
         cancel,
     )?;
-    let mut locks: Vec<String> = changed
-        .split('\0')
+    // Each path as its bytes, which need not be UTF-8: the folder a command runs in is the
+    // path's own, and only the record shows it as text.
+    let mut locks: Vec<&[u8]> = changed
+        .split(|b| *b == 0)
         .filter(|p| {
-            let name = p.rsplit('/').next().unwrap_or(p);
-            LOCKS.iter().any(|(l, _)| *l == name)
+            let name = p.rsplit(|b| *b == b'/').next().unwrap_or(p);
+            LOCKS.iter().any(|(l, _)| l.as_bytes() == name)
         })
-        .map(String::from)
         .collect();
     locks.sort();
     let mut found = Found {
         from,
-        locks: locks.clone(),
+        locks: locks
+            .iter()
+            .map(|l| String::from_utf8_lossy(l).into_owned())
+            .collect(),
         runs: Vec::new(),
         failed: false,
         output: String::new(),
@@ -561,21 +568,20 @@ fn check(
         return None;
     }
     for (n, lock) in locks.iter().enumerate() {
-        let name = lock.rsplit('/').next().unwrap_or(lock);
+        let lock = Path::new(std::ffi::OsStr::from_bytes(lock));
+        let name = lock.file_name().map(|f| f.as_bytes()).unwrap_or_default();
         let argv: Vec<String> = match &d.command {
             Some(c) => c.clone(),
             None => LOCKS
                 .iter()
-                .find(|(l, _)| *l == name)
+                .find(|(l, _)| l.as_bytes() == name)
                 .map(|(_, line)| line.split(' ').map(String::from).collect())
                 .unwrap_or_default(),
         };
-        let folder = Path::new(lock)
-            .parent()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+        let at = lock.parent().unwrap_or(Path::new(""));
+        let folder = at.to_string_lossy().into_owned();
         let log = work.join(format!("output-{n}"));
-        let exit = run(&argv, &tree.join(&folder), &log, timeout, cancel);
+        let exit = run(&argv, &tree.join(at), &log, timeout, cancel);
         if cancel.load(Ordering::SeqCst) {
             let _ = std::fs::remove_dir_all(work);
             return None;
@@ -946,6 +952,13 @@ mod tests {
         let one = git_ok(&["rev-parse", "HEAD"]);
         std::fs::write(clone.join("a/Cargo.lock"), "a2").unwrap();
         std::fs::write(clone.join(&odd_lock), "c2").unwrap();
+        // Names that are not UTF-8: a source file, and a folder with a lock file.
+        let raw = |b: &[u8]| PathBuf::from(std::ffi::OsStr::from_bytes(b));
+        let bin = clone.join("e");
+        std::fs::create_dir_all(bin.join(raw(b"f\xff"))).unwrap();
+        std::fs::write(bin.join(raw(b"x\xfe.rs")), "1").unwrap();
+        std::fs::write(bin.join(raw(b"f\xff")).join("Cargo.lock"), "f1").unwrap();
+        git_ok(&["add", "e"]);
         git_ok(&["rm", "-q", "b/Cargo.lock"]);
         git_ok(&["commit", "-q", "-am", "two"]);
         let two = git_ok(&["rev-parse", "HEAD"]);
@@ -963,11 +976,12 @@ mod tests {
         let f = check(&clone, &work, &d, Duration::from_secs(60), &go).unwrap();
         assert_eq!(
             f.locks,
-            [odd_lock.as_str(), "a/Cargo.lock"],
+            [odd_lock.as_str(), "a/Cargo.lock", "e/f\u{fffd}/Cargo.lock"],
             "the deleted lock file is left out, an oddly named folder's is kept"
         );
-        assert!(!f.failed);
-        assert_eq!(f.runs.len(), 2);
+        // Each command ran in its lock file's own folder (a folder not there fails the run).
+        assert!(!f.failed, "{}", f.output);
+        assert_eq!(f.runs.len(), 3);
         let stop = AtomicBool::new(true);
         assert!(
             check(&clone, &work, &d, Duration::from_secs(60), &stop).is_none(),
