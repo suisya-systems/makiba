@@ -134,6 +134,18 @@ pub fn state_dir() -> PathBuf {
     base.join("makiba")
 }
 
+/// Issue 2432: the refusal for a state folder whose path is not UTF-8. Much of what makibad
+/// hands on (agent settings, environment values, sandbox lists) is text, so under such a folder
+/// it cannot run whole; it is said once, at the start, and nothing is started.
+pub fn state_dir_refusal(dir: &Path) -> Option<String> {
+    dir.to_str().is_none().then(|| {
+        format!(
+            "the state folder {dir:?} is not UTF-8 text, and makiba cannot run under it: nothing was started. \
+             Use a folder whose path is UTF-8: set MAKIBA_STATE_DIR to one, then run it again"
+        )
+    })
+}
+
 /// The base session this process connects to (`MAKIBA_BASE_SESSION`, default `makiba`): the
 /// organization's name in `makiba status` (Issue 411).
 pub fn base_session() -> String {
@@ -181,6 +193,10 @@ fn secretary_seen(state: &Path) -> delivery::SeenReader {
 
 pub fn main() -> ExitCode {
     let dir = state_dir();
+    if let Some(why) = state_dir_refusal(&dir) {
+        eprintln!("makibad: {why}");
+        return ExitCode::FAILURE;
+    }
     let door = match door::Config::from_env() {
         Ok(d) => d,
         Err(e) => {

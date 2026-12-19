@@ -544,6 +544,15 @@ fn judged(
     }
 }
 
+/// Issue 2432: refused before anything is made when the state folder's path is not UTF-8 (the
+/// refusal is `denied`: the person acts on it at once, so no record is kept for a next `up`).
+pub(crate) fn check_state_folder() -> Result<(), Failure> {
+    match daemon::state_dir_refusal(&daemon::state_dir()) {
+        Some(why) => Err((ErrorKind::Denied, why)),
+        None => Ok(()),
+    }
+}
+
 /// Everything `up` does but take the session lock, which `main` takes shared and
 /// `base upgrade` (which calls this at its last step) holds exclusively.
 pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
@@ -556,6 +565,7 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
             ),
         ));
     }
+    check_state_folder()?;
     check_claude()?;
     check_git()?;
     check_door_place("up")?;
@@ -2183,6 +2193,12 @@ pub fn main(args: &[String]) -> ExitCode {
     if args.iter().any(|a| a != "--no-secretary") {
         eprint!("makiba: bad arguments for up\n{USAGE}");
         return ExitCode::from(ErrorKind::Usage.exit_code() as u8);
+    }
+    // Issue 2432: a state folder that is not UTF-8 is said first, once; nothing else is listed or made.
+    if agent_variable().is_none()
+        && let Err(failure) = check_state_folder()
+    {
+        return failed(failure);
     }
     // Issue 1865: what is missing on this machine, each with its install line, said once before
     // anything else; nothing is refused here that `run` did not refuse before. Inside an agent
