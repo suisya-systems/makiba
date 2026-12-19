@@ -463,18 +463,33 @@ const OFFER_WORDS: &[&str] = &[
     "either we ",
 ];
 
+/// Words that, right after an offer word, make it a report of what the agent sees or knows ("I
+/// can see CI passed or failed"), not an offer of what it may do.
+const REPORT_VERBS: &[&str] = &[
+    "see", "confirm", "tell", "find", "verify", "read", "say", "only", "not", "no", "now",
+];
+
 /// Whether a line, its code already left out, offers the person a choice in prose, with or
 /// without a question mark (Issue 2392): one of `CHOICE_WORDS`, or one of `OFFER_WORDS` with
-/// " or " after it, on the line or opening the next line of prose (`next`: a choice wrapped
-/// before its "or"). An English phrase counts only as whole words ("your call", not "your
+/// " or " after it, on the line or where the line meets the next line of prose (`next`: a
+/// choice wrapped just before or just after its "or"), unless one of `REPORT_VERBS` follows the
+/// offer word. An English phrase counts only as whole words ("your call", not "your
 /// callback"); words of a language written without spaces count anywhere. Words a report also
 /// uses ("your choice of backend", "Supported options:") are not choice words.
 fn offers(words: &str, next: Option<&str>) -> bool {
+    let line = words.to_lowercase().replace('\u{2019}', "'");
     let wrapped = next.is_some_and(|n| {
         let n = n.trim_start().to_lowercase();
-        n == "or" || n.starts_with("or ")
+        let end = line.trim_end();
+        n == "or" || n.starts_with("or ") || end == "or" || end.ends_with(" or")
     });
-    let line = words.to_lowercase().replace('\u{2019}', "'");
+    let reports = |end: usize| {
+        let word: String = line[end..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric())
+            .collect();
+        REPORT_VERBS.contains(&word.as_str())
+    };
     let at = |w: &str| -> Option<usize> {
         line.match_indices(w)
             .find(|(i, _)| {
@@ -495,7 +510,7 @@ fn offers(words: &str, next: Option<&str>) -> bool {
         || OFFER_WORDS
             .iter()
             .filter_map(|w| at(w))
-            .any(|end| wrapped || line[end..].contains(" or "))
+            .any(|end| !reports(end) && (wrapped || line[end..].contains(" or ")))
 }
 
 #[cfg(test)]
@@ -524,6 +539,15 @@ mod tests {
             Some("I can draft the range,")
         );
         assert_eq!(question("I can see #13 merged.\nOrders run."), None);
+        // Diff review round 3: a report of what the agent sees, and a wrap just after "or".
+        assert_eq!(
+            question("I can see CI passed or failed in the dashboard."),
+            None
+        );
+        assert_eq!(
+            question("I can draft the range or\nturn the lane on.").as_deref(),
+            Some("I can draft the range or")
+        );
         for offer in [
             "Either I draft the range or I turn the lane on.",
             "It is your call.",
