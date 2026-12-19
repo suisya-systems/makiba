@@ -10,6 +10,11 @@
 //! a trust boundary (`touches`), read at the round's base in the project's clone. Anything else
 //! escalates as before.
 //!
+//! Issue 2429: nor is a design whose listed files hold a place that writes a pending entry, as
+//! the project's `ENTRY_WORDS_TEST` lists them, unless they also name that test and both
+//! `SCREEN_WORDS` files, or its note says `NO_PENDING_WRITER` (`entry_words_missing`); the door
+//! refuses to put such a design to the person too.
+//!
 //! Issue 1758: a design whose listed files that touch, and whose `edits_tests`, are all everyday
 //! existing tests (`everyday_test`) is approved too, when that round's reader also said
 //! `SAME-CHECKS: yes` and `PERSON-WORDS: none` of the design (`same_checks` true, `adds_words`
@@ -157,6 +162,140 @@ pub fn files_of(note: &str) -> Option<Vec<String>> {
         files.push(path.to_string());
     }
     (!files.is_empty()).then_some(files)
+}
+
+/// Issue 2429: the test that lists every place writing a pending entry, with the cases of the
+/// words its entries take.
+pub const ENTRY_WORDS_TEST: &str = "tests/entry_words_2138.rs";
+/// Issue 2429: the screen word files those cases need rows in, one per language.
+pub const SCREEN_WORDS: [&str; 2] = ["roles/locale/screen/en.tsv", "roles/locale/screen/ja.tsv"];
+/// Issue 2429: the line of a design note saying the design adds no place that writes a pending
+/// entry and no new case of one.
+pub const NO_PENDING_WRITER: &str = "Pending writers: none";
+
+/// Issue 2429: the files `ENTRY_WORDS_TEST` at `base` lists as writing a pending entry (the
+/// `("<path under src/>", <n>),` lines of its `const INSERTS` block), as paths under `src/`; none
+/// when the base holds no such file as a regular one, or it has no such block.
+fn pending_writers(repo: &Path, base: &str) -> Vec<String> {
+    if !regular_at(repo, base, ENTRY_WORDS_TEST) {
+        return Vec::new();
+    }
+    let Some(text) = git(
+        repo,
+        &["cat-file", "blob", &format!("{base}:{ENTRY_WORDS_TEST}")],
+    ) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&text);
+    let mut lines = text
+        .lines()
+        .skip_while(|l| !l.trim_start().starts_with("const INSERTS"))
+        .skip(1);
+    let mut out = Vec::new();
+    for line in lines.by_ref() {
+        let line = line.trim();
+        if line == "];" {
+            break;
+        }
+        let path = line
+            .strip_prefix("(\"")
+            .and_then(|l| l.split_once("\","))
+            .map(|(p, _)| p);
+        if let Some(p) = path.filter(|p| plain(p) && !p.ends_with('/')) {
+            out.push(format!("src/{p}"));
+        }
+    }
+    out
+}
+
+/// Issue 2429: whether the listed path `path` is a place that writes a pending entry, for a writer
+/// `writer` (a file under `src/`): it covers the file, or is a folder covering or under the file's
+/// module folder, or a Rust file other than `tests.rs` under that folder.
+fn writer_place(path: &str, writer: &str) -> bool {
+    if overlaps(path, writer) {
+        return true;
+    }
+    let Some(stem) = writer.strip_suffix(".rs") else {
+        return false;
+    };
+    let folder = format!("{stem}/");
+    if path.ends_with('/') {
+        return overlaps(path, &folder);
+    }
+    path.starts_with(&folder)
+        && path.ends_with(".rs")
+        && Path::new(path).file_name().is_some_and(|n| n != "tests.rs")
+}
+
+/// Issue 2429: for a design whose note is `note`, at `base` of the project's clone `repo`: the first
+/// listed path that is a place writing a pending entry (`ENTRY_WORDS_TEST` lists them), and which
+/// of that test and `SCREEN_WORDS` no listed path names. `None` when the note has no `Files:` in
+/// the strict form, lists no such place, names all three, or says `NO_PENDING_WRITER` on a line of
+/// its own.
+pub fn entry_words_missing(
+    note: &str,
+    repo: &Path,
+    base: &str,
+) -> Option<(String, Vec<&'static str>)> {
+    let files = files_of(note)?;
+    if note.lines().any(|l| l.trim() == NO_PENDING_WRITER) {
+        return None;
+    }
+    let writers = pending_writers(repo, base);
+    let place = files
+        .iter()
+        .find(|f| writers.iter().any(|w| writer_place(f, w)))?;
+    let missing: Vec<&'static str> = std::iter::once(ENTRY_WORDS_TEST)
+        .chain(SCREEN_WORDS)
+        .filter(|n| !files.iter().any(|f| overlaps(f, n)))
+        .collect();
+    (!missing.is_empty()).then(|| (place.clone(), missing))
+}
+
+/// Issue 2429: `entry_words_missing` for the design entry `id` (open or escalated), on its task's
+/// newest done design round, its note and base, in its project's clone under `repos`; `None`
+/// when `id` is no design entry or that round, note or base is missing.
+pub fn design_entry_words(
+    c: &Connection,
+    repos: &Path,
+    id: i64,
+) -> rusqlite::Result<Option<(String, Vec<&'static str>)>> {
+    let entry: Option<(String, String)> = c
+        .query_row(
+            "SELECT r.task_id, pr.slug FROM pending p
+             JOIN runs r ON r.id = p.run_id JOIN projects pr ON pr.id = r.project_id
+             WHERE p.id = ?1 AND p.kind = 'question' AND p.status IN ('open', 'escalated')
+               AND json_valid(p.context_json)
+               AND json_extract(p.context_json, '$.kind') = 'design'",
+            [id],
+            |r| r.try_into(),
+        )
+        .optional()?;
+    let Some((task, project)) = entry else {
+        return Ok(None);
+    };
+    let round: Option<(String, String)> = c
+        .query_row(
+            "SELECT args_json, result_json FROM commands
+             WHERE verb = 'review' AND actor = ?1 AND status = 'done'
+               AND json_extract(result_json, '$.result.kind') = 'design'
+             ORDER BY id DESC LIMIT 1",
+            [crate::spec::worker_agent_id(&task)],
+            |r| r.try_into(),
+        )
+        .optional()?;
+    let Some((args, result)) = round else {
+        return Ok(None);
+    };
+    let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+    let result: Value = serde_json::from_str(&result).unwrap_or(Value::Null);
+    let (Some(note), Some(base)) = (
+        args["note"].as_str(),
+        result["result"]["base"].as_str().filter(|b| !b.is_empty()),
+    ) else {
+        return Ok(None);
+    };
+    Ok(entry_words_missing(note, &repos.join(&project), base))
 }
 
 /// Issue 2053: every quoted `tests/` file path in `LINES_FILE` as the tree `rev` holds it, none
@@ -406,6 +545,11 @@ pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<
     let Some(list) = trust_list(&repo, base) else {
         return Ok(None);
     };
+    // Issue 2429: a design that lists a place writing a pending entry without the entry-words
+    // test and both screen word files (or the line saying it adds none) is not approved.
+    if entry_words_missing(note, &repo, base).is_some() {
+        return Ok(None);
+    }
     // Issue 1758: every path of `edits_tests` is one the note lists.
     if edits.iter().any(|e| !files.contains(e)) {
         return Ok(None);

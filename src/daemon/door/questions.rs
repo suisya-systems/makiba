@@ -930,6 +930,33 @@ pub(super) fn missing_plain(c: &Connection, id: i64) -> Result<(), DoorError> {
     ))
 }
 
+/// Issue 2429: refuses to put the design entry `id` to the person while its design lists a place
+/// that writes a pending entry without the entry-words test and both screen word files
+/// (`design_approval::design_entry_words`), naming the missing files last.
+pub(super) fn missing_entry_words(c: &Connection, id: i64) -> Result<(), DoorError> {
+    let state_dir = c
+        .path()
+        .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    let places = super::prepare::Places::from_env(&state_dir);
+    let Some((place, missing)) =
+        super::design_approval::design_entry_words(c, &places.repos, id).map_err(internal)?
+    else {
+        return Ok(());
+    };
+    Err(refuse(
+        ErrorKind::Usage,
+        format!(
+            "pending entry {id} is a design whose Files: name {place}, a place that writes a pending entry; nothing was escalated. Its Files: lack {}",
+            missing.join(", ")
+        ),
+        format!(
+            "the entry-words test requires every such place listed with samples of its entries and their screen words in both languages: send the design back to the worker, which names those files in Files: with the test's row and samples and the screen words in both languages, or, when it adds no place that writes a pending entry and no new case of one, says `{}` on a line of its own; then a new design round, and escalate again",
+            super::design_approval::NO_PENDING_WRITER
+        ),
+    ))
+}
+
 /// Refuses to escalate an entry made by `add` whose context lacks a part, naming those parts.
 /// An entry made from a screen (`prompt_text`) is not checked: its screen is its context.
 pub(super) fn missing_context(c: &Connection, id: i64) -> Result<(), DoorError> {
