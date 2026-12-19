@@ -138,12 +138,41 @@ pub fn state_dir() -> PathBuf {
 /// hands on (agent settings, environment values, sandbox lists) is text, so under such a folder
 /// it cannot run whole; it is said once, at the start, and nothing is started.
 pub fn state_dir_refusal(dir: &Path) -> Option<String> {
-    dir.to_str().is_none().then(|| {
+    refusal_from(dir, std::env::current_dir().ok().as_deref())
+}
+
+/// `state_dir_refusal` for a folder read from the working folder `cwd`: a relative path is
+/// judged where it resolves, so `state` under a working folder that is not UTF-8 is refused too.
+fn refusal_from(dir: &Path, cwd: Option<&Path>) -> Option<String> {
+    let whole = match cwd {
+        Some(c) if dir.is_relative() => c.join(dir),
+        _ => dir.to_path_buf(),
+    };
+    whole.to_str().is_none().then(|| {
         format!(
-            "the state folder {dir:?} is not UTF-8 text, and makiba cannot run under it: nothing was started. \
+            "the state folder {whole:?} is not UTF-8 text, and makiba cannot run under it: nothing was started. \
              Use a folder whose path is UTF-8: set MAKIBA_STATE_DIR to one, then run it again"
         )
     })
+}
+
+#[cfg(test)]
+mod state_dir_refusal_tests {
+    use super::refusal_from;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    /// Issue 2432: a folder is judged by the path it resolves to, not only as it was written.
+    #[test]
+    fn a_relative_folder_is_judged_under_the_working_folder() {
+        let odd = Path::new(OsStr::from_bytes(b"/work/odd-\xff-folder"));
+        assert!(refusal_from(Path::new("state"), Some(odd)).is_some());
+        assert!(refusal_from(Path::new("state"), Some(Path::new("/work/fine"))).is_none());
+        assert!(refusal_from(Path::new("/abs/state"), Some(odd)).is_none());
+        let bad = Path::new(OsStr::from_bytes(b"/abs/odd-\xff"));
+        assert!(refusal_from(bad, Some(Path::new("/work/fine"))).is_some());
+    }
 }
 
 /// The base session this process connects to (`MAKIBA_BASE_SESSION`, default `makiba`): the
