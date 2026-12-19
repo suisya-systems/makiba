@@ -26,7 +26,7 @@
 //!   in `makiba status` and on the screen (`screen::model`'s `behind_words`). A landing that
 //!   changes only other paths tells nothing. Kept in memory: a new start tells again.
 
-use super::gh::{GhError, run_gh};
+use super::gh::GhError;
 use crate::db::Result;
 use crate::db::writer::{NewEvent, StateWriter, write_event};
 use crate::spec::AGENT_SECRETARY;
@@ -425,14 +425,14 @@ fn git_in(
     args: &[&str],
     cancel: &AtomicBool,
 ) -> std::result::Result<String, GhError> {
-    let dir = clone.display().to_string();
-    let mut all = vec!["-C", dir.as_str(), "-c", super::run_repo::HOOKS_OFF];
+    let mut all = vec!["-c", super::run_repo::HOOKS_OFF];
     all.extend_from_slice(args);
-    run_gh("git", &all, cancel)
+    super::gh::run_git_in(clone, &all, cancel)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::gh::run_gh;
     use super::*;
 
     use std::process::Command;

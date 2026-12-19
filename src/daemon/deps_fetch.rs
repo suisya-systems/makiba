@@ -467,25 +467,32 @@ fn due(c: &Connection) -> Result<Vec<Due>> {
 
 /// git in `repo`, hooks off, killed at `timeout` and at `cancel` (`gh::run_gh_for`): its trimmed
 /// output, or `None`.
-fn git(repo: &Path, args: &[&str], timeout: Duration, cancel: &AtomicBool) -> Option<String> {
+fn git<S: AsRef<std::ffi::OsStr>>(
+    repo: &Path,
+    args: &[S],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Option<String> {
     let out = git_raw(repo, args, timeout, cancel)?;
     Some(String::from_utf8_lossy(&out).trim().to_string())
 }
 
 /// `git` with its output as bytes, as it is: a path may begin or end with white space, and need
 /// not be UTF-8.
-fn git_raw(repo: &Path, args: &[&str], timeout: Duration, cancel: &AtomicBool) -> Option<Vec<u8>> {
-    let dir = repo.display().to_string();
+fn git_raw<S: AsRef<std::ffi::OsStr>>(
+    repo: &Path,
+    args: &[S],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Option<Vec<u8>> {
     let mut all = vec![
-        "-C",
-        dir.as_str(),
-        "-c",
-        super::run_repo::HOOKS_OFF,
-        "-c",
-        "core.quotePath=false",
+        std::ffi::OsStr::new("-c"),
+        std::ffi::OsStr::new(super::run_repo::HOOKS_OFF),
+        std::ffi::OsStr::new("-c"),
+        std::ffi::OsStr::new("core.quotePath=false"),
     ];
-    all.extend_from_slice(args);
-    super::gh::run_bounded("git", &all, None, cancel, timeout, "git").ok()
+    all.extend(args.iter().map(AsRef::as_ref));
+    super::gh::run_bounded("git", &all, Some(repo), cancel, timeout, "git").ok()
 }
 
 /// The check on its thread; `None`: nothing to write (git failed or makibad stops).
@@ -549,17 +556,19 @@ fn check(
     // clone itself is not changed.
     let tree = work.join("tree");
     std::fs::create_dir_all(work).ok()?;
-    let (clone_s, tree_s) = (clone.display().to_string(), tree.display().to_string());
-    let made = git(
+    let os = std::ffi::OsStr::new;
+    let made = self::git(
         work,
         &[
-            "clone",
-            "-q",
-            "--shared",
-            "--no-checkout",
-            &clone_s,
-            &tree_s,
+            os("clone"),
+            os("-q"),
+            os("--shared"),
+            os("--no-checkout"),
+            clone.as_os_str(),
+            tree.as_os_str(),
         ],
+        timeout,
+        cancel,
     )
     .is_some()
         && git(&tree, &["checkout", "-q", "--detach", &d.tip]).is_some();

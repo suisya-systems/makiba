@@ -44,7 +44,6 @@
 //! by the same `counts_sql` as the fill. Computed on each read; nothing is kept beside the ledger.
 
 use super::door::usage;
-use super::gh::run_gh;
 use crate::db::Result;
 #[cfg(test)]
 use crate::db::writer::{NewEvent, RunUpsert};
@@ -1845,12 +1844,11 @@ pub(super) fn in_clone(
     merge: &str,
     cancel: &AtomicBool,
 ) -> Option<String> {
-    let dir = clone.display().to_string();
     let tracking = format!("refs/remotes/origin/{branch}");
     let git = |args: &[&str]| {
-        let mut all = vec!["-C", dir.as_str(), "-c", super::run_repo::HOOKS_OFF];
+        let mut all = vec!["-c", super::run_repo::HOOKS_OFF];
         all.extend_from_slice(args);
-        run_gh("git", &all, cancel).ok()
+        super::gh::run_git_in(clone, &all, cancel).ok()
     };
     git(&[
         "fetch",

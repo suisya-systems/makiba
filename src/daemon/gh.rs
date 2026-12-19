@@ -66,6 +66,14 @@ pub fn run_gh(gh: &str, args: &[&str], cancel: &AtomicBool) -> Result<String, Gh
     run_gh_for(gh, args, cancel, GH_TIMEOUT)
 }
 
+/// `git args` run in the folder `dir`, given as the native path it is (Issue 2432: never as
+/// `-C <text>`, which turns a folder whose name is not UTF-8 into another one); its stdout.
+pub fn run_git_in(dir: &Path, args: &[&str], cancel: &AtomicBool) -> Result<String, GhError> {
+    let out = run_bounded("git", args, Some(dir), cancel, GH_TIMEOUT, "gh")?;
+    String::from_utf8(out)
+        .map_err(|_| GhError::Failed(Failure::new("gh wrote text that is not UTF-8")))
+}
+
 /// `run_gh` with the caller's timeout: a read someone waits for (Issue 317).
 pub(crate) fn run_gh_for(
     gh: &str,
@@ -115,9 +123,9 @@ pub(crate) fn rerun_failed_jobs(
 /// Run `program args` in `dir` (else the current folder) and give its stdout: `gh`, and the `git`
 /// that finds a project's repository (Issue 355). The child is ended, with what it started, at
 /// `timeout` and when `cancel` is set; `name` is what the errors call it.
-pub(crate) fn run_bounded(
+pub(crate) fn run_bounded<S: AsRef<std::ffi::OsStr>>(
     program: &str,
-    args: &[&str],
+    args: &[S],
     dir: Option<&Path>,
     cancel: &AtomicBool,
     timeout: Duration,
@@ -166,9 +174,9 @@ fn read_kept(pipe: &mut impl Read, keep: Option<usize>) -> (Vec<u8>, bool) {
 }
 
 /// `run_bounded`, keeping all of the output or only its end (`read_kept`).
-fn run_kept(
+fn run_kept<S: AsRef<std::ffi::OsStr>>(
     program: &str,
-    args: &[&str],
+    args: &[S],
     dir: Option<&Path>,
     cancel: &AtomicBool,
     timeout: Duration,
@@ -187,6 +195,11 @@ fn run_kept(
         command.current_dir(d);
     }
     let mut child = command.spawn().map_err(|e| match e.kind() {
+        // Not found is the program's absence, unless the folder it was to run in is what is
+        // gone (Issue 2432): git run with `-C <missing>` failed at its own exit, a `Failed`.
+        std::io::ErrorKind::NotFound if dir.is_some_and(|d| !d.exists()) => GhError::Failed(
+            Failure::new(format!("cannot run {program}: its folder is missing: {e}")),
+        ),
         std::io::ErrorKind::NotFound => GhError::Missing,
         _ => GhError::Failed(Failure::new(format!("cannot run {program}: {e}"))),
     })?;
@@ -272,6 +285,30 @@ fn run_kept(
 
 #[cfg(test)]
 mod tests {
+    /// Issue 2432: a folder that is gone is a failed call, not a missing program: a gate fetch of
+    /// a clone that vanished is not told as "no program git" and never tried again.
+    #[test]
+    fn a_missing_folder_is_a_failed_call_and_a_missing_program_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let gone = dir.path().join("gone");
+        let run = |program: &str, at: &std::path::Path| {
+            super::run_bounded(
+                program,
+                &["--version"],
+                Some(at),
+                &never,
+                std::time::Duration::from_secs(10),
+                program,
+            )
+        };
+        assert!(matches!(run("git", &gone), Err(super::GhError::Failed(_))));
+        assert!(matches!(
+            run("no-such-program-2432", dir.path()),
+            Err(super::GhError::Missing)
+        ));
+    }
+
     /// Issue 355: the working folder given is the program's.
     #[test]
     fn a_bounded_program_runs_in_the_folder_given() {

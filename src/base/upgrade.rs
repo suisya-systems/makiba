@@ -517,6 +517,8 @@ fn run(secretary: bool) -> Result<(), Failure> {
             ),
         ));
     }
+    // Issue 2432: before the stop, since the start at the end (`up::run`) refuses the same folder.
+    crate::up::check_state_folder()?;
     let session = crate::daemon::base_session();
     let lock_path = session_lock_path(&session);
     let _session_lock = match try_lock(&lock_path, true) {

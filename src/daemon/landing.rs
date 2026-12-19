@@ -26,7 +26,6 @@
 
 use super::belt::{current_pr_sql, in_clone};
 use super::gate;
-use super::gh::run_gh;
 use crate::db::Result;
 #[cfg(test)]
 use crate::db::writer::NewEvent;
@@ -420,15 +419,12 @@ pub fn watched_changes(
     tip: &str,
     cancel: &AtomicBool,
 ) -> Option<Vec<String>> {
-    let dir = clone.display().to_string();
     let list = CheckPaths::at(clone, tip);
     // Paths git quotes (a tab, a newline, any byte past ASCII, so also one that is no UTF-8) come
     // C-quoted and ASCII: the output is always text, and each path is unquoted to be matched.
-    let changed = run_gh(
-        "git",
+    let changed = super::gh::run_git_in(
+        clone,
         &[
-            "-C",
-            dir.as_str(),
             "-c",
             super::run_repo::HOOKS_OFF,
             "-c",
@@ -464,11 +460,10 @@ fn scan(clone: &Path, d: &Due, cancel: &AtomicBool) -> Option<Scan> {
             .then(|| in_clone(clone, &d.branch, &tracking, cancel))
             .flatten()
     })?;
-    let dir = clone.display().to_string();
     let git = |args: &[&str]| {
-        let mut all = vec!["-C", dir.as_str(), "-c", super::run_repo::HOOKS_OFF];
+        let mut all = vec!["-c", super::run_repo::HOOKS_OFF];
         all.extend_from_slice(args);
-        run_gh("git", &all, cancel).ok()
+        super::gh::run_git_in(clone, &all, cancel).ok()
     };
     let in_tip = |c: &String| git(&["merge-base", "--is-ancestor", c, &tip]).is_some();
     if !d.waiting.iter().all(in_tip) {

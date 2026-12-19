@@ -5224,12 +5224,9 @@ fn fetch_branch_try(
         Err(e) => return Try::Done(Err(e.into())),
     };
     let r = format!("refs/makiba/gate/{repo}/{pr}/branch");
-    let dir = clone.display().to_string();
-    let fetched = gh::run_gh(
-        "git",
+    let fetched = gh::run_git_in(
+        clone,
         &[
-            "-C",
-            &dir,
             "-c",
             HOOKS_OFF,
             "fetch",
@@ -5273,12 +5270,9 @@ fn fetch_try(
         Err(e) => return Try::Done(Err(e.into())),
     };
     let r = format!("refs/makiba/gate/{repo}/{pr}");
-    let dir = clone.display().to_string();
-    let fetched = gh::run_gh(
-        "git",
+    let fetched = gh::run_git_in(
+        clone,
         &[
-            "-C",
-            &dir,
             "-c",
             HOOKS_OFF,
             "fetch",
