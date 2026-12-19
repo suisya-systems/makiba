@@ -156,25 +156,6 @@ fn refusal_from(dir: &Path, cwd: Option<&Path>) -> Option<String> {
     })
 }
 
-#[cfg(test)]
-mod state_dir_refusal_tests {
-    use super::refusal_from;
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
-
-    /// Issue 2432: a folder is judged by the path it resolves to, not only as it was written.
-    #[test]
-    fn a_relative_folder_is_judged_under_the_working_folder() {
-        let odd = Path::new(OsStr::from_bytes(b"/work/odd-\xff-folder"));
-        assert!(refusal_from(Path::new("state"), Some(odd)).is_some());
-        assert!(refusal_from(Path::new("state"), Some(Path::new("/work/fine"))).is_none());
-        assert!(refusal_from(Path::new("/abs/state"), Some(odd)).is_none());
-        let bad = Path::new(OsStr::from_bytes(b"/abs/odd-\xff"));
-        assert!(refusal_from(bad, Some(Path::new("/work/fine"))).is_some());
-    }
-}
-
 /// The base session this process connects to (`MAKIBA_BASE_SESSION`, default `makiba`): the
 /// organization's name in `makiba status` (Issue 411).
 pub fn base_session() -> String {
@@ -1123,4 +1104,23 @@ fn serve_until(
     } else {
         Stopped::Signal
     })
+}
+
+#[cfg(test)]
+mod state_dir_refusal_tests {
+    use super::refusal_from;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    /// Issue 2432: a folder is judged by the path it resolves to, not only as it was written.
+    #[test]
+    fn a_relative_folder_is_judged_under_the_working_folder() {
+        let odd = Path::new(OsStr::from_bytes(b"/work/odd-\xff-folder"));
+        assert!(refusal_from(Path::new("state"), Some(odd)).is_some());
+        assert!(refusal_from(Path::new("state"), Some(Path::new("/work/fine"))).is_none());
+        assert!(refusal_from(Path::new("/abs/state"), Some(odd)).is_none());
+        let bad = Path::new(OsStr::from_bytes(b"/abs/odd-\xff"));
+        assert!(refusal_from(bad, Some(Path::new("/work/fine"))).is_some());
+    }
 }
