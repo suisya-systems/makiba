@@ -203,6 +203,21 @@ fn task_bar(c: &Ctx, row: &mut Value, task: Option<&str>) {
     };
     row["bar"] = bar;
     row["bar_more_words"] = more;
+    // Issue 2420: how often makibad extended review rounds for the task without being asked.
+    let extended = task
+        .and_then(|t| {
+            arr(&c.st["review_extensions"])
+                .iter()
+                .find(|e| e["task_id"] == t)
+                .and_then(|e| e["count"].as_i64())
+        })
+        .unwrap_or(0);
+    row["review_extensions"] = json!(extended);
+    row["review_extensions_words"] = if extended > 0 {
+        json!(c.w.fill("row.review_extensions", &[n(extended)]))
+    } else {
+        Value::Null
+    };
 }
 
 /// Issue 1262: a left-column line: its name, the count it shows, and its state.
