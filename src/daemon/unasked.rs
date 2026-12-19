@@ -448,22 +448,36 @@ const CHOICE_WORDS: &[&str] = &[
 
 /// Words that offer what the agent may do; with a later " or " on the line, they offer a choice
 /// ("I can draft X or put Y on screen"). Alone, they may only report ("I can see #13 merged").
-const OFFER_WORDS: &[&str] = &["i can ", "i could ", "we can ", "we could ", "either "];
+/// "Either" counts only before the agent itself ("either I draft X or ..."): "either CI passes or
+/// fails" only reports.
+const OFFER_WORDS: &[&str] = &[
+    "i can ",
+    "i could ",
+    "we can ",
+    "we could ",
+    "either i ",
+    "either we ",
+];
 
 /// Whether a line, its code already left out, offers the person a choice in prose, with or
 /// without a question mark (Issue 2392): one of `CHOICE_WORDS`, or one of `OFFER_WORDS` with
-/// " or " after it. An English word counts only where it starts a word; words of a language
-/// written without spaces count anywhere.
+/// " or " after it. An English phrase counts only as whole words ("your call", not "your
+/// callback"); words of a language written without spaces count anywhere.
 fn offers(words: &str) -> bool {
     let line = words.to_lowercase().replace('\u{2019}', "'");
     let at = |w: &str| -> Option<usize> {
         line.match_indices(w)
             .find(|(i, _)| {
                 !w.is_ascii()
-                    || line[..*i]
+                    || (line[..*i]
                         .chars()
                         .next_back()
                         .is_none_or(|c| !c.is_alphanumeric())
+                        && (!w.ends_with(|c: char| c.is_alphanumeric())
+                            || line[*i + w.len()..]
+                                .chars()
+                                .next()
+                                .is_none_or(|c| !c.is_alphanumeric())))
             })
             .map(|(i, _)| i + w.len())
     };
@@ -482,6 +496,22 @@ mod tests {
         TurnLine {
             at: format!("2026-12-09T10:00:{at}.000Z"),
             what,
+        }
+    }
+
+    /// Diff review round 1 (Issue 2392): a report that says "either ... or", or a word that only
+    /// begins like a choice phrase, offers nothing.
+    #[test]
+    fn a_report_with_either_or_or_a_longer_word_offers_nothing() {
+        assert_eq!(question("Either CI passes or fails within the hour."), None);
+        assert_eq!(question("Fixed your callback in #12."), None);
+        assert_eq!(question("Merged #12, which only adds options."), None);
+        for offer in [
+            "Either I draft the range or I turn the lane on.",
+            "It is your call.",
+            "Your call: merge or wait.",
+        ] {
+            assert_eq!(question(offer).as_deref(), Some(offer), "{offer}");
         }
     }
 
