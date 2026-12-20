@@ -803,9 +803,22 @@ fn another_roles_yes_or_the_persons_no_writes_no_record() {
     );
     assert_no_record(&c);
 
-    let v = c.merge_at(305, &head);
-    assert_eq!(v["status"], json!("refused"), "{v}");
-    assert_refused(&v, &q);
+    // The gate still refuses the change to the language check after these answers.
+    assert_refused(&c.gate_at(305, &head), &q);
+    // Issue 2476: the person's no to the task's question refuses the merge request itself,
+    // before the gate, until a new head is pushed.
+    c.told_ready(305, &head);
+    let e = c
+        .door
+        .handle(
+            Some(&c.secretary),
+            "merge",
+            json!({"repo": c.repo, "pr": 305, "head": head, "method": "squash"}),
+            None,
+            false,
+        )
+        .expect_err("the merge waits for a new head");
+    assert!(e.message.contains("waits for a new head"), "{e:?}");
     assert_eq!(c.count("merge_attempted"), 0, "nothing is sent");
     assert_no_record(&c);
 }
