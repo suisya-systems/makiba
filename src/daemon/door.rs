@@ -3833,11 +3833,17 @@ fn landing_at_close(w: &StateWriter, run: i64) -> Result<Value, DoorError> {
     let closed: bool = w
         .conn()
         .query_row(
-            &format!(
-                "SELECT {} FROM runs r WHERE r.id = ?1",
-                super::belt::pr_closed_sql("r")
-            ),
-            [run],
+            // Read from any run that registered or closed this pull request, as the close's own
+            // refusal of a dropped pull request does: closed when its newest closure is newer
+            // than every registration or reopening of it.
+            "SELECT coalesce((SELECT max(c.id) FROM events c WHERE c.kind = 'pr_closed'
+                       AND lower(json_extract(c.payload_json, '$.repo')) = lower(?1)
+                       AND json_extract(c.payload_json, '$.pr') = ?2), 0)
+                    > coalesce((SELECT max(y.id) FROM events y
+                       WHERE y.kind IN ('pr_opened', 'fix_pushed', 'pr_reopened')
+                       AND lower(json_extract(y.payload_json, '$.repo')) = lower(?1)
+                       AND json_extract(y.payload_json, '$.pr') = ?2), 0)",
+            params![r, p],
             |x| x.get(0),
         )
         .map_err(internal)?;
