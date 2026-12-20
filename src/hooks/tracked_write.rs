@@ -1315,16 +1315,17 @@ const NODE_TEST_REPORTERS: &[&str] = &[
     "--test-reporter=lcov",
 ];
 
-/// node's test runner switches that take no value and write nothing (Issue 2474).
+/// node's test runner switches that take no value and write nothing (Issue 2474). Coverage
+/// (`--experimental-test-coverage`) is not among them: node writes its coverage files itself,
+/// where `NODE_V8_COVERAGE` points.
 const NODE_TEST_FLAGS: &[&str] = &[
     "--test-only",
     "--test-force-exit",
-    "--experimental-test-coverage",
     "--experimental-test-module-mocks",
 ];
 
 /// node's test runner options given as `--name=value` whose value names no file it writes and
-/// no module it loads (Issue 2474).
+/// no module it loads (Issue 2474); the coverage options are left out with coverage itself.
 const NODE_TEST_VALUED: &[&str] = &[
     "--test-name-pattern",
     "--test-skip-pattern",
@@ -1332,11 +1333,6 @@ const NODE_TEST_VALUED: &[&str] = &[
     "--test-timeout",
     "--test-shard",
     "--test-isolation",
-    "--test-coverage-include",
-    "--test-coverage-exclude",
-    "--test-coverage-lines",
-    "--test-coverage-branches",
-    "--test-coverage-functions",
 ];
 
 /// True when program `p` is an interpreter given inline code: any short option cluster of
@@ -1424,4 +1420,28 @@ fn asks_version(p: &str, rest: &[Word]) -> bool {
         .map(|w| w.value.as_str())
         .take_while(|v| v.starts_with('-') && *v != "-" && *v != "--")
         .any(|v| v == "--version" || v == "--help" || short.contains(&v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(line: &str) -> bool {
+        let ws: Vec<Word> = words::simple_commands(line).unwrap().remove(0);
+        node_test_run(&ws[1..])
+    }
+
+    /// Issue 2474: coverage writes files of node's own (where `NODE_V8_COVERAGE` points), so
+    /// neither coverage nor its options are of the exact form; the form itself still is.
+    #[test]
+    fn coverage_is_outside_the_node_test_form() {
+        assert!(run("node --test --test-reporter=spec 'tests/*.test.js'"));
+        for line in [
+            "node --test --experimental-test-coverage 'tests/*.test.js'",
+            "node --test --test-coverage-include=src 'tests/*.test.js'",
+            "node --test --test-coverage-lines=80 'tests/*.test.js'",
+        ] {
+            assert!(!run(line), "{line} is outside the form");
+        }
+    }
 }
