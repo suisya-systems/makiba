@@ -177,8 +177,8 @@ pub fn capped_read(r: impl Read, max: u64) -> std::result::Result<Vec<u8>, Strin
 }
 
 /// The bytes of the regular file `name` of the folder `dir`, opened without following a link and
-/// without blocking; `None` when nothing is there.
-fn read_regular(
+/// without blocking; `None` when nothing is there. Also `place`'s (Issue 2461).
+pub(super) fn read_regular(
     dir: &OwnedFd,
     name: &str,
     what: &str,
@@ -579,7 +579,7 @@ pub fn granted(w: &StateWriter, id: i64) -> Result<std::result::Result<(), Strin
         &agent,
         &task,
         &format!(
-            "makibad copied {name} ({size} bytes) to {to} in your worktree, on the person's yes to pending entry {id}."
+            "makibad copied {name} ({size} bytes) to {to} in your worktree, on the person's yes to pending entry {id}. To put it at a tracked path, call place with this name and the path; no Bash call may copy it there."
         ),
     )?;
     // Issue 2187: the work goes back to the worker: a run in review is in use again, also when

@@ -18,6 +18,7 @@ The text of the Issues your Issue names by `#N`, and the goal ledger where your 
 - Remove what you made by literal paths, or leave it and say so in your report. Write `rm -f <path>` for a file and `rm -rf <path>` for a folder, one literal path each: `rm` may be `rm -i`, which removes nothing and still exits 0. Then list the folder to see that each path is gone.
 - The repository's `AGENTS.md` and `CLAUDE.md` decide how the work is done (style, commands, tests, commit form). Where one goes against these rules, follow these rules and name it in your report; if that makes the task impossible, report `blocked`.
 - Read a file with the Read tool before you change it, and change it with Edit or Write, never through Bash: only that loads the repository's path rules (`.claude/rules/`). This holds for every tracked file: no `sed`, redirect, heredoc or other script run through Bash edits one. An existing test changes only with the Edit tool, and only once you may change it (**What you ask first**).
+- A file the person handed over with `transfer` (in `.makiba-keep/transferred/`) reaches a tracked path only through `place` (its name and the path): makibad writes those exact bytes there and the check after your next call accepts them. Never copy it there with Bash.
 - A subagent's brief says where it may write, and that a refused call is reported to you, not done with another tool.
 
 ## What you ask first
