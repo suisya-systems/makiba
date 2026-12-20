@@ -579,7 +579,11 @@ impl Ctx {
             let test_run = lang == Lang::Node
                 && depth == 0
                 && node_test_run(rest)
-                && node_env_clear(line.text, line.simple, |n| std::env::var_os(n).is_some());
+                && node_env_clear(
+                    line.text,
+                    line.simple,
+                    std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned()),
+                );
             if !named && !test_run && !self.owns_input(line, p) && !asks_version(p, rest) {
                 return Err(unreadable(&shown, "code read from standard input"));
             }
@@ -1275,21 +1279,31 @@ fn inline_code(lang: Lang, rest: &[Word]) -> (Vec<String>, Source<'_>) {
     (code, source)
 }
 
-/// The variables through which node writes files of its own (`NODE_V8_COVERAGE`: coverage) or
-/// takes more options (`NODE_OPTIONS`: `--require`, `--import`, a reporter) whatever its words.
-const NODE_ENV: &[&str] = &["NODE_V8_COVERAGE", "NODE_OPTIONS"];
+/// The `NODE_*` variables an inherited environment may hold for node's test runner form to be
+/// taken: none makes node write a file or load code. Any other `NODE_*` variable refuses the
+/// form, since several make node write files of its own or take more options whatever its
+/// words (`NODE_V8_COVERAGE`: coverage; `NODE_COMPILE_CACHE`: compiled modules;
+/// `NODE_REDIRECT_WARNINGS`: a warnings file; `NODE_OPTIONS`: `--require`, `--import`, a
+/// reporter), and a node release may add more (Issue 2474).
+const NODE_ENV_HARMLESS: &[&str] = &["NODE_DISABLE_COMPILE_CACHE", "NODE_NO_WARNINGS", "NODE_ENV"];
 
 /// The only programs a line may run for node's test runner form to be taken: none of them sets
 /// a variable of the line's shell (Issue 2474).
 const NODE_TEST_LINE: &[&str] = &["cd", "node", "nodejs"];
 
-/// Issue 2474: true when node's environment is read as clear of `NODE_ENV`, failing closed: none
-/// of them is set where the hook runs (`set`, the environment the Bash call inherits), and the
-/// line cannot set one: its text never spells `NODE_`, and each of its simple commands is one
-/// of `NODE_TEST_LINE` with no assignment word (so no `export`, `env`, `.`, `source`, `eval`,
-/// `set -a`, function of the line or of the shell's profile is run before node).
-fn node_env_clear(text: &str, simple: &[Vec<Word>], set: impl Fn(&str) -> bool) -> bool {
-    if NODE_ENV.iter().any(|n| set(n)) || text.contains("NODE_") {
+/// Issue 2474: true when node's environment is read as clear, failing closed: every `NODE_*`
+/// name of `inherited` (the environment where the hook runs, which the Bash call inherits) is
+/// one of `NODE_ENV_HARMLESS`, and the line cannot set one: its text never spells `NODE_`, and
+/// each of its simple commands is one of `NODE_TEST_LINE` with no assignment word (so no
+/// `export`, `env`, `.`, `source`, `eval`, `set -a`, function of the line or of the shell's
+/// profile is run before node).
+fn node_env_clear<S: AsRef<str>>(
+    text: &str,
+    simple: &[Vec<Word>],
+    inherited: impl IntoIterator<Item = S>,
+) -> bool {
+    let unlisted = |n: &str| n.starts_with("NODE_") && !NODE_ENV_HARMLESS.contains(&n);
+    if inherited.into_iter().any(|n| unlisted(n.as_ref())) || text.contains("NODE_") {
         return false;
     }
     simple.iter().all(|ws| {
@@ -1481,12 +1495,16 @@ mod tests {
     /// variables `inherited` set where the hook runs.
     fn clear(line: &str, inherited: &[&str]) -> bool {
         let simple = words::simple_commands(line).unwrap();
-        node_env_clear(line, &simple, |n| inherited.contains(&n))
+        node_env_clear(
+            line,
+            &simple,
+            inherited.iter().copied().chain(["PATH", "HOME"]),
+        )
     }
 
-    /// Issue 2474: with NODE_V8_COVERAGE or NODE_OPTIONS set, inherited or bound on the line,
-    /// or with anything on the line that may set a variable of its shell, the environment is
-    /// not clear, so the test runner's form is not taken.
+    /// Issue 2474: with a `NODE_*` variable inherited that is not of `NODE_ENV_HARMLESS`, with
+    /// one bound on the line, or with anything on the line that may set a variable of its
+    /// shell, the environment is not clear, so the test runner's form is not taken.
     #[test]
     fn node_environment_that_may_write_or_load_more_is_not_clear() {
         let run = "node --test 'tests/*.test.js'";
@@ -1495,7 +1513,16 @@ mod tests {
             &format!("cd sub && {run}"),
             &["NODE_DISABLE_COMPILE_CACHE"]
         ));
-        for var in NODE_ENV {
+        assert!(clear(run, NODE_ENV_HARMLESS));
+        // Any other NODE_ variable inherited: those that make node write or load more, and one
+        // node may add later.
+        for var in [
+            "NODE_V8_COVERAGE",
+            "NODE_OPTIONS",
+            "NODE_COMPILE_CACHE",
+            "NODE_REDIRECT_WARNINGS",
+            "NODE_SOMETHING_NEW",
+        ] {
             assert!(!clear(run, &[var]), "{var} inherited");
         }
         for line in [
