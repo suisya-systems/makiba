@@ -31,8 +31,9 @@ const EVERY: Duration = Duration::from_secs(60);
 const QUIET: Duration = Duration::from_secs(600);
 /// A line longer than this is not held: far above any line that shows one model call.
 const LINE_CAP: usize = 8 << 20;
-/// At most this much of one file is read in one pass.
-const FILE_BUDGET: usize = 8 << 20;
+/// At most this much of one file is read in one pass: above the line cap, so every read gets
+/// past a line or into a skip.
+const FILE_BUDGET: usize = 16 << 20;
 /// At most this much is read in one pass in all.
 const PASS_BUDGET: usize = 64 << 20;
 
@@ -101,7 +102,7 @@ impl Pass {
     pub fn caps(mut self, line_cap: usize, file_budget: usize, pass_budget: usize) -> Pass {
         self.line_cap = line_cap.max(1);
         self.file_budget = file_budget.max(self.line_cap + 1);
-        self.pass_budget = pass_budget.max(1);
+        self.pass_budget = pass_budget.max(self.line_cap);
         self
     }
 
@@ -134,7 +135,15 @@ impl Pass {
                 .as_ref()
                 .map(|a| a.usage_files(Path::new(&f.worktree)))
             {
-                Some(Some(files)) => files,
+                Some(Some(Ok(files))) => files,
+                Some(Some(Err(e))) => {
+                    // Not listed is not empty: the folder stays outstanding.
+                    let at = f.worktree.clone();
+                    self.say(format!("folder {at}"), || {
+                        format!("cannot list the sessions of {at}: {e}")
+                    });
+                    continue;
+                }
                 _ => {
                     let name = f.agent.clone();
                     self.say(format!("agent {name}"), || {
@@ -173,7 +182,9 @@ impl Pass {
                     now_read = Cursor::default();
                 }
                 let looked = now_read.seen >= size && now_read.offset <= size;
-                if now_read.offset < size && !looked && budget > 0 {
+                // A read of at least the line cap always moves on (a line, or into a skip); with
+                // less of the pass's budget left, the file waits for the next pass.
+                if now_read.offset < size && !looked && budget >= self.line_cap {
                     let want = self.file_budget.min(budget);
                     match self.read_file(&path, now_read, want) {
                         Ok((next, text, used)) => {
@@ -303,7 +314,7 @@ impl Pass {
         let whole = rest.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
         let text = String::from_utf8_lossy(&rest[..whole]).into_owned();
         let tail = rest.len() - whole;
-        if tail > self.line_cap {
+        if tail >= self.line_cap {
             // The start of a line longer than the cap: passed over, chunk by chunk.
             next.offset = end;
             next.skipping = true;
@@ -487,4 +498,80 @@ fn read_of(w: &StateWriter, path: &str) -> Result<Option<Cursor>> {
             })
         })
         .optional()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue 2407, diff review round 1: with the budget per file equal to the line cap (as the
+    /// defaults were), a line longer than the cap must still move the read on.
+    #[test]
+    fn a_read_as_long_as_the_line_cap_moves_on_past_an_over_long_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.jsonl");
+        std::fs::write(&path, format!("{}\nnext\n", "x".repeat(40))).unwrap();
+        let mut pass = Pass::new();
+        (pass.line_cap, pass.file_budget) = (10, 10);
+        let mut at = Cursor::default();
+        for _ in 0..10 {
+            let (next, _, _) = pass.read_file(&path, at, pass.file_budget).unwrap();
+            at = next;
+        }
+        assert_eq!(at.offset, 46, "every byte is passed: {}", at.offset);
+        assert_eq!(at.skipped, 1);
+        assert!(!at.skipping);
+    }
+
+    /// Issue 2407, diff review round 1: a folder whose files cannot be listed is not taken for an
+    /// empty one: a closed worker's folder does not settle, and settles once it can be read.
+    #[test]
+    fn a_folder_that_cannot_be_listed_does_not_settle() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        let folder = dir.path().join("w1");
+        let usage = folder.join(".fake-usage");
+        std::fs::create_dir_all(&usage).unwrap();
+        std::fs::write(usage.join("s.jsonl"), "").unwrap();
+        w.conn()
+            .execute_batch(&format!(
+                "INSERT INTO projects (id, slug, display_name) VALUES (1, 'p', 'p');
+                 INSERT INTO runs (id, task_id, project_id, pattern, title, status)
+                 VALUES (1, 't1', 1, 'B', 't1', 'completed');
+                 INSERT INTO run_launch (run_id, role, spawn_id, agent, brief, worktree, stage)
+                 VALUES (1, 'worker', 's1', 'fake', 'b', '{}', 'verified');",
+                folder.display()
+            ))
+            .unwrap();
+        let settled = || -> bool {
+            w.conn()
+                .query_row(
+                    "SELECT settled_at IS NOT NULL FROM usage_folders",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        std::fs::set_permissions(&usage, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let listed = std::fs::read_dir(&usage).is_ok();
+        let mut pass = Pass::new().every_zero();
+        pass.run(&w).unwrap();
+        let before = settled();
+        std::fs::set_permissions(&usage, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if listed {
+            // Run as a user the mode does not stop (root): nothing to show here.
+            return;
+        }
+        assert!(!before, "settled while its files could not be listed");
+        pass.run(&w).unwrap();
+        assert!(settled());
+    }
+
+    /// The defaults read past a line of the cap's length in one read.
+    #[test]
+    fn the_default_budget_per_file_is_above_the_line_cap() {
+        let pass = Pass::new();
+        assert!(pass.file_budget > pass.line_cap);
+    }
 }

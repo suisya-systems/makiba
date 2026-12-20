@@ -117,7 +117,7 @@ impl Agent for Fake {
 
     /// The files under `.fake-usage` of the folder, laid out as Claude Code lays out a
     /// project's transcripts (Issue 2407).
-    fn usage_files(&self, folder: &Path) -> Option<Vec<PathBuf>> {
+    fn usage_files(&self, folder: &Path) -> Option<io::Result<Vec<PathBuf>>> {
         Some(super::claude_code::usage_files_in(
             &folder.join(".fake-usage"),
         ))

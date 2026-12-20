@@ -842,8 +842,10 @@ pub trait Agent: Send + Sync {
     }
     /// The files in which the program keeps the model calls of every conversation run in
     /// `folder`, side chains and subagents included (Issue 2407); `None` when this agent has no
-    /// usage reader, so nothing of it is recorded. Each file is read as lines that only grow.
-    fn usage_files(&self, _folder: &Path) -> Option<Vec<PathBuf>> {
+    /// usage reader, so nothing of it is recorded. Each file is read as lines that only grow. A
+    /// folder that does not exist yet has none; one that cannot be listed is an error, not an
+    /// empty list, so that nothing is taken as read for good while it is unreadable.
+    fn usage_files(&self, _folder: &Path) -> Option<io::Result<Vec<PathBuf>>> {
         None
     }
     /// The model calls that the whole lines `text` of one of `usage_files` show, in order. One

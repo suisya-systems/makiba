@@ -189,10 +189,13 @@ impl Agent for ClaudeCode {
     }
 
     /// Every transcript of the folder's project and its subagents' (Issue 2407).
-    fn usage_files(&self, folder: &Path) -> Option<Vec<PathBuf>> {
-        Some(usage_files_in(
-            &config_dir()?.join("projects").join(project_slug(folder)),
-        ))
+    fn usage_files(&self, folder: &Path) -> Option<io::Result<Vec<PathBuf>>> {
+        Some(match config_dir() {
+            Some(config) => usage_files_in(&config.join("projects").join(project_slug(folder))),
+            None => Err(io::Error::other(
+                "Claude Code's configuration folder is not known",
+            )),
+        })
     }
 
     fn usage_calls(&self, text: &str) -> Vec<super::UsageCall> {
@@ -202,26 +205,25 @@ impl Agent for ClaudeCode {
 
 /// The transcripts Claude Code keeps in `project` (its folder under `<config>/projects`): every
 /// `*.jsonl` in it, and in `<session>/subagents/` for a subagent's own file (Issue 2407). A
-/// folder that is missing has none. Sorted, so a pass reads them in the same order each time.
-pub fn usage_files_in(project: &Path) -> Vec<PathBuf> {
-    let jsonl = |dir: &Path| -> Vec<PathBuf> {
-        std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "jsonl") && p.is_file())
-            .collect()
-    };
-    let mut out = jsonl(project);
-    for entry in std::fs::read_dir(project).into_iter().flatten().flatten() {
-        let sub = entry.path().join("subagents");
-        if entry.path().is_dir() && sub.is_dir() {
-            out.extend(jsonl(&sub));
+/// folder that is missing has none; one that cannot be listed is an error. Sorted, so a pass
+/// reads them in the same order each time.
+pub fn usage_files_in(project: &Path) -> io::Result<Vec<PathBuf>> {
+    // The entries of `dir`, none when it does not exist.
+    let entries = |dir: &Path| -> io::Result<Vec<PathBuf>> {
+        match std::fs::read_dir(dir) {
+            Ok(rd) => rd.map(|e| e.map(|e| e.path())).collect(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
         }
+    };
+    let jsonl = |p: &PathBuf| p.extension().is_some_and(|x| x == "jsonl") && p.is_file();
+    let top = entries(project)?;
+    let mut out: Vec<PathBuf> = top.iter().filter(|p| jsonl(p)).cloned().collect();
+    for dir in top.iter().filter(|p| p.is_dir()) {
+        out.extend(entries(&dir.join("subagents"))?.into_iter().filter(jsonl));
     }
     out.sort();
-    out
+    Ok(out)
 }
 
 /// The model calls of Claude Code transcript lines `text` (Issue 2407): each `assistant` line
@@ -612,6 +614,7 @@ mod tests {
             std::fs::write(p.join(f), "").unwrap();
         }
         let got: Vec<PathBuf> = usage_files_in(p)
+            .unwrap()
             .into_iter()
             .map(|f| f.strip_prefix(p).unwrap().to_path_buf())
             .collect();
@@ -619,7 +622,7 @@ mod tests {
             got,
             ["s1/subagents/a.jsonl", "s1.jsonl", "s2.jsonl"].map(PathBuf::from)
         );
-        assert!(usage_files_in(&p.join("missing")).is_empty());
+        assert!(usage_files_in(&p.join("missing")).unwrap().is_empty());
     }
 
     /// The transcripts' folder, as Claude Code names it.
