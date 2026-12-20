@@ -183,6 +183,7 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "pending_explained",
     "pending_answer_changed",
     "change_kept",
+    "file_placed",
 ];
 
 /// The kinds of a message (`messages.kind`, spec section 5).
@@ -375,6 +376,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.merge_state",
     "$.mode",
     "$.model",
+    "$.name",
     "$.new",
     "$.no_ci",
     "$.nothing_open",
@@ -1462,6 +1464,7 @@ pub enum Verb {
     Admit,
     Rebuild,
     Keep,
+    Place,
     Mark,
 }
 
@@ -1509,6 +1512,7 @@ impl Verb {
         Verb::Admit,
         Verb::Rebuild,
         Verb::Keep,
+        Verb::Place,
         Verb::Mark,
     ];
 
@@ -1556,6 +1560,7 @@ impl Verb {
             Verb::Admit => "admit",
             Verb::Rebuild => "rebuild",
             Verb::Keep => "keep",
+            Verb::Place => "place",
             Verb::Mark => "mark",
         }
     }
@@ -1894,6 +1899,13 @@ pub const VERBS: &[VerbSpec] = &[
         roles: ONLY_WORKER,
         tool: true,
         meaning: "Have makibad write the patch of a worker's uncommitted change to its kept folder, for test-first.",
+    },
+    VerbSpec {
+        verb: Verb::Place,
+        forms: &[],
+        roles: ONLY_WORKER,
+        tool: true,
+        meaning: "Have makibad put a file the person handed over with transfer, its exact bytes, at a tracked path of the worker's worktree.",
     },
     VerbSpec {
         verb: Verb::Mark,

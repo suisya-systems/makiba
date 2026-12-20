@@ -1906,7 +1906,7 @@ pub const ENTRIES: &[Entry] = &[
     },
     Entry {
         id: S_27,
-        statement: "A worker changes a tracked file only with the Edit or Write tool, and never makes its keep folder where it is missing; the push sends only content a file tool wrote, content already trusted, or bytes the person approved for the task (with admit, or a file handed over with transfer).",
+        statement: "A worker changes a tracked file only with the Edit or Write tool, or, for a file handed over with transfer, by makibad's place of those exact bytes, and never makes its keep folder where it is missing; the push sends only content a file tool wrote, content already trusted, or bytes the person approved for the task (with admit, or a file handed over with transfer).",
         holders: &[
             Holder::Hook("worker-boundary"),
             Holder::Settings {
@@ -1944,6 +1944,12 @@ pub const ENTRIES: &[Entry] = &[
             // through for the task.
             Holder::Test {
                 file: "tests/push_transferred_files_2187.rs",
+                func: None,
+            },
+            // Issue 2461: makibad's place puts a transferred file's exact bytes at a tracked path,
+            // under the check's lock; a copy of other bytes or from another source is refused.
+            Holder::Test {
+                file: "tests/place_transferred_2461.rs",
                 func: None,
             },
         ],
