@@ -594,11 +594,28 @@ pub fn read_json(c: &rusqlite::Connection) -> rusqlite::Result<Option<serde_json
     let (task_clauses, landed) = clause_parts(c)?;
     Ok(Some(json!({"tasks": tasks, "overhead": overhead,
                    "prices": prices(c)?, "days": days(c)?,
-                   "task_clauses": task_clauses, "landed": landed})))
+                   "task_clauses": task_clauses, "task_projects": task_projects(c)?,
+                   "landed": landed})))
+}
+
+/// `usage.task_projects` (`{task_id: project slug}`): a goal clause is a clause of one project's
+/// ledger, so the screen sums a clause per project (Issue 2483).
+fn task_projects(c: &rusqlite::Connection) -> rusqlite::Result<serde_json::Value> {
+    let mut m = serde_json::Map::new();
+    let mut q =
+        c.prepare("SELECT r.task_id, p.slug FROM runs r JOIN projects p ON p.id = r.project_id")?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        m.insert(
+            r.get::<_, String>(0)?,
+            serde_json::json!(r.get::<_, String>(1)?),
+        );
+    }
+    Ok(serde_json::Value::Object(m))
 }
 
 /// `usage.task_clauses` (`{task_id: clause}` of each task whose `delegate_sent` records a goal
-/// clause) and `usage.landed` (`[{task_id, repo, pr}]`, each merged pull request once, oldest
+/// clause) and `usage.landed` (`[{task_id, repo, pr}]`, each merged pull request once per task, oldest
 /// first) of the status read (Issue 2483).
 fn clause_parts(
     c: &rusqlite::Connection,
@@ -633,7 +650,8 @@ fn clause_parts(
         let (Some(task), Some(repo), Some(pr)) = (task, repo, pr) else {
             continue;
         };
-        if seen.insert((repo.to_lowercase(), pr)) {
+        // Once per task: a pull request several runs merged under belongs to each of their clauses.
+        if seen.insert((repo.to_lowercase(), pr, task.clone())) {
             landed.push(serde_json::json!({"task_id": task, "repo": repo, "pr": pr}));
         }
     }

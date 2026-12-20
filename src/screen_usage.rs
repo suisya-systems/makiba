@@ -125,40 +125,58 @@ pub fn part(status: &Value, w: &Words) -> Option<Value> {
 /// Issue 2483: the sums per goal clause, read from the status read's `usage`: each task is under
 /// the clause its Issue named at dispatch (`task_clauses`), else under `clause` null ("no
 /// clause"). A clause shows under its id whether or not the ledger still has it. `prs` are the
-/// landed pull requests of the clause's tasks, in the order they landed. Clauses go by number, the
-/// null one last.
+/// landed pull requests of the clause's tasks, in the order they landed. A clause is one of a
+/// project's ledger, so it is summed per project (`project`, from `task_projects`; null for "no
+/// clause", which sums over all projects). Clauses go by number, the null one last.
 fn clauses(u: &Value, w: &Words) -> Vec<Value> {
-    let clause_of = |task: &str| u["task_clauses"][task].as_u64();
-    let mut groups: Vec<(Option<u64>, Vec<&Value>, Vec<Value>)> = Vec::new();
-    fn group(groups: &mut Vec<(Option<u64>, Vec<&Value>, Vec<Value>)>, c: Option<u64>) -> usize {
-        groups.iter().position(|g| g.0 == c).unwrap_or_else(|| {
-            groups.push((c, Vec::new(), Vec::new()));
-            groups.len() - 1
-        })
+    type Group<'a> = (Option<String>, Option<u64>, Vec<&'a Value>, Vec<Value>);
+    let key_of = |task: &str| -> (Option<String>, Option<u64>) {
+        match u["task_clauses"][task].as_u64() {
+            Some(c) => (
+                u["task_projects"][task].as_str().map(str::to_string),
+                Some(c),
+            ),
+            None => (None, None),
+        }
+    };
+    fn group(groups: &mut Vec<Group<'_>>, key: (Option<String>, Option<u64>)) -> usize {
+        groups
+            .iter()
+            .position(|g| g.0 == key.0 && g.1 == key.1)
+            .unwrap_or_else(|| {
+                groups.push((key.0, key.1, Vec::new(), Vec::new()));
+                groups.len() - 1
+            })
     }
+    let mut groups: Vec<Group> = Vec::new();
     for t in u["tasks"].as_array().into_iter().flatten() {
-        let i = group(&mut groups, t["task_id"].as_str().and_then(clause_of));
-        groups[i].1.extend(rows_of(t));
+        let i = group(&mut groups, key_of(t["task_id"].as_str().unwrap_or("")));
+        groups[i].2.extend(rows_of(t));
     }
     if let Some(m) = u["task_clauses"].as_object() {
-        for c in m.values().filter_map(Value::as_u64) {
-            group(&mut groups, Some(c));
+        for task in m.keys() {
+            group(&mut groups, key_of(task));
         }
     }
     for p in u["landed"].as_array().into_iter().flatten() {
-        let i = group(&mut groups, p["task_id"].as_str().and_then(clause_of));
-        groups[i].2.push(p.clone());
+        let i = group(&mut groups, key_of(p["task_id"].as_str().unwrap_or("")));
+        // A pull request that several tasks of one clause landed under shows once.
+        let same = |q: &Value| q["repo"] == p["repo"] && q["pr"] == p["pr"];
+        if !groups[i].3.iter().any(same) {
+            groups[i].3.push(p.clone());
+        }
     }
-    groups.sort_by_key(|g| (g.0.is_none(), g.0));
+    groups.sort_by(|a, b| (a.1.is_none(), &a.1, &a.0).cmp(&(b.1.is_none(), &b.1, &b.0)));
     groups
         .into_iter()
-        .map(|(c, rows, prs)| {
+        .map(|(project, c, rows, prs)| {
             let label = match c {
                 Some(n) => w.fill("usage.clause", &[("n", n.to_string())]),
                 None => w.get("usage.no_clause"),
             };
             let mut v = sums(&rows, &u["prices"], w);
             v["clause"] = json!(c);
+            v["project"] = json!(project);
             v["prs"] = json!(prs);
             v["words"] = json!({"label": label});
             v
@@ -200,5 +218,38 @@ pub fn add_to_ranges(status: &Value, ranges: &mut Value, w: &Words) {
         if !rows.is_empty() {
             r["usage"] = sums(&rows, &u["prices"], w);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(id: &str) -> Value {
+        json!({"task_id": id, "by_role": [{"role": "worker", "model": "m", "input": 1,
+               "output": 0, "cache_write": 0, "cache_read": 0, "calls": 1, "unknown": []}]})
+    }
+
+    #[test]
+    fn the_same_clause_number_of_two_projects_is_two_rows() {
+        let u = json!({"prices": null, "tasks": [task("a"), task("b")],
+            "task_clauses": {"a": 13, "b": 13}, "task_projects": {"a": "loom", "b": "weft"},
+            "landed": []});
+        let c = clauses(&u, &Words::new("en"));
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert_eq!(c[0]["project"], json!("loom"));
+        assert_eq!(c[1]["project"], json!("weft"));
+        assert_eq!(c[0]["input"], json!(1));
+    }
+
+    #[test]
+    fn a_pull_request_several_tasks_landed_shows_under_each_of_their_clauses() {
+        let pr = |t: &str| json!({"task_id": t, "repo": "o/loom", "pr": 5});
+        let u = json!({"prices": null, "tasks": [task("a"), task("b")],
+            "task_clauses": {"a": 1, "b": 2}, "task_projects": {"a": "loom", "b": "loom"},
+            "landed": [pr("a"), pr("b")]});
+        let c = clauses(&u, &Words::new("en"));
+        assert_eq!(c[0]["prs"].as_array().unwrap().len(), 1, "{c:?}");
+        assert_eq!(c[1]["prs"].as_array().unwrap().len(), 1, "{c:?}");
     }
 }
