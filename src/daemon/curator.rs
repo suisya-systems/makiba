@@ -226,6 +226,15 @@ fn closed_account(w: &StateWriter, after: i64) -> Result<Option<(String, i64)>> 
         if let Some(status) = closed["status"].as_str() {
             out.push_str(&format!("Ended: {status}\n"));
         }
+        // Issue 2472: how the pull request stood at the close, as makibad observed it.
+        if let Some(state) = closed["landing"]["state"].as_str() {
+            out.push_str(&format!(
+                "At close: {}#{} {state}, merge commit {}\n",
+                closed["landing"]["repo"].as_str().unwrap_or("not recorded"),
+                closed["landing"]["pr"],
+                closed["landing"]["merge_commit"].as_str().unwrap_or("none")
+            ));
+        }
         if let Some(reason) = closed["reason"].as_str() {
             out.push_str(&quoted(reason, 600));
         }
