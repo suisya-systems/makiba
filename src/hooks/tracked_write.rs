@@ -17,7 +17,11 @@
 //!   `--index-info`, `hash-object -w`), wherever it stands;
 //! - inline code of python, node, perl and ruby that names a tracked file;
 //! - shell bodies (`bash -c`, `eval`, heredocs fed to a shell) read again as command lines; a
-//!   shell or interpreter reading its code from standard input; `xargs` feeding a writer;
+//!   shell or interpreter reading its code from standard input (not node's test runner in its
+//!   exact form, `node --test` with its listed options and the files or patterns it reads, on
+//!   the worker's own line that runs only `cd` and node, with neither NODE_V8_COVERAGE nor
+//!   NODE_OPTIONS set or settable);
+//!   `xargs` feeding a writer;
 //! - where the keep folder is missing: `mkdir` of it, and the write forms above aimed at it.
 //!
 //! Out of reach (not refused): programs not listed (`awk -i inplace`, `dd`, `truncate`,
@@ -569,7 +573,18 @@ impl Ctx {
                 Source::Script(w) => self.existing_file(line, w),
                 Source::Stdin => false,
             };
-            if !named && !self.owns_input(line, p) && !asks_version(p, rest) {
+            // Issue 2474: node's test runner in its exact form, run on the worker's own line
+            // (not in a shell body, whose outer line may set its environment), with node's
+            // environment read as clear of what makes it write or load more.
+            let test_run = lang == Lang::Node
+                && depth == 0
+                && node_test_run(rest)
+                && node_env_clear(
+                    line.text,
+                    line.simple,
+                    std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned()),
+                );
+            if !named && !test_run && !self.owns_input(line, p) && !asks_version(p, rest) {
                 return Err(unreadable(&shown, "code read from standard input"));
             }
         }
@@ -1264,6 +1279,108 @@ fn inline_code(lang: Lang, rest: &[Word]) -> (Vec<String>, Source<'_>) {
     (code, source)
 }
 
+/// The `NODE_*` variables an inherited environment may hold for node's test runner form to be
+/// taken: none makes node write a file or load code. Any other `NODE_*` variable refuses the
+/// form, since several make node write files of its own or take more options whatever its
+/// words (`NODE_V8_COVERAGE`: coverage; `NODE_COMPILE_CACHE`: compiled modules;
+/// `NODE_REDIRECT_WARNINGS`: a warnings file; `NODE_OPTIONS`: `--require`, `--import`, a
+/// reporter), and a node release may add more (Issue 2474).
+const NODE_ENV_HARMLESS: &[&str] = &["NODE_DISABLE_COMPILE_CACHE", "NODE_NO_WARNINGS", "NODE_ENV"];
+
+/// The only programs a line may run for node's test runner form to be taken: none of them sets
+/// a variable of the line's shell (Issue 2474).
+const NODE_TEST_LINE: &[&str] = &["cd", "node", "nodejs"];
+
+/// Issue 2474: true when node's environment is read as clear, failing closed: every `NODE_*`
+/// name of `inherited` (the environment where the hook runs, which the Bash call inherits) is
+/// one of `NODE_ENV_HARMLESS`, and the line cannot set one: its text never spells `NODE_`, and
+/// each of its simple commands is one of `NODE_TEST_LINE` with no assignment word (so no
+/// `export`, `env`, `.`, `source`, `eval`, `set -a`, function of the line or of the shell's
+/// profile is run before node).
+fn node_env_clear<S: AsRef<str>>(
+    text: &str,
+    simple: &[Vec<Word>],
+    inherited: impl IntoIterator<Item = S>,
+) -> bool {
+    let unlisted = |n: &str| n.starts_with("NODE_") && !NODE_ENV_HARMLESS.contains(&n);
+    if inherited.into_iter().any(|n| unlisted(n.as_ref())) || text.contains("NODE_") {
+        return false;
+    }
+    simple.iter().all(|ws| {
+        ws.first().is_some_and(|program| {
+            !words::is_assignment(program) && NODE_TEST_LINE.contains(&program.value.as_str())
+        })
+    })
+}
+
+/// Issue 2474: true when node's words are, exactly, a run of its test runner that names its
+/// test files: `--test` before any operand, every other option one of `NODE_TEST_FLAGS` or
+/// `NODE_TEST_VALUED` with its `=value`, and every operand a word that is not an option (a
+/// file, folder or pattern, read from disk; none means the runner's default patterns). Any
+/// other word (`-`, `--`, `-e`, `--require`, `--test-reporter-destination`, any other option)
+/// leaves the call to the reading above, as before. So does a word the shell may turn into
+/// other words: one holding `$` or a backquote anywhere, or an operand whose first letter is
+/// not a literal one of a path (a glob or brace at its start may expand to an option).
+fn node_test_run(rest: &[Word]) -> bool {
+    let mut test = false;
+    let mut operands = false;
+    for w in rest {
+        let v = w.value.as_str();
+        if [&w.raw, &w.value].iter().any(|s| s.contains(['$', '`'])) {
+            return false;
+        }
+        if v == "--test" {
+            test |= !operands;
+        } else if !v.starts_with('-') {
+            let literal_start = v
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || "._/".contains(c));
+            if !literal_start {
+                return false;
+            }
+            operands = true;
+        } else if !(NODE_TEST_FLAGS.contains(&v)
+            || NODE_TEST_REPORTERS.contains(&v)
+            || v.split_once('=')
+                .is_some_and(|(name, _)| NODE_TEST_VALUED.contains(&name)))
+        {
+            return false;
+        }
+    }
+    test
+}
+
+/// node's built-in reporters, the only `--test-reporter` values of the form: any other value
+/// is a module node loads and runs, a `data:` URL among them, which is inline code (Issue 2474).
+const NODE_TEST_REPORTERS: &[&str] = &[
+    "--test-reporter=spec",
+    "--test-reporter=tap",
+    "--test-reporter=dot",
+    "--test-reporter=junit",
+    "--test-reporter=lcov",
+];
+
+/// node's test runner switches that take no value and write nothing (Issue 2474). Coverage
+/// (`--experimental-test-coverage`) is not among them: node writes its coverage files itself,
+/// where `NODE_V8_COVERAGE` points.
+const NODE_TEST_FLAGS: &[&str] = &[
+    "--test-only",
+    "--test-force-exit",
+    "--experimental-test-module-mocks",
+];
+
+/// node's test runner options given as `--name=value` whose value names no file it writes and
+/// no module it loads (Issue 2474); the coverage options are left out with coverage itself.
+const NODE_TEST_VALUED: &[&str] = &[
+    "--test-name-pattern",
+    "--test-skip-pattern",
+    "--test-concurrency",
+    "--test-timeout",
+    "--test-shard",
+    "--test-isolation",
+];
+
 /// True when program `p` is an interpreter given inline code: any short option cluster of
 /// `rest` holds one of its code letters (python `c`; node `e`, `p`; perl `e`, `E`; ruby `e`;
 /// php `r`; lua `e`), wherever the letter stands in the cluster and wherever the cluster stands,
@@ -1349,4 +1466,95 @@ fn asks_version(p: &str, rest: &[Word]) -> bool {
         .map(|w| w.value.as_str())
         .take_while(|v| v.starts_with('-') && *v != "-" && *v != "--")
         .any(|v| v == "--version" || v == "--help" || short.contains(&v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(line: &str) -> bool {
+        let ws: Vec<Word> = words::simple_commands(line).unwrap().remove(0);
+        node_test_run(&ws[1..])
+    }
+
+    /// Issue 2474: coverage writes files of node's own (where `NODE_V8_COVERAGE` points), so
+    /// neither coverage nor its options are of the exact form; the form itself still is.
+    #[test]
+    fn coverage_is_outside_the_node_test_form() {
+        assert!(run("node --test --test-reporter=spec 'tests/*.test.js'"));
+        for line in [
+            "node --test --experimental-test-coverage 'tests/*.test.js'",
+            "node --test --test-coverage-include=src 'tests/*.test.js'",
+            "node --test --test-coverage-lines=80 'tests/*.test.js'",
+        ] {
+            assert!(!run(line), "{line} is outside the form");
+        }
+    }
+
+    /// The line's simple commands, and whether node's environment is read as clear with the
+    /// variables `inherited` set where the hook runs.
+    fn clear(line: &str, inherited: &[&str]) -> bool {
+        let simple = words::simple_commands(line).unwrap();
+        node_env_clear(
+            line,
+            &simple,
+            inherited.iter().copied().chain(["PATH", "HOME"]),
+        )
+    }
+
+    /// Issue 2474: with a `NODE_*` variable inherited that is not of `NODE_ENV_HARMLESS`, with
+    /// one bound on the line, or with anything on the line that may set a variable of its
+    /// shell, the environment is not clear, so the test runner's form is not taken.
+    #[test]
+    fn node_environment_that_may_write_or_load_more_is_not_clear() {
+        let run = "node --test 'tests/*.test.js'";
+        assert!(clear(run, &[]));
+        assert!(clear(
+            &format!("cd sub && {run}"),
+            &["NODE_DISABLE_COMPILE_CACHE"]
+        ));
+        assert!(clear(run, NODE_ENV_HARMLESS));
+        // Any other NODE_ variable inherited: those that make node write or load more, and one
+        // node may add later.
+        for var in [
+            "NODE_V8_COVERAGE",
+            "NODE_OPTIONS",
+            "NODE_COMPILE_CACHE",
+            "NODE_REDIRECT_WARNINGS",
+            "NODE_SOMETHING_NEW",
+        ] {
+            assert!(!clear(run, &[var]), "{var} inherited");
+        }
+        for line in [
+            // Bound on the line before node, or through env.
+            "NODE_V8_COVERAGE=src node --test 'tests/*.test.js'",
+            "NODE_OPTIONS=--require=./x.js node --test 'tests/*.test.js'",
+            "env NODE_OPTIONS=--require=./x.js node --test 'tests/*.test.js'",
+            "/usr/bin/env NODE_V8_COVERAGE=src node --test 'tests/*.test.js'",
+            // Exported or declared earlier on the line.
+            "export NODE_V8_COVERAGE=src; node --test 'tests/*.test.js'",
+            "declare -x NODE_OPTIONS=--require=./x.js && node --test 'tests/*.test.js'",
+            "(export NODE_OPTIONS=x; node --test 'tests/*.test.js')",
+            // Set without naming it: a file sourced, an export of a word built at run time, eval,
+            // every variable exported.
+            ". ./vars.sh; node --test 'tests/*.test.js'",
+            "( . ./vars.sh; node --test 'tests/*.test.js' )",
+            "{ . ./vars.sh; node --test 'tests/*.test.js'; }",
+            "if true; then . ./vars.sh; fi; node --test 'tests/*.test.js'",
+            "source ./vars.sh && node --test 'tests/*.test.js'",
+            "export \"$(cat vars)\"; node --test 'tests/*.test.js'",
+            "eval \"$(cat vars)\"; node --test 'tests/*.test.js'",
+            "env $(cat vars) node --test 'tests/*.test.js'",
+            "set -a; read -r X < f; node --test 'tests/*.test.js'",
+            "set -o allexport; node --test 'tests/*.test.js'",
+            "command node --test 'tests/*.test.js'",
+            // Any other program on the line: a function of the line or of the shell's profile
+            // may export one.
+            "f() { true; }; f; node --test 'tests/*.test.js'",
+            "setup_env && node --test 'tests/*.test.js'",
+            "X=1 node --test 'tests/*.test.js'",
+        ] {
+            assert!(!clear(line, &[]), "{line} may set node's environment");
+        }
+    }
 }
