@@ -4,6 +4,8 @@
 //!
 //! - `model`: `{"interface", "model"}`, `screen::model` of what `makiba status --json` prints, at
 //!   this process's clock.
+//!   `model --sample` (Issue 2388) is `screen::model` of the made-up status of
+//!   `screen_sample`, read from no `state.db`.
 //! - `history --task <t>`: `{"interface", "task", "history"}`, `screen::history` of every event of
 //!   the task, read through `makiba events --json` page by page.
 //! - `confirm --control <json> --typed <text>`: `{"interface", "line"}`, `screen::confirmed` of
@@ -32,6 +34,8 @@ const PAGE: u32 = 1000;
 pub enum Ask {
     Model {
         lang: Option<String>,
+        /// The model of `screen_sample::status` (Issue 2388), read from no `state.db`.
+        sample: bool,
     },
     History {
         task: String,
@@ -51,8 +55,12 @@ pub fn ask(
     control: Option<String>,
     typed: Option<String>,
     lang: Option<String>,
+    sample: bool,
 ) -> Result<Ask, String> {
     let not_for = |flag: &str| format!("{part} takes no {flag}");
+    if sample && part != "model" {
+        return Err(not_for("--sample"));
+    }
     // Read as makibad reads its environment's language, a tag's `-` cut as well (Issue 986).
     let lang = lang.map(|l| crate::daemon::language::code(l.split('-').next().unwrap_or("")));
     match part {
@@ -63,7 +71,7 @@ pub fn ask(
             if control.is_some() || typed.is_some() {
                 return Err(not_for("--control or --typed"));
             }
-            Ok(Ask::Model { lang })
+            Ok(Ask::Model { lang, sample })
         }
         "history" => {
             if control.is_some() || typed.is_some() {
@@ -138,7 +146,14 @@ fn now_ms() -> i64 {
 /// The object a checked call prints.
 pub fn answer(path: &Path, a: Ask) -> Result<Value, String> {
     Ok(match a {
-        Ask::Model { lang } => {
+        Ask::Model { lang, sample: true } => {
+            let w = Words::new(lang.as_deref().unwrap_or("en"));
+            json!({"interface": INTERFACE, "model": crate::screen_sample::model(&w)})
+        }
+        Ask::Model {
+            lang,
+            sample: false,
+        } => {
             let mut status = crate::status_local::read(path)?;
             status["setups"] = crate::status_local::setups(path)?.into();
             let w = match lang {
@@ -169,8 +184,9 @@ pub fn main(
     control: Option<String>,
     typed: Option<String>,
     lang: Option<String>,
+    sample: bool,
 ) -> ExitCode {
-    let a = match ask(part, task, control, typed, lang) {
+    let a = match ask(part, task, control, typed, lang, sample) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("makiba screen: usage: {e}");

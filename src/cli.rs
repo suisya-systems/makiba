@@ -476,6 +476,10 @@ pub enum Command {
         /// The display language (`model`, `history`); else the conversation language.
         #[arg(long)]
         lang: Option<String>,
+        /// Print the model of a made-up status with no name of anyone's work, read from no
+        /// state (`model`; Issue 2388).
+        #[arg(long)]
+        sample: bool,
     },
     /// Create a queued run and its first launch. --project is required for code.
     Dispatch {
