@@ -5966,6 +5966,10 @@ fn merge_check(w: &StateWriter, repo: &str, pr: i64) -> Result<String, DoorError
     if let Some(h) = hold_stands(w.conn(), repo, pr).map_err(internal)? {
         return Err(h.refusal);
     }
+    // Issue 2476 (step S-29): nor while a question of a task that follows it waits for the person.
+    if let Some(a) = super::auto_merge::answer_waits(w.conn(), repo, pr).map_err(internal)? {
+        return Err(answer_refusal(repo, pr, &a));
+    }
     // Issue 475 (docs/design/queue-ready.md section 6): no act under an update, nor on a head the
     // PR watch judged not ready for the queue: to be updated, or held behind a pull request that
     // conflicts with it (Issue 573, docs/design/queue-overlap.md section 3.8).
@@ -6120,6 +6124,28 @@ fn hold_stands(c: &Connection, repo: &str, pr: i64) -> crate::db::Result<Option<
     Ok(None)
 }
 
+/// Issue 2476 (step S-29): the refusal of a merge of `repo#pr` while the question `a` waits.
+fn answer_refusal(repo: &str, pr: i64, a: &super::auto_merge::AnswerWait) -> DoorError {
+    let (entry, task, short) = (a.entry, &a.task, &a.head[..a.head.len().min(7)]);
+    if a.answered {
+        refuse(
+            ErrorKind::Conflict,
+            format!(
+                "{repo}#{pr} at {short} waits for a new head: the person answered pending entry {entry} of {task} other than yes, and no head was pushed since; nothing was judged or sent"
+            ),
+            "the worker builds on the person's answer and pushes a new head; makibad asks for its merge itself once it is ready",
+        )
+    } else {
+        refuse(
+            ErrorKind::Conflict,
+            format!(
+                "{repo}#{pr} at {short} waits for the person's answer to pending entry {entry} of {task}; nothing was judged or sent"
+            ),
+            "makibad asks for its merge itself once the entry is answered yes, withdrawn or set aside; an answer other than yes waits for a new head",
+        )
+    }
+}
+
 /// Issue 1976: record the refusal `e` of a merge request (not makibad's own) and, when it is a
 /// hold's, a `merge_request_held` that names its command, in one transaction: such a command is
 /// not the head's merge request for makibad (`auto_merge::requested`, `again_due`), so makibad
@@ -6136,15 +6162,30 @@ fn refuse_request(
     e: DoorError,
 ) -> Response {
     let r: Response = Err(e.clone());
-    let held = match hold_stands(w.conn(), repo, pr) {
-        Ok(Some(h)) if h.refusal == e => h,
-        _ => {
-            if let Some((task, head, u)) = readiness_refused(w.conn(), repo, pr, &e) {
-                return refuse_unready(w, actor, args, idem, &task, (repo, pr, &head), u);
+    // The event that says why, its task, and its payload but the command.
+    let (kind, task, payload) = match hold_stands(w.conn(), repo, pr) {
+        Ok(Some(h)) if h.refusal == e => (
+            "merge_request_held",
+            h.task.clone(),
+            json!({"task_id": h.task, "repo": repo, "pr": pr, "head": h.head,
+                   "hold": h.hold, "by": actor}),
+        ),
+        _ => match super::auto_merge::answer_waits(w.conn(), repo, pr) {
+            // Issue 2476: a request refused for a question that waits for the person.
+            Ok(Some(a)) if answer_refusal(repo, pr, &a) == e => (
+                "merge_request_unanswered",
+                a.task.clone(),
+                json!({"task_id": a.task, "repo": repo, "pr": pr, "head": a.head,
+                       "pending_id": a.entry, "answered": a.answered, "by": actor}),
+            ),
+            _ => {
+                if let Some((task, head, u)) = readiness_refused(w.conn(), repo, pr, &e) {
+                    return refuse_unready(w, actor, args, idem, &task, (repo, pr, &head), u);
+                }
+                let _ = record(w, actor, "merge", args, idem, &r);
+                return r;
             }
-            let _ = record(w, actor, "merge", args, idem, &r);
-            return r;
-        }
+        },
     };
     if begin_as(w, "door merge held").is_err() {
         let _ = record(w, actor, "merge", args, idem, &r);
@@ -6156,14 +6197,9 @@ fn refuse_request(
                 rusqlite::Error::QueryReturnedNoRows,
             ));
         };
-        write_event(
-            w,
-            "merge_request_held",
-            actor,
-            Some(&held.task),
-            &json!({"command_id": command, "task_id": held.task, "repo": repo,
-                    "pr": pr, "head": held.head, "hold": held.hold, "by": actor}),
-        )?;
+        let mut payload = payload;
+        payload["command_id"] = json!(command);
+        write_event(w, kind, actor, Some(&task), &payload)?;
         Ok(())
     })();
     match written.and_then(|()| w.commit()) {
@@ -7617,6 +7653,24 @@ impl Door {
             Ok(g) => g,
             Err(r) => return r,
         };
+        // Issue 2476: a question put to the person while the gate read GitHub refuses the request
+        // before any exit below commits it, as `merge_check` would have before the gate.
+        match super::auto_merge::answer_waits(w.conn(), &repo, pr) {
+            Ok(None) => {}
+            Ok(Some(a)) => {
+                let _ = w.rollback();
+                let e = answer_refusal(&repo, pr, &a);
+                return if auto {
+                    Err(e)
+                } else {
+                    refuse_request(&w, actor, args, idem, &repo, pr, e)
+                };
+            }
+            Err(e) => {
+                let _ = w.rollback();
+                return Err(internal(e));
+            }
+        }
         // Issue 2021: read again first in the transaction that records the request, before any of
         // its exits commits: a readiness or watch record committed while the lock was released is
         // the one judged, and the gate's row goes with the refusal.

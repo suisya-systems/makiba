@@ -542,6 +542,88 @@ pub(super) fn standing_hold(
     }
 }
 
+/// Issue 2476 (step S-29): a question of a task to the person that keeps its pull request from
+/// landing: the entry, the task, the head the task's run records newest, and whether the person
+/// answered it (with an answer other than yes) and no head was recorded since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AnswerWait {
+    pub entry: i64,
+    pub task: String,
+    pub head: String,
+    pub answered: bool,
+}
+
+/// Issue 2476: the lines of makibad's own entries of a task's run that are not a question about
+/// the change: the gate's and the tests' stops, which the gate itself reads, and a read of a path
+/// outside the worktree, which is the sandbox's.
+pub(crate) const NOT_ABOUT_THE_CHANGE: &[&str] = &["gate", "tests", "read_path"];
+
+/// Issue 2476: each head a run recorded and when (`run`, `head`, `at`), from the two places
+/// `prwatch::newest_head` reads a run's head: its `pr_opened` and `fix_pushed` events, and its
+/// PR watches.
+const RECORDED: &str = "SELECT run_id AS run, json_extract(payload_json, '$.head_oid') AS head,
+                               occurred_at AS at FROM events
+                        WHERE kind IN ('pr_opened', 'fix_pushed')
+                        UNION ALL
+                        SELECT run_id, head_oid, started_at FROM pr_watches";
+
+/// Issue 2476 (step S-29): the question of `task` that keeps `head` from landing, if any: the
+/// oldest `question` entry of the task's run, not made from a screen and not one of makibad's own
+/// entries of `NOT_ABOUT_THE_CHANGE`, that is escalated, or answered other than yes while the run
+/// first recorded `head` (`RECORDED`) at or before the answer, or never. Withdrawn, set aside,
+/// open (not put to the person yet) and answered yes are none.
+pub(super) fn answer_wait(c: &Connection, task: &str, head: &str) -> Result<Option<AnswerWait>> {
+    let lines = NOT_ABOUT_THE_CHANGE
+        .iter()
+        .map(|l| format!("'{l}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let found: Option<(i64, bool)> = c
+        .query_row(
+            &format!(
+                "SELECT p.id, p.status = 'answered' FROM pending p JOIN runs r ON r.id = p.run_id
+                 WHERE r.task_id = ?1 AND p.kind = 'question' AND p.prompt_text IS NULL
+                   AND CASE WHEN json_valid(p.context_json)
+                            THEN coalesce(json_extract(p.context_json, '$.by') = 'makibad'
+                                          AND json_extract(p.context_json, '$.stop_line')
+                                              IN ({lines}), 0)
+                            ELSE 0 END = 0
+                   AND (p.status = 'escalated'
+                        OR (p.status = 'answered' AND p.answer IS NOT 'yes'
+                            AND coalesce((SELECT min(h.at) FROM ({RECORDED}) h
+                                          WHERE h.run = r.id AND lower(h.head) = lower(?2)), '')
+                                <= coalesce(p.answered_at, '')))
+                 ORDER BY p.id LIMIT 1"
+            ),
+            params![task, head],
+            |q| q.try_into(),
+        )
+        .optional()?;
+    Ok(found.map(|(entry, answered)| AnswerWait {
+        entry,
+        task: task.to_string(),
+        head: head.to_string(),
+        answered,
+    }))
+}
+
+/// Issue 2476: the question that keeps `repo#pr` from landing, on any run that follows it, at
+/// that run's newest head (as `door::hold_stands` reads a hold); the first found.
+pub(crate) fn answer_waits(c: &Connection, repo: &str, pr: i64) -> Result<Option<AnswerWait>> {
+    for f in super::prwatch::followed(c, None)? {
+        if f.pr != pr || !f.repo.eq_ignore_ascii_case(repo) {
+            continue;
+        }
+        let Some(head) = super::prwatch::newest_head(c, &f.task)? else {
+            continue;
+        };
+        if let Some(w) = answer_wait(c, &f.task, &head)? {
+            return Ok(Some(w));
+        }
+    }
+    Ok(None)
+}
+
 /// Issue 1985: for each `(repo, pr)` of `prs`, the hold that stands on it, as the door's refusal
 /// reads it (Issue 1976): on any run that follows it, at that run's newest head, `standing_hold`;
 /// the first found. `{event_id, by, reason, ends}`, where `ends` is what ends it: `{kind: lift}`,
@@ -646,7 +728,8 @@ pub(super) fn old_hold(
 /// 2042), a `merge_request_unready` naming it: it is not the head's request, so makibad asks for
 /// the head after the lift, or once it is told ready.
 const NOT_COUNTED: &str = "EXISTS (SELECT 1 FROM events h
-                      WHERE h.kind IN ('merge_request_held', 'merge_request_unready')
+                      WHERE h.kind IN ('merge_request_held', 'merge_request_unready',
+                                       'merge_request_unanswered')
                       AND json_extract(h.payload_json, '$.command_id') = m.id)";
 
 /// Whether a merge request for `head` of `repo#pr` was made, by anyone (makibad included), but a
@@ -753,6 +836,8 @@ fn judge_in(
         || f.act
         || door::act_awaiting(c, &f.repo, pr)?.is_some()
         || standing_hold(c, &f.task, &f.repo, pr, head)?.is_some()
+        // Issue 2476: nor while a question of a task that follows it waits for the person.
+        || answer_waits(c, &f.repo, pr)?.is_some()
         // Issue 893: a head under a running update is not ready for the queue (the door's
         // `merge_check`), so it does not wait: the pass starts no request the door would refuse.
         || super::prwatch::update_running(c, &f.task)?.is_some()
@@ -866,6 +951,7 @@ fn failed_waiting_in(
         || f.act
         || door::act_awaiting(c, &f.repo, pr)?.is_some()
         || standing_hold(c, &f.task, &f.repo, pr, head)?.is_some()
+        || answer_waits(c, &f.repo, pr)?.is_some()
         || super::prwatch::update_running(c, &f.task)?.is_some()
         || requested(c, &f.repo, pr, head)?
     {
