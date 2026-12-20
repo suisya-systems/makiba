@@ -650,3 +650,9 @@ setup.req.github_changes.limits	under the merge mode acceptance a pull request t
 setup.req.github_reads.name	Reading the branch protection
 setup.req.github_reads.adapt	without admin rights GitHub refuses the read (403), so the required checks are not seen and a lifted check is not noticed
 setup.req.github_reads.limits	without admin rights GitHub refuses the read (403), so the required checks are not seen and a lifted check is not noticed
+usage.heading	Tokens and cost
+usage.overhead	Overhead
+usage.at_api_prices	at API prices
+usage.cost	{cost} at API prices
+usage.cost_unknown	cost unknown ({why})
+usage.cache_share	{n}% served from cache

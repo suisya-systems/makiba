@@ -81,6 +81,21 @@ Paths are from `model`; `[]` stands for each entry of a list.
 | `ranges[].items[].task_id` | the task working on it, or null |
 | `ranges[].items[].pr` | its pull request, or null |
 | `ranges[].items[].row.state` | the row's state key |
+| `ranges[].usage` | the sums of the range's tasks, as the entries of `usage.tasks` without `task_id`; absent where none of its tasks has a recorded call (Issue 2482) |
+| `usage` | the tokens makibad recorded and their cost; absent where no call is recorded (Issue 2482) |
+| `usage.tasks` | one entry per task |
+| `usage.tasks[].task_id` | the task |
+| `usage.tasks[].input` | input tokens |
+| `usage.tasks[].output` | output tokens |
+| `usage.tasks[].cache_write` | cache write tokens |
+| `usage.tasks[].cache_read` | cache read tokens |
+| `usage.tasks[].cost` | tokens times the price table the person set with `config set usage_prices` (price per million tokens, per model and kind), at API prices, not what a subscription charged; null, never zero, where a model has no price or a kind is unknown |
+| `usage.tasks[].cost_unknown` | `{models, kinds}`: the models with no price and the unreported kinds that make `cost` null |
+| `usage.tasks[].cache_share` | cache read / (input + cache write + cache read), or null |
+| `usage.overhead` | the same sums for what belongs to no task (the secretary, the curator), or null |
+| `usage.days` | the same sums per day of the calls' times, in the host's local time zone |
+| `usage.days[].day` | the day, `YYYY-MM-DD`, or null for a time that could not be read |
+| `usage.days[].cost` | the day's cost, as `usage.tasks[].cost` |
 | `ready.rows` | the Issues makiba could start next |
 | `ready.rows[].ref` | the Issue as `<project slug>#N`, or `<repo>#N` where it has no project |
 | `ready.rows[].issue` | the Issue's number |
