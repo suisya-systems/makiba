@@ -423,6 +423,16 @@ pub enum Command {
     Status {
         #[arg(long)]
         json: bool,
+        /// With --json: `usage` of the calls in a period only, a week ending now unless a bound
+        /// is given by --usage-from and --usage-to; all time without any of the three.
+        #[arg(long, requires = "json")]
+        usage_week: bool,
+        /// With --json: the calls at or after this time (as 2026-12-14T00:00:00Z).
+        #[arg(long, requires = "json")]
+        usage_from: Option<String>,
+        /// With --json: the calls before this time (now if omitted); the start is a week before it if omitted.
+        #[arg(long, requires = "json")]
+        usage_to: Option<String>,
     },
     /// The events after an id, in order, read from state.db without makibad.
     Events {

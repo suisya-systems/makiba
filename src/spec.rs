@@ -1629,7 +1629,7 @@ pub const VERBS: &[VerbSpec] = &[
     },
     VerbSpec {
         verb: Verb::Status,
-        forms: &["[--json]"],
+        forms: &["[--json] [--usage-week] [--usage-from <time>] [--usage-to <time>]"],
         roles: ONLY_SECRETARY,
         tool: true,
         meaning: "Show runs, terminals, anomalies, pending entries and the heartbeat.",

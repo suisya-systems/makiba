@@ -87,10 +87,10 @@ pub fn unrecorded_stop(conn: &Connection) -> rusqlite::Result<Option<Unrecorded>
     .optional()
 }
 
-pub fn main(as_json: bool) -> ExitCode {
+pub fn main(as_json: bool, period: Option<crate::daemon::usage::PeriodAsk>) -> ExitCode {
     let path = crate::daemon::state_dir().join("state.db");
     if as_json {
-        return match read(&path) {
+        return match read_period(&path, period.as_ref()) {
             Ok(v) => {
                 println!("{v}");
                 if v["makibad"]["running"] == json!(true) {
@@ -333,6 +333,23 @@ pub fn read(path: &Path) -> Result<Value, String> {
 /// door `makibad`'s own. `conversation_language` is the organization's setting, else this
 /// process's environment: through the door the one the secretary's launch resolves (Issue 770).
 pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
+    read_as_in(path, reader, None)
+}
+
+/// The person's read with `usage` of the calls in a period (Issue 2506): `None` is all time.
+/// An `Err` also where a bound is not a time.
+pub fn read_period(
+    path: &Path,
+    period: Option<&crate::daemon::usage::PeriodAsk>,
+) -> Result<Value, String> {
+    read_as_in(path, Reader::Person, period)
+}
+
+fn read_as_in(
+    path: &Path,
+    reader: Reader,
+    period: Option<&crate::daemon::usage::PeriodAsk>,
+) -> Result<Value, String> {
     let conn = open(path)?;
     let row = conn.query_row(
         "SELECT pid, subscribed, heartbeat_at,
@@ -417,7 +434,11 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
         v["duties"] = json!(duties);
     }
     // Issue 2407: the tokens of each task's sessions and the overhead, absent when none.
-    if let Some(usage) = crate::daemon::usage::read_json(&conn).map_err(sql)? {
+    // Issue 2506: of a period's calls when one is asked.
+    if let Some(usage) = crate::daemon::usage::read_json_in(&conn, period).map_err(|e| match e {
+        crate::daemon::usage::ReadError::Period(m) => m,
+        crate::daemon::usage::ReadError::Sql(e) => sql(e),
+    })? {
         v["usage"] = usage;
     }
     // Issue 2393: the task the secretary marked as under way, absent when none.

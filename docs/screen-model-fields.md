@@ -93,6 +93,7 @@ Paths are from `model`; `[]` stands for each entry of a list.
 | `usage.tasks[].cost_unknown` | `{models, kinds}`: the models with no price and the unreported kinds that make `cost` null |
 | `usage.tasks[].cache_share` | cache read / (input + cache write + cache read), or null |
 | `usage.overhead` | the same sums for what belongs to no task (the secretary, the curator), or null |
+| `usage.period` | `{from, to}` (UTC) when `makiba status --json --usage-week`, `--usage-from` or `--usage-to` asked for a period: every sum above is then of the calls at or after `from` and before `to`, a task spanning the bound split by its calls' times; a week ending now is the period when only the week is asked; null for all time, the default (Issue 2506). `usage.clauses` and their `prs` then hold only the tasks with a call in the period |
 | `usage.days` | the same sums per day of the calls' times, in the host's local time zone |
 | `usage.days[].day` | the day, `YYYY-MM-DD`, or null for a time that could not be read |
 | `usage.days[].cost` | the day's cost, as `usage.tasks[].cost` |
