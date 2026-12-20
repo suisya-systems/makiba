@@ -42,6 +42,7 @@ pub mod notify_gate;
 mod overlap;
 pub mod park;
 pub mod person_key;
+mod place;
 mod pr_open;
 pub mod prepare;
 mod project;

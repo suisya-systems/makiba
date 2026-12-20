@@ -181,11 +181,16 @@ pub struct PrWatch {
     repos: PathBuf,
     /// The readiness readers, by task (Issue 475).
     readers: HashMap<String, Reader>,
-    /// Each reading with the peers its reader was started for (Issue 631).
-    ready_tx: Sender<(ReadDone, Vec<super::ready::Peer>)>,
-    ready_rx: Receiver<(ReadDone, Vec<super::ready::Peer>)>,
+    /// Each reading with the peers its reader was started for (Issue 631) and, Issue 2394, the
+    /// door stamp it was read under.
+    ready_tx: Sender<(ReadDone, Vec<super::ready::Peer>, i64)>,
+    ready_rx: Receiver<(ReadDone, Vec<super::ready::Peer>, i64)>,
     /// Readings not written yet: kept until their transaction commits.
-    ready_queued: Vec<(ReadDone, Vec<super::ready::Peer>)>,
+    ready_queued: Vec<(ReadDone, Vec<super::ready::Peer>, i64)>,
+    /// Issue 2394: the door stamp of the reading being decided, which its transaction checks.
+    reading_stamp: Option<i64>,
+    /// Issue 2394: the door stamp each head's `covered` entry was last seen under, by `told_key`.
+    covered_door: HashMap<(String, i64, String), i64>,
     /// The base tip a watching reader last found nothing in, by `told_key`.
     covered: HashMap<(String, i64, String), String>,
     /// The `queue_readiness` `ready` records this process counts (Issue 919).
@@ -324,6 +329,8 @@ impl PrWatch {
             ready_tx,
             ready_rx,
             ready_queued: Vec::new(),
+            reading_stamp: None,
+            covered_door: HashMap::new(),
             covered: HashMap::new(),
             counted: ReadyCounted::default(),
             read_failing: HashMap::new(),
@@ -1144,6 +1151,11 @@ struct ReadyCand {
     peers: Vec<super::ready::Peer>,
     /// A hand-merge request for the head waits for the person (Issue 1589).
     hand: bool,
+    /// Issue 2394: the lists the person set at the door for the project, and `Door::stamp` (the id
+    /// of the newest `config_set` of them). A `ready` record older than the stamp covers no base
+    /// tip, and a reader started before the stamp changed is read again.
+    door: super::design_approval::Door,
+    door_stamp: i64,
 }
 
 mod ready_read;

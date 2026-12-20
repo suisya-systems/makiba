@@ -17,6 +17,9 @@ pub(super) struct GateRows {
     pub(super) unproven: std::collections::BTreeSet<String>,
     pub(super) pin: Option<super::gate::Pin>,
     pub(super) projects: Vec<(String, Option<String>)>,
+    /// Issue 2394: the lists the person set at the door, for each active project (by slug); read
+    /// again when the verdict is recorded, a difference there is "ask again".
+    pub(super) doors: Vec<(String, super::design_approval::Door)>,
     pub(super) task: Option<String>,
     pub(super) review: ReviewRows,
     /// The other open pull requests of the repository (Issue 331), as `prwatch::followed` reads
@@ -174,6 +177,8 @@ pub(super) fn changed_while_gate_ran(
         && Some(&p.digest) != v.manifest_digest.as_ref()
     {
         Some("another verdict pinned a different test commit while the gate ran - ask the person")
+    } else if now.doors != rows.doors {
+        Some("a list the person set at the door changed while the gate ran; ask again")
     } else if now.task != rows.task || now.review != rows.review {
         Some("the PR's task or its reviews changed while the gate ran; ask again")
     } else if now.others != rows.others || now.sent_first != rows.sent_first {
@@ -301,6 +306,15 @@ pub(crate) fn safety_list_warning_of(file: &str) -> Warned {
     Warned {
         line: format!("the pull request changes the list of safety tests ({file})"),
         part: json!({"key": "safety_list", "file": file}),
+    }
+}
+
+/// The warning of Issue 2331: a pull request whose own change is only makiba's lists changes the
+/// list `file` (one of `gate::makiba_lists`), which no CI runs.
+pub(crate) fn makiba_list_warning(file: &str) -> Warned {
+    Warned {
+        line: format!("the pull request changes makiba's own list {file}, which no CI runs"),
+        part: json!({"key": "makiba_list", "file": file}),
     }
 }
 
@@ -572,10 +586,14 @@ pub(super) fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Resul
             paths: v["paths"].clone(),
             digest: text(&v, "manifest_digest"),
         });
-    let projects = c
+    let projects: Vec<(String, Option<String>)> = c
         .prepare("SELECT slug, origin_url FROM projects WHERE status = 'active' ORDER BY slug")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
+    let doors = projects
+        .iter()
+        .map(|(slug, _)| Ok((slug.clone(), super::design_approval::Door::load(c, slug)?)))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let task: Option<String> = c
         .query_row(
             "SELECT r.task_id FROM pr_watches p JOIN runs r ON r.id = p.run_id
@@ -647,6 +665,7 @@ pub(super) fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Resul
         unproven: unproven_heads(c, repo, pr)?,
         pin,
         projects,
+        doors,
         task,
         review,
         others,
@@ -1544,10 +1563,18 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
             ));
         }
     }
+    // Issue 2394: the lists the person set at the door for this project.
+    let door = rows
+        .doors
+        .iter()
+        .find(|(slug, _)| clone.file_name().is_some_and(|n| n == slug.as_str()))
+        .map(|(_, d)| d.clone())
+        .unwrap_or_default();
     let mut v = gate::Verdict {
         base: base.clone(),
         head: head.to_string(),
         github_repo: gate::github_repo_of(&url, repo, pr),
+        door: door.clone(),
         ..Default::default()
     };
     let mut ci = gate::Ci::new(&program);
@@ -1749,8 +1776,8 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
         .map(String::as_str)
         .chain(v.helpers_changed.iter().map(|c| c.path.as_str()))
         .collect();
-    let everyday =
-        v.merged_tests.is_empty() && gate::everyday_only(&clone, &base, head, &asked_files);
+    let everyday = v.merged_tests.is_empty()
+        && gate::everyday_only_with(&clone, &base, head, &asked_files, &door);
     v.everyday = everyday;
     match gate::own_paths(&clone, &base, head) {
         Ok(own) => {
@@ -1776,7 +1803,7 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
         .into_iter()
         .filter(|(_, n)| seen.insert(*n))
         .collect();
-    match gate::merge_order(
+    match gate::merge_order_with(
         &program,
         &clone,
         repo,
@@ -1785,6 +1812,7 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
         head,
         &others,
         &rows.sent_first,
+        &door,
     ) {
         // A pull request that could not be read from GitHub (Issue 512) is kept in the order:
         // `judge` decides what it means once every rule on the content has been applied.
@@ -1812,12 +1840,20 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
     }
     let docs = gate::docs_only(&clone, &base, head);
     let review = gate_review(rows, &clone, &base, head, docs);
+    // Issue 2331: the lists a change of makiba's lists alone touches, whatever the verdict, so
+    // that the door names each (only `no_manifest` is spared a test, below).
+    let lists = gate::lists_only(&clone, &base, head);
+    v.makiba_lists = lists.clone().unwrap_or_default();
     // Issue 1103: a pull request with no test commit that changes only tests, or that declares a
     // refactor the passed diff review of this head was asked to check (and leaves `.github/`
     // alone), lands under acceptance as a docs-only one does; every later rule still applies.
     if v.result == "no_manifest" && !docs {
         if gate::test_only(&clone, &base, head) {
             v.without_test = Some("test_only");
+        } else if lists.is_some() {
+            // Issue 2331: only makiba's lists, which no CI runs: under acceptance the door makes
+            // it the person's entry, with a warning for each list; under human it drops the kind.
+            v.without_test = Some(gate::LISTS_ONLY);
         } else if review["refactor_claimed"] == json!(true)
             && gate::refactor_declared(&clone, &base, head).is_some()
             && gate::leaves_github(&clone, &base, head)

@@ -912,8 +912,48 @@ pub fn repo_check(repo: &Path, base: &str) -> Result<Option<String>, Reject> {
 /// not UTF-8) is refused, never read as no check, and two places that name different checks are
 /// refused.
 pub fn repo_check_from(repo: &Path, base: &str) -> Result<Option<(String, String)>, Reject> {
+    repo_check_from_with(repo, base, &super::design_approval::Door::none())
+}
+
+/// `repo_check` with the name set at the door (Issue 2394).
+pub fn repo_check_with(
+    repo: &Path,
+    base: &str,
+    door: &super::design_approval::Door,
+) -> Result<Option<String>, Reject> {
+    Ok(repo_check_from_with(repo, base, door)?.map(|(name, _)| name))
+}
+
+/// The names an acceptance check list holds: its lines that are not blank, trimmed. A file and
+/// the door's value are read alike.
+pub fn acceptance_names(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// `repo_check_from` with the name set at the door (Issue 2394) as a third place, named
+/// `door:acceptance-check`. It reads as a file does: its lines that are not blank, trimmed, must be
+/// exactly one (a name may hold spaces or start with `#`); a different name in another place
+/// refuses.
+pub fn repo_check_from_with(
+    repo: &Path,
+    base: &str,
+    door: &super::design_approval::Door,
+) -> Result<Option<(String, String)>, Reject> {
     let git = super::design_approval::git;
     let mut found: Vec<(String, &str)> = Vec::new();
+    if let Some(text) = &door.acceptance {
+        let place = super::design_approval::door_place(super::design_approval::DOOR_ACCEPTANCE);
+        let names = acceptance_names(text);
+        if names.len() != 1 {
+            return reject(format!(
+                "{place} must name exactly one check, found {names:?}"
+            ));
+        }
+        found.push((names[0].to_string(), place));
+    }
     for file in REPO_CHECKS {
         let unread = || reject(format!("{file} at base cannot be read"));
         let Some(entry) = git(repo, &["ls-tree", "-z", base, "--", file]) else {
@@ -930,11 +970,7 @@ pub fn repo_check_from(repo: &Path, base: &str) -> Result<Option<(String, String
         else {
             return unread();
         };
-        let names: Vec<&str> = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
+        let names = acceptance_names(&text);
         if names.len() != 1 {
             return reject(format!(
                 "{file} at base must name exactly one check, found {names:?}"
@@ -944,11 +980,21 @@ pub fn repo_check_from(repo: &Path, base: &str) -> Result<Option<(String, String
     }
     match found.as_slice() {
         [] => Ok(None),
-        [(name, file)] => Ok(Some((name.clone(), file.to_string()))),
-        [(a, fa), (b, fb)] if a == b => Ok(Some((a.clone(), format!("{fa} and {fb}")))),
+        [(name, _), rest @ ..] if rest.iter().all(|(n, _)| n == name) => Ok(Some((
+            name.clone(),
+            found
+                .iter()
+                .map(|(_, f)| *f)
+                .collect::<Vec<_>>()
+                .join(" and "),
+        ))),
         _ => reject(format!(
             "{} at base name different checks: {:?}; they must name the same one",
-            REPO_CHECKS.join(" and "),
+            found
+                .iter()
+                .map(|(_, f)| *f)
+                .collect::<Vec<_>>()
+                .join(" and "),
             found.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
         )),
     }
@@ -1086,6 +1132,44 @@ pub fn refactor_declared(repo: &Path, base: &str, head: &str) -> Option<String> 
     refactor_values(&|a| git(repo, a).map_err(|r| r.0), base, head)
         .ok()
         .flatten()
+}
+
+/// The signers file of the acceptance check (docs/acceptance-check.md); it has no `.makiba/` place.
+pub const APPROVERS_FILE: &str = ".github/acceptance-approvers";
+
+/// The `without_test` kind of a pull request whose own change is only makiba's lists (Issue 2331).
+pub const LISTS_ONLY: &str = "lists_only";
+
+/// Issue 2331: makiba's own lists, at each place makibad reads one from. Only makibad reads them:
+/// no CI runs them.
+pub fn makiba_lists() -> Vec<&'static str> {
+    let mut out = Vec::new();
+    out.extend(super::design_approval::TRUST_FILES);
+    out.extend(super::landing::CHECK_FILES);
+    out.extend(super::serial::FOLDERS_FILES);
+    out.extend(REPO_CHECKS);
+    out.push(APPROVERS_FILE);
+    out.extend(super::words_only::WORD_FILES);
+    out
+}
+
+/// Issue 2331: the lists of `makiba_lists` the pull request's own change touches, in that order,
+/// when every path it touches is one of them or is Markdown or under `docs/` (the `docs_only`
+/// set), and at least one is a list. `None` otherwise, and when git fails.
+pub fn lists_only(repo: &Path, base: &str, head: &str) -> Option<Vec<&'static str>> {
+    let paths = own_paths(repo, base, head).ok()?;
+    let doc = |p: &str| p.ends_with(".md") || p.starts_with("docs/");
+    if !paths
+        .iter()
+        .all(|p| doc(p) || makiba_lists().contains(&p.as_str()))
+    {
+        return None;
+    }
+    let changed: Vec<&'static str> = makiba_lists()
+        .into_iter()
+        .filter(|l| paths.iter().any(|p| p == l))
+        .collect();
+    (!changed.is_empty()).then_some(changed)
 }
 
 /// Issue 1103: the pull request's own change touches nothing under `.github/` (CI runs the pull
@@ -1919,6 +2003,9 @@ const LOG_KEEP: usize = 4 << 20;
 pub struct Verdict {
     pub result: String,
     pub reason: String,
+    /// Issue 2394: the lists the person set at the door for the pull request's project, read once
+    /// by the door that runs the gate; every list the gate reads takes it as a third place.
+    pub door: super::design_approval::Door,
     /// Issue 1539: the workflows of a `no_ci_publish` verdict, each as `<path> at <id>`.
     pub publishes: Vec<String>,
     pub base: String,
@@ -1997,6 +2084,10 @@ pub struct Verdict {
     pub list_changed: Option<&'static str>,
     /// Issue 2053: it drops a test `src/lines.rs` names, which takes it off that list.
     pub names_dropped: bool,
+    /// Issue 2331: the lists a pull request whose own change is only makiba's lists changes
+    /// (`gate::lists_only`), whatever its result; empty for any other. Set by the door, which
+    /// names each under `acceptance`.
+    pub makiba_lists: Vec<&'static str>,
 }
 
 /// A path the gate names for the person's key, with the object ids it was judged from, in the
@@ -3800,10 +3891,27 @@ pub(crate) fn everyday_path(path: &str, list: &[String]) -> bool {
 /// the pull request changes nothing under `.github/` nor, Issue 2330, under `.makiba/` (the lists
 /// the judgement is read from). A read that fails is "no": the person is asked as before.
 pub fn everyday_only(repo: &Path, base: &str, head: &str, asked: &[&str]) -> bool {
+    everyday_only_with(
+        repo,
+        base,
+        head,
+        asked,
+        &super::design_approval::Door::none(),
+    )
+}
+
+/// `everyday_only` with the trust list set at the door (Issue 2394) as a third place.
+pub fn everyday_only_with(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    asked: &[&str],
+    door: &super::design_approval::Door,
+) -> bool {
     if asked.is_empty() {
         return false;
     }
-    let Some(list) = super::design_approval::trust_list(repo, base) else {
+    let Some(list) = super::design_approval::trust_list_with(repo, base, door) else {
         return false;
     };
     let (Ok(own), Ok(at_head)) = (own_paths(repo, base, head), tree(repo, head)) else {
@@ -3896,7 +4004,17 @@ pub fn language_change(repo: &Path, base: &str, head: &str) -> Result<Vec<Langua
 /// `tests/common/`: a helper taken away can fail an open declared test that uses it. A move is a
 /// deletion and an addition.
 pub fn check_paths(repo: &Path, base: &str, head: &str) -> Result<Vec<String>, Reject> {
-    let list = super::landing::CheckPaths::at(repo, base);
+    check_paths_with(repo, base, head, &super::design_approval::Door::none())
+}
+
+/// `check_paths` with the check paths set at the door (Issue 2394) as a third place.
+pub fn check_paths_with(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    door: &super::design_approval::Door,
+) -> Result<Vec<String>, Reject> {
+    let list = super::landing::CheckPaths::at_with(repo, base, door);
     let mb = git(repo, &["merge-base", base, head])?;
     let out = git(
         repo,
@@ -4110,8 +4228,35 @@ pub fn merge_order(
     others: &[(String, i64)],
     sent_first: &[SentFirst],
 ) -> Result<MergeOrder, Reject> {
+    merge_order_with(
+        program,
+        clone,
+        repo,
+        base,
+        base_branch,
+        head,
+        others,
+        sent_first,
+        &super::design_approval::Door::none(),
+    )
+}
+
+/// `merge_order` with the check paths set at the door (Issue 2394), for this project's pull
+/// requests alike.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_order_with(
+    program: &str,
+    clone: &Path,
+    repo: &str,
+    base: &str,
+    base_branch: &str,
+    head: &str,
+    others: &[(String, i64)],
+    sent_first: &[SentFirst],
+    door: &super::design_approval::Door,
+) -> Result<MergeOrder, Reject> {
     let mut m = MergeOrder {
-        paths: check_paths(clone, base, head)?,
+        paths: check_paths_with(clone, base, head, door)?,
         ..Default::default()
     };
     if !super::landing::holds_open_tests(&m.paths) {
@@ -4152,7 +4297,7 @@ pub fn merge_order(
                 task: task.clone(),
                 test_commit,
                 declared,
-                check_adding: check_paths(clone, &b, &h)
+                check_adding: check_paths_with(clone, &b, &h, door)
                     .is_ok_and(|p| super::landing::holds_open_tests(&p)),
             }),
             Ok(_) => {}
@@ -4340,7 +4485,7 @@ pub fn evaluate_unproven(
         v.declared_designed = Some((lifted, ids));
     }
     check_first(repo, &msha, base, head)?;
-    let check = repo_check_from(repo, base)?;
+    let check = repo_check_from_with(repo, base, &v.door)?;
     // The job behind the name is the base's: neither the PR nor an older branch point may swap in
     // another one.
     if let Some((check, named_in)) = &check
@@ -4802,7 +4947,7 @@ pub fn evaluate_failed(
         ));
     };
     check_first(repo, &msha, base, head)?;
-    let Some((check, named_in)) = repo_check_from(repo, base)? else {
+    let Some((check, named_in)) = repo_check_from_with(repo, base, &v.door)? else {
         return reject(format!(
             "the base names no acceptance check ({}): a failed one is not judged",
             REPO_CHECKS.join(", ")
@@ -4969,7 +5114,7 @@ pub fn evaluate_approved(
         ));
     };
     check_first(repo, &msha, base, head)?;
-    let Some((check, named_in)) = repo_check_from(repo, base)? else {
+    let Some((check, named_in)) = repo_check_from_with(repo, base, &v.door)? else {
         return reject(format!(
             "the base names no acceptance check ({}), so the approved head cannot land on it",
             REPO_CHECKS.join(", ")

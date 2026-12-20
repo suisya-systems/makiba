@@ -184,7 +184,19 @@ impl Folders {
     /// The list at `base`, from each place of `FOLDERS_FILES`. A file the tree does not hold is
     /// no list; one place whose file cannot be read closes it.
     pub fn at(repo: &Path, base: &str) -> Folders {
-        match super::design_approval::places(repo, base, &FOLDERS_FILES) {
+        Folders::at_with(repo, base, &super::design_approval::Door::none())
+    }
+
+    /// `at` with the folders set at the door (Issue 2394) as a third place, named
+    /// `door:serial-folders`.
+    pub fn at_with(repo: &Path, base: &str, door: &super::design_approval::Door) -> Folders {
+        let door = door.serial.as_deref().map(|t| {
+            (
+                super::design_approval::door_place(super::design_approval::DOOR_SERIAL),
+                t,
+            )
+        });
+        match super::design_approval::places_with(repo, base, &FOLDERS_FILES, door) {
             Ok(list) => Folders::Listed(list.unwrap_or_default()),
             Err(file) => Folders::Closed(file),
         }
@@ -230,15 +242,16 @@ pub(crate) fn design_files(c: &Connection, task: &str) -> rusqlite::Result<Vec<S
 /// Whether `head` is shared: its own changes against `base` touch a folder the project's
 /// `FOLDERS_FILE` at `base` names, or they are only tests and the design's files (`design`) name
 /// one.
-pub(crate) fn shared(
+pub(crate) fn shared_with(
     repo: &Path,
     base: &str,
     head: &str,
     design: &[String],
+    door: &super::design_approval::Door,
 ) -> Result<bool, String> {
     let own = gate::own_paths(repo, base, head)
         .map_err(|e| format!("its changed files cannot be read ({})", e.0))?;
-    let folders = Folders::at(repo, base);
+    let folders = Folders::at_with(repo, base, door);
     Ok(own.iter().any(|p| folders.covers(p))
         || (design.iter().any(|p| folders.covers(p)) && gate::test_only(repo, base, head)))
 }

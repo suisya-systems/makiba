@@ -363,6 +363,10 @@ pub(super) fn ready_candidates(
         {
             continue;
         }
+        // The stamp first, then the lists: a set between the two pairs the old stamp with newer
+        // lists, which a later read finds different and reads again; never new stamp, old lists.
+        let door_stamp = crate::daemon::design_approval::Door::stamp(c, &slug)?;
+        let door = crate::daemon::design_approval::Door::load(c, &slug)?;
         let (ready, ready_id, held) = match newest_readiness(c, &f.repo, f.pr, &head)? {
             None => (None, None, None),
             // A `ready` record of today's rule (Issue 914: its mark is `ready::RULE`) covers its
@@ -372,7 +376,11 @@ pub(super) fn ready_candidates(
             // holds whole, by the rule of today. What a reading of this process covers is kept in
             // memory (`covered`).
             Some(r) if r.verdict == "ready" => {
-                let tip = r.base_tip.filter(|_| r.rule == Some(super::ready::RULE));
+                // Issue 2394: a list the person set at the door after the record was written
+                // (its stamp is a later event) changes what its base tip covered.
+                let tip = r
+                    .base_tip
+                    .filter(|_| r.rule == Some(super::ready::RULE) && door_stamp < r.id);
                 (Some(tip), Some(r.id), None)
             }
             Some(r) if r.verdict == "hold" => (None, None, Some(held_of(c, r.id, None)?)),
@@ -409,6 +417,8 @@ pub(super) fn ready_candidates(
             ready,
             held,
             peers,
+            door,
+            door_stamp,
         });
     }
     Ok(out)

@@ -1091,15 +1091,17 @@ fn still_ready(
     task: &str,
     head: &str,
     (dir, base, branch): &(PathBuf, String, String),
+    lists: &super::design_approval::Door,
 ) -> Option<bool> {
     // Refs of its own: the PR watch's reader of the task may be fetching.
-    let read = super::ready::read(
+    let read = super::ready::read_with_door(
         Path::new(dir),
         &format!("{task}-ask"),
         base,
         branch,
         head,
         None,
+        lists,
         &AtomicBool::new(false),
     );
     match read {
@@ -1274,11 +1276,16 @@ impl AutoMerge {
                 read = Some(of);
                 auto["after_gate"] = json!(id);
             }
+            // Issue 2394: the check paths the person set at the door for the task's project.
+            let lists = match super::gate::project_of(w.conn(), &wt.task)? {
+                Some(slug) => super::design_approval::Door::load(w.conn(), &slug)?,
+                None => Default::default(),
+            };
             let door = Arc::clone(&self.door);
             let (repo, pr, task) = (f.repo.clone(), f.pr, wt.task);
             let thread = std::thread::spawn(move || {
                 if let Some(of) = read {
-                    match still_ready(&task, &head, &of) {
+                    match still_ready(&task, &head, &of, &lists) {
                         Some(true) => {}
                         Some(false) => return Asked::NotReady,
                         None => return Asked::Tried,

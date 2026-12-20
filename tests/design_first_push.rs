@@ -587,7 +587,7 @@ fn try_test_commit(wt: &Path, message: &str) -> Output {
 
 /// 6. The worker's commit hook: before the person's `yes` a design-first task's test commit is
 ///    refused, in each spelling git reads as the trailer or a stray line of it; an ordinary commit
-///    goes. Once the person has said `yes` through the door, the test commit is made. A task whose
+///    is refused too (Issue 2463). Once the person has said `yes` through the door, the test commit is made. A task whose
 ///    design the person approved before its launch, and a task not marked design-first, make it.
 #[test]
 fn the_commit_hook_refuses_a_test_commit_until_the_persons_yes() {
@@ -658,12 +658,20 @@ fn the_commit_hook_refuses_a_test_commit_until_the_persons_yes() {
         );
         assert_eq!(head(&h1), before, "{message:?}: something was committed");
     }
-    // An ordinary commit of another file goes.
+    // Issue 2463: an ordinary commit of another file is refused while the design waits too: it
+    // would come before the test commit.
     git(&h1, &["reset", "-q", "--", "tests/x.rs"]);
     std::fs::write(h1.join("note.md"), "a design note\n").unwrap();
     git(&h1, &["add", "--", "note.md"]);
-    git(&h1, &["commit", "-q", "-m", "the design note"]);
-    assert_ne!(head(&h1), before, "an ordinary commit was refused");
+    let out = git_out(&h1, &["commit", "-q", "-m", "the design note"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "an ordinary commit of h1 was made before the approval"
+    );
+    assert!(err.contains("L-K13"), "the refusal names no L-K13: {err}");
+    assert_eq!(head(&h1), before, "the design note was committed");
+    git(&h1, &["reset", "-q", "--", "note.md"]);
 
     // The person's yes, through the door, to the design question the secretary escalated.
     let door = Door::new(

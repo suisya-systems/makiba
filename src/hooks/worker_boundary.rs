@@ -41,6 +41,15 @@ pub(crate) const LOCKED: &[&str] = &[
     ".mcp.json",
 ];
 
+/// Whether `file` (resolved) is one of the agent's locked files of the folder `root` (resolved):
+/// a locked path, or the file a locked path links to. The file tools' check and makibad's `place`
+/// (Issue 2461) both judge by it.
+pub fn locked(root: &Path, file: &Path) -> bool {
+    LOCKED
+        .iter()
+        .any(|l| file == root.join(l) || file == resolve(&root.join(l)))
+}
+
 /// The path the file tool will open, byte for byte (a trimmed name could be another file):
 /// `file_path`, or `notebook_path` when `file_path` is absent, null or empty; empty when neither
 /// is given. A key read whose value is not a string is refused. `worker-boundary` and
@@ -90,10 +99,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     let file = resolve(Path::new(&path));
     let root = resolve(Path::new(&root));
     // A locked file may be a link to another file in the folder: that file is locked too.
-    if LOCKED
-        .iter()
-        .any(|l| file == root.join(l) || file == resolve(&root.join(l)))
-    {
+    if locked(&root, &file) {
         return Err(Refusal::new(
             crate::lines::L_K5,
             path.clone(),

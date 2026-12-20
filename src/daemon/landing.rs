@@ -102,7 +102,18 @@ impl CheckPaths {
     /// of `CHECK_FILES` (Issue 2330: their union). A file no place holds is the built-in list;
     /// one place whose file cannot be read counts every path.
     pub fn at(repo: &Path, rev: &str) -> CheckPaths {
-        match super::design_approval::places(repo, rev, &CHECK_FILES) {
+        CheckPaths::at_with(repo, rev, &super::design_approval::Door::none())
+    }
+
+    /// `at` with the check paths set at the door (Issue 2394) as a third place.
+    pub fn at_with(repo: &Path, rev: &str, door: &super::design_approval::Door) -> CheckPaths {
+        let door = door.check.as_deref().map(|t| {
+            (
+                super::design_approval::door_place(super::design_approval::DOOR_CHECK),
+                t,
+            )
+        });
+        match super::design_approval::places_with(repo, rev, &CHECK_FILES, door) {
             Ok(own) => CheckPaths {
                 own: Some(
                     own.unwrap_or_default()
@@ -264,11 +275,13 @@ impl Landing {
         };
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        // Issue 2394: the check paths the person set at the door, read once here.
+        let door = super::design_approval::Door::load(w.conn(), &due.slug)?;
         let handle = {
             let (clone, d, cancel) = (self.repos.join(&due.slug), due.clone(), cancel.clone());
             std::thread::spawn(move || {
                 let s = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    scan(&clone, &d, &cancel)
+                    scan_with(&clone, &d, &door, &cancel)
                 }))
                 .unwrap_or(None);
                 let _ = tx.send(s);
@@ -419,7 +432,24 @@ pub fn watched_changes(
     tip: &str,
     cancel: &AtomicBool,
 ) -> Option<Vec<String>> {
-    let list = CheckPaths::at(clone, tip);
+    watched_changes_with(
+        clone,
+        from,
+        tip,
+        &super::design_approval::Door::none(),
+        cancel,
+    )
+}
+
+/// `watched_changes` with the check paths set at the door (Issue 2394).
+pub fn watched_changes_with(
+    clone: &Path,
+    from: &str,
+    tip: &str,
+    door: &super::design_approval::Door,
+    cancel: &AtomicBool,
+) -> Option<Vec<String>> {
+    let list = CheckPaths::at_with(clone, tip, door);
     // Paths git quotes (a tab, a newline, any byte past ASCII, so also one that is no UTF-8) come
     // C-quoted and ASCII: the output is always text, and each path is unquoted to be matched.
     let changed = super::gh::run_git_in(
@@ -450,7 +480,18 @@ pub fn watched_changes(
 }
 
 /// The scan on its thread; `None`: nothing to write yet (tried again later).
+#[cfg(test)]
 fn scan(clone: &Path, d: &Due, cancel: &AtomicBool) -> Option<Scan> {
+    scan_with(clone, d, &super::design_approval::Door::none(), cancel)
+}
+
+/// `scan` with the check paths set at the door (Issue 2394).
+fn scan_with(
+    clone: &Path,
+    d: &Due,
+    door: &super::design_approval::Door,
+    cancel: &AtomicBool,
+) -> Option<Scan> {
     // P's merge in the fetched tip. Once P was recorded longer ago than `MERGE_WAIT` and is still
     // not there (a merge into another branch), the scan goes on from the tip as fetched (the
     // tracking ref is its own ancestor), so the merges it does hold are not held back by P.
@@ -495,7 +536,7 @@ fn scan(clone: &Path, d: &Due, cancel: &AtomicBool) -> Option<Scan> {
         .or_else(|| parent(&d.merge).filter(in_tip))
         // Nothing not scanned is in the tip (only P, which never landed there): nothing changed.
         .unwrap_or_else(|| tip.clone());
-    let matched = watched_changes(clone, &from, &tip, cancel)?;
+    let matched = watched_changes_with(clone, &from, &tip, door, cancel)?;
     let mut s = Scan {
         tip: tip.clone(),
         from,

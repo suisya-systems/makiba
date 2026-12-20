@@ -84,6 +84,12 @@ pub(crate) fn place(repo: &Path, rev: &str, file: &str) -> Place {
     else {
         return Place::Unreadable;
     };
+    parse_list(&text)
+}
+
+/// The entries of a list's `text` (a file's, or Issue 2394 a value set at the door): one plain
+/// path or folder per line, blank and `#` lines saying nothing; unreadable on any other line.
+pub(crate) fn parse_list(text: &str) -> Place {
     let mut out = Vec::new();
     for line in text.lines() {
         if line.trim().is_empty() || line.starts_with('#') {
@@ -97,12 +103,95 @@ pub(crate) fn place(repo: &Path, rev: &str, file: &str) -> Place {
     Place::Read(out)
 }
 
+/// Issue 2394: the keys of the four lists a project may also set at the door (`config set <key>
+/// --project <slug>`), by the person alone; each is the list's file name.
+pub const DOOR_TRUST: &str = "trust-paths";
+pub const DOOR_CHECK: &str = "check-paths";
+pub const DOOR_SERIAL: &str = "serial-folders";
+pub const DOOR_ACCEPTANCE: &str = "acceptance-check";
+/// The four door keys.
+pub const DOOR_KEYS: [&str; 4] = [DOOR_TRUST, DOOR_CHECK, DOOR_SERIAL, DOOR_ACCEPTANCE];
+
+/// The name of a list's door place, as a verdict text says where an entry came from.
+pub fn door_place(key: &str) -> &'static str {
+    match key {
+        DOOR_TRUST => "door:trust-paths",
+        DOOR_CHECK => "door:check-paths",
+        DOOR_SERIAL => "door:serial-folders",
+        _ => "door:acceptance-check",
+    }
+}
+
+/// Issue 2394: the four lists a project's person set at the door, read once by the project-aware
+/// owner of a judgement and handed down; no reader loads it. An empty value is no value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Door {
+    pub trust: Option<String>,
+    pub check: Option<String>,
+    pub serial: Option<String>,
+    pub acceptance: Option<String>,
+}
+
+impl Door {
+    /// No list set at the door.
+    pub fn none() -> Door {
+        Door::default()
+    }
+
+    /// The stored values of project `slug` (the newest `config_set` of each key).
+    pub fn load(c: &Connection, slug: &str) -> rusqlite::Result<Door> {
+        let get = |key: &str| -> rusqlite::Result<Option<String>> {
+            Ok(super::language::get(c, slug, key)?.filter(|v| !v.is_empty()))
+        };
+        Ok(Door {
+            trust: get(DOOR_TRUST)?,
+            check: get(DOOR_CHECK)?,
+            serial: get(DOOR_SERIAL)?,
+            acceptance: get(DOOR_ACCEPTANCE)?,
+        })
+    }
+
+    /// The id of the newest `config_set` of one of the four keys of `slug`, 0 when none: a
+    /// judgement cached against an unchanged base is read again when it changes.
+    pub fn stamp(c: &Connection, slug: &str) -> rusqlite::Result<i64> {
+        c.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM events
+             WHERE kind = 'config_set' AND json_extract(payload_json, '$.project') = ?1
+               AND json_extract(payload_json, '$.key') IN (?2, ?3, ?4, ?5)",
+            rusqlite::params![slug, DOOR_TRUST, DOOR_CHECK, DOOR_SERIAL, DOOR_ACCEPTANCE],
+            |r| r.get(0),
+        )
+    }
+
+    /// The door's value of list `key` with the name of its place.
+    fn of(&self, key: &str) -> Option<(&'static str, &str)> {
+        let v = match key {
+            DOOR_TRUST => &self.trust,
+            DOOR_CHECK => &self.check,
+            DOOR_SERIAL => &self.serial,
+            _ => &self.acceptance,
+        };
+        v.as_deref().map(|t| (door_place(key), t))
+    }
+}
+
 /// Issue 2330: a list read from each of `files` at `rev`, each entry with the file that holds it:
 /// `Ok(None)` when no place holds it, `Err(file)` naming the first place that cannot be read.
 pub(crate) fn places(
     repo: &Path,
     rev: &str,
     files: &[&'static str],
+) -> Result<Option<Vec<(String, &'static str)>>, &'static str> {
+    places_with(repo, rev, files, None)
+}
+
+/// `places` with the list's value set at the door as a third place (Issue 2394), `door` being
+/// `Door::of`'s: a value that cannot be read closes the list as a file does.
+pub(crate) fn places_with(
+    repo: &Path,
+    rev: &str,
+    files: &[&'static str],
+    door: Option<(&'static str, &str)>,
 ) -> Result<Option<Vec<(String, &'static str)>>, &'static str> {
     let mut out: Option<Vec<(String, &'static str)>> = None;
     for file in files {
@@ -112,6 +201,15 @@ pub(crate) fn places(
             Place::Read(entries) => out
                 .get_or_insert_with(Vec::new)
                 .extend(entries.into_iter().map(|e| (e, *file))),
+        }
+    }
+    if let Some((name, text)) = door {
+        match parse_list(text) {
+            Place::Unreadable => return Err(name),
+            Place::Read(entries) => out
+                .get_or_insert_with(Vec::new)
+                .extend(entries.into_iter().map(|e| (e, name))),
+            Place::Absent => {}
         }
     }
     Ok(out)
@@ -353,13 +451,37 @@ pub(crate) fn drops_lines_name(repo: &Path, base: &str, head: &str) -> bool {
 /// the file, when one place holds one that cannot be read (`Place::Unreadable`), or when
 /// `LINES_FILE` cannot be read.
 pub fn trust_list(repo: &Path, base: &str) -> Option<Vec<String>> {
-    let mut out: Vec<String> = places(repo, base, &TRUST_FILES)
-        .ok()??
-        .into_iter()
-        .map(|(e, _)| e)
-        .collect();
-    out.extend(lines_names(repo, base)?);
-    Some(out)
+    trust_list_with(repo, base, &Door::none())
+}
+
+/// `trust_list` with the trust list set at the door (Issue 2394) as a third place.
+pub fn trust_list_with(repo: &Path, base: &str, door: &Door) -> Option<Vec<String>> {
+    Some(
+        trust_list_sourced(repo, base, door)
+            .ok()?
+            .into_iter()
+            .map(|(e, _)| e)
+            .collect(),
+    )
+}
+
+/// The `Err` of `trust_list_sourced` when no place holds a trust list.
+pub const NO_LIST: &str = "no trust list";
+
+/// Issue 2394: the trust list with the place that holds each entry (a file, `LINES_FILE`, or
+/// `door:trust-paths`); `Err` names the place that cannot be read, which `trust_list_with` reads
+/// as no list.
+pub fn trust_list_sourced(
+    repo: &Path,
+    base: &str,
+    door: &Door,
+) -> Result<Vec<(String, &'static str)>, &'static str> {
+    // No place holds a trust list: no list (fail closed), as a file that is not there has always
+    // been.
+    let mut out = places_with(repo, base, &TRUST_FILES, door.of(DOOR_TRUST))?.ok_or(NO_LIST)?;
+    let names = lines_names(repo, base).ok_or(LINES_FILE)?;
+    out.extend(names.into_iter().map(|n| (n, LINES_FILE)));
+    Ok(out)
 }
 
 /// Issue 2330: the trust list file, of `TRUST_FILES`, that a pull request whose own paths are
@@ -550,7 +672,8 @@ pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<
         return Ok(None);
     };
     let repo = repos.join(&project);
-    let Some(list) = trust_list(&repo, base) else {
+    let door = Door::load(c, &project)?;
+    let Some(list) = trust_list_with(&repo, base, &door) else {
         return Ok(None);
     };
     // Issue 2429: a design that lists a place writing a pending entry without the entry-words
@@ -791,7 +914,8 @@ pub fn extra_round(
         return Ok(None);
     }
     let repo = repos.join(project);
-    let Some(list) = trust_list(&repo, base) else {
+    let door = Door::load(c, project)?;
+    let Some(list) = trust_list_with(&repo, base, &door) else {
         return Ok(None);
     };
     let existing = |p: &str| existing_test(&repo, base, p);
@@ -862,14 +986,41 @@ pub fn accepted_at_design(c: &Connection, task: &str) -> rusqlite::Result<Vec<(i
 /// approval's `everyday_tests`) that `sent` holds as a regular file and that is still an everyday
 /// test under the list at `base` (not a helper, `gate::everyday_path`) is not refused.
 pub fn push_refusal(repo: &Path, base: &str, sent: &str, allowed: &[String]) -> Option<String> {
+    push_refusal_with(repo, base, sent, allowed, &Door::none())
+}
+
+/// `push_refusal` with the trust list set at the door (Issue 2394) as a third place; a path the
+/// door's entry makes a trust boundary is named with `door:trust-paths`.
+pub fn push_refusal_with(
+    repo: &Path,
+    base: &str,
+    sent: &str,
+    allowed: &[String],
+    door: &Door,
+) -> Option<String> {
     let nothing = "; nothing was pushed";
-    let Some(list) = trust_list(repo, base) else {
-        return Some(format!(
-            "the design of this task was approved by makibad, and the base has no readable \
-             {}, so its changes cannot be judged: add the design question with pending \
-             add, stop_kind design, escalate it, and the person answers yes{nothing}",
-            TRUST_FILES.join(" or ")
-        ));
+    let sourced = match trust_list_sourced(repo, base, door) {
+        Ok(s) => s,
+        Err(place) => {
+            let unreadable = if TRUST_FILES.contains(&place) || place == door_place(DOOR_TRUST) {
+                format!(" ({place} cannot be read)")
+            } else {
+                String::new()
+            };
+            return Some(format!(
+                "the design of this task was approved by makibad, and the base has no readable \
+                 {}{unreadable}, so its changes cannot be judged: add the design question with \
+                 pending add, stop_kind design, escalate it, and the person answers yes{nothing}",
+                TRUST_FILES.join(" or ")
+            ));
+        }
+    };
+    let list: Vec<String> = sourced.iter().map(|(e, _)| e.clone()).collect();
+    let from_door = |p: &str| {
+        let name = door_place(DOOR_TRUST);
+        !BUILT_IN.iter().any(|b| overlaps(b, p))
+            && !sourced.iter().any(|(e, s)| *s != name && overlaps(e, p))
+            && sourced.iter().any(|(e, s)| *s == name && overlaps(e, p))
     };
     let Some(diff) = git(
         repo,
@@ -908,11 +1059,21 @@ pub fn push_refusal(repo: &Path, base: &str, sent: &str, allowed: &[String]) -> 
     if found.is_empty() {
         return None;
     }
+    let named: Vec<String> = found
+        .iter()
+        .map(|p| {
+            if from_door(p) {
+                format!("{p} ({})", door_place(DOOR_TRUST))
+            } else {
+                p.clone()
+            }
+        })
+        .collect();
     Some(format!(
         "the design of this task was approved by makibad on files that did not include {}, \
          which touch a trust boundary: add the design question with pending add, stop_kind \
          design, escalate it, and the person answers yes{nothing}",
-        found.join(", ")
+        named.join(", ")
     ))
 }
 

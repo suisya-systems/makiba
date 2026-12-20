@@ -32,6 +32,10 @@
 //!   staged (no commit), the hook took out of the index as well as the worktree instead of
 //!   stopping the run; makibad records it and tells the secretary, then removes it.
 //!
+//! Issue 2461: makibad's `place` (`daemon::place`) is the one writer here besides the hook: holding
+//! the lock, it writes a posted Write record in `done/` of bytes the person approved with transfer
+//! before it puts them at a tracked path (`placed`), so the next batch takes them as a Write's.
+//!
 //! Choices of the build, inside the approved design: a forbidden path stops the run when its own
 //! index or HEAD-tree entry changed during the batch (the change may have been staged or
 //! committed), and is only restored otherwise; a post-hook with no record of the current
@@ -1869,6 +1873,84 @@ pub fn mark_refused(id: &str) {
 /// Whether the call whose record is `name` was marked refused.
 fn refused(dir: &Path, name: &str) -> bool {
     dir.join(REFUSED).join(name).exists()
+}
+
+/// Issue 2461: what makibad's `place` puts at a tracked path of the worktree.
+pub struct Placing<'a> {
+    /// The path, relative to the worktree's root.
+    pub rel: &'a str,
+    /// The bytes the person approved with transfer, their blob id checked by the caller.
+    pub bytes: &'a [u8],
+    /// Whether the tracked entry is executable (mode 100755).
+    pub exec: bool,
+    /// The record's `placed` field: the transfer the bytes come from.
+    pub from: Value,
+}
+
+/// Issue 2461 (step S-27): makibad's `place` of bytes the person approved with transfer, at the
+/// tracked path `rel`, left as a Write call leaves its bytes. The caller holds `lock(dir)` for the
+/// whole call, so no hook judges in between.
+///
+/// Refused, with nothing written, while a stop stands, while the check has no saved state E, when
+/// E does not hold `rel`, or while any call's record stands in `inflight/` that no mark names as
+/// refused: stale ones too, since such a call may still run. Else the bytes are kept in `blobs/`
+/// and a posted Write record of them is written to `done/`, and only then `write` puts them in
+/// place; when `write` fails, the record is removed. An interruption between the two leaves the
+/// record, and the next judged batch puts the kept bytes at `rel` itself (`Target::After`).
+pub fn placed(
+    dir: &Path,
+    p: &Placing,
+    write: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some((id, _)) = stops(dir).first() {
+        return Err(format!(
+            "the run is stopped (stop {id}): place writes nothing until the person answers"
+        ));
+    }
+    let Some(e) = State::load(dir)? else {
+        return Err(
+            "the check after each call has no saved state yet: make any call first, then place again"
+                .into(),
+        );
+    };
+    if !e.files.contains_key(p.rel) {
+        return Err(format!(
+            "the check after each call does not hold {} yet: call place again after your next call, which the check takes in",
+            p.rel
+        ));
+    }
+    let running: Vec<Rec> = read_recs(dir, INFLIGHT)
+        .into_iter()
+        .filter(|r| !refused(dir, &r.name))
+        .collect();
+    if !running.is_empty() {
+        let stale = running.iter().all(|r| r.b("stale"));
+        return Err(if stale {
+            "a call whose end the check never saw may still be running, and place runs alone; its record lapses a day after it began".to_string()
+        } else {
+            "another call is still running, and place runs alone: call place again when no other call runs".to_string()
+        });
+    }
+    let raw = blob_id(p.bytes);
+    keep_blob(dir, &raw, p.bytes)?;
+    let seq = next_seq(dir);
+    let name = format!("place-{}", random_id());
+    let now = now_ms();
+    let rec = Rec {
+        name: name.clone(),
+        v: json!({
+            "tool": "Write", "id": name, "gen": e.generation, "at_ms": now, "at_seq": seq,
+            "posted_ms": now, "posted_seq": seq, "stale": false, "judged": false,
+            "file": p.rel, "after": raw, "after_kind": if p.exec { "exec" } else { "file" },
+            "matches": true, "bash_seen": false, "bash_open": false, "placed": p.from,
+        }),
+    };
+    write_rec(dir, DONE, &rec)?;
+    if let Err(why) = write() {
+        remove_rec(dir, DONE, &name);
+        return Err(why);
+    }
+    Ok(())
 }
 
 /// Records of another generation are of a state the no answer removed: discarded.

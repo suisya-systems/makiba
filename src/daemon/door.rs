@@ -1361,6 +1361,9 @@ impl Door {
         if v == Verb::Keep {
             return self.keep(w, &actor, &args, idem);
         }
+        if v == Verb::Place {
+            return self.place(w, &actor, &args, idem);
+        }
         // Issue 307: the check before CI reads GitHub and git with the lock released, as the gate.
         let mut base_merge = false;
         // Issue 2375: the pull request an opened one replaces, and the test commit of the proof.
@@ -2065,6 +2068,192 @@ impl Door {
         placed.done();
         r
     }
+
+    /// Issue 2461 (step S-27): the worker's `place` (`super::place`): makibad puts a file the
+    /// person handed over with transfer at a tracked path of the worker's worktree, under the
+    /// tracked-files check's lock, taken before the door's.
+    fn place(
+        &self,
+        w: MutexGuard<'_, StateWriter>,
+        actor: &str,
+        args: &Value,
+        idem: Option<&str>,
+    ) -> Response {
+        use super::place;
+        use crate::hooks::tracked_files as hook;
+        let fail = |w: &StateWriter, r: Response| {
+            let _ = record(w, actor, "place", args, idem, &r);
+            r
+        };
+        let conflict = |w: &StateWriter, why: String| {
+            fail(
+                w,
+                Err(refuse(ErrorKind::Conflict, why, "nothing was written")),
+            )
+        };
+        let task = str_arg(args, "task")?;
+        let name = str_arg(args, "name")?;
+        let to = str_arg(args, "to")?;
+        if actor != worker_agent_id(task) {
+            return fail(
+                &w,
+                Err(refuse(
+                    ErrorKind::Denied,
+                    format!("{actor} places files of its own task only, not of {task}"),
+                    "give your own task",
+                )),
+            );
+        }
+        if let Some(why) = place::refused_name(name) {
+            return Err(usage(format!(
+                "the name {name:?} {why}; nothing was written"
+            )));
+        }
+        if let Some(why) = super::keep::refused_path(to) {
+            return Err(usage(format!("the path {to:?} {why}; nothing was written")));
+        }
+        // keep's reading of the run, in place's words.
+        let open_run = |c: &Connection| {
+            super::keep::open_run(c, task).map(|r| r.map_err(|why| why.replace("keep", "place")))
+        };
+        let workplace = match open_run(w.conn()).map_err(internal)? {
+            Ok(p) => p,
+            Err(why) => return conflict(&w, why),
+        };
+        let gitdir = run_repo::dir(&self.state.join("settings"), task);
+        if !run_repo::is_run(&gitdir, &workplace) {
+            return conflict(&w, format!("task {task} has no run repository of its own"));
+        }
+        let launch = place::launch(w.conn(), task).map_err(internal)?;
+        let Some((event, payload)) = place::transferred(w.conn(), task, name).map_err(internal)?
+        else {
+            return conflict(
+                &w,
+                format!(
+                    "makibad transferred no file named {name} to task {task}: place puts only a file the person handed over with transfer"
+                ),
+            );
+        };
+        let Some(blob) = place::blob(&payload).map(str::to_string) else {
+            return conflict(
+                &w,
+                format!(
+                    "the transfer of {name} was approved before makibad kept its blob id, so nothing says which bytes the person approved: the secretary transfers it again, and you place it after the person's yes"
+                ),
+            );
+        };
+        drop(w);
+        let first = place::destination(&gitdir, &workplace, to);
+        let dir = super::tracked_files::dir(&self.state.join("git-hooks"), task);
+        let lock = hook::lock(&dir, hook::LOCK_WAIT);
+        let w = self.writer();
+        // The same request may have been recorded while the lock was released.
+        if let Some(idem) = idem
+            && let Some(first) = replay(&w, actor, idem).map_err(internal)?
+        {
+            return first;
+        }
+        if let Err(why) = first {
+            return conflict(&w, why);
+        }
+        let _lock = match lock {
+            Ok(l) => l,
+            Err(why) => {
+                return conflict(
+                    &w,
+                    format!(
+                        "the check after each call is busy ({why}): call place again in a moment"
+                    ),
+                );
+            }
+        };
+        if let Err(e) = begin_as(&w, "door place") {
+            return Err(internal(e));
+        }
+        // The run, its launch, the record and the path are read again with both locks held: a
+        // close, a rebuild or a new launch, a newer transfer of the name or a change of the index
+        // while the locks were released refuses the write.
+        let again = (|| -> rusqlite::Result<Result<(), String>> {
+            match open_run(w.conn())? {
+                Ok(p) if p == workplace => {}
+                Ok(_) => {
+                    return Ok(Err(format!(
+                        "task {task} has a new workplace since place read it; call place again"
+                    )));
+                }
+                Err(why) => return Ok(Err(why)),
+            }
+            if place::launch(w.conn(), task)? != launch {
+                return Ok(Err(format!(
+                    "task {task} was launched again since place read it; call place again"
+                )));
+            }
+            if place::transferred(w.conn(), task, name)?.map(|(id, _)| id) != Some(event) {
+                return Ok(Err(format!(
+                    "a newer transfer of {name} was recorded since place read it; call place again"
+                )));
+            }
+            Ok(Ok(()))
+        })();
+        let exec = match again
+            .map_err(internal)
+            .map(|r| r.and_then(|()| place::destination(&gitdir, &workplace, to)))
+        {
+            Ok(Ok(exec)) => exec,
+            Ok(Err(why)) => {
+                let _ = w.rollback();
+                return conflict(&w, why);
+            }
+            Err(e) => {
+                let _ = w.rollback();
+                return Err(e);
+            }
+        };
+        let written = place::kept_copy(&workplace, name, &blob).and_then(|bytes| {
+            let target = place::Target::open(&workplace, to)?;
+            let placing = hook::Placing {
+                rel: to,
+                bytes: &bytes,
+                exec,
+                from: json!({"event": event, "name": name, "pending_id": payload["pending_id"]}),
+            };
+            hook::placed(&dir, &placing, || target.put(&bytes, exec))?;
+            Ok(bytes.len())
+        });
+        let size = match written {
+            Ok(n) => n,
+            Err(why) => {
+                let _ = w.rollback();
+                return conflict(&w, why);
+            }
+        };
+        let event = write_event(
+            &w,
+            "file_placed",
+            actor,
+            Some(task),
+            &json!({
+                "task_id": task, "name": name, "to": to, "blob": blob, "size": size,
+                "pending_id": payload["pending_id"], "transferred": event,
+            }),
+        );
+        let r: Response = Ok(json!({"to": to, "blob": blob, "size": size}));
+        // The bytes stay in place when the record does not stand: they are the person's approved
+        // bytes, and the check's record of them stands; a call again writes them again and
+        // records them.
+        if event.is_err() || !record(&w, actor, "place", args, idem, &r) || w.conn().is_autocommit()
+        {
+            let _ = w.rollback();
+            return Err(internal(
+                "the request could not be recorded; the file is in place, call place again to record it",
+            ));
+        }
+        if let Err(e) = w.commit() {
+            let _ = w.rollback();
+            return Err(internal(e));
+        }
+        r
+    }
 }
 
 fn record(
@@ -2145,6 +2334,9 @@ fn run(
         Verb::Rebuild => rebuild(w, args),
         // Its git runs hold no lock (Issue 2368): `handle` calls `keep`.
         Verb::Keep => Err(internal("keep is handled by the door's handle")),
+        // Issue 2461: it takes the tracked-files check's lock before the door's: `handle` calls
+        // `place`.
+        Verb::Place => Err(internal("place is handled by the door's handle")),
         Verb::Close => close(w, actor, role, args),
         Verb::Show => show(w, actor, args),
         Verb::Inbox => {
@@ -4050,6 +4242,14 @@ impl Door {
                 if let Some(why) = changed_while_gate_ran(rows, &now, &v) {
                     ask_again(&mut v, why);
                 }
+                // Issue 2331: a change of makiba's lists alone is the person's entry under
+                // acceptance; under human nothing changes, so the kind is dropped there.
+                if mode != "acceptance" {
+                    if v.without_test == Some(super::gate::LISTS_ONLY) {
+                        v.without_test = None;
+                    }
+                    v.makiba_lists.clear();
+                }
                 // A CI read that failed (Issue 512) is held as allowed while the rules on the
                 // content run; if none refuses, it becomes `unavailable` below.
                 let allow = v.result == "passed"
@@ -4069,6 +4269,10 @@ impl Door {
                 {
                     let what = match kind {
                         "test_only" => "a test-only change".to_string(),
+                        super::gate::LISTS_ONLY => {
+                            "a change of makiba's own lists alone, which only the person's key lands (Issue 2331)"
+                                .to_string()
+                        }
                         _ => format!(
                             "a refactor-only change ({} trailer) the passed diff review was asked to check",
                             super::gate::REFACTOR
@@ -4095,6 +4299,9 @@ impl Door {
         // acceptance no person is asked, so it is refused; under human the person decides and the
         // hook asks them. An earlier refusal keeps its own verdict; the review line is appended.
         let mut reason = reason;
+        // Issue 2331: a change of makiba's lists alone, whatever its result, is the person's to land
+        // under acceptance (the lists are only left set under acceptance, above).
+        let lists_only = event.as_ref().is_some_and(|v| !v.makiba_lists.is_empty());
         if let Some(rv) = &review {
             let Warned { line, part } = review_warning(rv);
             let state = rv["state"].as_str().unwrap_or_default();
@@ -4107,7 +4314,7 @@ impl Door {
                     "{line}; an unreviewed head is not merged under either merge_approval_mode: have the worker run a diff review round at this head ({}) ({reason})",
                     unread_round_rule(diff_max_words(w, now.task.as_deref()))
                 );
-            } else if allow && bad && mode == "acceptance" {
+            } else if allow && bad && mode == "acceptance" && !lists_only {
                 allow = false;
                 verdict = "review_missing".into();
                 reason = format!(
@@ -4306,7 +4513,13 @@ impl Door {
         let list_warnings = event.as_ref().map_or_else(Vec::new, |v| {
             let changed = v.list_changed.map(safety_list_warning_of);
             let dropped = v.names_dropped.then(safety_names_warning);
-            changed.into_iter().chain(dropped).collect()
+            // Issue 2331: each other list a change of makiba's lists alone touches.
+            let lists = v
+                .makiba_lists
+                .iter()
+                .filter(|f| v.list_changed != Some(**f))
+                .map(|f| makiba_list_warning(f));
+            changed.into_iter().chain(dropped).chain(lists).collect()
         });
         for Warned { line, part } in list_warnings {
             if allow {

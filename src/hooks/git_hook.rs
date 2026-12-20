@@ -28,6 +28,9 @@
 //! When the message is clean, `commit-msg` also checks a test commit before it is made (Issue
 //! 322, line L-K9; see `test_commit`): an `Acceptance-Test` line git does not read as a trailer, a
 //! declared path the commit does not change, or a declared test that starts makibad directly.
+//! Before that, and in `prepare-commit-msg` and `applypatch-msg` too (cherry-pick, revert, a
+//! rebase's picks and `git am` run no `commit-msg`), no commit is made while a design-first task
+//! waits for the person's yes (Issue 2463, line L-K13; see `test_commit::design_wait`).
 //!
 //! `makiba hook prepare-commit-msg <pid>` (Issue 300, line L-K3) holds git's flag that skips the
 //! hooks: git runs `prepare-commit-msg` even with that flag, and its script passes the id of the
@@ -537,6 +540,10 @@ fn check(name: &str, args: &[String], list: &[Known]) -> Result<(), Refusal> {
                     // A clean message of a commit: the test commit's check (Issue 322).
                     super::test_commit::design_wait(file, &text)?;
                     super::test_commit::check(file, &text)?;
+                } else {
+                    // Issue 2463: `git am` runs no `commit-msg`; its commit waits for the design
+                    // too.
+                    super::test_commit::design_wait(file, &text)?;
                 }
                 None
             }
@@ -694,13 +701,45 @@ fn check_flag(args: &[String]) -> Result<(), Refusal> {
 
 /// Run `FLAG_HOOK` with the id of the git that runs it, then git's arguments.
 pub fn flag_main(args: &[String]) -> ExitCode {
-    match check_flag(args) {
+    match check_flag(args).and_then(|()| design_wait_before(args)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(refusal) => {
             eprintln!("{}", refusal.message(FLAG_HOOK));
             ExitCode::from(1)
         }
     }
+}
+
+/// Issue 2463 (line L-K13): the design-wait check of `test_commit::design_wait` in `FLAG_HOOK`,
+/// whose arguments after the git's id are git's (the message file first). git runs
+/// `prepare-commit-msg` for the commits of cherry-pick, revert and a rebase's picks, which run no
+/// `commit-msg`, so none of them is made while the design waits either. Its refusal is redacted
+/// as the scanner's are.
+fn design_wait_before(args: &[String]) -> Result<(), Refusal> {
+    let list = known_list()?;
+    let checked = (|| {
+        let file = args.get(1).ok_or_else(|| {
+            Refusal::new(
+                crate::lines::L_K13,
+                "the commit message file",
+                "git named no message file".to_string(),
+            )
+        })?;
+        let text = std::fs::read(file).map_err(|e| {
+            Refusal::new(
+                crate::lines::L_K13,
+                "the commit message file",
+                format!("cannot read {file}: {e}"),
+            )
+        })?;
+        super::test_commit::design_wait(file, &text)
+    })();
+    checked.map_err(|mut r| {
+        r.matched = private_strings::redact(&r.matched, &list);
+        r.reason = private_strings::redact(&r.reason, &list);
+        r.key = r.key.map(|k| private_strings::redact(&k, &list));
+        r
+    })
 }
 
 /// The shell text of a refusal by the script of hook `name`, as `Refusal::message` writes it;
