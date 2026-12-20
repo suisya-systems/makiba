@@ -22,12 +22,20 @@
 //!   the worker's own line that runs only `cd` and node, with neither NODE_V8_COVERAGE nor
 //!   NODE_OPTIONS set or settable);
 //!   `xargs` feeding a writer;
+//! - a node call whose environment, inherited or spelled anywhere in the command, sets a `NODE_`
+//!   variable outside `NODE_ENV_HARMLESS` (Issue 2485);
 //! - where the keep folder is missing: `mkdir` of it, and the write forms above aimed at it.
 //!
 //! Out of reach (not refused): programs not listed (`awk -i inplace`, `dd`, `truncate`,
 //! `install`, `ln`, `rsync`, `rm`), formatters and git's own subcommands, code run from a file,
 //! inline code that builds a path, a git alias in a config file, and a link made earlier in the
-//! same command line.
+//! same command line; node's environment set where the hook cannot read it (a sourced file, a
+//! function, a name built entirely by an expansion or an ANSI-C escape, a program that runs node
+//! itself: npm, npx, a script whose first line names node), and the environment doors of other
+//! programs (python's `PYTHONPATH`, perl's `PERL5OPT`, ruby's `RUBYOPT`, bash's `BASH_ENV`, git's
+//! `GIT_EXTERNAL_DIFF` and the like, `LD_PRELOAD`). What these write is held below the shell by
+//! `tracked_files.rs`, which restores a tracked file a Bash call changed and removes a new file no
+//! file tool wrote (Issue 2364), inside the sandbox's write list.
 
 use super::Refusal;
 use super::words::{self, Word};
@@ -145,7 +153,9 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         }
         tmps.push(t);
     }
+    let command = super::command(payload);
     let ctx = Ctx {
+        node_env: node_env_unlisted(&command, inherited_names()),
         keep_missing: std::fs::symlink_metadata(root.join(KEEP)).is_err(),
         root,
         cwd: PathBuf::from(cwd),
@@ -163,7 +173,14 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         }));
     }
     let start = Some(vec![ctx.cwd.clone()]);
-    ctx.line(&super::command(payload), 0, start.as_ref())
+    ctx.line(&command, 0, start.as_ref())
+}
+
+/// The names of the hook's own environment, which the Bash call inherits.
+fn inherited_names() -> Vec<String> {
+    std::env::vars_os()
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// The id of this process's user, read from `/proc/self`.
@@ -174,6 +191,9 @@ fn uid() -> Option<u32> {
 
 /// What the check knows of the worker's folder and environment.
 struct Ctx {
+    /// Issue 2485: node's environment, inherited or spelled in the command, sets a `NODE_`
+    /// variable outside `NODE_ENV_HARMLESS`.
+    node_env: bool,
     root: PathBuf,
     cwd: PathBuf,
     home: Option<PathBuf>,
@@ -549,6 +569,14 @@ impl Ctx {
             }
         }
         if let Some(lang) = interpreter(p) {
+            // Issue 2485: every node call, in any form, is read with its environment.
+            if lang == Lang::Node && self.node_env {
+                return Err(Refusal::new(
+                    LINE,
+                    shown,
+                    "node's environment sets a NODE_ variable other than NODE_DISABLE_COMPILE_CACHE, NODE_NO_WARNINGS and NODE_ENV, through which node may load code or write files this hook cannot read; run node without it, and change a tracked file only with the Edit or Write tool",
+                ));
+            }
             let (code, source) = inline_code(lang, rest);
             // An interpreter that changes folder before its inline code (ruby's -C, any
             // --chdir) is refused whole: its relative paths cannot be read. perl's -C is its
@@ -1302,14 +1330,51 @@ fn node_env_clear<S: AsRef<str>>(
     simple: &[Vec<Word>],
     inherited: impl IntoIterator<Item = S>,
 ) -> bool {
-    let unlisted = |n: &str| n.starts_with("NODE_") && !NODE_ENV_HARMLESS.contains(&n);
-    if inherited.into_iter().any(|n| unlisted(n.as_ref())) || text.contains("NODE_") {
+    if node_inherited_unlisted(inherited) || text.contains("NODE_") {
         return false;
     }
     simple.iter().all(|ws| {
         ws.first().is_some_and(|program| {
             !words::is_assignment(program) && NODE_TEST_LINE.contains(&program.value.as_str())
         })
+    })
+}
+
+/// Issue 2485: true when a name of `inherited` starts with `NODE_` and is not one of
+/// `NODE_ENV_HARMLESS`, whatever its value.
+fn node_inherited_unlisted<S: AsRef<str>>(inherited: impl IntoIterator<Item = S>) -> bool {
+    inherited.into_iter().any(|n| {
+        let n = n.as_ref();
+        n.starts_with("NODE_") && !NODE_ENV_HARMLESS.contains(&n)
+    })
+}
+
+/// Issue 2485: true when node's environment may set a `NODE_` variable outside
+/// `NODE_ENV_HARMLESS`, failing closed: one is inherited, or the command `text` (taken whole,
+/// with each backslash-newline pair and then every quote and backslash taken out, so that a
+/// quote-split name reads as the name) spells `NODE_` followed by a name that is not listed, or
+/// by a listed name the shell may continue (any character after it but the end of the text, a
+/// blank, or one of `=+;&|()<>}`, such as `$`, `{` or a glob). A name cut short by an expansion
+/// (`NODE_$X`) reads as `NODE_` alone, which is not listed.
+fn node_env_unlisted<S: AsRef<str>>(text: &str, inherited: impl IntoIterator<Item = S>) -> bool {
+    if node_inherited_unlisted(inherited) {
+        return true;
+    }
+    let plain: String = text
+        .replace("\\\n", "")
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect();
+    plain.match_indices("NODE_").any(|(at, _)| {
+        let rest = &plain[at..];
+        let len = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let ends = rest[len..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || "=+;&|()<>}".contains(c));
+        !(NODE_ENV_HARMLESS.contains(&&rest[..len]) && ends)
     })
 }
 
