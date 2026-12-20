@@ -480,6 +480,114 @@ pub(super) fn review_rounds_arg(args: &Value) -> Result<Option<Value>, DoorError
     }
 }
 
+/// Issue 2491: `pending add`'s `limit` and `head`, given together or not at all: the review
+/// finding a yes accepts as a known limit of `task`, and the full head it accepts it for. The
+/// context field `accepts_limit` (`task`, `finding`, `head` lower-cased) that the close reads;
+/// `None` when neither is given.
+pub(super) fn accepts_limit_arg(args: &Value, task: &str) -> Result<Option<Value>, DoorError> {
+    let text = |name: &str| -> Result<Option<&str>, DoorError> {
+        match args.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(t)) => Ok(Some(t)),
+            Some(_) => Err(usage(format!("the argument {name} is text"))),
+        }
+    };
+    let (limit, head) = match (text("limit")?, text("head")?) {
+        (None, None) => return Ok(None),
+        (Some(l), Some(h)) => (l, h),
+        _ => return Err(usage("limit and head are given together, or neither")),
+    };
+    if limit.trim().is_empty() || limit.contains(['\n', '\r']) {
+        return Err(usage(
+            "limit is the review finding, one line of text, not blank",
+        ));
+    }
+    if head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(usage(
+            "head is the full 40-character head the yes accepts the limit for",
+        ));
+    }
+    Ok(Some(json!({
+        "task": task, "finding": limit, "head": head.to_ascii_lowercase(),
+    })))
+}
+
+/// Issue 2491: refuses an add of `question` for `task` that would leave an entry holding
+/// `accepts_limit` with words that are not makibad's own, or change what one accepts. `limit` is
+/// the add's own `accepts_limit`, `plain` whether it gives plain words. With `limit`, the question
+/// is makibad's form word for word, no plain words are given, and an entry of the same question
+/// still open or escalated is one that already holds exactly that `accepts_limit` (an entry is
+/// never turned into one, and its full head never changes). Without it, no plain words are given
+/// to an entry of the same question that holds one.
+pub(super) fn limit_words_kept(
+    c: &Connection,
+    task: &str,
+    question: &str,
+    limit: Option<&Value>,
+    plain: bool,
+) -> Result<(), DoorError> {
+    let held: Option<(i64, Option<String>)> = c
+        .query_row(
+            "SELECT p.id, json_extract(p.context_json, '$.accepts_limit') FROM pending p
+               JOIN runs r ON r.id = p.run_id
+              WHERE r.task_id = ?1 AND p.kind = 'question' AND p.question = ?2
+                AND p.status IN ('open', 'escalated') AND p.prompt_text IS NULL
+              ORDER BY p.id DESC LIMIT 1",
+            params![task, question],
+            |r| r.try_into(),
+        )
+        .optional()
+        .map_err(internal)?;
+    let stored = held.as_ref().and_then(|(id, s)| {
+        s.as_deref()
+            .map(|s| (*id, serde_json::from_str::<Value>(s).unwrap_or(Value::Null)))
+    });
+    let words = "makibad words an entry that accepts a known limit itself";
+    let Some(limit) = limit else {
+        if plain && let Some((id, _)) = stored {
+            return Err(refuse(
+                ErrorKind::Usage,
+                format!("pending entry {id} accepts a known limit: it takes no plain words"),
+                words,
+            ));
+        }
+        return Ok(());
+    };
+    let expected = landed_limit_question(
+        task,
+        limit["head"].as_str().unwrap_or_default(),
+        limit["finding"].as_str().unwrap_or_default(),
+    );
+    if question != expected {
+        return Err(refuse(
+            ErrorKind::Usage,
+            "with limit and head, the question is makibad's form word for word",
+            format!("ask {expected:?}"),
+        ));
+    }
+    if plain {
+        return Err(refuse(
+            ErrorKind::Usage,
+            "an entry that accepts a known limit takes no plain words",
+            words,
+        ));
+    }
+    match (held, stored) {
+        (None, _) => Ok(()),
+        (Some(_), Some((_, s))) if s == *limit => Ok(()),
+        (Some((id, _)), Some(_)) => Err(refuse(
+            ErrorKind::Conflict,
+            format!("pending entry {id} accepts the known limit for another head or finding"),
+            "withdraw it and ask again",
+        )),
+        (Some((id, _)), None) => Err(refuse(
+            ErrorKind::Conflict,
+            format!("pending entry {id} asks the same question without accepting a known limit"),
+            "withdraw it and ask again with limit and head: only a new entry accepts one",
+        )),
+    }
+}
+
 /// `pending add`'s `review_kind` (Issue 1651): which rounds `review_rounds` counts; `None` when it
 /// is not given, which an entry reads as diff.
 pub(super) fn review_kind_arg(args: &Value) -> Result<Option<&str>, DoorError> {
@@ -920,7 +1028,8 @@ pub(super) fn missing_plain(c: &Connection, id: i64) -> Result<(), DoorError> {
     let Some((false, context)) = row else {
         return Ok(());
     };
-    if context.plain().is_some() {
+    // Issue 2491: makibad words an entry that accepts a known limit itself.
+    if context.plain().is_some() || context.accepts_limit().is_some() {
         return Ok(());
     }
     Err(refuse(

@@ -444,6 +444,11 @@ own.shell_step.if_yes	When makibad sees it done, it takes this off your list and
 own.shell_step.if_no	It stays on your list until it is done or the secretary withdraws it. Nothing is done for you.
 own.shell_step.recommend	Type it when you can.
 own.shell_step.why	{why}
+own.landed_limit.question	Accept the review finding shown below as a known limit of task {task}, and close the task as completed once head {head} lands by your own merge?
+own.landed_limit.if_yes	Once head {head} of task {task} has landed by your own merge, the task closes as completed with this finding recorded as its known limit, and you are not asked again. If another head lands, or makibad merges it, you are asked again.
+own.landed_limit.if_no	Nothing is recorded: the task stays open and the finding is not accepted.
+own.landed_limit.recommend	No recommendation.
+own.landed_limit.why	Only you accept a review finding as a known limit of a task.
 setup.approve	Approve this repository
 setup.owner	The secretary may then register and fetch every repository of {x}
 setup.host.npm	{path} downloads packages from it ({n})
