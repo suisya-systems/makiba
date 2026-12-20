@@ -307,12 +307,18 @@ fn setup_after_checked(args: &Value, record: &mut Value) -> Result<(), DoorError
         }
         _ => return Err(bad("the trust list is not a list")),
     };
+    // Issue 2396: where the trust list is put; a record with none says `.github/`.
+    let trust_file = match &pull["trust_file"] {
+        Value::Null => Value::Null,
+        Value::String(p) if super::design_approval::TRUST_FILES.contains(&p.as_str()) => json!(p),
+        _ => return Err(bad("the trust list's place is not one of makiba's")),
+    };
     let line = match super::setup::text(pull, "line") {
         l @ ("missing" | "unknown" | "present") => l,
         _ => return Err(bad("the signers line is missing, unknown or present")),
     };
     record["commit"] = commit.into();
-    record["pull"] = json!({"trust_list": trust_list, "signers": signers, "line": line});
+    record["pull"] = json!({"trust_list": trust_list, "trust_file": trust_file, "signers": signers, "line": line});
     Ok(())
 }
 

@@ -310,8 +310,9 @@ struct Ready {
     workflows: Vec<String>,
     /// A file listed shows CI ([`ci_file`]).
     ci_files: bool,
-    /// `.github/acceptance-check`: its text or the error of its read, when it is listed.
-    check: Option<Result<String, String>>,
+    /// Issue 2396: each acceptance check file listed (`gate::REPO_CHECKS`: `.github/` and
+    /// `.makiba/`), with its text or the error of its read.
+    check: Vec<(&'static str, Result<String, String>)>,
     /// The file list is whole, so what it does not name is not there.
     whole: bool,
     /// The workflows only publish ([`only_publishes`]).
@@ -381,13 +382,29 @@ impl Ready {
         } else {
             "unknown"
         };
-        let acceptance = match &self.check {
-            Some(Ok(text)) => {
-                let named = text.lines().filter(|l| !l.trim().is_empty()).count();
-                if named == 1 { "found" } else { "missing" }
+        // Issue 2396: as makibad reads the places: one unreadable place leaves it unknown, each
+        // place names one check, and two places name the same one.
+        let acceptance = if self.check.is_empty() {
+            listed(false)
+        } else if self.check.iter().any(|(_, r)| r.is_err()) {
+            "unknown"
+        } else {
+            let names: BTreeSet<&str> = self
+                .check
+                .iter()
+                .flat_map(|(_, r)| r.iter().flat_map(|t| t.lines()))
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            let one_each = self.check.iter().all(|(_, r)| {
+                r.as_ref()
+                    .is_ok_and(|t| t.lines().filter(|l| !l.trim().is_empty()).count() == 1)
+            });
+            if one_each && names.len() == 1 {
+                "found"
+            } else {
+                "missing"
             }
-            Some(Err(_)) => "unknown",
-            None => listed(false),
         };
         let reads = match &self.branch.protection {
             Ok(Protection::Hidden(_)) => "missing",
@@ -451,6 +468,11 @@ pub(super) fn only_publishes(
         }
     }
     Some(true)
+}
+
+/// Issue 2396: one of `places` (a list's files, as makibad reads them) is in `files`.
+fn in_a_place(files: &[&str], places: &[&str]) -> bool {
+    places.iter().any(|p| files.contains(p))
 }
 
 /// A workflow file: directly under `.github/workflows/`, `.yml` or `.yaml`.
@@ -547,35 +569,51 @@ fn ready_lines(
             "GitHub's file list is cut short: is there a CI workflow under {WORKFLOWS}?"
         ));
     }
-    match &ready.check {
-        // As the gate reads it (`gate::repo_check`): the lines that are not blank, trimmed.
-        Some(Ok(text)) => {
-            let names: Vec<&str> = text
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .collect();
-            lines.push(match names[..] {
-                [check] => format!(
-                    "{ACCEPTANCE_CHECK}: {}. That check must pass at a test-first pull request's newest commit. If it did not run there, or {WORKFLOWS} differs from the base, the pull request {FAILED_THEN_PASSED}",
-                    shown(check)
-                ),
-                _ => format!(
-                    "{ACCEPTANCE_CHECK}: must name exactly one check, found {}. No test-first pull request passes until it does",
-                    names.len()
-                ),
-            });
+    // Issue 2396: each place found, named, as makibad reads them.
+    let mut all_names = BTreeSet::new();
+    for (place, read) in &ready.check {
+        match read {
+            // As the gate reads it (`gate::repo_check`): the lines that are not blank, trimmed.
+            Ok(text) => {
+                let names: Vec<&str> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                all_names.extend(names.iter().copied());
+                lines.push(match names[..] {
+                    [check] => format!(
+                        "{place}: {}. That check must pass at a test-first pull request's newest commit. If it did not run there, or {WORKFLOWS} differs from the base, the pull request {FAILED_THEN_PASSED}",
+                        shown(check)
+                    ),
+                    _ => format!(
+                        "{place}: must name exactly one check, found {}. No test-first pull request passes until it does",
+                        names.len()
+                    ),
+                });
+            }
+            Err(e) => questions.push(format!(
+                "{place}: cannot read it from GitHub ({}); which check does it name?",
+                shown(e)
+            )),
         }
-        Some(Err(e)) => questions.push(format!(
-            "{ACCEPTANCE_CHECK}: cannot read it from GitHub ({}); which check does it name?",
-            shown(e)
-        )),
-        None if ready.whole => lines.push(format!(
-            "{ACCEPTANCE_CHECK}: none (optional). A test-first pull request {FAILED_THEN_PASSED}"
-        )),
-        None => questions.push(format!(
-            "GitHub's file list is cut short: is there a {ACCEPTANCE_CHECK}?"
-        )),
+    }
+    if ready.check.len() > 1 && all_names.len() > 1 {
+        lines.push(format!(
+            "{}: the places name different checks. No test-first pull request passes until they name the same one",
+            super::gate::REPO_CHECKS.join(" and ")
+        ));
+    }
+    if ready.check.is_empty() {
+        if ready.whole {
+            lines.push(format!(
+                "{ACCEPTANCE_CHECK}: none (optional). A test-first pull request {FAILED_THEN_PASSED}"
+            ));
+        } else {
+            questions.push(format!(
+                "GitHub's file list is cut short: is there a {ACCEPTANCE_CHECK}?"
+            ));
+        }
     }
     let error = match &goals {
         Ok(v) => match (v["status"].as_str(), v["clauses"].as_array()) {
@@ -658,20 +696,22 @@ fn read_github(
         .map(|p| p.to_string())
         .collect();
     workflows.sort();
-    let check = files.contains(&ACCEPTANCE_CHECK).then(|| {
-        let path = format!(
-            "repos/{repo}/contents/{ACCEPTANCE_CHECK}?ref={}",
-            path_part(&branch)
-        );
-        api(&[
-            "api",
-            "--hostname",
-            "github.com",
-            "-H",
-            "Accept: application/vnd.github.raw",
-            &path,
-        ])
-    });
+    let check: Vec<(&'static str, Result<String, String>)> = super::gate::REPO_CHECKS
+        .into_iter()
+        .filter(|p| files.contains(p))
+        .map(|place| {
+            let path = format!("repos/{repo}/contents/{place}?ref={}", path_part(&branch));
+            let read = api(&[
+                "api",
+                "--hostname",
+                "github.com",
+                "-H",
+                "Accept: application/vnd.github.raw",
+                &path,
+            ]);
+            (place, read)
+        })
+        .collect();
     let protected = readiness(gh, repo, &branch, cancel);
     // A required check, as another CI service's file, keeps the rules for CI: nothing to read.
     let publishes = if whole && !required(&protected) {
@@ -698,10 +738,11 @@ fn read_github(
         whole,
         publishes: publishes == Some(true),
         unread: publishes.is_none(),
-        trust_list: !whole || files.contains(&super::design_approval::TRUST_FILE),
-        trust_listed: files.contains(&super::design_approval::TRUST_FILE),
-        check_paths: files.contains(&super::landing::CHECK_FILE),
-        serial_folders: files.contains(&super::serial::FOLDERS_FILE),
+        // Issue 2396: a list in either of its places (`.github/` or `.makiba/`) is there.
+        trust_list: !whole || in_a_place(&files, &super::design_approval::TRUST_FILES),
+        trust_listed: in_a_place(&files, &super::design_approval::TRUST_FILES),
+        check_paths: in_a_place(&files, &super::landing::CHECK_FILES),
+        serial_folders: in_a_place(&files, &super::serial::FOLDERS_FILES),
         can_push: info["permissions"]["push"].as_bool(),
         test_folders: test_folders(&files),
         tools: crate::agents::tool_groups::recognise(&files),
@@ -1034,6 +1075,9 @@ pub(super) struct Reading {
     /// Issue 2327: whether the project's `repository_mode` is still to be chosen.
     choose_mode: bool,
     trust_list: bool,
+    /// Issue 2396: where a trust list the pull request adds is put: `.makiba/` under `limits`,
+    /// else `.github/`.
+    trust_place: &'static str,
     /// What the pull request of Issue 1869 needs from the read: the file list is whole, its test
     /// folders, and the signers file's object id.
     whole: bool,
@@ -1292,6 +1336,11 @@ pub(super) fn read_proposal(
         }),
         choose_mode,
         trust_list,
+        trust_place: if limits {
+            super::design_approval::TRUST_FILES[1]
+        } else {
+            TRUST_FILE
+        },
         whole,
         test_folders,
         signers,
@@ -1354,7 +1403,7 @@ pub(super) fn read_kept(
         } else {
             "missing"
         };
-        record["pull"] = json!({"trust_list": trust, "signers": reading.signers, "line": line});
+        record["pull"] = json!({"trust_list": trust, "trust_file": reading.trust_place, "signers": reading.signers, "line": line});
     }
     Ok((record, reading.ci_words))
 }
@@ -1415,8 +1464,21 @@ fn landing_changes(branch: &str, trust_list: bool, line: bool) -> String {
 
 /// [`landing_changes`] of the files a pull request writes.
 fn files_change(branch: &str, files: &[PullFile]) -> String {
-    let has = |path| files.iter().any(|f| f.path == path);
-    landing_changes(branch, has(TRUST_FILE), has(SIGNERS_FILE))
+    let has = |path: &str| files.iter().any(|f| f.path == path);
+    landing_changes(
+        branch,
+        super::design_approval::TRUST_FILES.into_iter().any(has),
+        has(SIGNERS_FILE),
+    )
+}
+
+/// Issue 2396: the place of the trust list a kept `pull` record adds: one of
+/// `design_approval::TRUST_FILES`; a record with none says `.github/`, as before.
+pub(super) fn trust_place_of(pull: &Value) -> &'static str {
+    super::design_approval::TRUST_FILES
+        .into_iter()
+        .find(|p| pull["trust_file"].as_str() == Some(p))
+        .unwrap_or(TRUST_FILE)
 }
 
 /// What the kept pull request adds, in words; None when the record holds none.
@@ -1428,7 +1490,7 @@ fn pull_adds(record: &Value) -> Option<String> {
     let mut adds = Vec::new();
     if let Some(list) = pull["trust_list"].as_array() {
         let list: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
-        adds.push(format!("{TRUST_FILE} ({})", list.join(", ")));
+        adds.push(format!("{} ({})", trust_place_of(pull), list.join(", ")));
     }
     match text(pull, "line") {
         "missing" => adds.push(format!("the approval key's line to {SIGNERS_FILE}")),
@@ -1591,7 +1653,8 @@ fn apply_after(
         Ok(files) if files.is_empty() => {
             let _ = writeln!(
                 out,
-                "Nothing to add for {k}: {TRUST_FILE} is there and the approval key's line is there already."
+                "Nothing to add for {k}: {} is there and the approval key's line is there already.",
+                trust_place_of(&record["pull"])
             );
             Ok(())
         }
@@ -1628,7 +1691,7 @@ fn kept_pull_files(gh: &str, record: &Value, offer: &Offer) -> Result<Vec<PullFi
             .filter_map(Value::as_str)
             .map(String::from)
             .collect();
-        files.push(trust_file(&list));
+        files.push(trust_file(&list, trust_place_of(pull)));
     }
     let (content, sha) = match pull["signers"].as_str() {
         None => (String::new(), None),
@@ -1836,10 +1899,11 @@ fn pull_files(
     branch: &str,
     // The file list is whole, the trust list is there, the test folders, the signers file's id.
     reading: (bool, bool, &[String], Option<&str>),
+    trust_place: &'static str,
     offer: &Offer,
     questions: &mut Vec<String>,
 ) -> (String, Vec<PullFile>) {
-    let files = missing_files(gh, repo, branch, reading, offer, questions);
+    let files = missing_files(gh, repo, branch, reading, trust_place, offer, questions);
     if files.is_empty() {
         return (String::new(), files);
     }
@@ -1885,6 +1949,7 @@ fn missing_files(
     repo: &str,
     branch: &str,
     reading: (bool, bool, &[String], Option<&str>),
+    trust_place: &'static str,
     offer: &Offer,
     questions: &mut Vec<String>,
 ) -> Vec<PullFile> {
@@ -1895,7 +1960,7 @@ fn missing_files(
     let api = |args: &[&str]| run_gh(gh, args, &AtomicBool::new(false)).map_err(gh_error);
     let mut files = Vec::new();
     if !trust_list {
-        files.push(trust_file(&proposed_trust_list(folders)));
+        files.push(trust_file(&proposed_trust_list(folders), trust_place));
     }
     match &offer.signer {
         Err(e) => questions.push(format!("approval key: {}; run makiba up first", shown(e))),
@@ -1987,12 +2052,12 @@ fn proposed_trust_list(folders: &[String]) -> Vec<String> {
 }
 
 /// The trust list file of `list`, made new.
-fn trust_file(list: &[String]) -> PullFile {
+fn trust_file(list: &[String], place: &'static str) -> PullFile {
     PullFile {
-        path: TRUST_FILE,
+        path: place,
         content: format!("{TRUST_HEADER}{}\n", list.join("\n")),
         sha: None,
-        words: format!("{TRUST_FILE} ({})", shown(&list.join(", "))),
+        words: format!("{place} ({})", shown(&list.join(", "))),
     }
 }
 
@@ -2140,6 +2205,7 @@ pub fn run_offering(
         choose,
         choose_mode,
         trust_list,
+        trust_place,
         whole,
         test_folders,
         signers,
@@ -2156,6 +2222,7 @@ pub fn run_offering(
             repo,
             &branch,
             (whole, trust_list, &test_folders, signers.as_deref()),
+            trust_place,
             o,
             &mut questions,
         ),

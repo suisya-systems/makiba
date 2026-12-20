@@ -1965,7 +1965,12 @@ fn setups(c: &Ctx) -> Vec<Value> {
                 let line = text(&pull["line"]);
                 let mut files = Vec::new();
                 if pull["trust_list"].is_array() {
-                    files.push(".github/trust-paths");
+                    // Issue 2396: where the pull request puts it (`.makiba/` under `limits`).
+                    files.push(if pull["trust_file"] == ".makiba/trust-paths" {
+                        ".makiba/trust-paths"
+                    } else {
+                        ".github/trust-paths"
+                    });
                 }
                 if line != "present" {
                     files.push(".github/acceptance-approvers");
