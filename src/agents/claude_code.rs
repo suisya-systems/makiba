@@ -284,6 +284,56 @@ pub fn print_usage(out: &str) -> Vec<super::UsageCall> {
     usage_calls(out)
 }
 
+/// The model calls of the one result object that `claude -p --output-format json` printed, `out`
+/// (Issue 2489): one call for each model of its `modelUsage`, else one for its top-level `usage`
+/// under the model `unknown`. A call's id is the result's `session_id` (else `uuid`) and the
+/// model, so two results never share one; a result with neither id, or with no counts, or text
+/// that is not such an object (a call cut short), gives none. The result gives no time: `at` is
+/// empty.
+pub fn result_usage(out: &str) -> Vec<super::UsageCall> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(out.trim()) else {
+        return Vec::new();
+    };
+    let Some(base) = v["session_id"].as_str().or_else(|| v["uuid"].as_str()) else {
+        return Vec::new();
+    };
+    let call = |model: &str, u: &serde_json::Value, keys: [&str; 4]| {
+        let n = |k: &str| u.get(k).and_then(serde_json::Value::as_i64);
+        let counts = keys.map(n);
+        counts
+            .iter()
+            .any(Option::is_some)
+            .then(|| super::UsageCall {
+                id: format!("{base}:{model}"),
+                model: model.to_string(),
+                input: counts[0],
+                output: counts[1],
+                cache_write: counts[2],
+                cache_read: counts[3],
+                at: String::new(),
+            })
+    };
+    if let Some(models) = v["modelUsage"].as_object() {
+        let keys = [
+            "inputTokens",
+            "outputTokens",
+            "cacheCreationInputTokens",
+            "cacheReadInputTokens",
+        ];
+        return models
+            .iter()
+            .filter_map(|(model, u)| call(model, u, keys))
+            .collect();
+    }
+    let keys = [
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ];
+    call("unknown", &v["usage"], keys).into_iter().collect()
+}
+
 /// The message ids the channel notices of the last `TRANSCRIPT_TAIL` bytes of the transcript at
 /// `path` open, each with its line's time, oldest first (Issue 2298); `None` when it cannot be
 /// read. A channel notice is a main-chain `user` line with `isMeta` true and `origin.kind`
