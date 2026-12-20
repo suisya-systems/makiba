@@ -465,7 +465,9 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         left_out: left_out(status),
     };
     let (band, failures) = failures(&c);
-    let (ranges, others, others_more) = ranges(&c);
+    let (mut ranges, others, others_more) = ranges(&c);
+    // Issue 2482: the tokens and cost of each range's tasks, where the status read has usage.
+    crate::screen_usage::add_to_ranges(status, &mut ranges, words);
     let ready = ready(&c);
     let one_off = one_off(&c);
     let pull_requests = pull_requests(&c);
@@ -566,6 +568,10 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     // Issue 1729: a status read that has none (an older one) gives none.
     if status["settings"].is_array() {
         model["settings"] = settings_part(&c);
+    }
+    // Issue 2482: the tokens and their cost at the person's prices, only where some are recorded.
+    if let Some(usage) = crate::screen_usage::part(status, words) {
+        model["usage"] = usage;
     }
     age_words(&c, &mut model);
     model

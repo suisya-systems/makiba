@@ -648,3 +648,9 @@ setup.req.github_changes.limits	マージモード acceptance では、テスト
 setup.req.github_reads.name	ブランチ保護の読み取り
 setup.req.github_reads.adapt	管理者権限がないと GitHub は読み取りを拒む（403）ため、必須チェックが見えず、外されたチェックにも気づけません
 setup.req.github_reads.limits	管理者権限がないと GitHub は読み取りを拒む（403）ため、必須チェックが見えず、外されたチェックにも気づけません
+usage.heading	トークンとコスト
+usage.overhead	オーバーヘッド
+usage.at_api_prices	API 価格換算
+usage.cost	{cost}（API 価格換算）
+usage.cost_unknown	コスト不明（{why}）
+usage.cache_share	{n}% をキャッシュから提供

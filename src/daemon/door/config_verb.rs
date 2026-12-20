@@ -95,6 +95,14 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
         }
         return door_list_setting(w, key, actor, action, args);
     }
+    // Issue 2482: the person's price table for the cost of the recorded tokens, with no screen row.
+    if key == crate::daemon::usage::PRICES_KEY {
+        let action = str_arg(args, "action")?;
+        if !["get", "set"].contains(&action) {
+            return Err(usage(format!("action is get or set, not {action:?}")));
+        }
+        return usage_prices(w, actor, action, args);
+    }
     // Issue 2424: a project's dependency fetch command, with no screen row yet.
     if key == crate::daemon::deps_fetch::KEY {
         let action = str_arg(args, "action")?;
@@ -499,6 +507,42 @@ fn door_list_setting(
     )
     .map_err(internal)?;
     Ok(json!({"key": key, "project": project, "value": value}))
+}
+
+/// `config get|set usage_prices` (Issue 2482): the price per million tokens of each model and
+/// kind, as JSON (`usage::prices_value`); an empty value clears it. Only the person sets it.
+fn usage_prices(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = crate::daemon::usage::PRICES_KEY;
+    if args
+        .get("project")
+        .and_then(Value::as_str)
+        .is_some_and(|p| !p.is_empty())
+    {
+        return Err(usage(format!("{key} is the organization's: no --project")));
+    }
+    if action == "get" {
+        let v = super::language::get(w.conn(), "", key)
+            .map_err(internal)?
+            .filter(|v| !v.is_empty());
+        return Ok(json!({"key": key, "project": "", "value": v}));
+    }
+    if actor != crate::spec::AGENT_PERSON {
+        return Err(refuse(
+            ErrorKind::Denied,
+            format!("only the person sets {key}, with the person key"),
+            format!("the person runs makiba config set {key} in their own shell"),
+        ));
+    }
+    let value = crate::daemon::usage::prices_value(str_arg(args, "value")?).map_err(usage)?;
+    write_event(
+        w,
+        "config_set",
+        actor,
+        None,
+        &json!({"project": "", "key": key, "value": value}),
+    )
+    .map_err(internal)?;
+    Ok(json!({"key": key, "project": "", "value": value}))
 }
 
 /// `config get|set deps_fetch --project <slug>` (Issue 2424): the command makibad runs on the host

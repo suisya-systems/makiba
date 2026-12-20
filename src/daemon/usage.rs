@@ -403,7 +403,88 @@ fn outstanding(w: &StateWriter) -> Result<Vec<Folder>> {
 }
 
 /// The kinds a sum names, in the order they are shown.
-const KINDS: [&str; 4] = ["input", "output", "cache_write", "cache_read"];
+pub const KINDS: [&str; 4] = ["input", "output", "cache_write", "cache_read"];
+
+/// The key of the person's price table (`config`, the organization's; Issue 2482).
+pub const PRICES_KEY: &str = "usage_prices";
+
+/// The price table a `config set usage_prices` value spells, as one line of JSON: an object of
+/// models, each an object with a price per million tokens (a number, not negative) for each of
+/// the four kinds and no other key. An empty value clears the table. The `Err` is the reason.
+pub fn prices_value(text: &str) -> std::result::Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    let v: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| format!("{PRICES_KEY} is JSON: an object of models ({e})"))?;
+    let models = v
+        .as_object()
+        .ok_or_else(|| format!("{PRICES_KEY} is a JSON object of models, not {text}"))?;
+    for (model, prices) in models {
+        let kinds = prices.as_object().ok_or_else(|| {
+            format!("{PRICES_KEY}: model {model:?} is an object with a price for each of {KINDS:?}")
+        })?;
+        for k in kinds.keys() {
+            if !KINDS.contains(&k.as_str()) {
+                return Err(format!(
+                    "{PRICES_KEY}: model {model:?} has the key {k:?}; the kinds are {KINDS:?}"
+                ));
+            }
+        }
+        for k in KINDS {
+            match kinds.get(k).and_then(serde_json::Value::as_f64) {
+                Some(n) if n.is_finite() && n >= 0.0 => {}
+                _ => {
+                    return Err(format!(
+                        "{PRICES_KEY}: model {model:?} needs {k:?}, a number of 0 or more \
+                         (the price per million tokens)"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(v.to_string())
+}
+
+/// The price table the person set, `null` when none.
+pub fn prices(c: &rusqlite::Connection) -> rusqlite::Result<serde_json::Value> {
+    let v = crate::daemon::language::get(c, "", PRICES_KEY)?.unwrap_or_default();
+    Ok(serde_json::from_str(&v).unwrap_or(serde_json::Value::Null))
+}
+
+/// `usage.days` of the status read: the sums of every recorded call by the day of its time in the
+/// host's local time zone and its model, `{day, model, input, output, cache_write, cache_read,
+/// calls, unknown}`; `day` is null for a time SQLite cannot read.
+fn days(c: &rusqlite::Connection) -> rusqlite::Result<Vec<serde_json::Value>> {
+    let mut q = c.prepare(
+        "SELECT date(at, 'localtime') AS day, model, COUNT(*),
+                COALESCE(SUM(input), 0), COUNT(input),
+                COALESCE(SUM(output), 0), COUNT(output),
+                COALESCE(SUM(cache_write), 0), COUNT(cache_write),
+                COALESCE(SUM(cache_read), 0), COUNT(cache_read)
+         FROM usage_calls GROUP BY day, model ORDER BY day IS NULL, day, model",
+    )?;
+    let mut out = Vec::new();
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let calls: i64 = r.get(2)?;
+        let mut sums = [0i64; 4];
+        let mut unknown = Vec::new();
+        for k in 0..4 {
+            sums[k] = r.get(3 + 2 * k)?;
+            if r.get::<_, i64>(4 + 2 * k)? < calls {
+                unknown.push(KINDS[k]);
+            }
+        }
+        out.push(serde_json::json!({
+            "day": r.get::<_, Option<String>>(0)?, "model": r.get::<_, String>(1)?,
+            "input": sums[0], "output": sums[1], "cache_write": sums[2], "cache_read": sums[3],
+            "calls": calls, "unknown": unknown,
+        }));
+    }
+    Ok(out)
+}
 
 /// `usage` of `makiba status --json` (Issue 2407): `{tasks: [{task_id, by_role, input, output,
 /// cache_write, cache_read, calls, unknown}], overhead: {by_role, input, ..., unknown}}`, each
@@ -508,7 +589,9 @@ pub fn read_json(c: &rusqlite::Connection) -> rusqlite::Result<Option<serde_json
             None => overhead = v,
         }
     }
-    Ok(Some(json!({"tasks": tasks, "overhead": overhead})))
+    // Issue 2482: the person's prices and the calls by day, for the screen's cost.
+    Ok(Some(json!({"tasks": tasks, "overhead": overhead,
+                   "prices": prices(c)?, "days": days(c)?})))
 }
 
 fn read_of(w: &StateWriter, path: &str) -> Result<Option<Cursor>> {

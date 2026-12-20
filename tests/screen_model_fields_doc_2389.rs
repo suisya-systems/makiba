@@ -55,6 +55,16 @@ fn models() -> Vec<Value> {
          "kind": "not_ready", "reason": "blocked",
          "blocked_by": [{"repo": "example-org/weft", "issue": 41, "open": true, "alone": true}]}
     ]);
+    // Issue 2482: recorded tokens, so the `usage` fields are sent.
+    let row = json!({"role": "worker", "model": "m", "input": 1, "output": 1, "cache_write": 1,
+                     "cache_read": 1, "calls": 1, "unknown": []});
+    let part = json!({"by_role": [row], "input": 1, "output": 1, "cache_write": 1,
+                      "cache_read": 1, "calls": 1, "unknown": []});
+    let mut task = part.clone();
+    task["task_id"] = json!("r1-10");
+    status["usage"] = json!({"tasks": [task], "overhead": part, "prices": null,
+        "days": [{"day": "2026-11-24", "model": "m", "input": 1, "output": 1, "cache_write": 1,
+                  "cache_read": 1, "calls": 1, "unknown": []}]});
     vec![screen::model(&status, NOW_MS, &Words::new("en"))]
 }
 
