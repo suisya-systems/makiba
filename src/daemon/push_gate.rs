@@ -86,33 +86,60 @@ pub(super) struct Waiting<'a> {
 /// is never rewritten, and a job that tried another head made it stale. The id of the entry of
 /// `head`, if one is open.
 pub(super) fn withdraw_others(w: &StateWriter, task: &str, head: &str) -> Result<Option<i64>> {
-    let c = w.conn();
-    let open: Vec<(i64, Option<String>)> = {
-        let mut q = c.prepare(
-            "SELECT p.id, json_extract(p.context_json, '$.push_gate.head')
-             FROM pending p JOIN runs r ON r.id = p.run_id
-             WHERE r.task_id = ?1 AND p.status IN ('open', 'escalated')
-               AND json_valid(p.context_json)
-               AND json_extract(p.context_json, '$.stop_line') = ?2
-             ORDER BY p.id",
-        )?;
-        q.query_map(params![task, LINE], |r| r.try_into())?
-            .collect::<rusqlite::Result<_>>()?
-    };
     let mut kept = None;
-    for (id, h) in &open {
+    for (id, h) in open_entries(w.conn(), task)? {
         if h.as_deref() == Some(head) {
-            kept = Some(*id);
+            kept = Some(id);
             continue;
         }
-        c.execute(
-            "UPDATE pending SET status = 'withdrawn',
-               context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
-             WHERE id = ?1",
-            [id],
-        )?;
+        withdraw(w, id)?;
     }
     Ok(kept)
+}
+
+/// Withdraws each open or escalated gate entry of `task` whose head is one of `heads`.
+pub(super) fn withdraw_heads(w: &StateWriter, task: &str, heads: &[String]) -> Result<()> {
+    if heads.is_empty() {
+        return Ok(());
+    }
+    for (id, h) in open_entries(w.conn(), task)? {
+        if h.is_some_and(|h| heads.contains(&h)) {
+            withdraw(w, id)?;
+        }
+    }
+    Ok(())
+}
+
+/// The heads of the open or escalated gate entries of `task`.
+pub(super) fn waiting_heads(c: &Connection, task: &str) -> rusqlite::Result<Vec<String>> {
+    Ok(open_entries(c, task)?
+        .into_iter()
+        .filter_map(|(_, h)| h)
+        .collect())
+}
+
+/// The open or escalated gate entries of `task`: id and head, in order.
+fn open_entries(c: &Connection, task: &str) -> rusqlite::Result<Vec<(i64, Option<String>)>> {
+    let mut q = c.prepare(
+        "SELECT p.id, json_extract(p.context_json, '$.push_gate.head')
+         FROM pending p JOIN runs r ON r.id = p.run_id
+         WHERE r.task_id = ?1 AND p.status IN ('open', 'escalated')
+           AND json_valid(p.context_json)
+           AND json_extract(p.context_json, '$.stop_line') = ?2
+         ORDER BY p.id",
+    )?;
+    q.query_map(params![task, LINE], |r| r.try_into())?
+        .collect()
+}
+
+fn withdraw(w: &StateWriter, id: i64) -> Result<()> {
+    w.conn().execute(
+        "UPDATE pending SET status = 'withdrawn',
+           context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
+         WHERE id = ?1",
+        [id],
+    )?;
+    Ok(())
 }
 
 /// The person is asked about `w.head`, in the transaction of the job's end. The id of the entry

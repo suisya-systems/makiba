@@ -152,9 +152,11 @@ struct Before {
     /// paths, which the job's record (`check_change_first`) keeps for the merge order.
     refused_first: std::cell::RefCell<Option<(String, String, Vec<String>)>>,
     /// Issue 2402: set by the job's thread once it knows the head it would send, before the checks
-    /// that may refuse it: `finish` withdraws a gate entry of another head of the task, whatever
-    /// the job's end.
+    /// that may refuse it (`stale_gate_heads` reads it).
     candidate: std::cell::RefCell<Option<String>>,
+    /// Issue 2402: set by the job's thread when it ends: the heads of `gate_heads` that the head
+    /// it tried supersedes, whose entries `finish` withdraws.
+    stale: std::cell::RefCell<Vec<String>>,
     /// Issue 2010: the known private strings (`private_strings::read`), read when the job starts,
     /// or why they cannot be, which refuses the job. `None` only where no pass started the job
     /// (this module's own tests): nothing is known then.
@@ -168,6 +170,9 @@ struct Before {
     limits: bool,
     /// Issue 2402: the heads of the task's branch the person said yes to (`push_gate::passed`).
     passed: BTreeSet<String>,
+    /// Issue 2402: the heads of the task's open gate entries, read when the job starts
+    /// (`push_gate::waiting_heads`).
+    gate_heads: Vec<String>,
 }
 
 /// Issue 1558: the run's current pull request as read when the job starts, with what the `pr`
@@ -336,6 +341,7 @@ impl Before {
             unjudged: Default::default(),
             refused_first: Default::default(),
             candidate: Default::default(),
+            stale: Default::default(),
             // Set by the pass that starts the job (`Push::private_strings`).
             private: None,
             tracked: super::tracked_files::Ledger::read(c, task)?,
@@ -353,6 +359,7 @@ impl Before {
                     None => BTreeSet::new(),
                 }
             },
+            gate_heads: super::push_gate::waiting_heads(c, task)?,
         })
     }
 }
@@ -1265,6 +1272,29 @@ fn git_in(dir: &Path, args: &[&str], input: String) -> std::result::Result<Strin
             String::from_utf8_lossy(&out.stderr).trim()
         ))
     }
+}
+
+/// Issue 2402: the heads of the task's open gate entries (`Before::gate_heads`) that the head the
+/// job tried supersedes, under `limits`, whatever the job's end but a wait of its own: each that is
+/// not that head and does not descend from it. A waiting merge of the base onto the tried head
+/// stays answerable; a head the repository does not hold (a rebuilt branch) is superseded.
+fn stale_gate_heads(dir: &Path, j: &Job, outcome: &Outcome) -> Vec<String> {
+    if !j.before.limits || matches!(outcome, Ok(Done::AwaitsPerson { .. } | Done::Waits { .. })) {
+        return Vec::new();
+    }
+    let tried = match outcome {
+        Ok(Done::NotPushed { head, .. }) => Some(head.clone()),
+        _ => j.before.candidate.borrow().clone(),
+    };
+    let Some(tried) = tried else {
+        return Vec::new();
+    };
+    j.before
+        .gate_heads
+        .iter()
+        .filter(|h| **h != tried && !is_ancestor(dir, &tried, h).unwrap_or(false))
+        .cloned()
+        .collect()
 }
 
 /// Whether `a` is an ancestor of (or is) `b`.
@@ -3345,6 +3375,8 @@ impl Push {
                     super::crash::arm(state);
                 }
                 let outcome = work(&places, &j);
+                *j.before.stale.borrow_mut() =
+                    stale_gate_heads(&places.repos.join(&j.project), &j, &outcome);
                 let _ = tx.send((j, outcome));
             });
         }
@@ -3636,19 +3668,10 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
         if n == 0 {
             return Ok(());
         }
-        // Issue 2402: a gate entry of another head of the task is withdrawn by any end of a job
-        // that tried a newer one, also one refused before the gate (`push_gate::wait` withdraws
-        // them when the newer head waits). A job that waits keeps its own entry.
-        let tried = match outcome {
-            Ok(Done::NotPushed { head, .. }) => Some(head.clone()),
-            _ => j.before.candidate.borrow().clone(),
-        };
-        if j.before.limits
-            && !matches!(outcome, Ok(Done::AwaitsPerson { .. }))
-            && let Some(head) = tried
-        {
-            super::push_gate::withdraw_others(w, &j.task, &head)?;
-        }
+        // Issue 2402: a gate entry of a head the job's tried head supersedes is withdrawn, also
+        // when that head was refused before the gate (`stale_gate_heads`; `push_gate::wait`
+        // withdraws the others when the tried head waits itself).
+        super::push_gate::withdraw_heads(w, &j.task, &j.before.stale.borrow())?;
         // Issue 2246: a refusal for protected paths changed after the test commit (Issue 1436) is
         // recorded, so the merge order of the pull request that change goes to first leaves this
         // branch's out.

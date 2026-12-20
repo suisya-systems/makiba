@@ -98,6 +98,7 @@ struct Org {
     name: String,
     branch: String,
     origin: PathBuf,
+    clone: PathBuf,
     state: PathBuf,
     worktree: PathBuf,
     door: Door,
@@ -189,6 +190,7 @@ fn org(name: &str) -> Org {
         name: name.into(),
         branch,
         origin,
+        clone,
         state,
         worktree,
         door: Door::new(w, Arc::new(Stub::new()), "fake".into()),
@@ -224,20 +226,23 @@ impl Org {
 
     /// The secretary's push; waits for its end and returns its status.
     fn push(&self) -> String {
-        let r = self.door.handle(
-            Some(&self.secretary),
-            "push",
-            json!({"task": self.name}),
-            None,
-            true,
+        self.secretary("push", json!({"task": self.name}))
+    }
+
+    /// The secretary's `verb`; waits for its end and returns its status.
+    fn secretary(&self, verb: &str, args: Value) -> String {
+        let r = self
+            .door
+            .handle(Some(&self.secretary), verb, args, None, true);
+        assert!(r.is_ok(), "{verb}: {r:?}");
+        let sql = format!(
+            "SELECT status FROM commands WHERE verb = '{verb}' AND actor != 'makibad'
+             ORDER BY id DESC LIMIT 1"
         );
-        assert!(r.is_ok(), "push: {r:?}");
-        let sql = "SELECT status FROM commands WHERE verb = 'push' AND actor != 'makibad'
-                   ORDER BY id DESC LIMIT 1";
-        wait("the secretary's push", || {
-            self.text(sql).is_some_and(|s| s != "accepted")
+        wait(&format!("the secretary's {verb}"), || {
+            self.text(&sql).is_some_and(|s| s != "accepted")
         });
-        self.text(sql).unwrap()
+        self.text(&sql).unwrap()
     }
 
     fn yes(&self, id: i64) -> Result<Value, String> {
@@ -346,6 +351,46 @@ fn a_newer_head_refused_before_the_gate_withdraws_the_waiting_entry() {
         "a yes to the withdrawn entry is refused"
     );
     assert_eq!(o.at_origin(), None);
+}
+
+#[test]
+fn a_push_of_the_merged_head_keeps_the_waiting_merge() {
+    let mut o = org("keepmerge");
+    let a = o.commit("First");
+    // The branch is at origin at `a` already.
+    git(
+        &o.worktree,
+        &[
+            "push",
+            "-q",
+            &o.origin.to_string_lossy(),
+            &format!("{a}:refs/heads/{}", o.branch),
+        ],
+    );
+    o.start();
+    commit_in(&o.clone, "base moves", "base.txt");
+    git(&o.clone, &["push", "-q", "origin", "main"]);
+    assert_eq!(
+        o.secretary("update", json!({"task": o.name, "base": "main"})),
+        "rejected"
+    );
+    let entries = o.gate_entries();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let (id, merged) = (entries[0].0, entries[0].2.clone());
+    assert_ne!(merged, a);
+    // A push of `a`, which the merge descends from, ends without a question (origin holds it).
+    assert_eq!(o.push(), "done");
+    let entries = o.gate_entries();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(
+        entries[0].1, "escalated",
+        "the merge still waits: {entries:?}"
+    );
+    let r = o.yes(id);
+    assert!(r.is_ok(), "{r:?}");
+    wait("the merge at origin", || {
+        o.at_origin().as_deref() == Some(merged.as_str())
+    });
 }
 
 #[test]
