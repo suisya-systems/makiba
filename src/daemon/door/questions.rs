@@ -518,7 +518,7 @@ pub(super) fn accepts_limit_arg(args: &Value, task: &str) -> Result<Option<Value
 /// is makibad's form word for word, no plain words are given, and an entry of the same question
 /// still open or escalated is one that already holds exactly that `accepts_limit` (an entry is
 /// never turned into one, and its full head never changes). Without it, no plain words are given
-/// to an entry of the same question that holds one.
+/// while any open or escalated entry of the same question holds one.
 pub(super) fn limit_words_kept(
     c: &Connection,
     task: &str,
@@ -544,7 +544,24 @@ pub(super) fn limit_words_kept(
     });
     let words = "makibad words an entry that accepts a known limit itself";
     let Some(limit) = limit else {
-        if plain && let Some((id, _)) = stored {
+        // Any entry of the question, not only the newest: plain words may renew an older
+        // escalated one (`renewed_escalated`).
+        let holder: Option<i64> = if plain {
+            c.query_row(
+                "SELECT p.id FROM pending p JOIN runs r ON r.id = p.run_id
+                  WHERE r.task_id = ?1 AND p.kind = 'question' AND p.question = ?2
+                    AND p.status IN ('open', 'escalated') AND p.prompt_text IS NULL
+                    AND json_type(p.context_json, '$.accepts_limit') IS NOT NULL
+                  ORDER BY p.id LIMIT 1",
+                params![task, question],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?
+        } else {
+            None
+        };
+        if let Some(id) = holder {
             return Err(refuse(
                 ErrorKind::Usage,
                 format!("pending entry {id} accepts a known limit: it takes no plain words"),
