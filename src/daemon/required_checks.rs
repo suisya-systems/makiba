@@ -570,6 +570,10 @@ struct Last {
     history_missing: bool,
     /// The mode of the project when it was read: a change reads it again (Issue 2354).
     limits: bool,
+    /// Whether the newest read of the rules was made under `limits`: while the project is under
+    /// it and this is not so (a rules read failed since the mode changed), the read is retried
+    /// on the interval until the loss has been told.
+    history_limits: bool,
 }
 
 impl RequiredChecks {
@@ -602,6 +606,8 @@ impl RequiredChecks {
                 // From the ledger, as the line is: a read whose rules part failed keeps it shown.
                 let history_missing = newest_history(w.conn(), &job.target)?
                     .is_some_and(|(p, _)| !names(&p["history_missing"]).is_empty());
+                let history_limits = newest_history(w.conn(), &job.target)?
+                    .is_some_and(|(p, _)| p["history_limits"] == json!(true));
                 self.last.insert(
                     job.target.slug.clone(),
                     Last {
@@ -610,6 +616,7 @@ impl RequiredChecks {
                         at: Instant::now(),
                         history_missing,
                         limits: limits(w.conn(), &job.target.slug),
+                        history_limits,
                     },
                 );
             }
@@ -627,7 +634,8 @@ impl RequiredChecks {
                         || landed > last.landed
                         || last.limits != limited
                         || (now.duration_since(last.at) >= self.interval
-                            && ((last.history_missing && !limited)
+                            && ((limited && !last.history_limits)
+                                || (last.history_missing && !limited)
                                 || followed
                                     .iter()
                                     .any(|f| f.repo.eq_ignore_ascii_case(&t.repo)))),
