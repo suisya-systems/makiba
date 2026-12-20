@@ -1030,6 +1030,44 @@ pub fn refactor_declared(repo: &Path, base: &str, head: &str) -> Option<String> 
         .flatten()
 }
 
+/// The signers file of the acceptance check (docs/acceptance-check.md); it has no `.makiba/` place.
+pub const APPROVERS_FILE: &str = ".github/acceptance-approvers";
+
+/// The `without_test` kind of a pull request whose own change is only makiba's lists (Issue 2331).
+pub const LISTS_ONLY: &str = "lists_only";
+
+/// Issue 2331: makiba's own lists, at each place makibad reads one from. Only makibad reads them:
+/// no CI runs them.
+pub fn makiba_lists() -> Vec<&'static str> {
+    let mut out = Vec::new();
+    out.extend(super::design_approval::TRUST_FILES);
+    out.extend(super::landing::CHECK_FILES);
+    out.extend(super::serial::FOLDERS_FILES);
+    out.extend(REPO_CHECKS);
+    out.push(APPROVERS_FILE);
+    out.extend(super::words_only::WORD_FILES);
+    out
+}
+
+/// Issue 2331: the lists of `makiba_lists` the pull request's own change touches, in that order,
+/// when every path it touches is one of them or is Markdown or under `docs/` (the `docs_only`
+/// set), and at least one is a list. `None` otherwise, and when git fails.
+pub fn lists_only(repo: &Path, base: &str, head: &str) -> Option<Vec<&'static str>> {
+    let paths = own_paths(repo, base, head).ok()?;
+    let doc = |p: &str| p.ends_with(".md") || p.starts_with("docs/");
+    if !paths
+        .iter()
+        .all(|p| doc(p) || makiba_lists().contains(&p.as_str()))
+    {
+        return None;
+    }
+    let changed: Vec<&'static str> = makiba_lists()
+        .into_iter()
+        .filter(|l| paths.iter().any(|p| p == l))
+        .collect();
+    (!changed.is_empty()).then_some(changed)
+}
+
 /// Issue 1103: the pull request's own change touches nothing under `.github/` (CI runs the pull
 /// request's own workflow, so CI cannot show a change there to alter nothing), nor, Issue 2330,
 /// under `.makiba/` (makiba's own lists, which only makibad reads: CI cannot show a change of them
@@ -1935,6 +1973,10 @@ pub struct Verdict {
     pub list_changed: Option<&'static str>,
     /// Issue 2053: it drops a test `src/lines.rs` names, which takes it off that list.
     pub names_dropped: bool,
+    /// Issue 2331: the lists a pull request whose own change is only makiba's lists changes
+    /// (`gate::lists_only`), whatever its result; empty for any other. Set by the door, which
+    /// names each under `acceptance`.
+    pub makiba_lists: Vec<&'static str>,
 }
 
 /// A path the gate names for the person's key, with the object ids it was judged from, in the

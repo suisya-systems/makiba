@@ -304,6 +304,15 @@ pub(crate) fn safety_list_warning_of(file: &str) -> Warned {
     }
 }
 
+/// The warning of Issue 2331: a pull request whose own change is only makiba's lists changes the
+/// list `file` (one of `gate::makiba_lists`), which no CI runs.
+pub(crate) fn makiba_list_warning(file: &str) -> Warned {
+    Warned {
+        line: format!("the pull request changes makiba's own list {file}, which no CI runs"),
+        part: json!({"key": "makiba_list", "file": file}),
+    }
+}
+
 /// The warning of Issue 2053: the pull request drops tests `src/lines.rs` named.
 pub(crate) fn safety_names_warning() -> Warned {
     let file = super::design_approval::LINES_FILE;
@@ -1812,12 +1821,20 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
     }
     let docs = gate::docs_only(&clone, &base, head);
     let review = gate_review(rows, &clone, &base, head, docs);
+    // Issue 2331: the lists a change of makiba's lists alone touches, whatever the verdict, so
+    // that the door names each (only `no_manifest` is spared a test, below).
+    let lists = gate::lists_only(&clone, &base, head);
+    v.makiba_lists = lists.clone().unwrap_or_default();
     // Issue 1103: a pull request with no test commit that changes only tests, or that declares a
     // refactor the passed diff review of this head was asked to check (and leaves `.github/`
     // alone), lands under acceptance as a docs-only one does; every later rule still applies.
     if v.result == "no_manifest" && !docs {
         if gate::test_only(&clone, &base, head) {
             v.without_test = Some("test_only");
+        } else if lists.is_some() {
+            // Issue 2331: only makiba's lists, which no CI runs: under acceptance the door makes
+            // it the person's entry, with a warning for each list; under human it drops the kind.
+            v.without_test = Some(gate::LISTS_ONLY);
         } else if review["refactor_claimed"] == json!(true)
             && gate::refactor_declared(&clone, &base, head).is_some()
             && gate::leaves_github(&clone, &base, head)

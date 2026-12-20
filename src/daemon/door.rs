@@ -4050,6 +4050,14 @@ impl Door {
                 if let Some(why) = changed_while_gate_ran(rows, &now, &v) {
                     ask_again(&mut v, why);
                 }
+                // Issue 2331: a change of makiba's lists alone is the person's entry under
+                // acceptance; under human nothing changes, so the kind is dropped there.
+                if mode != "acceptance" {
+                    if v.without_test == Some(super::gate::LISTS_ONLY) {
+                        v.without_test = None;
+                    }
+                    v.makiba_lists.clear();
+                }
                 // A CI read that failed (Issue 512) is held as allowed while the rules on the
                 // content run; if none refuses, it becomes `unavailable` below.
                 let allow = v.result == "passed"
@@ -4069,6 +4077,10 @@ impl Door {
                 {
                     let what = match kind {
                         "test_only" => "a test-only change".to_string(),
+                        super::gate::LISTS_ONLY => {
+                            "a change of makiba's own lists alone, which only the person's key lands (Issue 2331)"
+                                .to_string()
+                        }
                         _ => format!(
                             "a refactor-only change ({} trailer) the passed diff review was asked to check",
                             super::gate::REFACTOR
@@ -4089,6 +4101,9 @@ impl Door {
         // acceptance no person is asked, so it is refused; under human the person decides and the
         // hook asks them. An earlier refusal keeps its own verdict; the review line is appended.
         let mut reason = reason;
+        // Issue 2331: a change of makiba's lists alone, whatever its result, is the person's to land
+        // under acceptance (the lists are only left set under acceptance, above).
+        let lists_only = event.as_ref().is_some_and(|v| !v.makiba_lists.is_empty());
         if let Some(rv) = &review {
             let Warned { line, part } = review_warning(rv);
             let state = rv["state"].as_str().unwrap_or_default();
@@ -4101,7 +4116,7 @@ impl Door {
                     "{line}; an unreviewed head is not merged under either merge_approval_mode: have the worker run a diff review round at this head ({}) ({reason})",
                     unread_round_rule(diff_max_words(w, now.task.as_deref()))
                 );
-            } else if allow && bad && mode == "acceptance" {
+            } else if allow && bad && mode == "acceptance" && !lists_only {
                 allow = false;
                 verdict = "review_missing".into();
                 reason = format!(
@@ -4300,7 +4315,13 @@ impl Door {
         let list_warnings = event.as_ref().map_or_else(Vec::new, |v| {
             let changed = v.list_changed.map(safety_list_warning_of);
             let dropped = v.names_dropped.then(safety_names_warning);
-            changed.into_iter().chain(dropped).collect()
+            // Issue 2331: each other list a change of makiba's lists alone touches.
+            let lists = v
+                .makiba_lists
+                .iter()
+                .filter(|f| v.list_changed != Some(**f))
+                .map(|f| makiba_list_warning(f));
+            changed.into_iter().chain(dropped).chain(lists).collect()
         });
         for Warned { line, part } in list_warnings {
             if allow {
