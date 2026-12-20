@@ -297,7 +297,9 @@ impl PendingContext {
             }
         } else {
             self.text()?;
+            // Issue 2395: under `limits` makibad checks the signature itself.
             match self.approval() {
+                Some(_) if self.0["limits"] == true => "merge_sign_limits",
                 Some(_) => "merge_sign",
                 None => "merge",
             }

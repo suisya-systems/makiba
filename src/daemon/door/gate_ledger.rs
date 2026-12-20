@@ -20,6 +20,9 @@ pub(super) struct GateRows {
     /// Issue 2394: the lists the person set at the door, for each active project (by slug); read
     /// again when the verdict is recorded, a difference there is "ask again".
     pub(super) doors: Vec<(String, super::design_approval::Door)>,
+    /// Issue 2395: the active projects (by slug) whose `repository_mode` is `limits`; read again
+    /// when the verdict is recorded, a difference there is "ask again".
+    pub(super) limits: Vec<String>,
     pub(super) task: Option<String>,
     pub(super) review: ReviewRows,
     /// The other open pull requests of the repository (Issue 331), as `prwatch::followed` reads
@@ -179,6 +182,8 @@ pub(super) fn changed_while_gate_ran(
         Some("another verdict pinned a different test commit while the gate ran - ask the person")
     } else if now.doors != rows.doors {
         Some("a list the person set at the door changed while the gate ran; ask again")
+    } else if now.limits != rows.limits {
+        Some("the project's repository_mode changed while the gate ran; ask again")
     } else if now.task != rows.task || now.review != rows.review {
         Some("the PR's task or its reviews changed while the gate ran; ask again")
     } else if now.others != rows.others || now.sent_first != rows.sent_first {
@@ -594,6 +599,18 @@ pub(super) fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Resul
         .iter()
         .map(|(slug, _)| Ok((slug.clone(), super::design_approval::Door::load(c, slug)?)))
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Issue 2395: unset, `adapt` and a failed read are not `limits` (today's behaviour).
+    let limits = projects
+        .iter()
+        .filter(|(slug, _)| {
+            crate::daemon::language::get(c, slug, crate::daemon::settings::REPOSITORY_MODE_KEY)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("limits")
+        })
+        .map(|(slug, _)| slug.clone())
+        .collect();
     let task: Option<String> = c
         .query_row(
             "SELECT r.task_id FROM pr_watches p JOIN runs r ON r.id = p.run_id
@@ -666,6 +683,7 @@ pub(super) fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Resul
         pin,
         projects,
         doors,
+        limits,
         task,
         review,
         others,
@@ -1570,11 +1588,17 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
         .find(|(slug, _)| clone.file_name().is_some_and(|n| n == slug.as_str()))
         .map(|(_, d)| d.clone())
         .unwrap_or_default();
+    // Issue 2395: whether the project is under `repository_mode` `limits`, as the rows read it.
+    let limits = rows
+        .limits
+        .iter()
+        .any(|slug| clone.file_name().is_some_and(|n| n == slug.as_str()));
     let mut v = gate::Verdict {
         base: base.clone(),
         head: head.to_string(),
         github_repo: gate::github_repo_of(&url, repo, pr),
         door: door.clone(),
+        limits,
         ..Default::default()
     };
     let mut ci = gate::Ci::new(&program);
@@ -1619,14 +1643,41 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
             },
         }
     } else if failed_here {
-        gate::evaluate_failed(&clone, &base, head, repo, rows.pin.as_ref(), &mut ci, &mut v)
-            .and_then(|()| match &v.github_repo {
-                Some(_) => Ok(()),
-                None => Err(gate::Reject(format!(
-                    "the pull request's url {url:?} does not name {repo}#{pr} on GitHub, so no approval text can name it"
-                ))),
-            })
-            .map_err(|e| gate::Reject(format!("{no_pass}; not failed by construction: {}", e.0)))
+        let judged =
+            gate::evaluate_failed(&clone, &base, head, repo, rows.pin.as_ref(), &mut ci, &mut v)
+                .and_then(|()| match &v.github_repo {
+                    Some(_) => Ok(()),
+                    None => Err(gate::Reject(format!(
+                        "the pull request's url {url:?} does not name {repo}#{pr} on GitHub, so no approval text can name it"
+                    ))),
+                })
+                .map_err(|e| {
+                    gate::Reject(format!("{no_pass}; not failed by construction: {}", e.0))
+                });
+        // Issue 2395: under `limits` no CI reads `.github/acceptance-approvers`, so makibad checks
+        // the newest approval of this very head itself, against the person's approval key.
+        if judged.is_ok()
+            && v.limits
+            && let (Some((id, a)), Some(github)) = (approval, v.github_repo.clone())
+        {
+            let pending = a["pending_id"].as_i64().unwrap_or_default();
+            match gate::limits_approval(&github, pr, head, &v.acceptance_failures, a) {
+                Ok(p) => {
+                    v.approved_in = Some((*id, p));
+                    v.reason = format!(
+                        "{}; makibad checked the signature of the acceptance approval in pending {p} against the person's approval key (repository_mode limits)",
+                        v.reason
+                    );
+                }
+                Err(why) => {
+                    v.reason = format!(
+                        "{}; the acceptance approval in pending {pending} is not taken under repository_mode limits: {why}",
+                        v.reason
+                    );
+                }
+            }
+        }
+        judged
     } else if let Some((id, a)) = approval {
         let set = approval_set(a);
         let pending = a["pending_id"].as_i64().unwrap_or_default();
@@ -1967,6 +2018,8 @@ pub(super) struct Judged {
     pub(super) approved_line: Option<String>,
     /// GitHub's spelling of the repository, which the approval text names.
     pub(super) github_repo: Option<String>,
+    /// Issue 2395: the project is under `repository_mode` `limits` (`gate::Verdict::limits`).
+    pub(super) limits: bool,
     /// Issue 686: the person's answered `tests` stop the verdict rests on and the head it was
     /// given at (`acceptance_gate`'s `tests_approved`), which an attempt names too.
     pub(super) tests_approved: Option<(i64, String)>,

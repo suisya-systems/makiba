@@ -471,6 +471,10 @@ own.merge_sign.question	Should {pr} be merged with your signature?
 own.merge_sign.if_yes	It could not pass one required check because of what it changes, so you sign for it with your approval key. The secretary then has the check tried again, and once it passes, it can be merged without asking you again. If makiba finds that your signature is no longer needed, approving merges it at once.
 own.merge_sign.if_no	Nothing is merged, and the secretary is told not to ask again for this version unless you say so. To refuse: {cmd}
 own.merge_sign.if_no_screen	Nothing is merged, and the secretary is told not to ask again for this version unless you say so.
+own.merge_sign_limits.question	Should {pr} be merged with your signature?
+own.merge_sign_limits.if_yes	It could not pass one required check because of what it changes, so you sign for it with your approval key. This project's repository mode is limits, so makiba checks your signature with your approval key itself and the check does not have to pass again: the secretary's next request can merge it without asking you again. If makiba finds that your signature is no longer needed, approving merges it at once.
+own.merge_sign_limits.if_no	Nothing is merged, and the secretary is told not to ask again for this version unless you say so. To refuse: {cmd}
+own.merge_sign_limits.if_no_screen	Nothing is merged, and the secretary is told not to ask again for this version unless you say so.
 own.hand.question	Please merge {pr} yourself on GitHub.
 own.hand.if_yes	Once merged, work goes on by itself.
 own.hand.if_no	If you do not want this change in, tell the secretary.

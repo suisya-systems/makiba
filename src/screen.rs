@@ -1028,7 +1028,7 @@ pub(crate) fn own_words(w: &Words, plain: &mut Value) {
         "pause_gate" | "pause_launch" => {
             values.push(("cmd", format!("makiba range resume {}", fixed["n"])));
         }
-        "merge" | "merge_sign" => {
+        "merge" | "merge_sign" | "merge_sign_limits" => {
             values.push(("cmd", format!("makiba merge refuse {}", fixed["id"])));
         }
         // Issue 2176: the step's command, built again from its checked parts.
@@ -1039,7 +1039,7 @@ pub(crate) fn own_words(w: &Words, plain: &mut Value) {
         }
         _ => {}
     }
-    let merge = matches!(case, "merge" | "merge_sign" | "hand");
+    let merge = matches!(case, "merge" | "merge_sign" | "merge_sign_limits" | "hand");
     for part in crate::pending::PLAIN_PARTS {
         plain[part] = if merge && matches!(part, "recommend" | "why") {
             Value::Null
@@ -1057,7 +1057,9 @@ fn yes_no_words(w: &Words, p: &Value, out: &mut Value) {
     let mut plain = p["plain"].clone();
     if plain["fixed"].is_object() {
         own_words(w, &mut plain);
-        if let Some(case @ ("merge" | "merge_sign")) = plain["fixed"]["case"].as_str() {
+        if let Some(case @ ("merge" | "merge_sign" | "merge_sign_limits")) =
+            plain["fixed"]["case"].as_str()
+        {
             plain["if_no"] = json!(w.get(&format!("own.{case}.if_no_screen")));
         }
     }

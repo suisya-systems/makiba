@@ -2047,6 +2047,10 @@ pub struct Verdict {
     /// (`evaluate_approved`): the landing on the person's signed approval of
     /// `acceptance_failures`; `None` on every other path.
     pub approved_in: Option<(i64, i64)>,
+    /// Issue 2395: the pull request's project is under `repository_mode` `limits`, read with the
+    /// gate's rows: a failed head lands on the person's approval that makibad checked itself
+    /// (`approval_signed_by`), and the ask that would sign one says so.
+    pub limits: bool,
     /// `owner/name` as GitHub spells it in the pull request's url (`github_repo_of`), which the
     /// approval text names; `None` when the url does not name the pull request.
     pub github_repo: Option<String>,
@@ -5180,6 +5184,167 @@ pub fn approval_text(repo: &str, pr: i64, head: &str, set: &[String], pending: i
     )
 }
 
+/// Issue 2395: why makibad did not take a signed acceptance approval under `repository_mode`
+/// `limits`. Each kind has fixed words: no path of the key and no output of `ssh-keygen` reaches
+/// a reason, the ledger or a pending entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotSigned {
+    /// No file at the approval key's path.
+    Missing,
+    /// `ssh-keygen -y` could not give the key's public line.
+    Unreadable,
+    /// `ssh-keygen -Y verify` did not accept the signature, or could not run.
+    NotBy,
+}
+
+impl NotSigned {
+    pub fn words(self) -> &'static str {
+        match self {
+            NotSigned::Missing => "the person's approval key is missing",
+            NotSigned::Unreadable => "the person's approval key cannot be read",
+            NotSigned::NotBy => "its signature is not by the person's approval key",
+        }
+    }
+}
+
+/// Issue 2395: the allowed-signers line of the person's approval key (`cli::approval_key_path`),
+/// read now with `ssh-keygen -y` in makibad's own process.
+pub fn person_signer() -> Result<String, NotSigned> {
+    let path = crate::cli::approval_key_path();
+    if !path.exists() {
+        return Err(NotSigned::Missing);
+    }
+    crate::cli::approval_signer_line(&path).map_err(|_| NotSigned::Unreadable)
+}
+
+/// Issue 2395: whether `signature` (an armored SSH signature) signs `text` in the namespace
+/// `makiba-acceptance-approval` by the key of the allowed-signers line `signer`, as the
+/// acceptance checker verifies it in CI: `ssh-keygen -Y verify -I makiba-owner`. Any failure,
+/// of the files, of the run or of the verification, is `NotBy`: nothing but exit 0 is taken.
+pub fn approval_signed_by(signer: &str, text: &str, signature: &str) -> Result<(), NotSigned> {
+    approval_signed_in(&std::env::temp_dir(), signer, text, signature)
+}
+
+/// `approval_signed_by` with its folder made under `parent`: a new folder whose name holds 32
+/// random bytes (`door::random_key`), made by one `mkdir` with mode 0700. `mkdir` fails when
+/// anything (a folder, a file, a symbolic link) is already at that name and never follows a link
+/// there, so no other process can have prepared or swapped it; every failure is `NotBy`.
+fn approval_signed_in(
+    parent: &Path,
+    signer: &str,
+    text: &str,
+    signature: &str,
+) -> Result<(), NotSigned> {
+    let name = super::door::random_key().map_err(|_| NotSigned::NotBy)?;
+    verify_at(
+        &parent.join(format!("makiba-approval-{name}")),
+        signer,
+        text,
+        signature,
+    )
+}
+
+/// The check in a new folder made at `dir`, which is removed whatever the check answers. When
+/// `dir` cannot be made (anything already there, no parent), nothing is checked and nothing is
+/// removed: the answer is `NotBy`.
+fn verify_at(dir: &Path, signer: &str, text: &str, signature: &str) -> Result<(), NotSigned> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir)
+        .map_err(|_| NotSigned::NotBy)?;
+    let answer = verify_in(dir, signer, text, signature);
+    let _ = std::fs::remove_dir_all(dir);
+    answer
+}
+
+/// `approval_signed_by` in its own folder `dir`, each file made new (mode 0600, never one
+/// already there).
+fn verify_in(dir: &Path, signer: &str, text: &str, signature: &str) -> Result<(), NotSigned> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let no = |_| NotSigned::NotBy;
+    let new_file = |path: &Path, body: &str| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .and_then(|mut f| f.write_all(body.as_bytes()))
+    };
+    let signers = dir.join("signers");
+    let sig = dir.join("signature");
+    new_file(&signers, &format!("{signer}\n")).map_err(no)?;
+    let sig_text = if signature.ends_with('\n') {
+        signature.to_string()
+    } else {
+        format!("{signature}\n")
+    };
+    new_file(&sig, &sig_text).map_err(no)?;
+    let mut child = Command::new("ssh-keygen")
+        .args(["-Y", "verify", "-f"])
+        .arg(&signers)
+        .args([
+            "-I",
+            "makiba-owner",
+            "-n",
+            crate::cli::APPROVAL_NAMESPACE,
+            "-s",
+        ])
+        .arg(&sig)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(no)?;
+    let written = child.stdin.take().map(|mut i| i.write_all(text.as_bytes()));
+    let status = child.wait().map_err(no)?;
+    if status.success() && matches!(written, Some(Ok(()))) {
+        Ok(())
+    } else {
+        Err(NotSigned::NotBy)
+    }
+}
+
+/// Issue 2395: under `repository_mode` `limits`, whether the `acceptance_approved` payload `a` of
+/// head `head` is taken for the failure set `set` that failed there: it approved exactly `set`,
+/// its comment is the approval text makibad rebuilds (`github`'s spelling, `pr`, `head`, `set`,
+/// its pending entry) then `---` and a signature, and that signature is by the person's approval
+/// key read now. Its pending entry, or the words of why it is not taken.
+pub fn limits_approval(
+    github: &str,
+    pr: i64,
+    head: &str,
+    set: &[String],
+    a: &Value,
+) -> Result<i64, String> {
+    let pending = a["pending_id"].as_i64().unwrap_or_default();
+    let approved: Vec<&str> = a["set"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if approved != set.iter().map(String::as_str).collect::<Vec<_>>() {
+        return Err("it approved another failure set".into());
+    }
+    let text = approval_text(github, pr, head, set, pending);
+    let signature = a["comment"]
+        .as_str()
+        .and_then(|c| c.strip_prefix(text.as_str()))
+        .and_then(|rest| rest.strip_prefix("---\n"))
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "its comment is not the approval text of head {} with a signature",
+                &head[..head.len().min(12)]
+            )
+        })?;
+    let signer = person_signer().map_err(|e| e.words().to_string())?;
+    approval_signed_by(&signer, &text, signature).map_err(|e| e.words().to_string())?;
+    Ok(pending)
+}
+
 /// `owner/name` as GitHub spells it in a pull request's url
 /// (`https://github.com/<owner>/<name>/pull/<n>`), when it names `repo` (in any case) and `pr`.
 pub fn github_repo_of(url: &str, repo: &str, pr: i64) -> Option<String> {
@@ -5568,6 +5733,101 @@ mod tests {
 
     fn writer() -> StateWriter {
         StateWriter::new(crate::db::open_in_memory().unwrap()).unwrap()
+    }
+
+    /// Issue 2395: a key made with `ssh-keygen` in `dir`, its allowed-signers line and its
+    /// signature of `text`.
+    fn signed(dir: &Path, text: &str) -> (String, String) {
+        let key = dir.join("approval.key");
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "t", "-f"])
+            .arg(&key)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let signer = crate::cli::approval_signer_line(&key).unwrap();
+        (signer, crate::cli::sign_approval(&key, text).unwrap())
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut out: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Issue 2395: the check's folder is removed when the signature verifies and when it does
+    /// not, and the folder of a check is never one already there.
+    #[test]
+    fn the_approval_check_folder_is_new_and_removed_on_every_answer() {
+        let keys = tempfile::tempdir().unwrap();
+        let (signer, sig) = signed(keys.path(), "the text\n");
+        let parent = tempfile::tempdir().unwrap();
+        assert_eq!(
+            approval_signed_in(parent.path(), &signer, "the text\n", &sig),
+            Ok(())
+        );
+        assert_eq!(entries(parent.path()), Vec::<String>::new());
+        assert_eq!(
+            approval_signed_in(parent.path(), &signer, "another text\n", &sig),
+            Err(NotSigned::NotBy)
+        );
+        assert_eq!(entries(parent.path()), Vec::<String>::new());
+        assert_eq!(
+            approval_signed_in(parent.path(), &signer, "the text\n", "not a signature"),
+            Err(NotSigned::NotBy)
+        );
+        assert_eq!(entries(parent.path()), Vec::<String>::new());
+    }
+
+    /// Issue 2395: a folder, a file or a link already at the check's place, or no place to make
+    /// it in, closes the check (`NotBy`) and leaves what is there as it was.
+    #[test]
+    fn a_check_folder_that_cannot_be_made_new_closes() {
+        let keys = tempfile::tempdir().unwrap();
+        let (signer, sig) = signed(keys.path(), "the text\n");
+        let parent = tempfile::tempdir().unwrap();
+
+        let there = parent.path().join("there");
+        std::fs::create_dir(&there).unwrap();
+        std::fs::write(there.join("signers"), format!("{signer}\n")).unwrap();
+        assert_eq!(
+            verify_at(&there, &signer, "the text\n", &sig),
+            Err(NotSigned::NotBy)
+        );
+        assert_eq!(entries(&there), vec!["signers".to_string()]);
+
+        let file = parent.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(
+            verify_at(&file, &signer, "the text\n", &sig),
+            Err(NotSigned::NotBy)
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+
+        let target = parent.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = parent.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            verify_at(&link, &signer, "the text\n", &sig),
+            Err(NotSigned::NotBy)
+        );
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(entries(&target), Vec::<String>::new());
+
+        let nowhere = parent.path().join("missing").join("check");
+        assert_eq!(
+            verify_at(&nowhere, &signer, "the text\n", &sig),
+            Err(NotSigned::NotBy)
+        );
+        assert!(!parent.path().join("missing").exists());
+        assert_eq!(
+            approval_signed_in(&parent.path().join("missing"), &signer, "the text\n", &sig),
+            Err(NotSigned::NotBy)
+        );
     }
 
     fn event(w: &StateWriter, kind: &str, task: &str, payload: Value) {

@@ -5238,6 +5238,7 @@ impl Door {
             approved_in,
             approved_line,
             github_repo: event.as_ref().and_then(|v| v.github_repo.clone()),
+            limits: event.as_ref().is_some_and(|v| v.limits),
             tests_approved: carried,
             pass,
             language: language_ok,
@@ -6498,6 +6499,10 @@ fn merge_entry_context(
     });
     if let Some(a) = approval {
         context["approval"] = json!(a);
+        // Issue 2395: under `limits` makibad checks the signature itself; the entry's words say so.
+        if j.limits {
+            context["limits"] = json!(true);
+        }
     }
     // Issue 1603: written with `warnings`, so a new reading replaces both together.
     if !j.parts.is_empty() {
@@ -7150,7 +7155,8 @@ fn merge_attempt(
 
 /// Whether `s` has the form of an armored SSH signature (Issue 592): a `BEGIN SSH SIGNATURE`
 /// line, base64 lines, an `END SSH SIGNATURE` line, at most 4096 bytes. Whose key made it is
-/// checked by the acceptance job, from the base's `.github/acceptance-approvers`.
+/// checked by the acceptance job, from the base's `.github/acceptance-approvers`, or, under
+/// `repository_mode` `limits`, by the merge gate against the person's approval key (Issue 2395).
 fn signature_form(s: &str) -> bool {
     let lines: Vec<&str> = s.strip_suffix('\n').unwrap_or(s).split('\n').collect();
     let base64 = |l: &&str| {
