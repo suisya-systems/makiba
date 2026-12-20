@@ -580,7 +580,12 @@ pub mod close_command {
 /// `issue_words` and `projects[].unseen` (the landed pull requests the project's phase let through
 /// that the person has not marked seen), absent when there are none, are in no list; nor is
 /// `duties` (the secretary's open duties, `daemon::duties`, Issue 1782), absent when there are
-/// none, each `{task, kind, record, ends, judgment}`.
+/// none, each `{task, kind, record, ends, judgment}`; nor is `usage` (the tokens of the launched
+/// sessions, `daemon::usage::read_json`, Issue 2407), absent when no call is recorded:
+/// `{tasks: [{task_id, by_role, input, output, cache_write, cache_read, calls, unknown}],
+/// overhead}`, `overhead` the same without `task_id` (the secretary's and the curator's sessions)
+/// or null, each `by_role` entry `{role, model, input, output, cache_write, cache_read, calls,
+/// unknown}`; a sum adds what calls reported and `unknown` names the kinds some call did not.
 pub const STATUS_FIELDS: &[(&str, &str)] = &[
     (
         "anomalies[].notice",

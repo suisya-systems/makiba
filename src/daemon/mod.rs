@@ -74,6 +74,7 @@ pub mod transfer;
 pub mod translate;
 mod triage;
 pub mod unasked;
+pub mod usage;
 pub use project::{hosts_of, reads_of};
 pub use push::sync_request;
 pub use triage::owner_repo_from_url;
@@ -640,6 +641,8 @@ fn serve_until(
     let mut projects = project::Projects::from_env(Places::from_env(dir).repos);
     // Issue 1569: the words of Issues in the person's language, written off the tick.
     let mut translate = translate::Translate::from_env(dir);
+    // Issue 2407: the tokens of each launched session, read through its agent.
+    let mut usage = usage::Pass::new();
     // Issue 2312: the rebuild of a branch; the close waits for a job of its run.
     let mut rebuild =
         rebuild::Rebuild::new(Places::from_env(dir), org.to_string_lossy().into_owned());
@@ -1022,6 +1025,11 @@ fn serve_until(
             clock.time("words", || {
                 if let Err(e) = translate.pass(&w) {
                     eprintln!("makibad: words: {e}");
+                }
+            });
+            clock.time("usage", || {
+                if let Err(e) = usage.run(&w) {
+                    eprintln!("makibad: usage: {e}");
                 }
             });
             clock.time("triage", || {

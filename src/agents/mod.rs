@@ -840,6 +840,36 @@ pub trait Agent: Send + Sync {
     fn message_ids_seen(&self, _folder: &Path, _session: &str) -> Option<Vec<Seen>> {
         None
     }
+    /// The files in which the program keeps the model calls of every conversation run in
+    /// `folder`, side chains and subagents included (Issue 2407); `None` when this agent has no
+    /// usage reader, so nothing of it is recorded. Each file is read as lines that only grow. A
+    /// folder that does not exist yet has none; one that cannot be listed is an error, not an
+    /// empty list, so that nothing is taken as read for good while it is unreadable.
+    fn usage_files(&self, _folder: &Path) -> Option<io::Result<Vec<PathBuf>>> {
+        None
+    }
+    /// The model calls that the whole lines `text` of one of `usage_files` show, in order. One
+    /// call may be shown more than once (on several lines, or in several files); its `id` is the
+    /// same each time.
+    fn usage_calls(&self, _text: &str) -> Vec<UsageCall> {
+        Vec::new()
+    }
+}
+
+/// One model call as an agent's own record of a conversation shows it (Issue 2407). A count is
+/// `None` when the record does not give it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageCall {
+    /// The call's id, the same on every line that shows it.
+    pub id: String,
+    /// The model, or `unknown`.
+    pub model: String,
+    pub input: Option<i64>,
+    pub output: Option<i64>,
+    pub cache_write: Option<i64>,
+    pub cache_read: Option<i64>,
+    /// When the record says it was made, as written.
+    pub at: String,
 }
 
 /// A message id a channel notice of a conversation opened, and when the notice was written, as the
