@@ -1020,7 +1020,7 @@ pub const ENTRIES: &[Entry] = &[
     },
     Entry {
         id: L_K13,
-        statement: "A declared test is not committed or pushed before its design is approved.",
+        statement: "No commit is made, and no declared test is pushed, before the design of a design-first task is approved.",
         holders: &[
             Holder::Test {
                 file: "tests/design_first_push.rs",
@@ -1048,6 +1048,12 @@ pub const ENTRIES: &[Entry] = &[
             Holder::Test {
                 file: "tests/design_first_push.rs",
                 func: Some("the_commit_hook_refuses_a_test_commit_until_the_persons_yes"),
+            },
+            Holder::Test {
+                file: "tests/design_commit_order_2463.rs",
+                func: Some(
+                    "a_commit_while_the_design_waits_is_refused_and_the_test_commit_comes_first",
+                ),
             },
         ],
     },

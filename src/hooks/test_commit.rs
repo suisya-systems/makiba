@@ -228,38 +228,48 @@ fn values(parsed: &str) -> Vec<String> {
 /// The line the design check holds (Issue 337).
 const DESIGN_LINE: crate::lines::Id = crate::lines::L_K13;
 
-/// Issue 337 (line L-K13): a commit whose message declares a test (a line starting with the key,
-/// spaces or a tab allowed before the colon, case aside; or a trailer git reads under it) is
-/// refused while `makibad`'s marker `<hooks path>/design-wait/<task>` exists, the task being the
-/// name of the run's git folder `<state>/git/<task>`. The marker holds the reason: the task was
-/// dispatched design-first and the person has not said yes to its design (`push::design_wait`).
-/// Run before `check`, so its refusal is the one shown. A message that declares a test where the
-/// hooks path or the git folder cannot be read is refused too; any other message is not read
-/// further. The push holds the same line outside the worker's git, which reads its own command
-/// line and environment.
+/// Issue 337 (line L-K13): a commit is refused while `makibad`'s marker
+/// `<hooks path>/design-wait/<task>` exists, the task being the name of the run's git folder
+/// `<state>/git/<task>`. The marker holds the reason: the task was dispatched design-first and the
+/// person has not said yes to its design (`push::design_wait`). A commit whose message declares a
+/// test (a line starting with the key, spaces or a tab allowed before the colon, case aside; or a
+/// trailer git reads under it) is refused as a test commit before its design's yes. Issue 2463:
+/// any other commit is refused too, merge commits included: one made while the design waits would
+/// come before the test commit, which the push then refuses (line L-K9, `gate::check_first` wants
+/// the test commit's parent in the base), and the branch must be rebuilt. With no commit of its
+/// own the branch takes the base in by a fast-forward, which makes no commit and runs no hook.
+/// Run before `check`, so its refusal is the one shown, and from `prepare-commit-msg` and
+/// `applypatch-msg` as well (`git_hook`), which git runs for the commits that run no `commit-msg`
+/// (cherry-pick, revert, a rebase's picks, `git am`). A commit where the hooks path or the git
+/// folder cannot be read is refused too. The push holds the declared test's side of the line
+/// outside the worker's git, which reads its own command line and environment.
 pub fn design_wait(file: &str, message: &[u8]) -> Result<(), Refusal> {
     let message = String::from_utf8_lossy(message);
     let written = kept(&message)
         .into_iter()
         .find(|l| key_value(l).is_some())
         .map(|l| l.trim().to_string());
-    let line = match written {
-        Some(l) => l,
+    let declared = match written {
+        Some(l) => Some(l),
         None => {
             let unread = |why: String| Refusal::new(DESIGN_LINE, "the commit message", why);
             if read_values(file).map_err(unread)?.is_empty() {
-                return Ok(());
+                None
+            } else {
+                Some(format!("{KEY} (a trailer)"))
             }
-            format!("{KEY} (a trailer)")
         }
     };
+    let line = declared.clone().unwrap_or_else(|| "the commit".to_string());
     let cannot = |why: String| {
+        let what = match declared {
+            Some(_) => "the commit declares a test, and whether its design is approved",
+            None => "whether the task's design is approved, before which no commit of it is made,",
+        };
         Refusal::new(
             DESIGN_LINE,
             line.clone(),
-            format!(
-                "the commit declares a test, and whether its design is approved cannot be read ({why}); {FINAL}"
-            ),
+            format!("{what} cannot be read ({why}); {FINAL}"),
         )
     };
     let hooks = text(git(&["config", "--get", "core.hooksPath"]).map_err(&cannot)?);
@@ -279,6 +289,16 @@ pub fn design_wait(file: &str, message: &[u8]) -> Result<(), Refusal> {
     let why = std::fs::read_to_string(&marker).unwrap_or_else(|e| {
         format!("task {task} waits for the person's approval of its design ({e})")
     });
+    if declared.is_none() {
+        return Err(Refusal::new(
+            DESIGN_LINE,
+            line,
+            format!(
+                "{}; no commit of the task is made before the design is approved: one made now would come before the test commit, the push refuses a test commit that is not the branch's first (line L-K9), and the branch would have to be rebuilt. Keep a design or a document the person is to read in .makiba-keep/ and give its text in the blocked report; commit it after the test commit (or after the yes, where the task makes no test commit). git merge of the base still goes, as a fast-forward that makes no commit",
+                why.trim()
+            ),
+        ));
+    }
     Err(Refusal::new(
         DESIGN_LINE,
         line,
