@@ -502,68 +502,77 @@ fn waits_of(c: &Connection, task: &str, slug: &str) -> Result<Vec<i64>> {
     Ok(out)
 }
 
-/// Whether the candidate `n` waits, for its design only, for the task `task` itself: the two would
-/// wait for each other, and starting it unblocks nothing.
-fn waits_for_task(n: &fill::Next, task: &str) -> bool {
+/// Whether the candidate `n` waits, for its design only, for any of the tasks `tasks`, each of
+/// which waits for it: they would wait for each other, and starting it unblocks nothing.
+fn waits_for_any(n: &fill::Next, tasks: &[String]) -> bool {
     n.waits
         .as_ref()
-        .is_some_and(|(_, tasks)| tasks.iter().any(|t| t == task))
+        .is_some_and(|(_, waited)| waited.iter().any(|t| tasks.contains(t)))
 }
 
-/// Range `id` of `slug`, whose budget `spent` names when it is spent: for each Issue an open task
-/// of its chain waits for (`waits_of`) that the range would take now but for its budget
-/// (`pick_only`), and that does not wait for that task itself, one stop for the person, once per
-/// range and Issue (`stop` keeps the newest entry of a key). An escalated one whose wait is gone,
-/// or whose budget is no longer spent, is withdrawn as makibad's own, so that it may ask again.
+/// The Issues the open tasks of range `id`'s chain wait for (`waits_of`), each with the tasks that
+/// wait for it, in run order.
+fn waiters(w: &StateWriter, id: i64, slug: &str) -> Result<BTreeMap<i64, Vec<String>>> {
+    let tasks: Vec<String> = w
+        .conn()
+        .prepare(&format!(
+            "{CHAIN} SELECT r.task_id FROM runs r WHERE r.range_id IN (SELECT id FROM chain)
+               AND r.status NOT IN ('completed', 'abandoned') ORDER BY r.id"
+        ))?
+        .query_map([id], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut out: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    for task in tasks {
+        for issue in waits_of(w.conn(), &task, slug)? {
+            out.entry(issue).or_default().push(task.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Range `id` of `slug`, whose budget `spent` names when it is spent: for each Issue open tasks of
+/// its chain wait for (`waiters`) that the range would take now but for its budget (`pick_only`),
+/// and that does not wait for any of those tasks itself, one stop for the person naming the first
+/// of them, once per range and Issue (`stop` keeps the newest entry of a key). An escalated one
+/// whose wait is gone, or whose budget is no longer spent, is withdrawn as makibad's own, so that
+/// it may ask again.
 fn budget_waits(w: &StateWriter, id: i64, slug: &str, spent: Option<&str>) -> Result<()> {
     let mut asked: BTreeMap<i64, String> = BTreeMap::new();
     if let Some(which) = spent {
-        let tasks: Vec<String> = w
-            .conn()
-            .prepare(&format!(
-                "{CHAIN} SELECT r.task_id FROM runs r WHERE r.range_id IN (SELECT id FROM chain)
-                   AND r.status NOT IN ('completed', 'abandoned') ORDER BY r.id"
-            ))?
-            .query_map([id], |r| r.get(0))?
-            .collect::<std::result::Result<_, _>>()?;
-        for task in tasks {
-            for issue in waits_of(w.conn(), &task, slug)? {
-                if asked.contains_key(&issue) {
-                    continue;
-                }
-                let Some(next) = fill::pick_only(w, id, slug, Some(issue))?.0 else {
-                    continue;
-                };
-                if waits_for_task(&next, &task) {
-                    continue;
-                }
-                stop(
-                    w,
-                    &Stop {
-                        range: id,
-                        task: None,
-                        line: "budget",
-                        key: budget_waits_key(id, issue),
-                        question: format!(
-                            "Range {id} of {slug} has spent its {which}, and its task {task} waits for #{issue}, which the range leaves out only for its budget. Should #{issue} start now as one more task of the range, outside the budget and on top of the worker count?"
-                        ),
-                        background: format!(
-                            "Nothing moves: the task cannot land before #{issue} lands, makibad starts nothing new in a range whose budget is spent, and the range cannot end while the task is open."
-                        ),
-                        if_yes: format!(
-                            "makibad starts #{issue} as a task of range {id} on the range's lines (brief head, model), outside its budget, at the next fill, and its worker starts even when the worker count is full."
-                        ),
-                        if_no: format!(
-                            "Nothing changes: #{issue} stays out, and task {task} keeps waiting for it."
-                        ),
-                        recommend: "Yes: otherwise the range stands still.",
-                        why: "Only you widen a range.",
-                        recommend_answer: "yes",
-                        more: json!({"waits_task": task, "waits_issue": issue}),
-                    },
-                )?;
-                asked.insert(issue, task.clone());
+        for (issue, tasks) in waiters(w, id, slug)? {
+            let Some(next) = fill::pick_only(w, id, slug, Some(issue))?.0 else {
+                continue;
+            };
+            if waits_for_any(&next, &tasks) {
+                continue;
             }
+            let task = &tasks[0];
+            stop(
+                w,
+                &Stop {
+                    range: id,
+                    task: None,
+                    line: "budget",
+                    key: budget_waits_key(id, issue),
+                    question: format!(
+                        "Range {id} of {slug} has spent its {which}, and its task {task} waits for #{issue}, which the range leaves out only for its budget. Should #{issue} start now as one more task of the range, outside the budget and on top of the worker count?"
+                    ),
+                    background: format!(
+                        "Nothing moves: the task cannot land before #{issue} lands, makibad starts nothing new in a range whose budget is spent, and the range cannot end while the task is open."
+                    ),
+                    if_yes: format!(
+                        "makibad starts #{issue} as a task of range {id} on the range's lines (brief head, model), outside its budget, at the next fill, and its worker starts even when the worker count is full."
+                    ),
+                    if_no: format!(
+                        "Nothing changes: #{issue} stays out, and task {task} keeps waiting for it."
+                    ),
+                    recommend: "Yes: otherwise the range stands still.",
+                    why: "Only you widen a range.",
+                    recommend_answer: "yes",
+                    more: json!({"waits_task": task, "waits_issue": issue}),
+                },
+            )?;
+            asked.insert(issue, task.clone());
         }
     }
     let keys: Vec<String> = asked.keys().map(|i| budget_waits_key(id, *i)).collect();
@@ -635,8 +644,9 @@ pub(super) fn budget_waits_answered(
 
 /// Issue 2496: the Issues the person's yes (`belt_budget_extended`) started outside the budget of
 /// range `id`, dispatched once a read begun after the yes still lets the range take them
-/// (`pick_only`), and while they do not wait for the task that waits for them; whatever the
-/// budget, the hours and the room. Returns the task ids dispatched.
+/// (`pick_only`), and while they do not wait for a task that waits for them (any such task now,
+/// and the one the question named); whatever the budget, the hours and the room. Returns the task
+/// ids dispatched.
 fn budget_extended(
     w: &StateWriter,
     agent: &str,
@@ -666,11 +676,18 @@ fn budget_extended(
         )?
         .query_map(params![id, through], |r| r.try_into())?
         .collect::<std::result::Result<_, _>>()?;
+    if yeses.is_empty() {
+        return Ok(out);
+    }
+    let waiting = waiters(w, id, slug)?;
     for (issue, pending, task) in yeses {
         let Some(next) = fill::pick_only(w, id, slug, Some(issue))?.0 else {
             continue;
         };
-        if task.as_deref().is_some_and(|t| waits_for_task(&next, t)) {
+        // Every task that waits for it now, and the one the question named.
+        let mut tasks = waiting.get(&issue).cloned().unwrap_or_default();
+        tasks.extend(task);
+        if waits_for_any(&next, &tasks) {
             continue;
         }
         out.push(fill::dispatch_with(
