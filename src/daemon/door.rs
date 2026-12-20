@@ -4959,7 +4959,10 @@ impl Door {
         // Issue 1833: a refusal of a range task's pull request whose only reason is a review no
         // diff round has read at this head needs no judgment of the person: makibad sends the
         // worker back for that one round, once per head, and asks nobody. Any other reason beside
-        // it, or a run that cannot be told, keeps the stop (the stale review is listed in it).
+        // it keeps the stop (the stale review is listed in it). Issue 2503: so does a run that
+        // cannot be told, or that went through a turn since it was told, unless its worker is
+        // still on the task (`on_task`) and that turn was only a blocked report: then the
+        // refusal stands and nobody is asked (`held`).
         let stale_only = !allow
             && range.is_some()
             && verdict == "review_missing"
@@ -4977,6 +4980,7 @@ impl Door {
                 .as_ref()
                 .is_some_and(|v| v.list_changed.is_some() || v.names_dropped);
         let mut asked_back = false;
+        let mut held = false;
         if stale_only && let Some(t) = now.task.as_deref() {
             // The id of the newest command when the worker was asked at this head, if it was:
             // a review turn of the worker since then that left the head unread asks the person.
@@ -4997,23 +5001,31 @@ impl Door {
             );
             asked_back = match before {
                 Ok(Some((asked_at, asked_msg))) => {
-                    let turned: rusqlite::Result<bool> = w.conn().query_row(
+                    // Since the ask: a diff round or a done report (`round`), a blocked report
+                    // (`blocked`). Either is the worker's turn.
+                    let turns: rusqlite::Result<(bool, bool)> = w.conn().query_row(
                         "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'review'
                            AND actor = ?1 AND id > ?2 AND status != 'accepted'
                            AND coalesce(json_extract(args_json, '$.kind'),
                                         json_extract(result_json, '$.result.kind')) = 'diff')
                          OR EXISTS (SELECT 1 FROM messages WHERE sender = ?1 AND id > ?3
-                           AND kind IN ('report_done', 'report_blocked'))",
+                           AND kind = 'report_done'),
+                         EXISTS (SELECT 1 FROM messages WHERE sender = ?1 AND id > ?3
+                           AND kind = 'report_blocked')",
                         params![crate::spec::worker_agent_id(t), asked_at, asked_msg],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     );
-                    match (turned, super::push::worker_open(w, t)) {
-                        (Ok(turned), Ok(open)) => open && !turned,
-                        (Err(e), _) => {
+                    match (turns, super::push::worker_open(w, t), on_task(w, t)) {
+                        (Ok((round, blocked)), Ok(open), Ok(on)) => {
+                            let back = open && !round && !blocked;
+                            held = !back && on && !round;
+                            back
+                        }
+                        (Err(e), _, _) | (_, _, Err(e)) => {
                             let _ = w.rollback();
                             return Err(internal(e));
                         }
-                        (_, Err(e)) => {
+                        (_, Err(e), _) => {
                             let _ = w.rollback();
                             return Err(internal(e));
                         }
@@ -5029,7 +5041,19 @@ impl Door {
                         unread_round_rule(diff_max_words(w, Some(t)))
                     ),
                 ) {
-                    Ok(told) => told,
+                    Ok(true) => true,
+                    // Not told (parked, or held after auto mode refused its step): nothing is
+                    // recorded as asked, so a later call tells it once it can be told.
+                    Ok(false) => match on_task(w, t) {
+                        Ok(on) => {
+                            held = on;
+                            false
+                        }
+                        Err(e) => {
+                            let _ = w.rollback();
+                            return Err(internal(e));
+                        }
+                    },
                     Err(e) => {
                         let _ = w.rollback();
                         return Err(internal(e));
@@ -5312,7 +5336,7 @@ impl Door {
         if let Some(t) = now
             .task
             .as_deref()
-            .filter(|_| range.is_some() && !waits && !asked_back)
+            .filter(|_| range.is_some() && !waits && !asked_back && !held)
             && (!allow || !stop_edited.is_empty() || !stop_lists.is_empty())
         {
             let stop = super::belt::GateStop {
@@ -5357,7 +5381,7 @@ impl Door {
         // An allowance of a head refused before: its gate stop is withdrawn with this verdict, and
         // its tests stop too when no edited test is reported any more. Issue 1663: a refusal that
         // waits by itself withdraws the gate stop too, whose reason it no longer gives.
-        if (allow || waits || asked_back)
+        if (allow || waits || asked_back || held)
             && range.is_some()
             && let Err(e) = super::belt::gate_allowed(
                 w,
@@ -5394,6 +5418,10 @@ impl Door {
         }
         if waits {
             answer["waits"] = json!(true);
+        }
+        // Issue 2503: refused while the worker is still on the task, and asked of nobody.
+        if held {
+            answer["held"] = json!(true);
         }
         Ok(Judged {
             answer,
@@ -7146,6 +7174,21 @@ fn stop_pass_in(w: &StateWriter, id: i64, shown: &str) -> Response {
     Ok(
         json!({"status": "passed", "pending_id": id, "event": event, "holder": holder,
               "case_sum": sum}),
+    )
+}
+
+/// Issue 2503: whether the worker of `task` is still on it: its run is open and has not reported
+/// done (queued, in use, suspended or parked; `review` is a done report's), and its newest report
+/// is not done (none counts as not done).
+fn on_task(w: &StateWriter, task: &str) -> rusqlite::Result<bool> {
+    w.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM runs WHERE task_id = ?1
+                         AND status IN ('queued', 'in_use', 'suspended', 'parked'))
+            AND coalesce((SELECT kind != 'report_done' FROM messages WHERE sender = ?2
+                           AND kind IN ('report_done', 'report_blocked')
+                           ORDER BY id DESC LIMIT 1), 1)",
+        params![task, crate::spec::worker_agent_id(task)],
+        |r| r.get(0),
     )
 }
 
