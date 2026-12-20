@@ -47,6 +47,7 @@ impl PendingContext {
         "if_no",
         "if_yes",
         "key",
+        "local_proof",
         "method",
         "output",
         "pass",
@@ -95,6 +96,13 @@ impl PendingContext {
     /// `commits` and `evidence`, as `daemon::push_gate::wait` wrote them.
     pub fn push_gate(&self) -> Option<&Value> {
         Some(&self.0["push_gate"]).filter(|t| t.is_object())
+    }
+
+    /// What a local proof's entry asks the person under `repository_mode` `limits` (Issue 2479):
+    /// `task`, `branch`, `test_commit`, `base` and `evidence`, as `daemon::push_gate::ask_proof`
+    /// wrote them.
+    pub fn local_proof(&self) -> Option<&Value> {
+        Some(&self.0["local_proof"]).filter(|t| t.is_object())
     }
 
     /// The step a shell step's entry asks the person to run in their own shell (Issue 2176):
@@ -262,6 +270,14 @@ impl PendingContext {
                 }
                 lines
             }
+            // Issue 2479: the test commit in full, and what the local judgement found there.
+            "local_proof" => {
+                let p = self.local_proof()?;
+                vec![
+                    p["test_commit"].as_str()?.to_string(),
+                    crate::daemon::push_gate::evidence_words(&p["evidence"]),
+                ]
+            }
             _ => Vec::new(),
         };
         let mut fixed = serde_json::json!({"case": case, "n": n, "pr": pr, "id": id});
@@ -288,6 +304,10 @@ impl PendingContext {
         // Issue 2402: whose head; the head itself is the first shown line.
         if case == "push_gate" {
             fixed["task"] = serde_json::json!(self.push_gate()?["task"].as_str()?);
+        }
+        // Issue 2479: whose test commit; the commit itself is the first shown line.
+        if case == "local_proof" {
+            fixed["task"] = serde_json::json!(self.local_proof()?["task"].as_str()?);
         }
         // Issue 2176: the parts the command is built from again (`shell_step::line_of`).
         if case == "shell_step" {
@@ -372,6 +392,8 @@ impl PendingContext {
             "admit" => "admit",
             // Issue 2402: a head that waits for the person's yes under repository_mode limits.
             crate::daemon::push_gate::LINE => "push_gate",
+            // Issue 2479: a test commit the local judgement could not prove under limits.
+            crate::daemon::push_gate::PROOF => "local_proof",
             // Issue 1586: of the secretary, which has no task to hold or end.
             AUTO if self.str("subject") == Some("secretary") && self.0["again"] == true => {
                 "auto_secretary_again"

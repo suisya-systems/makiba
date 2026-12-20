@@ -13,7 +13,8 @@ pub(super) struct GateRows {
     pub(super) failed: std::collections::BTreeSet<String>,
     /// Issue 2329: the PR's test commits whose CI did not fail and that may go on without the
     /// test-first proof (`unproven_heads`); read again when the verdict is recorded, a difference
-    /// there is "ask again".
+    /// there is "ask again". Issue 2479: under `limits`, with the task's test commits of
+    /// `push_gate::local_proofs`.
     pub(super) unproven: std::collections::BTreeSet<String>,
     pub(super) pin: Option<super::gate::Pin>,
     pub(super) projects: Vec<(String, Option<String>)>,
@@ -600,7 +601,7 @@ pub(super) fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Resul
         .map(|(slug, _)| Ok((slug.clone(), super::design_approval::Door::load(c, slug)?)))
         .collect::<rusqlite::Result<Vec<_>>>()?;
     // Issue 2395: unset, `adapt` and a failed read are not `limits` (today's behaviour).
-    let limits = projects
+    let limits: Vec<String> = projects
         .iter()
         .filter(|(slug, _)| {
             crate::daemon::language::get(c, slug, crate::daemon::settings::REPOSITORY_MODE_KEY)
@@ -673,13 +674,32 @@ pub(super) fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Resul
         None => Vec::new(),
         Some(t) => tests_yeses(c, t)?,
     };
+    // Issue 2329: the test commits that may go on without the test-first proof. Issue 2479: under
+    // `limits`, with the task's test commits the local judgement proved (or the person let go on
+    // without it): never a failed run, so the gate gives them `ci_not_failed`.
+    let mut unproven = unproven_heads(c, repo, pr)?;
+    if let Some(t) = &task {
+        let of: Option<(String, String)> = c
+            .query_row(
+                "SELECT p.slug, COALESCE(r.branch, 'makiba/' || r.task_id)
+                 FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.task_id = ?1",
+                [t],
+                |r| r.try_into(),
+            )
+            .optional()?;
+        if let Some((slug, branch)) = of
+            && limits.contains(&slug)
+        {
+            unproven.extend(super::push_gate::local_proofs(c, t, &branch)?);
+        }
+    }
     Ok(GateRows {
         latest_ci: ci
             .last()
             .map(|(_, v)| (text(v, "status"), text(v, "head_oid"))),
         // Issue 2375: with the proof taken from a pull request this one replaces.
         failed: failed_heads(c, repo, pr)?,
-        unproven: unproven_heads(c, repo, pr)?,
+        unproven,
         pin,
         projects,
         doors,

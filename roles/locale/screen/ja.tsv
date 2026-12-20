@@ -437,6 +437,11 @@ own.push_gate.if_yes	makibad はタスク {task} のこのヘッドだけをプ�
 own.push_gate.if_no	何も記録せず、origin には何も送りません。
 own.push_gate.recommend	推奨はありません。
 own.push_gate.why	リポジトリモード limits では、あなたの名前でヘッドを外に出せるのはあなただけです。
+own.local_proof.question	このプロジェクトはリポジトリモード limits のため、タスク {task} のテストコミットは単独ではプッシュされません。ローカルの受け入れチェックでは、宣言されたテストがそこで失敗することを示せませんでした（見たことは下に示します）。テストファーストの証明なしでタスクを進めてよいですか?
+own.local_proof.if_yes	ワーカーは修正に進みます。そのヘッドはプッシュの前にあなたに確認し、マージではゲートが ci_not_failed とし、あなたの鍵でだけ取り込めます。
+own.local_proof.if_no	何も記録せず、何もプッシュしません。タスクは待ちます（ワーカーはテストコミットを作り直せます）。
+own.local_proof.recommend	推奨はありません。
+own.local_proof.why	リポジトリモード limits では、テストファーストの証明なしにタスクを進めてよいと決められるのはあなただけです。
 own.shell_step.question	秘書との会話ではなく、ご自身のシェルで実行してください: {cmd}
 own.shell_step.if_yes	makibad が完了を確認すると、この一覧から外し、秘書に知らせます。
 own.shell_step.if_no	完了するか秘書が取り下げるまで、一覧に残ります。代わりに実行されることはありません。

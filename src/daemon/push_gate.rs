@@ -33,6 +33,10 @@ pub const LINE: &str = "push_gate";
 /// The most commit subjects an entry shows.
 pub const MAX_COMMITS: usize = 20;
 
+/// Issue 2479: the line of the entry that asks the person whether a task goes on without the
+/// test-first proof, and its context key.
+pub const PROOF: &str = "local_proof";
+
 /// Whether the project of `task` is under `repository_mode` `limits`, read now.
 pub fn limits(c: &Connection, task: &str) -> Result<bool> {
     Ok(match super::gate::project_of(c, task)? {
@@ -61,11 +65,170 @@ pub fn passed(c: &Connection, task: &str, branch: &str) -> Result<BTreeSet<Strin
 
 /// Whether pending entry `id` is a gate's.
 pub fn is_entry(c: &Connection, id: i64) -> rusqlite::Result<bool> {
+    of_line(c, id, LINE)
+}
+
+/// Issue 2479: whether pending entry `id` asks whether a task goes on without the test-first
+/// proof (`PROOF`).
+pub fn is_proof_entry(c: &Connection, id: i64) -> rusqlite::Result<bool> {
+    of_line(c, id, PROOF)
+}
+
+fn of_line(c: &Connection, id: i64, line: &str) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT EXISTS (SELECT 1 FROM pending WHERE id = ?1 AND json_valid(context_json)
                           AND json_extract(context_json, '$.stop_line') = ?2)",
-        params![id, LINE],
+        params![id, line],
         |r| r.get(0),
+    )
+}
+
+/// Issue 2479: the test commits of `task` on `branch` that the rest of the branch may go after
+/// under `repository_mode` `limits`: those the local judgement proved (`test_commit_judged_locally`
+/// with outcome `proved`), and those it could not prove whose entry the person themself answered
+/// yes. A record is never withdrawn; an entry answered no, withdrawn or still open proves nothing.
+pub fn local_proofs(
+    c: &Connection,
+    task: &str,
+    branch: &str,
+) -> rusqlite::Result<BTreeSet<String>> {
+    let mut q = c.prepare(
+        "SELECT json_extract(e.payload_json, '$.test_commit') FROM events e
+         WHERE e.kind = 'test_commit_judged_locally' AND json_valid(e.payload_json)
+           AND json_extract(e.payload_json, '$.task_id') = ?1
+           AND json_extract(e.payload_json, '$.branch') = ?2
+           AND json_type(e.payload_json, '$.test_commit') = 'text'
+           AND (json_extract(e.payload_json, '$.outcome') = 'proved'
+                OR (json_extract(e.payload_json, '$.outcome') = 'unproven'
+                    AND EXISTS (SELECT 1 FROM pending p
+                                WHERE p.id = json_extract(e.payload_json, '$.pending')
+                                  AND p.status = 'answered' AND p.answer = 'yes'
+                                  AND p.answered_by = ?3)))",
+    )?;
+    q.query_map(params![task, branch, crate::spec::AGENT_PERSON], |r| {
+        r.get::<_, String>(0)
+    })?
+    .collect()
+}
+
+/// Issue 2479: `local_proofs` of `task` on its run's branch when its project is under
+/// `repository_mode` `limits` now, else none.
+pub fn task_proofs(c: &Connection, task: &str) -> Result<BTreeSet<String>> {
+    if !limits(c, task)? {
+        return Ok(BTreeSet::new());
+    }
+    let branch: Option<String> = c
+        .query_row(
+            "SELECT COALESCE(branch, 'makiba/' || task_id) FROM runs WHERE task_id = ?1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match branch {
+        Some(b) => local_proofs(c, task, &b)?,
+        None => BTreeSet::new(),
+    })
+}
+
+/// Issue 2479: what the local judgement of a test commit alone found under `limits`, as `finish`
+/// records it.
+pub(super) struct Judged<'a> {
+    pub(super) task: &'a str,
+    pub(super) branch: &'a str,
+    pub(super) test_commit: &'a str,
+    pub(super) base: &'a str,
+    pub(super) evidence: Value,
+    pub(super) proved: bool,
+}
+
+/// Issue 2479, in the transaction of the job's end: records `test_commit_judged_locally` once per
+/// task, branch and test commit and, for a test commit it could not prove, puts the person the
+/// question whether the task goes on without the proof (`PROOF`). `None` when the record was
+/// there already (a replayed job, a second report of the same commit), else the entry's id (none
+/// for a proved one).
+pub(super) fn record_judged(w: &StateWriter, j: &Judged) -> Result<Option<Option<i64>>> {
+    let c = w.conn();
+    let known: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'test_commit_judged_locally'
+           AND json_valid(payload_json)
+           AND json_extract(payload_json, '$.task_id') = ?1
+           AND json_extract(payload_json, '$.branch') = ?2
+           AND json_extract(payload_json, '$.test_commit') = ?3)",
+        params![j.task, j.branch, j.test_commit],
+        |r| r.get(0),
+    )?;
+    if known {
+        return Ok(None);
+    }
+    let pending = if j.proved {
+        None
+    } else {
+        Some(ask_proof(w, j)?)
+    };
+    write_event(
+        w,
+        "test_commit_judged_locally",
+        "makibad",
+        Some(j.task),
+        &json!({"task_id": j.task, "branch": j.branch, "test_commit": j.test_commit,
+                "base": j.base, "evidence": j.evidence,
+                "outcome": if j.proved { "proved" } else { "unproven" },
+                "pending": pending}),
+    )?;
+    Ok(Some(pending))
+}
+
+/// Issue 2479: the person is asked whether task `j.task` goes on without the test-first proof.
+fn ask_proof(w: &StateWriter, j: &Judged) -> Result<i64> {
+    let c = w.conn();
+    let range: Option<i64> = c
+        .query_row(
+            "SELECT range_id FROM runs WHERE task_id = ?1",
+            [j.task],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let short = &j.test_commit[..j.test_commit.len().min(12)];
+    let task = j.task;
+    let question = format!(
+        "Under repository_mode limits the local acceptance check could not show that the \
+         declared tests of task {task} fail at its test commit {short}: go on without the \
+         test-first proof, or stop?"
+    );
+    let background = format!(
+        "The project's repository_mode is limits, so the test commit {} is not pushed alone: \
+         the test-first proof comes from the local acceptance judgement, which found: {}. \
+         Nothing was pushed.",
+        j.test_commit,
+        evidence_words(&j.evidence)
+    );
+    let if_yes = "The worker goes on to the fix. Its head is put to you before it is pushed, and \
+                  at the merge the gate gives ci_not_failed, which only your key lands."
+        .to_string();
+    let if_no = "Nothing is recorded and nothing is pushed; the task waits (the worker can make \
+                 the test commit again)."
+        .to_string();
+    let key = format!("{PROOF}:{task}:{}", j.test_commit);
+    super::admit::put_to_person(
+        w,
+        super::admit::OwnerAsk {
+            task,
+            range,
+            line: PROOF,
+            question,
+            background,
+            if_yes,
+            if_no,
+            recommend: "None: only you decide whether a task goes on without the test-first proof.",
+            why: "Under repository_mode limits only you let a task go on without the test-first proof.",
+            object: vec![(
+                PROOF,
+                json!({"task": task, "branch": j.branch, "test_commit": j.test_commit,
+                       "base": j.base, "evidence": j.evidence}),
+            )],
+        },
+        || Ok(key),
     )
 }
 

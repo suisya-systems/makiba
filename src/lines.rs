@@ -2015,8 +2015,20 @@ pub const ENTRIES: &[Entry] = &[
     },
     Entry {
         id: S_30,
-        statement: "Under repository_mode limits, makibad sends a head of a run's branch to origin, and so opens its pull request, only after the person's own yes to that exact head, asked after every other check of the push; under adapt, or with no mode chosen, nothing is asked.",
+        statement: "Under repository_mode limits, makibad sends a head of a run's branch to origin, and so opens its pull request, only after the person's own yes to that exact head, asked after every other check of the push; under adapt, or with no mode chosen, nothing is asked. Under limits the branch's test commit alone is never sent: makibad judges it locally, and the rest of the branch goes only after the local judgement shows the declared tests fail there or after the person's own yes to going on without that proof.",
         holders: &[
+            Holder::Test {
+                file: "tests/push_limits_proof_2479.rs",
+                func: Some("a_limits_test_commit_is_not_pushed_and_the_worker_goes_on"),
+            },
+            Holder::Test {
+                file: "tests/push_limits_proof_2479.rs",
+                func: Some("an_unjudged_test_commit_is_put_to_the_person"),
+            },
+            Holder::Test {
+                file: "tests/push_limits_proof_2479.rs",
+                func: Some("a_no_leaves_the_fix_refused"),
+            },
             Holder::Test {
                 file: "tests/push_limits_gate_2402.rs",
                 func: Some("under_limits_nothing_leaves_before_the_persons_yes_to_that_head"),

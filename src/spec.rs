@@ -187,6 +187,7 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "file_placed",
     "push_gate_waits",
     "push_gate_passed",
+    "test_commit_judged_locally",
 ];
 
 /// The kinds of a message (`messages.kind`, spec section 5).
@@ -264,6 +265,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "kind",
     "lines",
     "lines_at",
+    "local_proof",
     "method",
     "open_set",
     "output",

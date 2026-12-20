@@ -96,7 +96,8 @@ struct Before {
     failed: BTreeSet<String>,
     /// Issue 2329: of the same pull requests, the test commits whose CI did not fail and that may
     /// go on without the test-first proof (`door::unproven_heads`): the rest of the branch goes
-    /// after them as after a failed run. The merge gate never takes them as one.
+    /// after them as after a failed run. The merge gate never takes them as one. Issue 2479: under
+    /// limits, with the task's test commits of `push_gate::task_proofs`.
     unproven: BTreeSet<String>,
     /// Issue 337: why the task's test commit may not go yet (`design_wait`), read at job start.
     design: Option<String>,
@@ -185,8 +186,8 @@ struct Open {
     head: Option<String>,
     record: Option<i64>,
     /// The heads with a failed CI run on this pull request, and (Issue 2329) its test commits
-    /// that may go on without the test-first proof (`door::unproven_heads`): what the `pr` verb's
-    /// check before CI takes.
+    /// that may go on without the test-first proof (`door::unproven_heads`; Issue 2479: and under
+    /// limits the task's `push_gate::task_proofs`): what the `pr` verb's check before CI takes.
     failed: BTreeSet<String>,
     projects: Vec<(String, Option<String>)>,
 }
@@ -202,6 +203,8 @@ impl Open {
             failed: {
                 let mut heads = super::door::failed_heads(w.conn(), &repo, pr)?;
                 heads.extend(super::door::unproven_heads(w.conn(), &repo, pr)?);
+                // Issue 2479: under limits, the task's local proofs, as the `pr` verb takes them.
+                heads.extend(super::push_gate::task_proofs(w.conn(), task)?);
                 heads
             },
             projects: super::door::active_projects(w)?,
@@ -293,6 +296,9 @@ impl Before {
             failed.extend(super::door::failed_heads(c, repo, *pr)?);
             unproven.extend(super::door::unproven_heads(c, repo, *pr)?);
         }
+        // Issue 2479: under limits, the test commits the local judgement proved (or the person
+        // let go on without the proof) let the rest of the branch go, as Issue 2329's record does.
+        unproven.extend(super::push_gate::task_proofs(c, task)?);
         let refactor_reviewed = super::door::newest_diff_review(c, task, true)?
             .map(|(_, r)| r)
             .filter(|r| {
@@ -908,6 +914,16 @@ enum Done {
         commits: Vec<String>,
         evidence: Evidence,
     },
+    /// Issue 2479: under `repository_mode` `limits`, `head` is the branch's test commit alone,
+    /// which never goes to origin alone: nothing was sent. `evidence` is what the local acceptance
+    /// judgement found there against `base`, and `proved` whether it shows the declared tests
+    /// fail there (`proves`).
+    JudgedLocally {
+        head: String,
+        base: String,
+        evidence: Evidence,
+        proved: bool,
+    },
 }
 
 type Outcome = std::result::Result<Done, String>;
@@ -984,6 +1000,9 @@ struct Attempt {
     branch: String,
     base: String,
     head: String,
+    /// Issue 2479: under limits, the task's local proofs (`push_gate::task_proofs`), which the
+    /// check before CI of the opened pull request takes as the `pr` verb does.
+    proofs: BTreeSet<String>,
 }
 
 /// What an attempt's thread found: the pull request and the check before CI of it, or why it
@@ -1024,7 +1043,7 @@ fn open(a: &Attempt, text: Option<(String, String)>, projects: &Projects) -> Ope
                 pr,
                 head: None,
                 record: None,
-                failed: BTreeSet::new(),
+                failed: a.proofs.clone(),
                 projects: projects.clone(),
             };
             let check = check_pushed(&new, &a.branch, &a.head);
@@ -1060,9 +1079,14 @@ fn attempts(c: &rusqlite::Connection) -> Result<Vec<Attempt>> {
             branch: r.get(4)?,
             base: r.get(5)?,
             head: r.get(6)?,
+            proofs: BTreeSet::new(),
         })
     })?;
-    Ok(rows.collect::<std::result::Result<_, _>>()?)
+    let mut all: Vec<Attempt> = rows.collect::<std::result::Result<_, _>>()?;
+    for a in &mut all {
+        a.proofs = super::push_gate::task_proofs(c, &a.task)?;
+    }
+    Ok(all)
 }
 
 /// Whether the run `task` is closed.
@@ -1441,6 +1465,23 @@ fn work(places: &Places, j: &Job) -> Outcome {
                     });
                 }
             }
+            // Issue 2479: under repository_mode limits the test commit alone never goes to
+            // origin: the local judgement is its proof. One the push destination holds already
+            // (pushed before) goes on as before; a failed read of the destination refuses.
+            if j.before.limits
+                && gate::find_manifest(&repo, &base, &sent)
+                    .map_err(|e| format!("{}; nothing was pushed", e.0))?
+                    .is_some_and(|(t, _)| t == sent)
+                && !held_at_push(&repo, &j.branch, &j.task, &sent)?
+            {
+                let proved = proves(&evidence);
+                return Ok(Done::JudgedLocally {
+                    head: sent,
+                    base,
+                    evidence,
+                    proved,
+                });
+            }
             // Issue 2026: makibad's own first push of the test commit alone does not go while
             // another open, unlanded run's design lists some of the same files; the secretary's
             // own push sends it. A commit already at origin (a push replayed after a restart)
@@ -1531,6 +1572,13 @@ fn person_gate(dir: &Path, j: &Job, base: &str, sent: &str, evidence: Evidence) 
         commits,
         evidence,
     })
+}
+
+/// Issue 2479: whether the local judgement `e` of a test commit alone proves the test first: the
+/// checker judged its test-commit side and passed it (every declared test fails there, every kept
+/// one passes). Nothing else is a proof, an approvable failure included.
+fn proves(e: &Evidence) -> bool {
+    matches!(e, Evidence::Judged { side: "test-commit", last } if last == "ACCEPTANCE: pass")
 }
 
 /// Issue 2402: the ref of the project's repository that keeps an update's merge commit while it
@@ -3607,6 +3655,120 @@ fn end_closed_wait(w: &StateWriter, j: &Job) -> Result<()> {
     })
 }
 
+/// Issue 2479, in the transaction of a push's end under `limits` whose test commit `head` was
+/// judged locally and not sent: the record (`push_gate::record_judged`, once per test commit) and,
+/// the first time, the worker's notice: go on to the fix when `proved`, else wait for the person,
+/// who is asked in an entry of its own. Only a run at work, in review, queued, suspended or parked
+/// (the notice wakes it, as the notice of a failed CI run at the test commit does) and not held
+/// is told. The secretary's notice, and whether it waits for another message (it asks nothing of
+/// the secretary).
+fn judged_locally(
+    w: &StateWriter,
+    j: &Job,
+    head: &str,
+    base: &str,
+    evidence: &Evidence,
+    proved: bool,
+) -> Result<(String, bool)> {
+    let task = &j.task;
+    let found = evidence.json();
+    let recorded = super::push_gate::record_judged(
+        w,
+        &super::push_gate::Judged {
+            task,
+            branch: &j.branch,
+            test_commit: head,
+            base,
+            evidence: found.clone(),
+            proved,
+        },
+    )?;
+    let Some(pending) = recorded else {
+        return Ok((
+            format!(
+                "makibad did not push the test commit {head} of {task}: under repository_mode \
+                 limits a test commit goes to origin only with its fix, and this one was judged \
+                 locally before. Nothing new is recorded; nothing is asked of you."
+            ),
+            true,
+        ));
+    };
+    let short = &head[..head.len().min(7)];
+    let words = super::push_gate::evidence_words(&found);
+    // As the notice of a failed CI run at the test commit, which this one takes over (Issue
+    // 1564; Issue 2329's record): a parked run is woken by it, a held one is not told.
+    let open: bool = w.conn().query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM runs r WHERE r.task_id = ?1
+                            AND r.status IN ('queued', 'in_use', 'review', 'suspended', 'parked')
+                            AND NOT {})",
+            super::auto_refused::HELD
+        ),
+        [task],
+        |r| r.get(0),
+    )?;
+    let agent = crate::spec::worker_agent_id(task);
+    match pending {
+        None => {
+            let first = format!(
+                "makibad did not push your test commit {short}: under repository_mode limits a \
+                 test commit goes to origin only with its fix. The local acceptance judgement \
+                 shows the declared tests fail there ({words})."
+            );
+            // Issue 2411: a wait recorded for the run stands; the notice says so and does not
+            // say go on.
+            let next = match super::auto_merge::standing_wait(w.conn(), task)? {
+                Some(wait) => wait,
+                None => "Go on: commit the change and report as your rules say; the head is put \
+                         to the person before it is pushed."
+                    .to_string(),
+            };
+            if open {
+                let body =
+                    format!("{first} {next} makibad tells you this in the secretary's place.");
+                super::door::notice(w, &agent, task, &body)?;
+                super::door::sent_back(w, &agent)?;
+            }
+            Ok((
+                format!(
+                    "makibad did not push the test commit {head} of {task}: under repository_mode \
+                     limits a test commit goes to origin only with its fix, and the local \
+                     acceptance judgement shows its declared tests fail there ({words}). {}",
+                    if open {
+                        "The worker is told to go on to the fix; nothing is asked of you."
+                    } else {
+                        "The worker could not be told now (its run is parked, closed or held): \
+                         tell it to go on to the fix when it can."
+                    }
+                ),
+                open,
+            ))
+        }
+        Some(id) => {
+            if open {
+                let body = format!(
+                    "makibad did not push your test commit {short}: under repository_mode limits \
+                     a test commit goes to origin only with its fix, and the local acceptance \
+                     judgement could not show that the declared tests fail there ({words}). \
+                     Wait: the person is asked whether to go on without the proof; the secretary \
+                     tells you the answer. makibad tells you this in the secretary's place."
+                );
+                super::door::notice(w, &agent, task, &body)?;
+            }
+            Ok((
+                format!(
+                    "makibad did not push the test commit {head} of {task}: under repository_mode \
+                     limits a test commit goes to origin only with its fix, and the local \
+                     acceptance judgement could not prove it ({words}). The person is asked in \
+                     pending entry {id} whether the task goes on without the test-first proof; \
+                     tell the worker the answer."
+                ),
+                false,
+            ))
+        }
+    }
+}
+
 /// An attempt's id and the text to send; none where the pull request is there already.
 type Made = (i64, Option<(String, String)>);
 
@@ -3978,6 +4140,17 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
                     j.task, j.verb
                 )
             }
+            // Issue 2479: the test commit alone was judged locally and not sent.
+            Ok(Done::JudgedLocally {
+                head,
+                base,
+                evidence,
+                proved,
+            }) => {
+                let (body, quiet) = judged_locally(w, j, head, base, evidence, *proved)?;
+                held = quiet;
+                body
+            }
             // Issue 2001: the worker is told the checker's lines; the secretary's notice asks
             // nothing unless the worker cannot be told now.
             Ok(Done::AcceptanceRefused { head, side, lines }) => {
@@ -4097,6 +4270,30 @@ mod tests {
                 pr: 5,
                 head: h.into(),
             }),
+        }
+    }
+
+    /// Issue 2479: only the checker's pass of the test-commit side proves the test first; an
+    /// approvable failure, the head side, and every judgement that judged nothing do not.
+    #[test]
+    fn only_a_passed_test_commit_side_proves_the_test_first() {
+        let judged = |side: &'static str, last: &str| Evidence::Judged {
+            side,
+            last: last.into(),
+        };
+        assert!(proves(&judged("test-commit", "ACCEPTANCE: pass")));
+        for e in [
+            judged("test-commit", "ACCEPTANCE: fail"),
+            judged("test-commit", "ACCEPTANCE: none"),
+            judged("head", "ACCEPTANCE: pass"),
+            Evidence::None,
+            Evidence::NoCheck,
+            Evidence::NoTestCommit,
+            Evidence::Held,
+            Evidence::Manifest("Cargo.toml".into()),
+            Evidence::Unjudged("why".into()),
+        ] {
+            assert!(!proves(&e), "{e:?}");
         }
     }
 
