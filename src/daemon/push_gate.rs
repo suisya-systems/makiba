@@ -1,0 +1,269 @@
+//! The person's gate at the push under `repository_mode` `limits` (Issue 2402).
+//!
+//! In a repository whose settings the person cannot change, nothing goes to origin under the
+//! person's name before the person said yes to that exact head. The push's thread
+//! (`push::send`) ends a job whose head has no yes with `AwaitsPerson`. That is the last check,
+//! after every other check of the push, so the person is never asked about a head a later check
+//! would refuse. A head the push destination already holds exactly goes, since sending it
+//! changes nothing.
+//!
+//! - `wait` (in the transaction of the job's end): records `push_gate_waits` once per task and
+//!   head, and puts one entry (line `LINE`) to the person: an escalated question, or a belt stop
+//!   for a run of a range. Its context (`push_gate`) holds the head in full, the branch, the base,
+//!   the repository, the commit subjects from the base to the head, what the local acceptance
+//!   judgement found for this head (`evidence`), and the refused command's verb and args. An
+//!   entry's head is never rewritten: another head of the task withdraws the waiting entry and
+//!   puts a new one, and the same head while its entry waits writes nothing.
+//! - Only the person answers it, never typed (the door's `transfer_refusal`).
+//! - `granted` (the person's yes, from the door's `answer`): `push_gate_passed` is recorded with
+//!   the entry's own task, branch and head, and the refused command is queued again as makibad's
+//!   own, so every check runs again. A no, or a withdrawal, records nothing.
+//! - `passed`: the heads of a task and branch with a `push_gate_passed` event, which the push's
+//!   job reads when it starts. A pass is never withdrawn, and only an exact head matches it.
+
+use crate::db::Result;
+use crate::db::writer::{StateWriter, write_event};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+/// The line of a gate's pending entry (`context_json` `stop_line`), and its context key.
+pub const LINE: &str = "push_gate";
+
+/// The most commit subjects an entry shows.
+pub const MAX_COMMITS: usize = 20;
+
+/// Whether the project of `task` is under `repository_mode` `limits`, read now.
+pub fn limits(c: &Connection, task: &str) -> Result<bool> {
+    Ok(match super::gate::project_of(c, task)? {
+        Some(p) => {
+            super::language::get(c, &p, super::settings::REPOSITORY_MODE_KEY)?.as_deref()
+                == Some("limits")
+        }
+        None => false,
+    })
+}
+
+/// The heads of `task` on `branch` the person said yes to.
+pub fn passed(c: &Connection, task: &str, branch: &str) -> Result<BTreeSet<String>> {
+    let mut q = c.prepare(
+        "SELECT json_extract(payload_json, '$.head') FROM events
+         WHERE kind = 'push_gate_passed' AND json_valid(payload_json)
+           AND json_extract(payload_json, '$.task_id') = ?1
+           AND json_extract(payload_json, '$.branch') = ?2",
+    )?;
+    let heads = q
+        .query_map(params![task, branch], |r| r.get::<_, Option<String>>(0))?
+        .filter_map(|h| h.transpose())
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+    Ok(heads)
+}
+
+/// Whether pending entry `id` is a gate's.
+pub fn is_entry(c: &Connection, id: i64) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pending WHERE id = ?1 AND json_valid(context_json)
+                          AND json_extract(context_json, '$.stop_line') = ?2)",
+        params![id, LINE],
+        |r| r.get(0),
+    )
+}
+
+/// What a job that waits for the person found: the refused command, the head and base it judged,
+/// the repository, the commit subjects, and what the local judgement found for this head.
+pub(super) struct Waiting<'a> {
+    pub(super) task: &'a str,
+    pub(super) branch: &'a str,
+    pub(super) command: i64,
+    pub(super) head: &'a str,
+    pub(super) base: &'a str,
+    pub(super) repo: Option<&'a str>,
+    pub(super) commits: &'a [String],
+    pub(super) evidence: Value,
+}
+
+/// The person is asked about `w.head`, in the transaction of the job's end. The id of the entry
+/// that waits for that head.
+pub(super) fn wait(w: &StateWriter, waiting: &Waiting) -> Result<i64> {
+    let c = w.conn();
+    let Waiting {
+        task,
+        branch,
+        command,
+        head,
+        base,
+        repo,
+        commits,
+        evidence,
+    } = waiting;
+    let open: Vec<(i64, Option<String>)> = {
+        let mut q = c.prepare(
+            "SELECT p.id, json_extract(p.context_json, '$.push_gate.head')
+             FROM pending p JOIN runs r ON r.id = p.run_id
+             WHERE r.task_id = ?1 AND p.status IN ('open', 'escalated')
+               AND json_valid(p.context_json)
+               AND json_extract(p.context_json, '$.stop_line') = ?2
+             ORDER BY p.id",
+        )?;
+        q.query_map(params![task, LINE], |r| r.try_into())?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    if let Some((id, _)) = open.iter().find(|(_, h)| h.as_deref() == Some(head)) {
+        return Ok(*id);
+    }
+    // An entry's head is never rewritten: another head withdraws it.
+    for (id, _) in &open {
+        c.execute(
+            "UPDATE pending SET status = 'withdrawn',
+               context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
+             WHERE id = ?1",
+            [id],
+        )?;
+    }
+    let (verb, args): (String, String) = c
+        .query_row(
+            "SELECT verb, COALESCE(args_json, '{}') FROM commands WHERE id = ?1",
+            [command],
+            |r| r.try_into(),
+        )
+        .optional()?
+        .unwrap_or_else(|| ("push".into(), json!({"task": task}).to_string()));
+    let args: Value = serde_json::from_str(&args).unwrap_or_else(|_| json!({"task": task}));
+    write_event(
+        w,
+        "push_gate_waits",
+        "makibad",
+        Some(task),
+        &json!({"task_id": task, "branch": branch, "head": head, "base": base,
+                "command": command, "evidence": evidence}),
+    )?;
+    let range: Option<i64> = c
+        .query_row(
+            "SELECT range_id FROM runs WHERE task_id = ?1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let shown: Vec<&String> = commits.iter().take(MAX_COMMITS).collect();
+    let short = &head[..head.len().min(12)];
+    let question = format!(
+        "Under repository_mode limits, should makibad push {short} of task {task} to {branch}?"
+    );
+    let background = format!(
+        "The project's repository_mode is limits, so nothing goes to origin under your name \
+         before your yes to that exact head. makibad checked {head} as it checks every push; it \
+         waits only for you.\nThe local acceptance judgement: {}\n{}",
+        evidence_words(evidence),
+        shown
+            .iter()
+            .map(|s| format!("- {s}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let if_yes = format!(
+        "makibad pushes exactly {short} to {branch} and, for a branch that never had one, opens its \
+         pull request. A later head is asked about again."
+    );
+    let if_no = "Nothing is recorded, and nothing goes to origin.".to_string();
+    let recommend = "None: only you decide what leaves under your name.";
+    let why = "Under repository_mode limits only you let a head leave under your name.";
+    let object = json!({
+        "task": task, "branch": branch, "head": head, "base": base, "repo": repo,
+        "verb": verb, "args": args, "command": command, "commits": shown,
+        "evidence": evidence,
+    });
+    super::admit::put_to_person(
+        w,
+        super::admit::OwnerAsk {
+            task,
+            range,
+            line: LINE,
+            question,
+            background,
+            if_yes,
+            if_no,
+            recommend,
+            why,
+            object: vec![(LINE, object)],
+        },
+        || {
+            let k: i64 = c.query_row(
+                "SELECT count(*) FROM pending p JOIN runs r ON r.id = p.run_id
+                  WHERE r.task_id = ?1 AND json_valid(p.context_json)
+                    AND json_extract(p.context_json, '$.stop_line') = ?2",
+                params![task, LINE],
+                |r| r.get(0),
+            )?;
+            Ok(format!("{LINE}:{task}:{}", k + 1))
+        },
+    )
+}
+
+/// The words of `evidence` (`push::Evidence::json`), in English, for the entry's background and
+/// the screen's shown lines.
+pub fn evidence_words(e: &Value) -> String {
+    match e["kind"].as_str().unwrap_or_default() {
+        "none" => "nothing judged: the local check did not run for this head".into(),
+        "no_check" => "nothing judged: no acceptance check is named".into(),
+        "no_test_commit" => "nothing judged: the branch has no test commit".into(),
+        "held" => "nothing judged: the push destination holds this head already".into(),
+        "manifest" => format!(
+            "nothing judged: the branch changes {}, and the local check has no network",
+            e["path"].as_str().unwrap_or("a build manifest")
+        ),
+        "unjudged" => format!(
+            "not judged: {}",
+            e["why"].as_str().unwrap_or("no reason was given")
+        ),
+        "judged" => format!(
+            "judged on the {} side: {}",
+            e["side"].as_str().unwrap_or("?"),
+            e["last"].as_str().unwrap_or("?")
+        ),
+        _ => "not known".into(),
+    }
+}
+
+/// The person's yes to gate entry `id`, in the answer's transaction: `Err` with why when it is
+/// refused (nothing is recorded), else `push_gate_passed` from the entry's own task, branch and
+/// head, and the refused command queued again as makibad's own.
+pub fn granted(w: &StateWriter, id: i64) -> Result<std::result::Result<(), String>> {
+    let (task, context) = match super::admit::entry_task_context(w, id)? {
+        Ok(r) => r,
+        Err(why) => return Ok(Err(why)),
+    };
+    let g = context.push_gate().cloned().unwrap_or(Value::Null);
+    let (Some(branch), Some(head), Some(verb)) =
+        (g["branch"].as_str(), g["head"].as_str(), g["verb"].as_str())
+    else {
+        return Ok(Err(format!(
+            "pending entry {id} does not hold what a push gate needs"
+        )));
+    };
+    if g["task"].as_str() != Some(task.as_str()) {
+        return Ok(Err(format!("pending entry {id} names another task")));
+    }
+    if !["push", "update"].contains(&verb) {
+        return Ok(Err(format!("pending entry {id} names no push or update")));
+    }
+    write_event(
+        w,
+        "push_gate_passed",
+        "makibad",
+        Some(&task),
+        &json!({"task_id": task, "branch": branch, "head": head, "pending_id": id}),
+    )?;
+    let mut args = g["args"].clone();
+    if !args.is_object() {
+        args = json!({});
+    }
+    args["task"] = json!(task);
+    let r: super::door::Response = Ok(json!({"task": task, "status": "accepted"}));
+    if super::door::insert_command(w, "makibad", verb, &args, None, "accepted", &r).is_none() {
+        return Ok(Err(format!(
+            "the {verb} of {task} could not be queued again"
+        )));
+    }
+    Ok(Ok(()))
+}

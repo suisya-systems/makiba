@@ -56,8 +56,8 @@ mod tools;
 use super::{
     admit, ahead, auto_merge, auto_refused, belt, call, curator, delivery, design_approval,
     dispatch, exe, gate, gh, language, park, person_key, prepare, project, prompts, prwatch, push,
-    read_extend, required_checks, review, run_repo, secretary, settings, setup, suite, transfer,
-    triage,
+    push_gate, read_extend, required_checks, review, run_repo, secretary, settings, setup, suite,
+    transfer, triage,
 };
 use config_verb::*;
 pub(crate) use dispatch_verb::*;
@@ -252,7 +252,8 @@ fn read_path_refusal(
 /// Issue 2139: why `role` may not answer the entry `args` names, a transfer of a file of the
 /// secretary's (`transfer`), or `None`: only the person does, and never typed. Its withdrawal is
 /// not refused: it copies nothing. Issue 2185: an admit's entry (`admit`), whose yes lets refused
-/// files leave the run, alike.
+/// files leave the run, alike. Issue 2402: a push gate's entry (`push_gate`), whose yes lets a head
+/// leave under the person's name, alike.
 fn transfer_refusal(
     w: &StateWriter,
     v: Verb,
@@ -269,6 +270,8 @@ fn transfer_refusal(
         "whether makibad copies a file into a task's kept folder"
     } else if super::admit::is_entry(w.conn(), id)? {
         "whether the push sends files no file tool wrote"
+    } else if super::push_gate::is_entry(w.conn(), id)? {
+        "whether makibad pushes a head under the person's name"
     } else {
         return Ok(None);
     };
@@ -5648,6 +5651,32 @@ fn repository_mode_setting(w: &StateWriter, actor: &str, action: &str, args: &Va
         )));
     }
     active_project(w, project)?;
+    // Issue 2402: a push's job reads the mode once, when it starts, and judges the person's gate
+    // by it; the mode does not change while a push or update of the project is under way.
+    let under_way: Option<(i64, String)> = w
+        .conn()
+        .query_row(
+            "SELECT c.id, r.task_id FROM commands c
+               JOIN runs r ON r.task_id = json_extract(c.args_json, '$.task')
+               JOIN projects p ON p.id = r.project_id
+             WHERE c.verb IN ('push', 'update') AND c.status = 'accepted'
+               AND json_valid(c.args_json) AND p.slug = ?1
+             ORDER BY c.id LIMIT 1",
+            [project],
+            |r| r.try_into(),
+        )
+        .optional()
+        .map_err(internal)?;
+    if let Some((id, task)) = under_way {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "a push of task {task} is under way (command {id}); set {key} again once it has \
+                 ended. Nothing was set"
+            ),
+            format!("makiba config set {key} --project {project} again once the push has ended"),
+        ));
+    }
     write_event(
         w,
         "config_set",

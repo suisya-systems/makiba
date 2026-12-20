@@ -185,6 +185,8 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "pending_answer_changed",
     "change_kept",
     "file_placed",
+    "push_gate_waits",
+    "push_gate_passed",
 ];
 
 /// The kinds of a message (`messages.kind`, spec section 5).
@@ -270,6 +272,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "plain",
     "pr",
     "project",
+    "push_gate",
     "range_id",
     "read_path",
     "reason",

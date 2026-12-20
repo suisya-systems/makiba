@@ -434,6 +434,11 @@ own.admit.if_yes	The push sends these exact bytes for task {task}, at any path, 
 own.admit.if_no	Nothing is recorded, and the push keeps refusing these files.
 own.admit.recommend	No recommendation.
 own.admit.why	Only you decide which content leaves the task.
+own.push_gate.question	The project is under repository mode limits, so nothing of task {task} goes to origin under your name before your yes. Should makibad push the head shown below (with what the local acceptance check found there, and its commits)?
+own.push_gate.if_yes	makibad pushes exactly this head of task {task} and, for a branch that has no pull request yet, opens one. Every check of the push runs again first. A later head is asked about again.
+own.push_gate.if_no	Nothing is recorded, and nothing goes to origin.
+own.push_gate.recommend	No recommendation.
+own.push_gate.why	Under repository mode limits, only you let a head leave under your name.
 own.shell_step.question	Type this in your own shell, not in the secretary's conversation: {cmd}
 own.shell_step.if_yes	When makibad sees it done, it takes this off your list and tells the secretary.
 own.shell_step.if_no	It stays on your list until it is done or the secretary withdraws it. Nothing is done for you.

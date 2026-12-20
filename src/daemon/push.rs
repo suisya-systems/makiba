@@ -158,6 +158,12 @@ struct Before {
     /// Issue 2006: the ledger's heads of the task and its open stop entries, read when the job
     /// starts (`tracked_files::push_refusal`).
     tracked: super::tracked_files::Ledger,
+    /// Issue 2402: the project's `repository_mode` is `limits`, read when the job starts; the door
+    /// refuses a change of it while a push or update of the project is accepted, so it holds for
+    /// the whole job.
+    limits: bool,
+    /// Issue 2402: the heads of the task's branch the person said yes to (`push_gate::passed`).
+    passed: BTreeSet<String>,
 }
 
 /// Issue 1558: the run's current pull request as read when the job starts, with what the `pr`
@@ -328,6 +334,20 @@ impl Before {
             // Set by the pass that starts the job (`Push::private_strings`).
             private: None,
             tracked: super::tracked_files::Ledger::read(c, task)?,
+            limits: super::push_gate::limits(c, task)?,
+            passed: {
+                let branch: Option<String> = c
+                    .query_row(
+                        "SELECT COALESCE(branch, 'makiba/' || task_id) FROM runs WHERE task_id = ?1",
+                        [task],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match branch {
+                    Some(b) => super::push_gate::passed(c, task, &b)?,
+                    None => BTreeSet::new(),
+                }
+            },
         })
     }
 }
@@ -787,7 +807,7 @@ fn on_pull_request(text: &str) -> bool {
             })
 }
 
-/// Whether `branch` is already where `push_head` sends it.
+/// Whether `branch` is already where the push sends it (`destination::push`).
 fn at_origin(dir: &Path, branch: &str) -> std::result::Result<bool, String> {
     Ok(destination::head(dir, branch)?.is_some())
 }
@@ -865,6 +885,16 @@ enum Done {
         base: String,
         why: String,
         files: Vec<super::tracked_files::Refused>,
+    },
+    /// Issue 2402: under `repository_mode` `limits`, `head` passed every check of the push and
+    /// waits for the person's yes to it (`push_gate::wait`); nothing was sent. `base` is the base
+    /// it was judged against, `commits` the subjects from there, and `evidence` what the local
+    /// acceptance judgement did for it.
+    AwaitsPerson {
+        head: String,
+        base: String,
+        commits: Vec<String>,
+        evidence: Evidence,
     },
 }
 
@@ -1363,7 +1393,8 @@ fn work(places: &Places, j: &Job) -> Outcome {
             first_push(&repo, j, &base, &sent)?;
             approved_changes(&repo, j, &base, &sent)?;
             // Issue 2001: the declared tests, judged by the acceptance check's own rules.
-            match local_acceptance(places, &repo, j, &base, &sent)? {
+            let (local, evidence) = local_acceptance(places, &repo, j, &base, &sent)?;
+            match local {
                 Local::Go => {}
                 Local::Unjudged(why) => *j.before.unjudged.borrow_mut() = Some(why),
                 Local::Refused { side, lines } => {
@@ -1419,6 +1450,10 @@ fn work(places: &Places, j: &Job) -> Outcome {
             {
                 return Ok(Done::NotPushed { head: sent, why });
             }
+            // Issue 2402: last, the person's gate under repository_mode limits.
+            if let Some(waits) = person_gate(&repo, j, &base, &sent, evidence) {
+                return Ok(waits);
+            }
             destination::push(&repo, &sent, &j.branch)?;
             let check = j
                 .before
@@ -1439,6 +1474,49 @@ fn work(places: &Places, j: &Job) -> Outcome {
         }
         Some(base) => update(&repo, j, base, &head).map(|d| judged_merge(&repo, j, base, d)),
     }
+}
+
+/// Issue 2402: under `repository_mode` `limits`, `sent` waits for the person's yes to that exact
+/// head (`Done::AwaitsPerson`), unless the person said yes to it already or the push destination
+/// holds exactly it (sending it changes nothing). Called after every other check, right before the
+/// send. A read of the destination that fails asks the person.
+fn person_gate(dir: &Path, j: &Job, base: &str, sent: &str, evidence: Evidence) -> Option<Done> {
+    if !j.before.limits || j.before.passed.contains(sent) || at_push_exactly(dir, &j.branch, sent) {
+        return None;
+    }
+    let range = format!("{base}..{sent}");
+    let max = format!("--max-count={}", super::push_gate::MAX_COMMITS);
+    let commits = git(dir, &["log", "--format=%s", &max, &range])
+        .map(|out| out.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    Some(Done::AwaitsPerson {
+        head: sent.to_string(),
+        base: base.to_string(),
+        commits,
+        evidence,
+    })
+}
+
+/// Issue 2402: the ref of the project's repository that keeps an update's merge commit while it
+/// waits for the person's yes, so that the commit the person said yes to is the one pushed (a merge
+/// made again would carry another time, and so another id).
+fn kept_merge_ref(task: &str) -> String {
+    format!("refs/makiba/gate/{task}")
+}
+
+/// Issue 2402: the kept merge of `task` when its parents are exactly `head` and `base_id`, in that
+/// order: the merge `update` would make again. A read that fails keeps nothing.
+fn kept_merge(dir: &Path, task: &str, head: &str, base_id: &str) -> Option<String> {
+    let kept = format!("{}^{{commit}}", kept_merge_ref(task));
+    let line = git(dir, &["rev-list", "--parents", "-n", "1", &kept]).ok()?;
+    let mut ids = line.split_whitespace();
+    let (Some(merge), Some(first), Some(second), None) =
+        (ids.next(), ids.next(), ids.next(), ids.next())
+    else {
+        return None;
+    };
+    (first.eq_ignore_ascii_case(head) && second.eq_ignore_ascii_case(base_id))
+        .then(|| merge.to_string())
 }
 
 /// Issue 1422: a branch of a task whose one design approval is makibad's goes to origin only when
@@ -1494,7 +1572,7 @@ pub(super) fn acceptance_boundary() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("bwrap"))
 }
 
-/// Issue 2001: whether the place `push_head` sends to already holds `sent` on `branch`: read from
+/// Issue 2001: whether the place `destination::push` sends to already holds `sent` on `branch`: read from
 /// the push URL (`destination`), never the fetch URL. Its head is fetched from there when it is not
 /// `sent`, so that `sent`'s ancestry can be read. A read that fails is an error, never "not held".
 fn held_at_push(
@@ -1552,26 +1630,27 @@ fn no_longer_held(gitdir: &Path, real: &Path, sent: &str) -> Option<String> {
 /// push destination does not hold `sent` already (`held_at_push`; a failed read refuses). For
 /// `update`, `sent` is the head that goes, a merge of the base included. A head that changes a
 /// build or dependency manifest (`MANIFESTS`) is not judged: the boundary has no network to fetch
-/// what it adds.
+/// what it adds. Issue 2402: with what it did for `sent` (`Evidence`), which the person's gate shows.
 fn local_acceptance(
     places: &Places,
     dir: &Path,
     j: &Job,
     base: &str,
     sent: &str,
-) -> std::result::Result<Local, String> {
+) -> std::result::Result<(Local, Evidence), String> {
+    let unjudged = |why: String| (Local::Unjudged(why.clone()), Evidence::Unjudged(why));
     match gate::repo_check_with(dir, base, &j.before.door) {
         Ok(Some(_)) => {}
-        Ok(None) => return Ok(Local::Go),
-        Err(e) => return Ok(Local::Unjudged(e.0)),
+        Ok(None) => return Ok((Local::Go, Evidence::NoCheck)),
+        Err(e) => return Ok(unjudged(e.0)),
     }
     let m = match gate::find_manifest(dir, base, sent) {
         Ok(Some((m, _))) => m,
-        Ok(None) => return Ok(Local::Go),
-        Err(e) => return Ok(Local::Unjudged(e.0)),
+        Ok(None) => return Ok((Local::Go, Evidence::NoTestCommit)),
+        Err(e) => return Ok(unjudged(e.0)),
     };
     if held_at_push(dir, &j.branch, &j.task, sent)? {
-        return Ok(Local::Go);
+        return Ok((Local::Go, Evidence::Held));
     }
     let side = if m == sent { "test-commit" } else { "head" };
     match gate::own_paths(dir, base, sent) {
@@ -1580,16 +1659,19 @@ fn local_acceptance(
                 .iter()
                 .find(|p| MANIFESTS.contains(&p.rsplit('/').next().unwrap_or(p)))
             {
-                return Ok(Local::Unjudged(format!(
-                    "the branch changes {p}, and the local check has no network to fetch what it \
-                     adds"
-                )));
+                return Ok((
+                    Local::Unjudged(format!(
+                        "the branch changes {p}, and the local check has no network to fetch \
+                         what it adds"
+                    )),
+                    Evidence::Manifest(p.clone()),
+                ));
             }
         }
-        Err(e) => return Ok(Local::Unjudged(e.0)),
+        Err(e) => return Ok(unjudged(e.0)),
     }
     Ok(
-        match run_checker(
+        match run_checker_with_line(
             places,
             dir,
             &format!("acceptance-{}", j.command),
@@ -1598,10 +1680,50 @@ fn local_acceptance(
             LOCAL_CAP,
             &std::sync::atomic::AtomicBool::new(false),
         ) {
-            Ok(local) => local,
-            Err(why) => Local::Unjudged(why),
+            Ok((Local::Unjudged(why), _)) => unjudged(why),
+            Ok((local, last)) => (local, Evidence::Judged { side, last }),
+            Err(why) => unjudged(why),
         },
     )
+}
+
+/// Issue 2402: what the local acceptance judgement did for the head that goes, as the person's
+/// gate shows it: why nothing was judged, or the side judged and the checker's last line. It
+/// claims nothing wider.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Evidence {
+    /// The judgement did not run (an `update` whose head is not judged, or none recorded).
+    #[default]
+    None,
+    /// No acceptance check is named.
+    NoCheck,
+    /// The branch has no test commit.
+    NoTestCommit,
+    /// The push destination holds the head already.
+    Held,
+    /// The branch changes this build manifest, and the boundary has no network.
+    Manifest(String),
+    /// The judgement could not be made: why.
+    Unjudged(String),
+    /// The checker judged `side` (`test-commit` or `head`) and ended with `last`.
+    Judged { side: &'static str, last: String },
+}
+
+impl Evidence {
+    /// The form kept in the gate's record and entry (`push_gate::evidence_words` reads it).
+    fn json(&self) -> serde_json::Value {
+        match self {
+            Evidence::None => json!({"kind": "none"}),
+            Evidence::NoCheck => json!({"kind": "no_check"}),
+            Evidence::NoTestCommit => json!({"kind": "no_test_commit"}),
+            Evidence::Held => json!({"kind": "held"}),
+            Evidence::Manifest(path) => json!({"kind": "manifest", "path": path}),
+            Evidence::Unjudged(why) => json!({"kind": "unjudged", "why": why}),
+            Evidence::Judged { side, last } => {
+                json!({"kind": "judged", "side": side, "last": last})
+            }
+        }
+    }
 }
 
 /// Issue 2078: `run_checker`'s error when its `cancel` flag ended the run.
@@ -1625,6 +1747,29 @@ pub(super) fn run_checker(
     cap: std::time::Duration,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> std::result::Result<Local, String> {
+    run_checker_with_line(
+        places,
+        dir,
+        scratch,
+        (base, sent, side),
+        boundary,
+        cap,
+        cancel,
+    )
+    .map(|(local, _)| local)
+}
+
+/// Issue 2402: `run_checker`, with the checker's last line (`read_checker_line`) kept for the
+/// person's gate, which shows what the judgement found and claims no more.
+pub(super) fn run_checker_with_line(
+    places: &Places,
+    dir: &Path,
+    scratch: &str,
+    (base, sent, side): (&str, &str, &'static str),
+    boundary: &Path,
+    cap: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> std::result::Result<(Local, String), String> {
     // Issue 2078: the cap counts from here, the scratch clone and the mount plan included.
     let until = std::time::Instant::now() + cap;
     let tmp = places
@@ -1651,7 +1796,7 @@ pub(super) fn run_checker(
     if ran.cancelled {
         return Err(CHECK_CANCELLED.to_string());
     }
-    Ok(read_checker(
+    Ok(read_checker_line(
         side,
         ran.code,
         ran.timed_out,
@@ -1844,7 +1989,38 @@ fn gate_checker_path() -> &'static str {
 /// `ACCEPTANCE: fail` with `acceptance-check: not approvable` is refused with its lines; anything
 /// else (3, `ACCEPTANCE: unjudged`; a boundary that exited without running the checker; a run past
 /// the cap or ended by a signal) is unjudged.
+#[cfg(test)]
 fn read_checker(
+    side: &'static str,
+    code: Option<i32>,
+    timed_out: bool,
+    out: &str,
+    err: &str,
+) -> Local {
+    read_checker_line(side, code, timed_out, out, err).0
+}
+
+/// Issue 2402: `read_checker`, and the checker's last line that is not blank (clipped), or what
+/// was printed in its place: the gate shows it to the person as what the judgement found.
+fn read_checker_line(
+    side: &'static str,
+    code: Option<i32>,
+    timed_out: bool,
+    out: &str,
+    err: &str,
+) -> (Local, String) {
+    let last = out
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .or_else(|| err.lines().rev().find(|l| !l.trim().is_empty()))
+        .map(|l| clip_line(l.trim(), LOCAL_LINE_CHARS))
+        .unwrap_or_else(|| "it printed nothing".to_string());
+    (read_checker_only(side, code, timed_out, out, err), last)
+}
+
+/// `read_checker`'s judgement.
+fn read_checker_only(
     side: &'static str,
     code: Option<i32>,
     timed_out: bool,
@@ -2150,18 +2326,6 @@ fn not_ready(
                  at a time (Issue 1845), and makibad pushes no such first head by itself"
             )
         }))
-}
-
-/// The commit first, so no branch name can read as a force (`+`). Scanned first (Issue 231; the
-/// known private strings `private`, Issue 2010); no tag follows.
-fn push_head(
-    dir: &Path,
-    head: &str,
-    branch: &str,
-    private: &[Known],
-) -> std::result::Result<(), String> {
-    scan(dir, head, private)?;
-    destination::push(dir, head, branch)
 }
 
 /// Issue 2028: where this file reads and writes a remote. `push origin` sends to origin's push
@@ -2724,6 +2888,14 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
         head.to_string()
     } else if is_ancestor(dir, head, &base_id)? {
         base_id.clone()
+    } else if let Some(kept) = j
+        .before
+        .limits
+        .then(|| kept_merge(dir, &j.task, head, &base_id))
+        .flatten()
+    {
+        // Issue 2402: the merge the person was asked about, made from the same two parents.
+        kept
     } else {
         match merge(dir, j, base, head, &base_id)? {
             Merged::Commit(new) => new,
@@ -2745,8 +2917,11 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
     approved_changes(dir, j, &judged, &new)?;
     // Issue 2001: the head that goes, a merge of the base included (the base can break a declared
     // test as well as the worker's commits can), is judged unless the push destination holds it.
+    let mut evidence = Evidence::None;
     if let Some(places) = &j.before.local {
-        match local_acceptance(places, dir, j, &judged, &new)? {
+        let (local, found) = local_acceptance(places, dir, j, &judged, &new)?;
+        evidence = found;
+        match local {
             Local::Go => {}
             Local::Unjudged(why) => *j.before.unjudged.borrow_mut() = Some(why),
             Local::Refused { side, lines } => {
@@ -2766,9 +2941,21 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
             head: head.to_string(),
         });
     }
-    push_head(dir, &new, &j.branch, &known(j)?).map_err(|e| {
-        format!("the merged head {new} was not pushed: {e}; nothing changed at origin, update or push again")
-    })?;
+    let not_pushed = |e: String| {
+        format!(
+            "the merged head {new} was not pushed: {e}; nothing changed at origin, update or push \
+             again"
+        )
+    };
+    scan(dir, &new, &known(j)?).map_err(not_pushed)?;
+    // Issue 2402: last, the person's gate under repository_mode limits. The merge is kept, so
+    // that the update the person's yes queues again pushes this very commit.
+    if let Some(waits) = person_gate(dir, j, &judged, &new, evidence) {
+        git(dir, &["update-ref", &kept_merge_ref(&j.task), &new])?;
+        return Ok(waits);
+    }
+    destination::push(dir, &new, &j.branch).map_err(not_pushed)?;
+    let _ = git(dir, &["update-ref", "-d", &kept_merge_ref(&j.task)]);
     Ok(Done::Updated {
         old,
         new,
@@ -3429,7 +3616,7 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
                 ("failed", Some("conflict"))
             }
             Ok(Done::AcceptanceRefused { .. }) => ("failed", None),
-            Ok(Done::NotPushed { .. }) => ("rejected", None),
+            Ok(Done::NotPushed { .. } | Done::AwaitsPerson { .. }) => ("rejected", None),
             Ok(_) => ("done", None),
         };
         let n = w.conn().execute(
@@ -3710,6 +3897,39 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
                     "makibad did not push the head {head} that {} reported done: {why}. Nothing \
                      was pushed; push it as before when it should go.",
                     j.task
+                )
+            }
+            // Issue 2402: the person is asked, in an entry of its own; the notice asks nothing.
+            Ok(Done::AwaitsPerson {
+                head,
+                base,
+                commits,
+                evidence,
+            }) => {
+                let repo = j
+                    .before
+                    .origin_url
+                    .as_deref()
+                    .and_then(super::owner_repo_from_url);
+                let id = super::push_gate::wait(
+                    w,
+                    &super::push_gate::Waiting {
+                        task: &j.task,
+                        branch: &j.branch,
+                        command: j.command,
+                        head,
+                        base,
+                        repo: repo.as_deref(),
+                        commits,
+                        evidence: evidence.json(),
+                    },
+                )?;
+                held = true;
+                format!(
+                    "makibad did not push {head} of {}: the project's repository_mode is limits, \
+                     so it waits for the person's yes to that exact head in pending entry {id}. \
+                     Nothing was pushed; the yes queues the {} again, and nothing is asked of you.",
+                    j.task, j.verb
                 )
             }
             // Issue 2001: the worker is told the checker's lines; the secretary's notice asks

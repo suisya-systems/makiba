@@ -145,6 +145,7 @@ ids! {
     S_27 = Step 27,
     S_28 = Step 28,
     S_29 = Step 29,
+    S_30 = Step 30,
 }
 
 /// What holds a line or a step.
@@ -2009,6 +2010,28 @@ pub const ENTRIES: &[Entry] = &[
             Holder::Test {
                 file: "tests/hand_waits_answer_2476.rs",
                 func: Some("a_question_escalated_while_the_gate_reads_gets_no_request"),
+            },
+        ],
+    },
+    Entry {
+        id: S_30,
+        statement: "Under repository_mode limits, makibad sends a head of a run's branch to origin, and so opens its pull request, only after the person's own yes to that exact head, asked after every other check of the push; under adapt, or with no mode chosen, nothing is asked.",
+        holders: &[
+            Holder::Test {
+                file: "tests/push_limits_gate_2402.rs",
+                func: Some("under_limits_nothing_leaves_before_the_persons_yes_to_that_head"),
+            },
+            Holder::Test {
+                file: "tests/push_limits_gate_2402.rs",
+                func: Some("a_new_head_withdraws_the_waiting_entry_and_waits_again"),
+            },
+            Holder::Test {
+                file: "tests/push_limits_gate_2402.rs",
+                func: Some("an_update_pushes_the_merge_the_person_said_yes_to"),
+            },
+            Holder::Test {
+                file: "tests/push_limits_gate_2402.rs",
+                func: Some("the_mode_does_not_change_while_a_push_of_the_project_is_under_way"),
             },
         ],
     },
