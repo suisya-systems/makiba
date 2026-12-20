@@ -4089,6 +4089,13 @@ impl Door {
         // acceptance no person is asked, so it is refused; under human the person decides and the
         // hook asks them. An earlier refusal keeps its own verdict; the review line is appended.
         let mut reason = reason;
+        // Issue 2401: the build manifests the test commit declares, judged by the acceptance
+        // check's rule 2, are shown with the landing; they hold nothing.
+        if let Some(v) = &event
+            && !v.build.is_empty()
+        {
+            reason = format!("{reason}; {}", build_line(&v.build));
+        }
         if let Some(rv) = &review {
             let Warned { line, part } = review_warning(rv);
             let state = rv["state"].as_str().unwrap_or_default();
@@ -4693,6 +4700,10 @@ impl Door {
             if let Some(m) = &v.manifest_commit {
                 payload["manifest_commit"] = json!(m);
                 payload["paths"] = json!(v.paths);
+            }
+            // Issue 2401: read by the merge entry (`status_local::merge_gate`).
+            if !v.build.is_empty() {
+                payload["build_declared"] = json!(v.build);
             }
             if let Some(d) = &v.manifest_digest {
                 payload["manifest_digest"] = json!(d);
@@ -6117,6 +6128,16 @@ fn change_parts(items: &[super::gate::Change], names: &[&str]) -> Value {
             json!({"path": c.path, "ids": ids})
         })
         .collect()
+}
+
+/// Issue 2401: the line of the gate's reason that names the build manifests the test commit
+/// declares (`gate::Verdict::build`); it holds nothing.
+pub fn build_line(paths: &[String]) -> String {
+    format!(
+        "the test commit changes build manifests it declares ({}): {}",
+        super::gate::BUILD_TRAILER,
+        paths.join(", ")
+    )
 }
 
 /// The warnings of Issue 513 that ask the person, one per non-empty list.

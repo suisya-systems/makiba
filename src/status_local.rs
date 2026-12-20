@@ -1328,7 +1328,8 @@ fn hand_after(
 
 /// The lines a merge entry's plain words keep in view (Issue 1552), from its `merge` object: the
 /// pull request's title when one is recorded; then why it must be merged by hand (the secretary's
-/// own line for `told`), or else how many warnings there are, when there are any.
+/// own line for `told`), or else how many warnings there are, when there are any, and the build
+/// manifests its test commit declares (Issue 2401), when it declares any.
 fn merge_shown(words: &crate::screen::Words, merge: &Value) -> Vec<String> {
     let mut lines: Vec<String> = merge["title"]
         .as_str()
@@ -1351,6 +1352,14 @@ fn merge_shown(words: &crate::screen::Words, merge: &Value) -> Vec<String> {
             &[("n", count.to_string())],
         ));
     }
+    // Issue 2401: the build manifests its test commit declares, which hold nothing.
+    let build: Vec<&str> = merge["build_declared"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if !build.is_empty() {
+        lines.push(words.fill("merge.build", &[("files", build.join(", "))]));
+    }
     lines
 }
 
@@ -1359,7 +1368,8 @@ fn merge_shown(words: &crate::screen::Words, merge: &Value) -> Vec<String> {
 /// `title` (the pull request's newest recorded one); `test_commit` and `review` (its `state` and
 /// `findings`) of that event; and the CI there and at the entry's head,
 /// `ci_test_commit` (`failed` when a failed run is recorded, as the merge gate reads it) and
-/// `ci_head`. Each is null when not recorded.
+/// `ci_head`; and `build_declared` (Issue 2401), the build manifests the test commit declares.
+/// Each is null when not recorded.
 fn merge_gate(
     conn: &Connection,
     entry: &PendingContext,
@@ -1389,6 +1399,8 @@ fn merge_gate(
     }
     merge["title"] = title;
     merge["test_commit"] = json!(test_commit);
+    // Issue 2401: the build manifests the test commit declares, as the gate recorded them.
+    merge["build_declared"] = gate["build_declared"].clone();
     merge["ci_test_commit"] = json!(at_test);
     merge["ci_head"] = json!(at_head);
     merge["review"] = match &gate["review"] {

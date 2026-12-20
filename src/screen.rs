@@ -1535,12 +1535,29 @@ fn merge_card(c: &Ctx, m: &Value, words: Option<&Value>) -> Value {
     let mut card = json!({
         "title": own_title(words, &m["title"]),
         "ask_words": m["pr"].as_i64().map(|pr| c.w.fill("merge.ask", &[n(pr)])),
-        "gate_words": joined(&[json!(merge_ci(c, m)), json!(merge_review(c, &m["review"]))]),
+        "gate_words": joined(&[
+            json!(merge_ci(c, m)),
+            json!(merge_review(c, &m["review"])),
+            merge_build(c, m),
+        ]),
         "warnings_words": (warnings > 0).then(|| counted(c, "merge.warnings", warnings)),
         "reason_words": c.w.get("merge.reason"),
     });
     add_words(&mut card, words, &m["title"]);
     card
+}
+
+/// Issue 2401: the build manifests the merge entry's test commit declares (`Acceptance-Build`),
+/// as the gate recorded them after the acceptance check judged them; null when it declares none.
+fn merge_build(c: &Ctx, m: &Value) -> Value {
+    let files: Vec<&str> = arr(&m["build_declared"])
+        .iter()
+        .filter_map(|f| f.as_str())
+        .collect();
+    if files.is_empty() {
+        return Value::Null;
+    }
+    json!(c.w.fill("merge.build", &[("files", files.join(", "))]))
 }
 
 /// `count` in the words of `key`: its `.one` for 1, else its `.many`.

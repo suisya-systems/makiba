@@ -96,6 +96,11 @@ pub const TRAILER: &str = "Acceptance-Test";
 /// test commit. The acceptance check runs it at both ends and never takes it as the proof; for the
 /// gate it is a declared path like any other (`find_manifest`), so it stays an edited test.
 pub const KEPT_TRAILER: &str = "Acceptance-Kept";
+/// Issue 2401: the trailer key of a build or dependency manifest (or lock file) the test commit
+/// changes for its test, such as a new test library. The acceptance check's rule 2 judges each
+/// value (`test_commit_refusals`); for the gate it is never a declared test (`find_manifest`
+/// does not read it), and the landing shows it (`build_declared`).
+pub const BUILD_TRAILER: &str = "Acceptance-Build";
 const INFRA_NAMES: &[&str] = &[
     "conftest.py",
     "pytest.ini",
@@ -420,6 +425,59 @@ pub fn find_manifest(
     Ok(Some((sha, clean)))
 }
 
+/// Issue 2401: the `Acceptance-Build` values of the commit `sha`, trimmed and with empty and `.`
+/// segments dropped, as the acceptance checker's `declared` reads them. Read only: whether each is
+/// valid is the checker's rule 2 (`test_commit_refusals`), which the gate runs before it shows
+/// them.
+pub fn build_declared(repo: &Path, sha: &str) -> Result<Vec<String>, Reject> {
+    let format = format!("--format=%(trailers:key={BUILD_TRAILER},valueonly,separator=%x1f)");
+    let values = git(repo, &["log", "-1", "--no-walk", &format, sha])?;
+    Ok(values
+        .trim_end_matches('\n')
+        .split('\u{1f}')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            let parts: Vec<&str> = v
+                .split('/')
+                .filter(|s| !s.is_empty() && *s != ".")
+                .collect();
+            if parts.is_empty() {
+                ".".to_string()
+            } else {
+                parts.join("/")
+            }
+        })
+        .collect())
+}
+
+/// Issue 2401: a commit of `base..head` that declares `Acceptance-Build` and is not the test
+/// commit (`find_manifest`'s; any such commit when there is none): its id. A build manifest is
+/// declared only in the test commit, beside its `Acceptance-Test`, where the acceptance check's
+/// rule 2 judges it; elsewhere neither the push nor the gate would run that rule on it.
+pub fn build_outside(repo: &Path, base: &str, head: &str) -> Result<Option<String>, Reject> {
+    let format =
+        format!("--format=%H%x00%(trailers:key={BUILD_TRAILER},valueonly,separator=%x1f)%x1e");
+    let log = git(repo, &["log", &format, &format!("{base}..{head}")])?;
+    let test = find_manifest(repo, base, head)?.map(|(m, _)| m);
+    for rec in log.split('\u{1e}') {
+        let (sha, values) = rec.trim().split_once('\0').unwrap_or((rec.trim(), ""));
+        let declares = values.split('\u{1f}').any(|v| !v.trim().is_empty());
+        if !sha.is_empty() && declares && test.as_deref() != Some(sha) {
+            return Ok(Some(sha.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// The refusal of `build_outside`'s commit `sha`, said the same by the push and the gate.
+pub fn build_outside_words(sha: &str) -> String {
+    format!(
+        "commit {} declares {BUILD_TRAILER} but is not the test commit: a build manifest is declared only in the test commit, beside its {TRAILER} (Issue 2401)",
+        &sha[..sha.len().min(12)]
+    )
+}
+
 /// A commit of `base..head` with an `Acceptance-Test:` line that git does not read as a trailer of
 /// that key (a blank line inside the trailer block, as on pull request 308): its id. Such a
 /// branch would declare no test, and CI would print `ACCEPTANCE: none`. A valid trailer does not
@@ -699,7 +757,7 @@ fn check_protected_held(
     let undeclared = test_commit_refusals(repo, msha)?;
     if !undeclared.is_empty() {
         return reject(format!(
-            "manifest commit {short} also changes undeclared paths {undeclared:?}: declare them with {TRAILER} or move them to a later commit"
+            "manifest commit {short} also changes undeclared paths {undeclared:?}: declare them with {TRAILER} (a build manifest with {BUILD_TRAILER}) or move them to a later commit"
         ));
     }
     // What the test commit changed (its declared paths and test helpers) stays as it left them.
@@ -1868,6 +1926,10 @@ pub struct Verdict {
     pub manifest_commit: Option<String>,
     pub paths: Vec<String>,
     pub manifest_digest: Option<String>,
+    /// Issue 2401: the build manifests the test commit declares (`build_declared`), filled only
+    /// once condition (a) has run the acceptance check's rule 2 on the test commit without a
+    /// refusal; the door shows them.
+    pub build: Vec<String>,
     /// The tests that were there before the test commit, are not declared and differ at head, and
     /// (Issue 1233) the declared tests that were there before it and that it changed
     /// (`edited_tests`); the door decides what they mean under the mode.
@@ -4267,6 +4329,8 @@ pub fn evaluate_unproven(
     )
     .inspect_err(|e| v.protected_path = e.0.starts_with(PROTECTED_CHANGED))?;
     v.merged_tests = merged;
+    // Issue 2401: condition (a) ran rule 2 on the test commit, so its build values are judged.
+    v.build = build_declared(repo, &msha)?;
     if !lifted.is_empty() {
         let ids: Vec<i64> = designed
             .iter()
@@ -4580,6 +4644,9 @@ fn manifest_of(
     pin: Option<&Pin>,
     v: &mut Verdict,
 ) -> Result<Option<(String, Vec<String>)>, Reject> {
+    if let Some(sha) = build_outside(repo, base, head)? {
+        return reject(build_outside_words(&sha));
+    }
     let Some((msha, manifest)) = find_manifest(repo, base, head)? else {
         if let Some(p) = pin {
             return reject(format!(
@@ -4818,6 +4885,7 @@ pub fn evaluate_failed(
     let held = approvable_held(repo, &msha, base, head, &manifest, &set)?;
     v.merged_tests =
         check_protected_held(repo, &msha, base, head, &manifest, &held, &BTreeSet::new())?.0;
+    v.build = build_declared(repo, &msha)?;
     v.result = "passed".into();
     v.reason = format!(
         "the repository's acceptance check {check:?} ({named_in} at base) failed at head {h12} by construction ({} approvable record(s)); condition (b) is not judged on this path",
@@ -4925,6 +4993,7 @@ pub fn evaluate_approved(
         check_protected_held(repo, &msha, base, head, &manifest, &held, &BTreeSet::new())
             .inspect_err(|e| v.protected_path = e.0.starts_with(PROTECTED_CHANGED))?
             .0;
+    v.build = build_declared(repo, &msha)?;
     let at_head: Vec<String> = ci
         .check_runs(slug, head)?
         .into_iter()
