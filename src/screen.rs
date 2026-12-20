@@ -1018,9 +1018,10 @@ fn top(c: &Ctx, rows: &[Value]) -> Value {
 pub(crate) fn own_words(w: &Words, plain: &mut Value) {
     let fixed = plain["fixed"].clone();
     let case = fixed["case"].as_str().unwrap_or_default();
-    // Issue 2139: a transfer's file name and size. Issue 2176: a shell step's reason.
+    // Issue 2139: a transfer's file name and size. Issue 2176: a shell step's reason. Issue
+    // 2491: the head a known limit is accepted for, in its short form.
     let mut values: Vec<(&str, String)> = [
-        "n", "pr", "id", "task", "path", "project", "name", "size", "why",
+        "n", "pr", "id", "task", "path", "project", "name", "size", "why", "head",
     ]
     .into_iter()
     .filter_map(|name| match &fixed[name] {

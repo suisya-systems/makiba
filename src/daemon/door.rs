@@ -2941,6 +2941,15 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             if !run_exists(w, task)? {
                 return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
             }
+            // Issue 2491: the known limit a yes accepts, for the head it names; makibad words
+            // such an entry itself.
+            let limit = accepts_limit_arg(args, task)?;
+            limit_words_kept(c, task, q, limit.as_ref(), context.get("plain").is_some())?;
+            if let Some(limit) = limit
+                && let Value::Object(m) = &mut context
+            {
+                m.insert("accepts_limit".into(), limit);
+            }
             // Issue 2029: with covers of a raised unasked question, an entry that already holds
             // the question is linked to the turn, neither refused nor made a second time.
             let linking = covering(c, role, args)?;
@@ -3238,8 +3247,24 @@ fn explained(w: &StateWriter, role: Role, args: &Value) -> Response {
             "",
         ));
     }
+    // Issue 2491: an entry that accepts a known limit is worded by makibad, whatever it holds.
+    let accepts_limit: bool = c
+        .query_row(
+            "SELECT json_type(context_json, '$.accepts_limit') IS NOT NULL FROM pending
+             WHERE id = ?1 AND json_valid(context_json)",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .unwrap_or(false);
     let plain = match args.get("plain") {
         None | Some(Value::Null) => None,
+        Some(_) if accepts_limit => {
+            return Err(usage(format!(
+                "pending entry {id} accepts a known limit, which makibad words itself, so plain is not taken; nothing was recorded"
+            )));
+        }
         Some(_) if !entry.written_plain => {
             return Err(usage(format!(
                 "pending entry {id} holds no plain words written for it, so plain is not taken; nothing was recorded"
@@ -3883,6 +3908,17 @@ fn limit_question(task: &str, finding: &str) -> String {
     format!("Accept as a known limit of {task} and close it as completed: {finding}")
 }
 
+/// Issue 2491: the question of an entry that accepts the limit `finding` of `task` for `head`
+/// (its `accepts_limit`), word for word: the person's yes to it closes the run once that head
+/// landed by the person's own merge.
+fn landed_limit_question(task: &str, head: &str, finding: &str) -> String {
+    let short = head.get(..7).unwrap_or(head);
+    format!(
+        "Accept as a known limit of {task} and close it as completed once head {short} lands by \
+         your own merge: {finding}"
+    )
+}
+
 /// Issue 2045: `Ok` when the pending entry `pending` of the run `run` of `task` is the person's
 /// own yes to `abandon_question` with `reason` as its `why` (the record an accepted limit is read
 /// from), else the refusal: an abandon that is not the person's own close needs it. It counts
@@ -3981,24 +4017,42 @@ fn accepted_limit(
             ),
         )
     };
+    // Issue 2491: the head an entry that accepts the limit for one head named, when the person's
+    // yes was to such an entry rather than to `limit_question`.
+    let mut for_head: Option<String> = None;
     let answered_at: Option<String> = match pending {
         None if role == Role::Person => None,
         None => return Err(no_word()),
         Some(id) => {
-            let entry: Option<(String, String)> = c
+            let entry: Option<(String, String, Option<String>)> = c
                 .query_row(
-                    "SELECT created_at, answered_at FROM pending
+                    "SELECT created_at, answered_at,
+                            CASE WHEN question = ?4 THEN NULL
+                                 ELSE json_extract(context_json, '$.accepts_limit.head') END
+                     FROM pending
                      WHERE id = ?1 AND run_id = ?2 AND kind = 'question' AND status = 'answered'
-                       AND answer = 'yes' AND answered_by = ?3 AND question = ?4
+                       AND answer = 'yes' AND answered_by = ?3
+                       AND (question = ?4
+                            OR (json_type(context_json, '$.accepts_limit') = 'object'
+                                AND json_extract(context_json, '$.accepts_limit.finding') = ?6
+                                AND json_type(context_json, '$.accepts_limit.head') = 'text'))
                        AND json_extract(context_json, '$.why') = ?5 AND answered_at IS NOT NULL",
-                    params![id, run, crate::spec::AGENT_PERSON, question, reason],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    params![
+                        id,
+                        run,
+                        crate::spec::AGENT_PERSON,
+                        question,
+                        reason,
+                        finding
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .map_err(internal)?;
-            let Some((created, answered)) = entry else {
+            let Some((created, answered, head)) = entry else {
                 return Err(no_word());
             };
+            for_head = head;
             if review.as_ref().is_some_and(|(_, at, _)| created < *at) {
                 return Err(refuse(
                     ErrorKind::Conflict,
@@ -4034,6 +4088,35 @@ fn accepted_limit(
             "close with --abandon and a --reason, or wait for the merge to be recorded",
         ));
     };
+    // Issue 2491: a yes for one head counts only for that head, landed by the person's own merge
+    // (`merged_via` is read from makibad's merge acts only: `hand` is no act of makibad's).
+    if let Some(head) = &for_head {
+        let ask = format!(
+            "pending add, for the task, the question {question:?} with the reason as why, \
+             escalate it, and close with --pending once the person answers yes"
+        );
+        let landed = merged["head_oid"].as_str().unwrap_or_default();
+        if !landed.eq_ignore_ascii_case(head) {
+            return Err(refuse(
+                ErrorKind::Conflict,
+                format!(
+                    "pending entry {} accepted the limit for head {head}, and head {landed} landed",
+                    pending.unwrap_or_default()
+                ),
+                ask,
+            ));
+        }
+        if merged["merged_via"] != "hand" {
+            return Err(refuse(
+                ErrorKind::Conflict,
+                format!(
+                    "head {head} of task {task:?} did not land by the person's own merge (merged_via {})",
+                    merged["merged_via"]
+                ),
+                ask,
+            ));
+        }
+    }
     let read = review.map(|(id, _, r)| {
         json!({
             "command_id": id,

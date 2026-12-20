@@ -30,6 +30,7 @@ pub struct PendingContext(Value);
 impl PendingContext {
     /// The fields the getters read.
     pub const FIELDS: &'static [&'static str] = &[
+        "accepts_limit",
         "admit",
         "after_prs",
         "again",
@@ -89,6 +90,19 @@ impl PendingContext {
     /// and `reason`, as `daemon::admit::ask` wrote them.
     pub fn admit(&self) -> Option<&Value> {
         Some(&self.0["admit"]).filter(|t| t.is_object())
+    }
+
+    /// What an entry that accepts a known limit for one head binds (Issue 2491): `task`, `finding`
+    /// and `head` (40 hexadecimal digits), as `pending add` wrote them; `None` for any other entry
+    /// and for one whose field is not whole.
+    pub fn accepts_limit(&self) -> Option<&Value> {
+        let l = &self.0["accepts_limit"];
+        let whole = l["task"].is_string()
+            && l["finding"].is_string()
+            && l["head"]
+                .as_str()
+                .is_some_and(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        Some(l).filter(|_| whole)
     }
 
     /// What a push gate's entry asks the person to let go under `repository_mode` `limits`
@@ -189,10 +203,22 @@ impl PendingContext {
     /// of a transfer); `tests`, the existing tests a yes lets in; and `shown`, the other lines a
     /// yes is about, which stay in view. `None` for any other entry, and for one that lacks what
     /// its words need: it is shown as it was asked. `pending add` and `pending escalate` write
-    /// neither `by` nor `key`, so an agent's question is never one.
+    /// neither `by` nor `key`, so an agent's question is never one, but for one that accepts a
+    /// known limit (Issue 2491), whose words are makibad's alone.
     pub fn own(&self, id: i64, kind: &str, question: &str) -> Option<Value> {
         if kind == "merge" {
             return self.own_merge(id);
+        }
+        if kind == "question"
+            && let Some(l) = self.accepts_limit()
+        {
+            let head = l["head"].as_str()?;
+            return Some(serde_json::json!({
+                "fixed": {"case": "landed_limit", "task": l["task"].as_str()?,
+                          "head": &head[..7], "n": null, "pr": null, "id": id},
+                "tests": [],
+                "shown": [l["finding"].as_str()?, head],
+            }));
         }
         let case = match self.str("by")? {
             crate::daemon::door::UP_BY => match self.str("subject")? {
