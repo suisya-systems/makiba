@@ -5229,7 +5229,7 @@ pub fn person_signer() -> Result<String, NotSigned> {
 /// an input past `PIPE_MOST` is not checked.
 pub fn approval_signed_by(signer: &str, text: &str, signature: &str) -> Result<(), NotSigned> {
     use std::io::Write as _;
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::fd::{AsRawFd as _, OwnedFd};
     use std::os::unix::process::CommandExt as _;
     /// The most bytes put into either pipe before `ssh-keygen` starts (a pipe holds 4096 at least).
     const PIPE_MOST: usize = 4096;
@@ -5243,18 +5243,13 @@ pub fn approval_signed_by(signer: &str, text: &str, signature: &str) -> Result<(
     if signers.len() > PIPE_MOST || sig.len() > PIPE_MOST {
         return Err(NotSigned::NotBy);
     }
-    // A pipe whose ends are closed on exec; its read end, once its write end wrote `body` and
-    // was closed.
+    // A pipe (std's, closed on exec on every platform, macOS included); its read end, once its
+    // write end wrote `body` and was closed.
     let filled = |body: &str| -> std::io::Result<OwnedFd> {
-        let mut fds = [0; 2];
-        // SAFETY: pipe2(2) writes two new descriptors into `fds`, which are owned from here on.
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: both descriptors were just made by pipe2 and nothing else owns them.
-        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        std::fs::File::from(write).write_all(body.as_bytes())?;
-        Ok(read)
+        let (read, mut write) = std::io::pipe()?;
+        write.write_all(body.as_bytes())?;
+        drop(write);
+        Ok(OwnedFd::from(read))
     };
     let signers_in = filled(&signers).map_err(no)?;
     let sig_in = filled(&sig).map_err(no)?;
