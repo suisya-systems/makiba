@@ -115,6 +115,8 @@ pub fn part(status: &Value, w: &Words) -> Option<Value> {
     }
     Some(json!({
         "tasks": tasks, "overhead": overhead, "days": days,
+        // Issue 2506: the period every sum is of, null for all time.
+        "period": u["period"].clone(),
         "clauses": clauses(u, w),
         "words": {"heading": w.get("usage.heading"), "overhead": w.get("usage.overhead"),
                   "at_api_prices": w.get("usage.at_api_prices"),

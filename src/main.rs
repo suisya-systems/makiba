@@ -53,7 +53,19 @@ fn main() -> ExitCode {
         Command::Upgrade { release } => makiba::upgrade::main(release.as_deref()),
         Command::Base { .. } => makiba::base::upgrade::main(&args[1..]),
         Command::Doctor => makiba::doctor::main(),
-        Command::Status { json } => makiba::status_local::main(json),
+        Command::Status {
+            json,
+            usage_week,
+            usage_from,
+            usage_to,
+        } => {
+            let asked = usage_week || usage_from.is_some() || usage_to.is_some();
+            let period = asked.then_some(makiba::daemon::usage::PeriodAsk {
+                from: usage_from,
+                to: usage_to,
+            });
+            makiba::status_local::main(json, period)
+        }
         Command::Events {
             after,
             limit,

@@ -456,17 +456,19 @@ pub fn prices(c: &rusqlite::Connection) -> rusqlite::Result<serde_json::Value> {
 /// `usage.days` of the status read: the sums of every recorded call by the day of its time in the
 /// host's local time zone and its model, `{day, model, input, output, cache_write, cache_read,
 /// calls, unknown}`; `day` is null for a time SQLite cannot read.
-fn days(c: &rusqlite::Connection) -> rusqlite::Result<Vec<serde_json::Value>> {
+fn days(c: &rusqlite::Connection, p: &Bounds) -> rusqlite::Result<Vec<serde_json::Value>> {
     let mut q = c.prepare(
         "SELECT date(at, 'localtime') AS day, model, COUNT(*),
                 COALESCE(SUM(input), 0), COUNT(input),
                 COALESCE(SUM(output), 0), COUNT(output),
                 COALESCE(SUM(cache_write), 0), COUNT(cache_write),
                 COALESCE(SUM(cache_read), 0), COUNT(cache_read)
-         FROM usage_calls GROUP BY day, model ORDER BY day IS NULL, day, model",
+         FROM usage_calls
+         WHERE (?1 IS NULL OR (julianday(at) >= julianday(?1) AND julianday(at) < julianday(?2)))
+         GROUP BY day, model ORDER BY day IS NULL, day, model",
     )?;
     let mut out = Vec::new();
-    let mut rows = q.query([])?;
+    let mut rows = q.query(params![p.0, p.1])?;
     while let Some(r) = rows.next()? {
         let calls: i64 = r.get(2)?;
         let mut sums = [0i64; 4];
@@ -492,6 +494,82 @@ fn days(c: &rusqlite::Connection) -> rusqlite::Result<Vec<serde_json::Value>> {
 /// adds the counts calls reported; `unknown` names the kinds some summed call did not report.
 /// `None` when no call is recorded, or the ledger is older than the record (not yet migrated).
 pub fn read_json(c: &rusqlite::Connection) -> rusqlite::Result<Option<serde_json::Value>> {
+    match read_json_in(c, None) {
+        Ok(v) => Ok(v),
+        Err(ReadError::Sql(e)) => Err(e),
+        Err(ReadError::Period(_)) => unreachable!("no period was asked"),
+    }
+}
+
+/// A period of usage as asked (Issue 2506): the calls whose time is at or after `from` and before
+/// `to`, each a time SQLite reads (such as `2026-12-14T00:00:00Z`). An absent `to` is now, an
+/// absent `from` is a week before `to`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PeriodAsk {
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+/// Why `read_json_in` failed: a bound that is no time (the reason), or the ledger.
+#[derive(Debug)]
+pub enum ReadError {
+    Period(String),
+    Sql(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for ReadError {
+    fn from(e: rusqlite::Error) -> Self {
+        ReadError::Sql(e)
+    }
+}
+
+/// The bounds of a period as the queries bind them, both `None` for all time.
+struct Bounds(Option<String>, Option<String>);
+
+const STAMP: &str = "%Y-%m-%dT%H:%M:%fZ";
+
+/// The period asked, as two times in one form (`[from, to)`), or all time.
+fn resolve(
+    c: &rusqlite::Connection,
+    ask: Option<&PeriodAsk>,
+) -> std::result::Result<Bounds, ReadError> {
+    let Some(ask) = ask else {
+        return Ok(Bounds(None, None));
+    };
+    let bad = |what: &str, v: &Option<String>| {
+        ReadError::Period(format!(
+            "the {what} of the period is not a time: {:?} (as 2026-12-14T00:00:00Z)",
+            v.as_deref().unwrap_or("")
+        ))
+    };
+    let to: Option<String> = c.query_row(
+        &format!("SELECT strftime('{STAMP}', COALESCE(?1, 'now'))"),
+        [&ask.to],
+        |r| r.get(0),
+    )?;
+    let to = to.ok_or_else(|| bad("end", &ask.to))?;
+    let from: Option<String> = c.query_row(
+        &format!("SELECT strftime('{STAMP}', COALESCE(?1, datetime(?2, '-7 days')))"),
+        params![ask.from, to],
+        |r| r.get(0),
+    )?;
+    let from = from.ok_or_else(|| bad("start", &ask.from))?;
+    if from >= to {
+        return Err(ReadError::Period(format!(
+            "the period starts at {from}, not before its end {to}"
+        )));
+    }
+    Ok(Bounds(Some(from), Some(to)))
+}
+
+/// `read_json` of the calls in `period` only (Issue 2506), with `period: {from, to}` in it;
+/// `None` is all time and `period` is null. A task whose calls fall on both sides of a bound is
+/// split by the calls' times. Everything keyed by task (`task_clauses`, `task_projects`,
+/// `landed`) is the ledger's whole; the screen reads it only for the tasks that have a call here.
+pub fn read_json_in(
+    c: &rusqlite::Connection,
+    period: Option<&PeriodAsk>,
+) -> std::result::Result<Option<serde_json::Value>, ReadError> {
     use serde_json::{Value, json};
     let has: i64 = c.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'usage_calls'",
@@ -501,13 +579,16 @@ pub fn read_json(c: &rusqlite::Connection) -> rusqlite::Result<Option<serde_json
     if has == 0 {
         return Ok(None);
     }
+    let bounds = resolve(c, period)?;
     let mut q = c.prepare(
         "SELECT task_id, role, model, COUNT(*),
                 COALESCE(SUM(input), 0), COUNT(input),
                 COALESCE(SUM(output), 0), COUNT(output),
                 COALESCE(SUM(cache_write), 0), COUNT(cache_write),
                 COALESCE(SUM(cache_read), 0), COUNT(cache_read)
-         FROM usage_calls GROUP BY task_id, role, model
+         FROM usage_calls
+         WHERE (?1 IS NULL OR (julianday(at) >= julianday(?1) AND julianday(at) < julianday(?2)))
+         GROUP BY task_id, role, model
          ORDER BY task_id IS NOT NULL, task_id, role, model",
     )?;
     // Per task (None: overhead), its rows and their sums: counts, calls, the unknown kinds.
@@ -518,7 +599,7 @@ pub fn read_json(c: &rusqlite::Connection) -> rusqlite::Result<Option<serde_json
         unknown: [bool; 4],
     }
     let mut parts: Vec<(Option<String>, Part)> = Vec::new();
-    let mut rows = q.query([])?;
+    let mut rows = q.query(params![bounds.0, bounds.1])?;
     while let Some(r) = rows.next()? {
         let task: Option<String> = r.get(0)?;
         let calls: i64 = r.get(3)?;
@@ -562,7 +643,8 @@ pub fn read_json(c: &rusqlite::Connection) -> rusqlite::Result<Option<serde_json
             part.unknown[k] |= unknown[k];
         }
     }
-    if parts.is_empty() {
+    // A period with no call still says so (its week was quiet), where all time has nothing to show.
+    if parts.is_empty() && period.is_none() {
         return Ok(None);
     }
     let mut tasks = Vec::new();
@@ -593,7 +675,8 @@ pub fn read_json(c: &rusqlite::Connection) -> rusqlite::Result<Option<serde_json
     // Issue 2483: the clause each task's Issue named at dispatch and the pull requests that landed.
     let (task_clauses, landed) = clause_parts(c)?;
     Ok(Some(json!({"tasks": tasks, "overhead": overhead,
-                   "prices": prices(c)?, "days": days(c)?,
+                   "prices": prices(c)?, "days": days(c, &bounds)?,
+                   "period": bounds.0.as_ref().map(|f| json!({"from": f, "to": bounds.1})),
                    "task_clauses": task_clauses, "task_projects": task_projects(c)?,
                    "landed": landed})))
 }
