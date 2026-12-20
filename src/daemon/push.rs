@@ -3658,10 +3658,9 @@ fn end_closed_wait(w: &StateWriter, j: &Job) -> Result<()> {
 /// Issue 2479, in the transaction of a push's end under `limits` whose test commit `head` was
 /// judged locally and not sent: the record (`push_gate::record_judged`, once per test commit) and,
 /// the first time, the worker's notice: go on to the fix when `proved`, else wait for the person,
-/// who is asked in an entry of its own. Only a run at work, in review, queued, suspended or parked
-/// (the notice wakes it, as the notice of a failed CI run at the test commit does) and not held
-/// is told. The secretary's notice, and whether it waits for another message (it asks nothing of
-/// the secretary).
+/// who is asked in an entry of its own. Only a run at work, in review, queued or suspended and not
+/// held is told (`worker_open`); a parked run is not woken. The secretary's notice, and whether it
+/// waits for another message (it asks nothing of the secretary).
 fn judged_locally(
     w: &StateWriter,
     j: &Job,
@@ -3695,18 +3694,8 @@ fn judged_locally(
     };
     let short = &head[..head.len().min(7)];
     let words = super::push_gate::evidence_words(&found);
-    // As the notice of a failed CI run at the test commit, which this one takes over (Issue
-    // 1564; Issue 2329's record): a parked run is woken by it, a held one is not told.
-    let open: bool = w.conn().query_row(
-        &format!(
-            "SELECT EXISTS (SELECT 1 FROM runs r WHERE r.task_id = ?1
-                            AND r.status IN ('queued', 'in_use', 'review', 'suspended', 'parked')
-                            AND NOT {})",
-            super::auto_refused::HELD
-        ),
-        [task],
-        |r| r.get(0),
-    )?;
+    // A parked or held run is not told: the secretary's notice says so.
+    let open = worker_open(w, task)?;
     let agent = crate::spec::worker_agent_id(task);
     match pending {
         None => {
@@ -4295,6 +4284,66 @@ mod tests {
         ] {
             assert!(!proves(&e), "{e:?}");
         }
+    }
+
+    /// Issue 2479: a test commit judged locally is recorded once; only a run at work, not parked
+    /// and not held, is told to go on, and a second judgement of it tells nobody again.
+    #[test]
+    fn a_local_proof_tells_only_an_open_run_and_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        for (task, status) in [("open", "review"), ("parked", "parked"), ("held", "in_use")] {
+            w.upsert_run(&RunUpsert {
+                task_id: task,
+                project_slug: "p",
+                status: Some(status),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        w.conn()
+            .execute(
+                "INSERT INTO pending (run_id, kind, question, context_json, status)
+                 VALUES ((SELECT id FROM runs WHERE task_id = 'held'), 'question', 'q',
+                         '{\"stop_line\": \"auto_mode\"}', 'escalated')",
+                [],
+            )
+            .unwrap();
+        let told = |task: &str| -> i64 {
+            w.conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE recipient = ?1 AND kind = 'notice'",
+                    [crate::spec::worker_agent_id(task)],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let evidence = Evidence::Judged {
+            side: "test-commit",
+            last: "ACCEPTANCE: pass".into(),
+        };
+        let m = "m".repeat(40);
+        for task in ["open", "parked", "held"] {
+            let (said, quiet) =
+                judged_locally(&w, &job(task, None), &m, "base", &evidence, true).unwrap();
+            assert_eq!(quiet, task == "open", "{task}: {said}");
+        }
+        assert_eq!(told("open"), 1);
+        assert_eq!(told("parked"), 0);
+        assert_eq!(told("held"), 0);
+        let (said, quiet) =
+            judged_locally(&w, &job("open", None), &m, "base", &evidence, true).unwrap();
+        assert!(quiet && said.contains("judged locally before"), "{said}");
+        assert_eq!(told("open"), 1);
+        let judged: i64 = w
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind = 'test_commit_judged_locally'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(judged, 3);
     }
 
     /// Issue 475: a readiness update of a worktree the worker committed on since the judgement
