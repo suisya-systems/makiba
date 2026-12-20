@@ -187,6 +187,8 @@ pub struct PrWatch {
     ready_rx: Receiver<(ReadDone, Vec<super::ready::Peer>, i64)>,
     /// Readings not written yet: kept until their transaction commits.
     ready_queued: Vec<(ReadDone, Vec<super::ready::Peer>, i64)>,
+    /// Issue 2394: the door stamp of the reading being decided, which its transaction checks.
+    reading_stamp: Option<i64>,
     /// The base tip a watching reader last found nothing in, by `told_key`.
     covered: HashMap<(String, i64, String), String>,
     /// The `queue_readiness` `ready` records this process counts (Issue 919).
@@ -325,6 +327,7 @@ impl PrWatch {
             ready_tx,
             ready_rx,
             ready_queued: Vec::new(),
+            reading_stamp: None,
             covered: HashMap::new(),
             counted: ReadyCounted::default(),
             read_failing: HashMap::new(),

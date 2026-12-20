@@ -178,7 +178,10 @@ impl PrWatch {
                 self.covered.remove(&told_key(&d.repo, d.pr, &d.head));
                 continue;
             }
-            if let Err(e) = self.ready_done_against(w, &d, Some(&peers)) {
+            self.reading_stamp = Some(stamp);
+            let done = self.ready_done_against(w, &d, Some(&peers));
+            self.reading_stamp = None;
+            if let Err(e) = done {
                 eprintln!(
                     "makibad: pr watch {}#{}: cannot record its queue readiness: {e}",
                     d.repo, d.pr
@@ -567,7 +570,17 @@ impl PrWatch {
         {
             return Ok(());
         }
-        if decide_for(w, &self.repos, &d.key, read, no_queue, &class, &decision)? {
+        let door = self.reading_stamp;
+        if decide_for_door(
+            w,
+            &self.repos,
+            &d.key,
+            read,
+            no_queue,
+            &class,
+            &decision,
+            door,
+        )? {
             self.read_failing.remove(&key);
             // Issue 919: a `ready` this process wrote counts, once committed. A failed read leaves
             // it uncounted (makibad does not ask for it) rather than deciding the reading again.
@@ -657,6 +670,22 @@ pub(super) fn decide_for(
     class: &str,
     d: &Decision,
 ) -> Result<bool> {
+    decide_for_door(w, repos, key, read, no_queue, class, d, None)
+}
+
+/// `decide_for` for a reading made under the door stamp `door` (Issue 2394): written only while
+/// the project's stamp, read inside the transaction, is still that one.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decide_for_door(
+    w: &StateWriter,
+    repos: &Path,
+    key: &ReadKey,
+    read: Option<&[super::ready::Peer]>,
+    no_queue: bool,
+    class: &str,
+    d: &Decision,
+    door: Option<i64>,
+) -> Result<bool> {
     let (task, watched) = (key.f.task.as_str(), key.watch);
     w.transaction(|w| {
         let Some(c) = ready_candidates(w.conn(), repos, Some(task))?
@@ -665,6 +694,9 @@ pub(super) fn decide_for(
         else {
             return Ok(false);
         };
+        if door.is_some_and(|s| s != c.door_stamp) {
+            return Ok(false);
+        }
         // Issue 1589: read inside the transaction, so a request made while a reader read holds.
         let conflict = matches!(
             d,
