@@ -29,6 +29,12 @@
 #     test (a target file its parent holds) that must pass at that commit and at HEAD; it counts as
 #     declared for rules 2 and 4 but never as the target that must fail, so a commit that declares
 #     only kept tests fails;
+#   - it may also declare "Acceptance-Build: <path>" (Issue 2401): a build or dependency manifest
+#     or lock file (by file name, BUILD_NAMES) that it adds or modifies as a regular file, such as
+#     a new test library in Cargo.toml and Cargo.lock. Rule 2 lets it change that path; the value
+#     is never a test and never run. A value that is not valid, or one in a commit that declares no
+#     Acceptance-Test, fails rule 2, and so does one on a later commit. After the test commit the
+#     path is protected as every path the test commit changed is;
 #   - the test commit is not a merge, and the branch's own commits after it leave the declared
 #     paths, every path the test commit changed, the test infrastructure by file name wherever it
 #     is (gate.rs INFRA_NAMES, INFRA_PREFIXES; Issue 576), every file under tests/ that is not a
@@ -52,8 +58,8 @@
 # ($GITHUB_REF refs/pull/<n>/merge), head and failure set, signed by a key of the base's
 # .github/acceptance-approvers (4.3). See docs/acceptance-check.md.
 #   bash scripts/acceptance-check.sh --test-commit SHA
-# prints only the paths the test commit SHA may not change (rule 2), one per line, sorted: exit 0
-# none, 1 some, 2 usage. The merge gate in makibad runs this mode, so both judge by one rule.
+# prints only the paths the test commit SHA may not change (rule 2), and each Acceptance-Build
+# value rule 2 refuses, one per line, sorted: exit 0 none, 1 some, 2 usage. The merge gate in makibad runs this mode, so both judge by one rule.
 #   bash scripts/acceptance-check.sh --scope BASE HEAD
 # says whether HEAD is its test commit alone (docs/design/test-commit-scoped-ci.md, 3.1): it prints
 # "test-commit <sha>" and one line per declared test ("rs <cargo target name>" or "py <path>") when
@@ -183,16 +189,51 @@ run_class() {
   fi
 }
 is_declared() { local p; while IFS= read -r p; do under "$1" "$p" && return 0; done <<<"$paths"; return 1; }
+# The build and dependency manifests and lock files by file name (Issue 2401): the names of
+# src/daemon/push.rs MANIFESTS, which a unit test there holds equal to this line.
+BUILD_NAMES='Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml package.json package-lock.json yarn.lock pnpm-lock.yaml pyproject.toml requirements.txt poetry.lock uv.lock go.mod go.sum'
+is_build() { case " $BUILD_NAMES " in *" ${1##*/} "*) true ;; *) false ;; esac; }
+# valid_build <sha> <value> (Issue 2401): an Acceptance-Build value of the commit <sha> is valid
+# when it is a plain file path (no "." or ".." segment, not absolute, no backslash, no leading
+# "-"), its file name is a build manifest (is_build), and the commit leaves a regular file there
+# that differs from its parent's entry (added or modified; a deletion is not).
+valid_build() {
+  local at before
+  case /$2/ in */../* | */./* | //*) return 1 ;; esac
+  case $2 in -* | *\\*) return 1 ;; esac
+  is_build "$2" || return 1
+  at=$(git --literal-pathspecs ls-tree --full-tree "$1" -- "$2") || return 1
+  case $at in 100644\ blob\ * | 100755\ blob\ *) ;; *) return 1 ;; esac
+  [ "${at#*$'\t'}" = "$2" ] || return 1
+  before=$(git --literal-pathspecs ls-tree --full-tree "$1^" -- "$2") || return 1
+  [ "$at" != "$before" ]
+}
 # A path declared Acceptance-Kept ($kept, Issue 1794): rule 4 protects it whether or not the test
 # commit changed it.
 is_kept() { local p; while IFS= read -r p; do [ -n "$p" ] && under "$1" "$p" && return 0; done <<<"${kept:-}"; return 1; }
+# A path that is exactly one of the Acceptance-Build values ($build, Issue 2401). Rule 2 lets it
+# through here; refused_in_test_commit names the value itself when it is not valid. A name git
+# would quote (a tab, a newline, a quote) matches ls-tree's quoted output in valid_build nowhere,
+# so such a value is refused.
+is_build_value() { local p; while IFS= read -r p; do [ -n "$p" ] && [ "$1" = "$p" ] && return 0; done <<<"${build:-}"; return 1; }
 # The one rule of what a test commit may change (Issue 361): a path under a path the commit
-# declares, or a test helper. Prints every other path the commit changes, one per line. The merge
-# gate (src/daemon/gate.rs, test_commit_refusals) runs it through --test-commit.
+# declares, a test helper, or a build manifest it declares with Acceptance-Build (Issue 2401).
+# Prints every other path the commit changes, one per line, and every Acceptance-Build value that
+# is not valid (valid_build) or that stands in a commit declaring no Acceptance-Test. The merge
+# gate (src/daemon/gate.rs, test_commit_refusals) runs it through --test-commit, and so do
+# makibad's push and the commit-msg hook.
 refused_in_test_commit() { # refused_in_test_commit <sha>; fails when git cannot list the changes
-  local paths f list
+  local paths f list build b proof
   # A kept path (Acceptance-Kept, Issue 1794) is declared too.
   paths=$(declared "$1"; declared "$1" Acceptance-Kept)
+  build=$(declared "$1" Acceptance-Build)
+  proof=$(declared "$1")
+  if [ -n "$build" ]; then
+    while IFS= read -r b; do
+      [ -n "$b" ] || continue
+      { [ -n "$proof" ] && valid_build "$1" "$b"; } || printf '%s\n' "$b"
+    done <<<"$build"
+  fi
   # NUL-delimited: git would quote a name with non-ASCII bytes, a tab or a quote, and the quoted
   # form would match no declared path and no helper. Listed into a file first, so that a failed
   # git diff fails this function instead of reading as "nothing changed".
@@ -200,7 +241,7 @@ refused_in_test_commit() { # refused_in_test_commit <sha>; fails when git cannot
   git diff --no-renames --name-only -z "$1^" "$1" >"$list" || { rm -f "$list"; return 2; }
   while IFS= read -r -d '' f; do
     [ -n "$f" ] || continue
-    is_declared "$f" || is_helper "$f" || printf '%s\n' "$f"
+    is_declared "$f" || is_helper "$f" || is_build_value "$f" || printf '%s\n' "$f"
   done <"$list"
   rm -f "$list"
 }
@@ -642,13 +683,21 @@ commits=$(git rev-list --reverse --first-parent "$head" --not "$1")
 first=$(printf '%s\n' "$commits" | head -1)
 [ -n "$first" ] && paths=$(declared "$first") || paths=
 [ -n "$first" ] && kept=$(declared "$first" Acceptance-Kept) || kept=
+# Issue 2401: the build manifests the test commit declares it may change.
+[ -n "$first" ] && builds=$(declared "$first" Acceptance-Build) || builds=
 for c in $(printf '%s\n' "$commits" | tail -n +2); do
   [ -z "$(declared "$c")" ] || no "commit $c declares Acceptance-Test but is not the first commit of the branch"
   [ -z "$(declared "$c" Acceptance-Kept)" ] || no "commit $c declares Acceptance-Kept but is not the first commit of the branch"
+  [ -z "$(declared "$c" Acceptance-Build)" ] || no "commit $c declares Acceptance-Build but is not the first commit of the branch"
 done
 # A kept test is never the proof (Issue 1794): with no Acceptance-Test path, nothing proves the change.
 if [ -z "$paths" ] && [ -n "$kept" ]; then
   no "test commit $first declares only Acceptance-Kept ($(echo $kept)); at least one Acceptance-Test must fail at the test commit"
+  finish
+fi
+# Issue 2401: a build manifest is declared only beside the test it is for.
+if [ -z "$paths" ] && [ -n "$builds" ]; then
+  no "commit $first declares Acceptance-Build ($(echo $builds)) and no Acceptance-Test; a build manifest is declared only in the test commit, beside its Acceptance-Test"
   finish
 fi
 if [ -z "$paths" ]; then
@@ -658,12 +707,18 @@ if [ -z "$paths" ]; then
 fi
 echo "acceptance-check: test commit $first declares: $(echo $paths)"
 [ -z "$kept" ] || echo "acceptance-check: test commit $first declares as kept: $(echo $kept)"
+[ -z "$builds" ] || echo "acceptance-check: test commit $first declares as build: $(echo $builds)"
 [ "$(git rev-list --parents -n 1 "$first" | wc -w)" -eq 2 ] || no "test commit $first is a merge; no join commit may come before or at the test commit"
 
-# 1. the test commit changes only declared paths and test helpers
+# 1. the test commit changes only declared paths, test helpers and declared build manifests
 if read_refused "$first"; then
   [ -z "$refused" ] || while IFS= read -r f; do
-    no "test commit changes $f, which is neither declared nor a test helper"
+    build=$builds
+    if is_build_value "$f"; then
+      no "test commit declares Acceptance-Build $f, which is not a build manifest ($BUILD_NAMES) that it adds or modifies as a regular file"
+    else
+      no "test commit changes $f, which is neither declared nor a test helper"
+    fi
   done < <(printf '%s' "$refused")
 else
   no "cannot list the changes of the test commit $first"

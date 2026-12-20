@@ -603,3 +603,69 @@ fn the_entries_of_the_real_writers_are_shown_in_japanese() {
     let why = entries[2]["context"]["why"].clone();
     assert_eq!(entries[2]["plain"]["shown"], json!([why]), "{status}");
 }
+
+/// Issue 2401: a merge entry whose gate event names the build manifests its test commit declares
+/// (`build_declared`, as the door records it) keeps them in view in the person's language, and
+/// the screen's card says them in either language.
+#[test]
+fn a_merge_entry_shows_the_build_manifests_its_test_commit_declares() {
+    let org = Org::new();
+    let gate = org
+        .w
+        .append_event(&NewEvent {
+            kind: "acceptance_gate",
+            actor: Some("makibad"),
+            payload: Some(&json!({
+                "repo": "o/p", "pr": 7, "head": "h", "result": "passed", "reason": "a reason",
+                "mode": "human", "allow": true, "verdict": "passed",
+                "build_declared": ["Cargo.toml", "Cargo.lock"],
+            })),
+            ..Default::default()
+        })
+        .unwrap();
+    let context = json!({"repo": "o/p", "pr": 7, "head": "h", "method": "squash",
+                         "mode": "human", "gate_event": gate, "reason": "a reason",
+                         "warnings": [], "requested_by": "secretary",
+                         "text_sum": "0".repeat(64), "text": "the text"});
+    org.w
+        .conn()
+        .execute(
+            "INSERT INTO pending (run_id, kind, question, context_json, status)
+             VALUES ((SELECT id FROM runs WHERE task_id = 'n-inventory'), 'merge', ?1, ?2,
+                     'open')",
+            rusqlite::params!["Merge o/p#7?", context.to_string()],
+        )
+        .unwrap();
+    let status = org.status();
+    let entry = &status["pending"][0];
+    assert_eq!(
+        entry["merge"]["build_declared"],
+        json!(["Cargo.toml", "Cargo.lock"]),
+        "{status}"
+    );
+    let files = ("files", "Cargo.toml, Cargo.lock".to_string());
+    let (en, ja) = (Words::new("en"), Words::new("ja"));
+    let (en_line, ja_line) = (
+        en.fill("merge.build", std::slice::from_ref(&files)),
+        ja.fill("merge.build", std::slice::from_ref(&files)),
+    );
+    assert_eq!(
+        en_line,
+        "the test commit changes build files: Cargo.toml, Cargo.lock"
+    );
+    assert!(
+        ja_line != en_line
+            && !ja_line.starts_with("merge.")
+            && ja_line.ends_with(": Cargo.toml, Cargo.lock"),
+        "{ja_line}"
+    );
+    let shown = entry["plain"]["shown"].as_array().unwrap();
+    assert!(shown.contains(&json!(ja_line)), "{entry}");
+    for (words, line) in [(&en, &en_line), (&ja, &ja_line)] {
+        let model = screen::model(&status, NOW_MS, words).to_string();
+        assert!(
+            model.contains(line.as_str()),
+            "{line} is not drawn: {model}"
+        );
+    }
+}

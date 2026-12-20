@@ -474,6 +474,17 @@ fn judged_base(dir: &Path, j: &Job) -> std::result::Result<String, String> {
 /// is recorded at that commit on a pull request of the task's branch (`gate::before_ci`). Issue
 /// 2329: or that commit's CI did not fail and it may go on without the test-first proof.
 fn before_ci(dir: &Path, j: &Job, base: &str, sent: &str) -> std::result::Result<(), String> {
+    // Issue 2401: a build manifest is declared only in the test commit, where rule 2 judges it;
+    // CI and the merge gate refuse a declaration anywhere else. First, so that its refusal names
+    // the commit that declares it whatever else waits.
+    if let Some(c) =
+        gate::build_outside(dir, base, sent).map_err(|e| format!("{}; nothing was pushed", e.0))?
+    {
+        return Err(format!(
+            "{}; CI and the merge gate would refuse the branch. Issue 2401; nothing was pushed",
+            gate::build_outside_words(&c)
+        ));
+    }
     gate::before_ci(
         dir,
         base,
@@ -508,16 +519,20 @@ fn before_ci(dir: &Path, j: &Job, base: &str, sent: &str) -> std::result::Result
             .map_err(|e| format!("{}; nothing was pushed", e.0))?;
         if !refused.is_empty() {
             return Err(format!(
-                "the test commit {} changes {}, which it neither declares ({}) nor may change as \
-                 a test helper (a file under tests/common/ or tests/fixtures/ that is not a test \
-                 target), so CI and the merge gate would refuse the branch: the test commit is \
+                "the test commit {} changes {}, which it neither declares ({}, or {} for a build \
+                 manifest it adds or modifies) nor may change as a test helper (a file under \
+                 tests/common/ or tests/fixtures/ that is not a test target), or declares as {} \
+                 what is no such manifest, so CI and the merge gate would refuse the branch: the \
+                 test commit is \
                  made again, with each such path declared or left out, on a branch makibad \
                  rebuilds (Issue 2312): the worker reports blocked naming the paths of the test \
                  commit to keep, and the secretary asks makibad to rebuild the branch (rebuild); \
                  the worker moves no branch itself. Issue 1490; nothing was pushed",
                 &sent[..sent.len().min(12)],
                 refused.join(", "),
-                gate::TRAILER
+                gate::TRAILER,
+                gate::BUILD_TRAILER,
+                gate::BUILD_TRAILER
             ));
         }
     }
@@ -4139,5 +4154,20 @@ mod tests {
             r.as_ref().map(|_| "a judgement")
         );
         assert!(!started.exists(), "the boundary was started");
+    }
+
+    /// Issue 2401: the acceptance checker's `BUILD_NAMES`, which rule 2 lets a test commit change
+    /// when it declares them (`Acceptance-Build`), is the push's `MANIFESTS`: one widens with the
+    /// other (#2282).
+    #[test]
+    fn the_checkers_build_names_are_the_push_manifests() {
+        let line = gate::CHECKER
+            .lines()
+            .find_map(|l| l.strip_prefix("BUILD_NAMES='"))
+            .and_then(|l| l.strip_suffix('\''))
+            .expect("the checker has a BUILD_NAMES='...' line");
+        let checker: std::collections::BTreeSet<&str> = line.split(' ').collect();
+        let push: std::collections::BTreeSet<&str> = MANIFESTS.iter().copied().collect();
+        assert_eq!(checker, push);
     }
 }

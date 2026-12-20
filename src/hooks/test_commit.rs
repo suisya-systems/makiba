@@ -28,6 +28,11 @@
 //!    nothing of `--amend`, so an amend is judged with the commit it amends as parent, and a path
 //!    that commit already changed is not seen here; the push still refuses it.
 //!
+//! Issue 2401: a message that declares `Acceptance-Build` (a build manifest the test commit
+//! changes) is read too: it is refused when it has more such lines than git reads as trailers, and
+//! otherwise goes to rule 5, where the checker judges each value (a build manifest by file name
+//! that the commit adds or modifies, beside an `Acceptance-Test`).
+//!
 //! Lines below git's own scissors block (its scissors line followed by its comment "Do not modify
 //! or remove the line above.", written when git opens the editor itself) are not counted, since
 //! git drops them; a scissors line written by hand cuts nothing, since git keeps it and what is
@@ -55,6 +60,9 @@ const LINE: crate::lines::Id = crate::lines::L_K9;
 
 /// The trailer key, as the merge gate reads it.
 const KEY: &str = crate::daemon::gate::TRAILER;
+
+/// Issue 2401: the trailer key of a build manifest the test commit declares.
+const BUILD_KEY: &str = crate::daemon::gate::BUILD_TRAILER;
 
 /// What git's scissors line holds after the comment character.
 const CUT: &str = " ------------------------ >8 ------------------------";
@@ -126,12 +134,17 @@ fn text(bytes: Vec<u8>) -> String {
 
 /// The value of a line that starts with the key (case aside, spaces allowed before the colon).
 fn key_value(line: &str) -> Option<&str> {
+    key_value_of(line, KEY)
+}
+
+/// The value of a line that starts with `key`, read as `key_value` reads the test key.
+fn key_value_of<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let t = line.trim_start();
-    let head = t.get(..KEY.len())?;
-    if !head.eq_ignore_ascii_case(KEY) {
+    let head = t.get(..key.len())?;
+    if !head.eq_ignore_ascii_case(key) {
         return None;
     }
-    let rest = t[KEY.len()..].trim_start_matches([' ', '\t']);
+    let rest = t[key.len()..].trim_start_matches([' ', '\t']);
     rest.strip_prefix(':').map(str::trim)
 }
 
@@ -210,6 +223,11 @@ fn read_values(file: &str) -> Result<Vec<String>, String> {
 
 /// The values under the key in `parsed`, the output of `parsed_trailers`.
 fn values(parsed: &str) -> Vec<String> {
+    values_of(parsed, KEY)
+}
+
+/// The values under `key` in `parsed`, read as `values` reads the test key.
+fn values_of(parsed: &str, key: &str) -> Vec<String> {
     parsed
         .lines()
         .filter_map(|l| {
@@ -219,7 +237,7 @@ fn values(parsed: &str) -> Vec<String> {
             let rest = l[end..].trim_start();
             let sep = rest.chars().next()?;
             l[..end]
-                .eq_ignore_ascii_case(KEY)
+                .eq_ignore_ascii_case(key)
                 .then(|| rest[sep.len_utf8()..].trim().to_string())
         })
         .collect()
@@ -321,8 +339,24 @@ pub fn check(file: &str, message: &[u8]) -> Result<(), Refusal> {
         .collect();
     let parsed = parsed_trailers(file).map_err(cannot)?;
     let read = values(&parsed);
-    if written.is_empty() && read.is_empty() {
+    // Issue 2401: the build manifests the commit declares; a message that declares only them
+    // goes on to rule 5, where the acceptance checker refuses a declaration with no test.
+    let build_written = kept(&message)
+        .into_iter()
+        .filter(|l| key_value_of(l, BUILD_KEY).is_some())
+        .count();
+    let build_read = values_of(&parsed, BUILD_KEY).len();
+    if written.is_empty() && read.is_empty() && build_written == 0 && build_read == 0 {
         return Ok(());
+    }
+    if build_written > build_read {
+        return Err(Refusal::new(
+            LINE,
+            format!("{BUILD_KEY} ({build_written} lines, {build_read} read)"),
+            format!(
+                "the commit message has an {BUILD_KEY} line that git does not read as a trailer, so the commit would not declare the build manifest it names: put {BUILD_KEY}, {KEY} and Co-Authored-By in one last paragraph with no blank line between them (git interpret-trailers --parse shows what git reads); {FINAL}"
+            ),
+        ));
     }
 
     // 1. Every line of the key is a trailer git reads.
@@ -444,7 +478,7 @@ pub fn check(file: &str, message: &[u8]) -> Result<(), Refusal> {
             LINE,
             paths.clone(),
             format!(
-                "the test commit changes {paths}, which it neither declares ({KEY}, {}) nor may change as a test helper (a file under tests/common/ or tests/fixtures/ that is not a test target), so the push, CI and the merge gate would refuse it (Issue 1490): leave each such path out of this commit (git reset -q -- <path> puts a deleted or changed file back in the index as HEAD holds it) or declare it, then commit again; {FINAL}",
+                "the test commit changes {paths}, which it neither declares ({KEY}, {}, or {BUILD_KEY} for a build manifest it adds or modifies beside an {KEY}) nor may change as a test helper (a file under tests/common/ or tests/fixtures/ that is not a test target), or declares as {BUILD_KEY} what is no such manifest, so the push, CI and the merge gate would refuse it (Issue 1490): leave each such path out of this commit (git reset -q -- <path> puts a deleted or changed file back in the index as HEAD holds it) or declare it, then commit again; {FINAL}",
                 crate::daemon::gate::KEPT_TRAILER
             ),
         ));
