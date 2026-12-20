@@ -250,7 +250,15 @@ impl Case {
                 self.commit("fix", &[("calc.py", FIXED)]);
             }
             Kind::Check => {
-                self.commit("list", &[(".github/trust-paths", "calc.py\n")]);
+                // Issue 2331: a change of makiba's lists alone is the person's entry; beside
+                // another file under `.github/` it is still refused as `no_manifest`.
+                self.commit(
+                    "list",
+                    &[
+                        (".github/trust-paths", "calc.py\n"),
+                        (".github/CODEOWNERS", "# owners\n"),
+                    ],
+                );
             }
         }
         {
