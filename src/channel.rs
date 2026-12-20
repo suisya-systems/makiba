@@ -582,10 +582,18 @@ fn arg(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
-/// `makiba channel --door <host:port> --token <token>`: MCP on standard input and output.
+/// The environment variable the channel server takes its token from (Issue 2509): the agent's
+/// MCP configuration sets it, so the token is never an argument.
+pub const TOKEN_ENV: &str = "MAKIBA_DOOR_TOKEN";
+
+/// `makiba channel --door <host:port>` with the token in `MAKIBA_DOOR_TOKEN`: MCP on standard
+/// input and output. `--token <token>` is still taken, for a session launched by a makibad from
+/// before Issue 2509 whose program starts this server again; makibad no longer writes it.
 pub fn main(args: &[String]) -> ExitCode {
-    let (Some(door), Some(token)) = (arg(args, "--door"), arg(args, "--token")) else {
-        eprintln!("usage: makiba channel --door <host:port> --token <token>");
+    let token =
+        arg(args, "--token").or_else(|| std::env::var(TOKEN_ENV).ok().filter(|t| !t.is_empty()));
+    let (Some(door), Some(token)) = (arg(args, "--door"), token) else {
+        eprintln!("usage: makiba channel --door <host:port>, with the token in {TOKEN_ENV}");
         return ExitCode::from(2);
     };
     let out = Arc::new(Out(Mutex::new(std::io::stdout())));

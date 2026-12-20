@@ -470,6 +470,86 @@ pub fn mcp_config(door: &DoorAccess) -> String {
     .to_string()
 }
 
+/// The folder of the launches' MCP configurations (Issue 2509): `doors` beside the settings
+/// folder that holds `settings_file`.
+pub fn doors_dir(settings_file: &Path) -> PathBuf {
+    let settings = settings_file.parent().unwrap_or(Path::new(""));
+    settings.parent().unwrap_or(settings).join("doors")
+}
+
+/// The MCP configuration file of the launch whose settings file is `settings_file` (Issue 2509):
+/// `<doors>/<stem>.mcp.json`. It holds the launch's token, so no token is ever an argument.
+pub fn door_config_path(settings_file: &Path) -> PathBuf {
+    let stem = settings_file
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    doors_dir(settings_file).join(format!("{stem}.mcp.json"))
+}
+
+/// Write `text` to the door file `path`, readable by its owner alone (Issue 2509): its folder is
+/// made 0700 (and set so when it exists), the text goes to a new file of mode 0600 beside it,
+/// which is renamed over `path`, so no other user can read it at any moment and no reader sees
+/// half a file. std alone: `tempfile` is a dev-dependency only.
+pub fn write_door_config(path: &Path, text: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("a door file needs a folder"))?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("a door file needs a name"))?
+        .to_string_lossy();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let fresh = dir.join(format!(".{name}.{}.{nanos}", std::process::id()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&fresh)
+        .and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&fresh, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&fresh);
+    }
+    written
+}
+
+/// Deny every agent the doors folder `doors` in the settings file at `path` (Issue 2509): `Read`
+/// and `Edit` rules for the tools and the sandbox's `denyRead` and `denyWrite`, so no agent reads
+/// a launch's token through its tools; only the agent program reads its own file at its start. An
+/// entry already there is not repeated; with no file at `path` there is nothing to do. Called at
+/// every launch, so a launch prepared before it was added gets it too.
+pub fn deny_door_files(path: &Path, doors: &Path) -> io::Result<()> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut settings: serde_json::Value = serde_json::from_str(&text).map_err(io::Error::other)?;
+    let t = format!("{}/**", rule_path(doors));
+    add_missing(
+        &mut settings["permissions"]["deny"],
+        &[format!("Read({t})"), format!("Edit({t})")],
+    );
+    let place = [doors.display().to_string()];
+    let fs = &mut settings["sandbox"]["filesystem"];
+    add_missing(&mut fs["denyRead"], &place);
+    add_missing(&mut fs["denyWrite"], &place);
+    write_settings(path, &settings, written_on(path, &text))
+}
+
 /// GitHub's hosts, denied to a strict launch even when another settings source lists them: a
 /// worker writes to GitHub only through `makibad` (Issue 244, line L-K2).
 pub const GITHUB_HOSTS: [&str; 2] = ["github.com", "*.github.com"];
@@ -796,6 +876,11 @@ pub trait Agent: Send + Sync {
     /// Full argv for the agent program, with the door's address and the agent's token. Unsetting
     /// variables is the base's job.
     fn argv(&self, launch: &AgentLaunch) -> Vec<String>;
+    /// The MCP configuration of the launch, with its token: makibad writes it to
+    /// `door_config_path(launch.settings_file)` before the launch (Issue 2509).
+    fn mcp_config(&self, launch: &AgentLaunch) -> String {
+        mcp_config(launch.door)
+    }
     /// As `argv`, naming the conversation `session` of a first launch (Issue 41) when the program
     /// takes one; a resume (`launch.resume`) is never given one.
     fn argv_with_session(&self, launch: &AgentLaunch, _session: Option<&str>) -> Vec<String> {

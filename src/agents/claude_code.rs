@@ -51,18 +51,14 @@ impl Agent for ClaudeCode {
     /// The options are ordered so that the task is the last argument (P5): `--mcp-config` takes
     /// several values and `--remote-control` an optional one, so neither stands just before it.
     fn argv(&self, launch: &AgentLaunch) -> Vec<String> {
-        let door = launch.door;
-        let mut config: serde_json::Value =
-            serde_json::from_str(&super::mcp_config(door)).expect("mcp_config is JSON");
-        // The channel server's own arguments carry the token too (P11: out of a worker's reach).
-        config["mcpServers"][CHANNEL_SERVER] = serde_json::json!({
-            "command": self.makiba.display().to_string(),
-            "args": ["channel", "--door", door.address, "--token", door.token],
-        });
+        // The configuration, with the token, is a file only its owner reads (Issue 2509): no
+        // argument of `claude` or of its channel server holds a token.
         let mut argv = vec![
             self.program.display().to_string(),
             "--mcp-config".into(),
-            config.to_string(),
+            super::door_config_path(launch.settings_file)
+                .display()
+                .to_string(),
             "--dangerously-load-development-channels".into(),
             format!("server:{CHANNEL_SERVER}"),
         ];
@@ -101,6 +97,20 @@ impl Agent for ClaudeCode {
         ]);
         argv.extend(launch.brief.map(String::from));
         argv
+    }
+
+    /// The door's tools, and the channel server, which gets the token in its environment from
+    /// this configuration, never as an argument (Issue 2509).
+    fn mcp_config(&self, launch: &AgentLaunch) -> String {
+        let door = launch.door;
+        let mut config: serde_json::Value =
+            serde_json::from_str(&super::mcp_config(door)).expect("mcp_config is JSON");
+        config["mcpServers"][CHANNEL_SERVER] = serde_json::json!({
+            "command": self.makiba.display().to_string(),
+            "args": ["channel", "--door", door.address],
+            "env": {crate::channel::TOKEN_ENV: door.token},
+        });
+        config.to_string()
     }
 
     /// A first launch names its conversation with `--session-id` (Issue 41); a resume already
