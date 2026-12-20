@@ -1958,10 +1958,13 @@ fn in_scratch(
         ro(&mut extra, rh, rh);
     }
     // The person's Python user packages (pytest installed with `pip install --user`), found by
-    // their place since HOME is the scratch folder's.
-    let user_base = person
-        .as_ref()
-        .map(|h| h.join(".local"))
+    // their place since HOME is the scratch folder's. Issue 2402: makibad's own PYTHONUSERBASE
+    // first, as CARGO_HOME and RUSTUP_HOME above: where makibad runs under a HOME that is not the
+    // person's (a check run of its own, which sets it), the user packages are still found.
+    let user_base = std::env::var_os("PYTHONUSERBASE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| person.as_ref().map(|h| h.join(".local")))
         .filter(|b| b.join("lib").is_dir());
     if let Some(ub) = &user_base {
         ro(&mut extra, &ub.join("lib"), &ub.join("lib"));
