@@ -17,7 +17,9 @@
 //!   `--index-info`, `hash-object -w`), wherever it stands;
 //! - inline code of python, node, perl and ruby that names a tracked file;
 //! - shell bodies (`bash -c`, `eval`, heredocs fed to a shell) read again as command lines; a
-//!   shell or interpreter reading its code from standard input; `xargs` feeding a writer;
+//!   shell or interpreter reading its code from standard input (not node's test runner in its
+//!   exact form, `node --test` with its listed options and the files or patterns it reads);
+//!   `xargs` feeding a writer;
 //! - where the keep folder is missing: `mkdir` of it, and the write forms above aimed at it.
 //!
 //! Out of reach (not refused): programs not listed (`awk -i inplace`, `dd`, `truncate`,
@@ -1253,7 +1255,8 @@ fn inline_code(lang: Lang, rest: &[Word]) -> (Vec<String>, Source<'_>) {
     if matches!(lang, Lang::Node | Lang::Ruby) {
         code.extend(code_anywhere(lang, rest));
     }
-    let source = if operand || !code.is_empty() {
+    let test_files = lang == Lang::Node && node_test_run(rest);
+    let source = if operand || test_files || !code.is_empty() {
         Source::Named
     } else {
         match script {
@@ -1263,6 +1266,78 @@ fn inline_code(lang: Lang, rest: &[Word]) -> (Vec<String>, Source<'_>) {
     };
     (code, source)
 }
+
+/// Issue 2474: true when node's words are, exactly, a run of its test runner that names its
+/// test files: `--test` before any operand, every other option one of `NODE_TEST_FLAGS` or
+/// `NODE_TEST_VALUED` with its `=value`, and every operand a word that is not an option (a
+/// file, folder or pattern, read from disk; none means the runner's default patterns). Any
+/// other word (`-`, `--`, `-e`, `--require`, `--test-reporter-destination`, any other option)
+/// leaves the call to the reading above, as before. So does a word the shell may turn into
+/// other words: one holding `$` or a backquote anywhere, or an operand whose first letter is
+/// not a literal one of a path (a glob or brace at its start may expand to an option).
+fn node_test_run(rest: &[Word]) -> bool {
+    let mut test = false;
+    let mut operands = false;
+    for w in rest {
+        let v = w.value.as_str();
+        if [&w.raw, &w.value].iter().any(|s| s.contains(['$', '`'])) {
+            return false;
+        }
+        if v == "--test" {
+            test |= !operands;
+        } else if !v.starts_with('-') {
+            let literal_start = v
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || "._/".contains(c));
+            if !literal_start {
+                return false;
+            }
+            operands = true;
+        } else if !(NODE_TEST_FLAGS.contains(&v)
+            || NODE_TEST_REPORTERS.contains(&v)
+            || v.split_once('=')
+                .is_some_and(|(name, _)| NODE_TEST_VALUED.contains(&name)))
+        {
+            return false;
+        }
+    }
+    test
+}
+
+/// node's built-in reporters, the only `--test-reporter` values of the form: any other value
+/// is a module node loads and runs, a `data:` URL among them, which is inline code (Issue 2474).
+const NODE_TEST_REPORTERS: &[&str] = &[
+    "--test-reporter=spec",
+    "--test-reporter=tap",
+    "--test-reporter=dot",
+    "--test-reporter=junit",
+    "--test-reporter=lcov",
+];
+
+/// node's test runner switches that take no value and write nothing (Issue 2474).
+const NODE_TEST_FLAGS: &[&str] = &[
+    "--test-only",
+    "--test-force-exit",
+    "--experimental-test-coverage",
+    "--experimental-test-module-mocks",
+];
+
+/// node's test runner options given as `--name=value` whose value names no file it writes and
+/// no module it loads (Issue 2474).
+const NODE_TEST_VALUED: &[&str] = &[
+    "--test-name-pattern",
+    "--test-skip-pattern",
+    "--test-concurrency",
+    "--test-timeout",
+    "--test-shard",
+    "--test-isolation",
+    "--test-coverage-include",
+    "--test-coverage-exclude",
+    "--test-coverage-lines",
+    "--test-coverage-branches",
+    "--test-coverage-functions",
+];
 
 /// True when program `p` is an interpreter given inline code: any short option cluster of
 /// `rest` holds one of its code letters (python `c`; node `e`, `p`; perl `e`, `E`; ruby `e`;
