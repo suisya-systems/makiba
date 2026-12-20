@@ -386,7 +386,10 @@ impl Ready {
         // place names one check, and two places name the same one.
         let acceptance = if self.check.is_empty() {
             listed(false)
-        } else if self.check.iter().any(|(_, r)| r.is_err()) {
+        } else if self.check.iter().any(|(_, r)| r.is_err())
+            || (!self.whole && self.check.len() < super::gate::REPO_CHECKS.len())
+        {
+            // A place the cut list may hide could name another check.
             "unknown"
         } else {
             let names: BTreeSet<&str> = self
@@ -601,6 +604,13 @@ fn ready_lines(
     if ready.check.len() > 1 && all_names.len() > 1 {
         lines.push(format!(
             "{}: the places name different checks. No test-first pull request passes until they name the same one",
+            super::gate::REPO_CHECKS.join(" and ")
+        ));
+    }
+    if !ready.whole && !ready.check.is_empty() && ready.check.len() < super::gate::REPO_CHECKS.len()
+    {
+        questions.push(format!(
+            "GitHub's file list is cut short: does another of {} name a different check?",
             super::gate::REPO_CHECKS.join(" and ")
         ));
     }
@@ -1486,6 +1496,12 @@ fn retarget_trust(files: &mut [PullFile]) -> bool {
     }
 }
 
+/// Issue 2396: tell the person that the trust list goes to `.makiba/`, not where it was proposed.
+fn say_trust_moved(words: &crate::words::Words, out: &mut dyn Write) {
+    let to = super::design_approval::TRUST_FILES[1].to_string();
+    let _ = writeln!(out, "{}", words.fill("repomode.trust_moved", &[("x", to)]));
+}
+
 /// Issue 2396: the place of the trust list a kept `pull` record adds: one of
 /// `design_approval::TRUST_FILES`; a record with none says `.github/`, as before.
 pub(super) fn trust_place_of(pull: &Value) -> &'static str {
@@ -1678,8 +1694,11 @@ fn apply_after(
             if !slug.is_empty()
                 && files.iter().any(|f| f.path == TRUST_FILE)
                 && mode_is_limits(slug, door)?
+                && retarget_trust(&mut files)
             {
-                retarget_trust(&mut files);
+                let status = door("status", json!({}))?;
+                let lang = status["conversation_language"].as_str().unwrap_or("en");
+                say_trust_moved(&crate::words::Words::new(lang), out);
             }
             match open_pull(gh, repo, kept, commit, &files) {
                 Ok(url) => {
@@ -2415,11 +2434,7 @@ pub fn run_offering(
                 _ => false,
             });
     if limits_for_pull && retarget_trust(&mut pull) {
-        let _ = writeln!(
-            out,
-            "The trust list goes to {} in the pull request, as `limits` puts makiba's lists there.",
-            super::design_approval::TRUST_FILES[1]
-        );
+        say_trust_moved(&words, out);
     }
     match open_pull(gh, repo, &branch, &base, &pull) {
         Ok(url) => {

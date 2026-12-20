@@ -29,6 +29,11 @@ impl Shop {
     /// `acme/shop` on main with a signers file only, registered as project `shop` with its asking
     /// chosen and its `repository_mode` not.
     fn new() -> Shop {
+        Shop::with(false, &[])
+    }
+
+    /// The same, the file list cut short when `truncated`, with `more` files listed too.
+    fn with(truncated: bool, more: &[&str]) -> Shop {
         let tmp = tempfile::tempdir().unwrap();
         let w = StateWriter::open(&tmp.path().join("state.db")).unwrap();
         let person = issue_key(&w, Role::Person, "person", None, None).unwrap();
@@ -45,9 +50,13 @@ impl Shop {
             answers = answers.display()
         );
         common::exe::write(&gh, script);
-        let tree = [".github/acceptance-approvers", "README.md", "tests/a.rs"].map(
-            |p| json!({"path": p, "type": "blob", "mode": "100644", "sha": format!("sha-{p}")}),
-        );
+        let tree: Vec<Value> = [".github/acceptance-approvers", "README.md", "tests/a.rs"]
+            .iter()
+            .chain(more)
+            .map(
+                |p| json!({"path": p, "type": "blob", "mode": "100644", "sha": format!("sha-{p}")}),
+            )
+            .collect();
         let shop = Shop {
             _tmp: tmp,
             door,
@@ -60,7 +69,7 @@ impl Shop {
         shop.answer("repos_acme_shop", r#"{"default_branch": "main"}"#);
         shop.answer(
             "repos_acme_shop_git_trees_main_recursive_1",
-            &json!({"truncated": false, "tree": tree}).to_string(),
+            &json!({"truncated": truncated, "tree": tree}).to_string(),
         );
         shop.answer(
             "repos_acme_shop_rules_branches_main",
@@ -174,6 +183,44 @@ fn limits_chosen_during_setup_puts_the_trust_list_in_the_makiba_folder() {
     assert!(
         !paths.iter().any(|p| p.ends_with(".github/trust-paths")),
         "{paths:?}\n{out}"
+    );
+}
+
+/// The person is told, in their language, that the trust list goes elsewhere than proposed.
+#[test]
+fn the_moved_trust_list_is_said_in_the_persons_language() {
+    for lang in ["en", "ja"] {
+        let shop = Shop::new();
+        shop.set("conversation_language", lang, None);
+        let out = shop.setup("y\n2\n");
+        let row = makiba::words::Words::new(lang).fill(
+            "repomode.trust_moved",
+            &[("x", ".makiba/trust-paths".into())],
+        );
+        assert!(out.contains(&row), "{lang}: {out}");
+        assert!(
+            row.contains(".makiba/trust-paths") && !row.contains("{x}"),
+            "{row}"
+        );
+    }
+}
+
+/// A file list cut short may hide the other place's acceptance check: not "found" and a question.
+#[test]
+fn a_cut_list_with_one_acceptance_check_place_is_asked_about() {
+    let shop = Shop::with(true, &[".makiba/acceptance-check"]);
+    shop.answer(
+        "repos_acme_shop_contents_.makiba_acceptance-check_ref_main",
+        "acceptance\n",
+    );
+    let out = shop.setup("n\n");
+    assert!(
+        out.contains("cut short: does another of .github/acceptance-check and .makiba/acceptance-check name a different check?"),
+        "{out}"
+    );
+    assert!(
+        out.contains("The acceptance check (.github/acceptance-check): not known"),
+        "{out}"
     );
 }
 
