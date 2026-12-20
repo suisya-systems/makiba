@@ -4085,17 +4085,16 @@ impl Door {
                 (v.result.clone(), reason, allow, Some(v))
             }
         };
+        // Issue 2401: the build manifests the test commit declares, judged by the acceptance
+        // check's rule 2, are shown with the landing; they hold nothing.
+        let reason = match &event {
+            Some(v) if !v.build.is_empty() => format!("{reason}; {}", build_line(&v.build)),
+            _ => reason,
+        };
         // Issue 263: a code PR whose head has no passed, blocker-free diff review. Under
         // acceptance no person is asked, so it is refused; under human the person decides and the
         // hook asks them. An earlier refusal keeps its own verdict; the review line is appended.
         let mut reason = reason;
-        // Issue 2401: the build manifests the test commit declares, judged by the acceptance
-        // check's rule 2, are shown with the landing; they hold nothing.
-        if let Some(v) = &event
-            && !v.build.is_empty()
-        {
-            reason = format!("{reason}; {}", build_line(&v.build));
-        }
         if let Some(rv) = &review {
             let Warned { line, part } = review_warning(rv);
             let state = rv["state"].as_str().unwrap_or_default();
