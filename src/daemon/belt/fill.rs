@@ -628,6 +628,10 @@ pub(super) fn dispatch(
     if design_first(w.conn(), id)? {
         sent["design_first"] = json!(true);
     }
+    // Issue 2483: the goal clause the Issue names; left out when it names none.
+    if let Some(c) = crate::work_discovery::goals::named_clause(&n.body) {
+        sent["goal_clause"] = json!(c);
+    }
     event(w, "delegate_sent", "makibad", Some(&task), sent)?;
     let mut payload = match &n.waits {
         None if !n.landed.is_empty() => {

@@ -590,8 +590,72 @@ pub fn read_json(c: &rusqlite::Connection) -> rusqlite::Result<Option<serde_json
         }
     }
     // Issue 2482: the person's prices and the calls by day, for the screen's cost.
+    // Issue 2483: the clause each task's Issue named at dispatch and the pull requests that landed.
+    let (task_clauses, landed) = clause_parts(c)?;
     Ok(Some(json!({"tasks": tasks, "overhead": overhead,
-                   "prices": prices(c)?, "days": days(c)?})))
+                   "prices": prices(c)?, "days": days(c)?,
+                   "task_clauses": task_clauses, "task_projects": task_projects(c)?,
+                   "landed": landed})))
+}
+
+/// `usage.task_projects` (`{task_id: project slug}`): a goal clause is a clause of one project's
+/// ledger, so the screen sums a clause per project (Issue 2483).
+fn task_projects(c: &rusqlite::Connection) -> rusqlite::Result<serde_json::Value> {
+    let mut m = serde_json::Map::new();
+    let mut q =
+        c.prepare("SELECT r.task_id, p.slug FROM runs r JOIN projects p ON p.id = r.project_id")?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        m.insert(
+            r.get::<_, String>(0)?,
+            serde_json::json!(r.get::<_, String>(1)?),
+        );
+    }
+    Ok(serde_json::Value::Object(m))
+}
+
+/// `usage.task_clauses` (`{task_id: clause}` of each task whose `delegate_sent` records a goal
+/// clause) and `usage.landed` (`[{task_id, repo, pr}]`, each merged pull request once per task, oldest
+/// first) of the status read (Issue 2483).
+fn clause_parts(
+    c: &rusqlite::Connection,
+) -> rusqlite::Result<(serde_json::Value, Vec<serde_json::Value>)> {
+    let mut clauses = serde_json::Map::new();
+    let mut q = c.prepare(
+        "SELECT r.task_id, json_extract(e.payload_json, '$.goal_clause')
+         FROM events e JOIN runs r ON r.id = e.run_id
+         WHERE e.kind = 'delegate_sent'
+           AND json_type(e.payload_json, '$.goal_clause') = 'integer'
+         ORDER BY e.id",
+    )?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        clauses.insert(
+            r.get::<_, String>(0)?,
+            serde_json::json!(r.get::<_, i64>(1)?),
+        );
+    }
+    let mut landed = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut q = c.prepare(
+        "SELECT coalesce(r.task_id, json_extract(e.payload_json, '$.task_id')),
+                json_extract(e.payload_json, '$.repo'), json_extract(e.payload_json, '$.pr')
+         FROM events e LEFT JOIN runs r ON r.id = e.run_id
+         WHERE e.kind = 'pr_merged' ORDER BY e.id",
+    )?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let (task, repo, pr): (Option<String>, Option<String>, Option<i64>) =
+            (r.get(0)?, r.get(1)?, r.get(2)?);
+        let (Some(task), Some(repo), Some(pr)) = (task, repo, pr) else {
+            continue;
+        };
+        // Once per task: a pull request several runs merged under belongs to each of their clauses.
+        if seen.insert((repo.to_lowercase(), pr, task.clone())) {
+            landed.push(serde_json::json!({"task_id": task, "repo": repo, "pr": pr}));
+        }
+    }
+    Ok((serde_json::Value::Object(clauses), landed))
 }
 
 fn read_of(w: &StateWriter, path: &str) -> Result<Option<Cursor>> {

@@ -31,6 +31,8 @@ pub(super) struct ReadIssue {
     title: String,
     text: String,
     model: Option<&'static str>,
+    /// The goal clause its `## Goal clause` section names (Issue 2483), kept in `delegate_sent`.
+    clause: Option<u32>,
 }
 
 /// The Issue a dispatch names, or why it could not be read (Issue 317).
@@ -143,6 +145,7 @@ pub(super) fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRea
         title: title.to_string(),
         text,
         model: super::belt::issue_model(body),
+        clause: crate::work_discovery::goals::named_clause(body),
     })
 }
 
@@ -405,6 +408,16 @@ pub(super) fn dispatch(
             && !read.title.trim().is_empty()
         {
             sent["issue_title"] = json!(read.title);
+        }
+        // Issue 2483: the goal clause the Issue names; left out when it names none.
+        if let (
+            Some(_),
+            Some(Ok(ReadIssue {
+                clause: Some(c), ..
+            })),
+        ) = (issue, issue_read)
+        {
+            sent["goal_clause"] = json!(c);
         }
         write_event(w, "delegate_sent", actor, Some(task), &sent)?;
         Ok(())

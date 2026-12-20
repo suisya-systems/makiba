@@ -664,3 +664,6 @@ usage.at_api_prices	API 価格換算
 usage.cost	{cost}（API 価格換算）
 usage.cost_unknown	コスト不明（{why}）
 usage.cache_share	{n}% をキャッシュから提供
+usage.clauses_heading	ゴール条項ごとのコスト
+usage.clause	G{n}
+usage.no_clause	条項なし

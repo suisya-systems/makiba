@@ -353,6 +353,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.form",
     "$.from",
     "$.generation",
+    "$.goal_clause",
     "$.head",
     "$.head_covered",
     "$.head_oid",
