@@ -238,7 +238,9 @@ const DESIGN_LINE: crate::lines::Id = crate::lines::L_K13;
 /// come before the test commit, which the push then refuses (line L-K9, `gate::check_first` wants
 /// the test commit's parent in the base), and the branch must be rebuilt. With no commit of its
 /// own the branch takes the base in by a fast-forward, which makes no commit and runs no hook.
-/// Run before `check`, so its refusal is the one shown. A commit where the hooks path or the git
+/// Run before `check`, so its refusal is the one shown, and from `prepare-commit-msg` and
+/// `applypatch-msg` as well (`git_hook`), which git runs for the commits that run no `commit-msg`
+/// (cherry-pick, revert, a rebase's picks, `git am`). A commit where the hooks path or the git
 /// folder cannot be read is refused too. The push holds the declared test's side of the line
 /// outside the worker's git, which reads its own command line and environment.
 pub fn design_wait(file: &str, message: &[u8]) -> Result<(), Refusal> {
