@@ -76,7 +76,7 @@ fn read_ready(
     mut covered: Option<String>,
     interval: Duration,
     cancel: &AtomicBool,
-    tx: &Sender<(ReadDone, Vec<super::ready::Peer>)>,
+    tx: &Sender<(ReadDone, Vec<super::ready::Peer>, i64)>,
 ) {
     use super::ready::Reading;
     let watch = c.watches();
@@ -149,7 +149,7 @@ fn read_ready(
                 watch,
                 result,
             };
-            let _ = tx.send((done, c.peers.clone()));
+            let _ = tx.send((done, c.peers.clone(), c.door_stamp));
             if stop {
                 return;
             }
@@ -165,13 +165,25 @@ impl PrWatch {
         while let Ok(d) = self.ready_rx.try_recv() {
             self.ready_queued.push(d);
         }
-        for (d, peers) in std::mem::take(&mut self.ready_queued) {
+        for (d, peers, stamp) in std::mem::take(&mut self.ready_queued) {
+            // Issue 2394: a reading made before the person set one of the lists at the door is
+            // dropped, not recorded: its base tip was judged by the old lists, and a reader of the
+            // new stamp reads the head again.
+            let now = match crate::daemon::gate::project_of(w.conn(), &d.task) {
+                Ok(Some(slug)) => crate::daemon::design_approval::Door::stamp(w.conn(), &slug),
+                Ok(None) => Ok(stamp),
+                Err(e) => Err(e),
+            };
+            if now.as_ref().is_ok_and(|n| *n != stamp) {
+                self.covered.remove(&told_key(&d.repo, d.pr, &d.head));
+                continue;
+            }
             if let Err(e) = self.ready_done_against(w, &d, Some(&peers)) {
                 eprintln!(
                     "makibad: pr watch {}#{}: cannot record its queue readiness: {e}",
                     d.repo, d.pr
                 );
-                self.ready_queued.push((d, peers));
+                self.ready_queued.push((d, peers, stamp));
             }
         }
         let candidates = ready_candidates(w.conn(), &self.repos, None)?;

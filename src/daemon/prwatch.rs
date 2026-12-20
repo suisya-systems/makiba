@@ -181,11 +181,12 @@ pub struct PrWatch {
     repos: PathBuf,
     /// The readiness readers, by task (Issue 475).
     readers: HashMap<String, Reader>,
-    /// Each reading with the peers its reader was started for (Issue 631).
-    ready_tx: Sender<(ReadDone, Vec<super::ready::Peer>)>,
-    ready_rx: Receiver<(ReadDone, Vec<super::ready::Peer>)>,
+    /// Each reading with the peers its reader was started for (Issue 631) and, Issue 2394, the
+    /// door stamp it was read under.
+    ready_tx: Sender<(ReadDone, Vec<super::ready::Peer>, i64)>,
+    ready_rx: Receiver<(ReadDone, Vec<super::ready::Peer>, i64)>,
     /// Readings not written yet: kept until their transaction commits.
-    ready_queued: Vec<(ReadDone, Vec<super::ready::Peer>)>,
+    ready_queued: Vec<(ReadDone, Vec<super::ready::Peer>, i64)>,
     /// The base tip a watching reader last found nothing in, by `told_key`.
     covered: HashMap<(String, i64, String), String>,
     /// The `queue_readiness` `ready` records this process counts (Issue 919).
