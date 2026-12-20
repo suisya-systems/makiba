@@ -439,6 +439,11 @@ own.push_gate.if_yes	makibad pushes exactly this head of task {task} and, for a 
 own.push_gate.if_no	Nothing is recorded, and nothing goes to origin.
 own.push_gate.recommend	No recommendation.
 own.push_gate.why	Under repository mode limits, only you let a head leave under your name.
+own.local_proof.question	The project is under repository mode limits, so the test commit of task {task} is not pushed alone, and the local acceptance check could not show that its declared tests fail there (what it found is shown below). Should the task go on without the test-first proof?
+own.local_proof.if_yes	The worker goes on to the fix. Its head is put to you before it is pushed, and at the merge the gate gives ci_not_failed, which only your key lands.
+own.local_proof.if_no	Nothing is recorded and nothing is pushed; the task waits (the worker can make the test commit again).
+own.local_proof.recommend	No recommendation.
+own.local_proof.why	Under repository mode limits, only you let a task go on without the test-first proof.
 own.shell_step.question	Type this in your own shell, not in the secretary's conversation: {cmd}
 own.shell_step.if_yes	When makibad sees it done, it takes this off your list and tells the secretary.
 own.shell_step.if_no	It stays on your list until it is done or the secretary withdraws it. Nothing is done for you.

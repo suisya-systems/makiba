@@ -149,6 +149,13 @@ In a project whose `repository_mode` is `limits`, nothing goes to origin under y
 
 Only your own yes lets the head go, and the pull request opens only after that push. A later head, a fix or a merge of the base is asked about again. While a push of the project is under way, `makiba config set repository_mode` is refused; set it again once the push has ended.
 
+Under `limits` the test commit is never pushed alone, so you are not asked about it. Instead, `makibad` runs the local acceptance check at the test commit:
+
+- If the check shows that the declared tests fail there, that is the test-first proof. The worker is told to go on to the fix, and you are asked once, about the head that holds the fix.
+- If the check cannot show it (no acceptance check is named, the branch changes a build manifest, or the check could not run), you are asked in an entry of its own whether the task goes on without the test-first proof. After a no, nothing is pushed and the task waits.
+
+Either way, the merge gate gives the pull request the verdict `ci_not_failed`, which only your key lands, unless CI failed at the test commit.
+
 ## 6. The goal ledger
 
 The goal ledger says what the project aims at, as a few clauses `G1..Gn`, the first served first. makiba orders the work it picks by the clause each Issue names.

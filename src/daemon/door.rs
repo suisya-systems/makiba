@@ -253,7 +253,7 @@ fn read_path_refusal(
 /// secretary's (`transfer`), or `None`: only the person does, and never typed. Its withdrawal is
 /// not refused: it copies nothing. Issue 2185: an admit's entry (`admit`), whose yes lets refused
 /// files leave the run, alike. Issue 2402: a push gate's entry (`push_gate`), whose yes lets a head
-/// leave under the person's name, alike.
+/// leave under the person's name, alike. Issue 2479: a local proof's entry (`local_proof`), alike.
 fn transfer_refusal(
     w: &StateWriter,
     v: Verb,
@@ -272,6 +272,9 @@ fn transfer_refusal(
         "whether the push sends files no file tool wrote"
     } else if super::push_gate::is_entry(w.conn(), id)? {
         "whether makibad pushes a head under the person's name"
+    } else if super::push_gate::is_proof_entry(w.conn(), id)? {
+        // Issue 2479: whose yes lets the rest of a branch go after an unproven test commit.
+        "whether a task goes on without the test-first proof"
     } else {
         return Ok(None);
     };
@@ -1387,6 +1390,12 @@ impl Door {
                 // Issue 2329: a test commit whose CI did not fail and that may go on without the
                 // test-first proof lets a later head be recorded, as a failed run there does.
                 failed.extend(unproven_heads(w.conn(), &repo, pr).map_err(internal)?);
+                // Issue 2479: under limits, the test commits the local judgement proved for the
+                // task named (or the person let go on without the proof), as makibad's own
+                // record of the pull request it opened names it.
+                if let Some(t) = args.get("task").and_then(Value::as_str) {
+                    failed.extend(super::push_gate::task_proofs(w.conn(), t).map_err(internal)?);
+                }
                 let mine = task_branch(&w)?;
                 let before = newest_watch(&w, &repo, pr).map_err(internal)?;
                 // Issue 358: the head recorded last, which a pushed merge of the base is judged against.

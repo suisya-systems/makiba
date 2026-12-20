@@ -2,9 +2,10 @@
 //! person's gate. makibad sends no head of a run's branch, so it opens no pull request, until the
 //! person said yes to that exact head.
 //!
-//! - Under `limits`, a reported test commit is not pushed and no pull request is opened: makibad
-//!   records `push_gate_waits` and puts one entry (line `push_gate`) to the person, which names the
-//!   head and what the local acceptance judgement found there. Only the person answers it, never
+//! - Under `limits`, a head is not pushed and no pull request is opened: makibad records
+//!   `push_gate_waits` and puts one entry (line `push_gate`) to the person, which names the head
+//!   and what the local acceptance judgement found there. Since Issue 2479 the test commit alone
+//!   is judged locally and never pushed, so the head asked about is the one after it. Only the person answers it, never
 //!   typed. On the yes, `push_gate_passed` is recorded and that head goes, and the pull request
 //!   is opened once.
 //! - Under `adapt`, and with no mode chosen, the push goes as today, with no entry.
@@ -500,10 +501,11 @@ fn pytest_here() -> bool {
 fn under_limits_nothing_leaves_before_the_persons_yes_to_that_head() {
     let mut o = org("limits", true);
     o.repository_mode("limits").unwrap();
-    let head = o.test_commit();
-    o.opens_at(&head);
+    // Issue 2479: the test commit alone is judged locally and never pushed; the gate is asked at
+    // the head that follows it.
+    let test = o.test_commit();
     o.report_done(&format!(
-        "test commit {head}: the test fails without the change."
+        "test commit {test}: the test fails without the change."
     ));
     o.start();
     let own = "SELECT status FROM commands WHERE verb = 'push' AND actor = 'makibad'
@@ -511,7 +513,19 @@ fn under_limits_nothing_leaves_before_the_persons_yes_to_that_head() {
     wait("makibad's own push", || {
         o.text(own).is_some_and(|s| s != "accepted")
     });
-    assert_eq!(o.text(own).as_deref(), Some("rejected"));
+    assert_eq!(o.text(own).as_deref(), Some("done"));
+    let judged = o.events("test_commit_judged_locally");
+    assert_eq!(judged.len(), 1, "{judged:?}");
+    assert_eq!(judged[0]["test_commit"], json!(test));
+    if judged[0]["outcome"] != json!("proved") {
+        let id = judged[0]["pending"].as_i64().unwrap();
+        o.answer(&o.person, id, json!({"answer": "yes"})).unwrap();
+    }
+    assert_eq!(o.at_origin(), None, "the test commit does not go alone");
+    assert!(o.events("push_gate_waits").is_empty());
+    let head = commit_in(&o.worktree, "Fix the flag", &[("flag.txt", "fixed\n")]);
+    o.opens_at(&head);
+    assert_eq!(o.secretary("push", json!({"task": o.name})), "rejected");
     assert_eq!(o.at_origin(), None, "nothing goes to origin");
     assert_eq!(o.posts(), 0, "no pull request is opened");
     let waits = o.events("push_gate_waits");
@@ -522,7 +536,7 @@ fn under_limits_nothing_leaves_before_the_persons_yes_to_that_head() {
     let evidence = &context["push_gate"]["evidence"];
     if pytest_here() {
         assert_eq!(evidence["kind"], json!("judged"), "{evidence}");
-        assert_eq!(evidence["side"], json!("test-commit"), "{evidence}");
+        assert_eq!(evidence["side"], json!("head"), "{evidence}");
     } else {
         assert_eq!(evidence["kind"], json!("unjudged"), "{evidence}");
     }

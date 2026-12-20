@@ -1580,6 +1580,7 @@ fn earlier_answer(
         || super::transfer::is_entry(c, id)?
         || super::admit::is_entry(c, id)?
         || super::push_gate::is_entry(c, id)?
+        || super::push_gate::is_proof_entry(c, id)?
     {
         return Ok(None);
     }

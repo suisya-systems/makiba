@@ -42,7 +42,7 @@ const INSERTS: [(&str, usize); 8] = [
 ];
 
 /// The lines of the stops (`belt::Stop`) each file writes, as its source names them.
-const STOP_LINES: [(&str, &str); 11] = [
+const STOP_LINES: [(&str, &str); 12] = [
     ("daemon/admit.rs", "LINE"),
     ("daemon/ahead.rs", "\"decision\""),
     ("daemon/auto_refused.rs", "LINE"),
@@ -52,6 +52,7 @@ const STOP_LINES: [(&str, &str); 11] = [
     ("daemon/belt.rs", "\"pause\""),
     ("daemon/belt.rs", "\"tests\""),
     ("daemon/push_gate.rs", "LINE"),
+    ("daemon/push_gate.rs", "PROOF"),
     ("daemon/read_extend.rs", "LINE"),
     ("daemon/transfer.rs", "LINE"),
 ];
@@ -246,6 +247,19 @@ fn samples() -> Vec<(&'static str, &'static str, &'static str, Value)> {
                                      "base": "b", "repo": "o/p", "verb": "push",
                                      "commits": ["A change"],
                                      "evidence": {"kind": "no_check"}}}),
+            ),
+        ),
+        // Issue 2479: under repository_mode limits, a test commit the local check could not
+        // prove, which waits for the person's yes to go on without the test-first proof.
+        (
+            "local_proof",
+            "question",
+            q,
+            stop(
+                "local_proof",
+                "local_proof:t:m",
+                json!({"local_proof": {"task": "t", "branch": "makiba/t", "test_commit": "m",
+                                       "base": "b", "evidence": {"kind": "no_check"}}}),
             ),
         ),
         (
