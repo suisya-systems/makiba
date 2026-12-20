@@ -266,6 +266,14 @@ fn samples() -> Vec<(&'static str, &'static str, &'static str, Value)> {
             q,
             json!({"repo": "o/p", "pr": 7, "text": "the text", "approval": "the approval text", "limits": true}),
         ),
+        // Issue 2491: a question that accepts a known limit for one head, which makibad words.
+        (
+            "landed_limit",
+            "question",
+            q,
+            json!({"accepts_limit": {"task": "t", "finding": "a finding",
+                                     "head": "0123456789abcdef0123456789abcdef01234567"}}),
+        ),
         // Issue 2176: a step for the person's own shell, written by `pending shell_step`.
         (
             "shell_step",
