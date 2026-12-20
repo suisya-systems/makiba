@@ -42,7 +42,7 @@ const INSERTS: [(&str, usize); 8] = [
 ];
 
 /// The lines of the stops (`belt::Stop`) each file writes, as its source names them.
-const STOP_LINES: [(&str, &str); 10] = [
+const STOP_LINES: [(&str, &str); 11] = [
     ("daemon/admit.rs", "LINE"),
     ("daemon/ahead.rs", "\"decision\""),
     ("daemon/auto_refused.rs", "LINE"),
@@ -51,6 +51,7 @@ const STOP_LINES: [(&str, &str); 10] = [
     ("daemon/belt.rs", "\"gate\""),
     ("daemon/belt.rs", "\"pause\""),
     ("daemon/belt.rs", "\"tests\""),
+    ("daemon/push_gate.rs", "LINE"),
     ("daemon/read_extend.rs", "LINE"),
     ("daemon/transfer.rs", "LINE"),
 ];
@@ -231,6 +232,20 @@ fn samples() -> Vec<(&'static str, &'static str, &'static str, Value)> {
                 json!({"admit": {"task": "t", "refusal": 1, "head": "h", "reason": "a reason",
                                  "files": [{"path": "out/a.stl", "blob": "b", "size": 3,
                                             "commit": "c"}]}}),
+            ),
+        ),
+        // Issue 2402: under repository_mode limits, a head that waits for the person's yes.
+        (
+            "push_gate",
+            "question",
+            q,
+            stop(
+                "push_gate",
+                "push_gate:t:1",
+                json!({"push_gate": {"task": "t", "branch": "makiba/t", "head": "h",
+                                     "base": "b", "repo": "o/p", "verb": "push",
+                                     "commits": ["A change"],
+                                     "evidence": {"kind": "no_check"}}}),
             ),
         ),
         (
