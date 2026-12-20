@@ -14,7 +14,7 @@ Install and update: see [installing.md](../installing.md). The steps for updatin
 - The screen model shows, for each task, each range and each day, the four sums, the share served from cache and the cost. The cost is labelled "at API prices": under a subscription it is not what you paid.
 - The cost uses a price table that you set. It is the setting `usage_prices`, for the whole organization (no `--project`), and only you can set it, in your own shell. Its value is JSON: for each model, a price per million tokens for each of `input`, `output`, `cache_write` and `cache_read`. For example: `makiba config set usage_prices '{"<model>": {"input": 3, "output": 15, "cache_write": 3.75, "cache_read": 0.3}}'` (the numbers are only an illustration: use your own prices). A table with a missing kind, a negative price or an unknown key is refused with the reason. An empty value clears the table.
 - When the table is not set, or a model has no price in it, the tokens are still recorded and shown, and the cost is shown as unknown (never as zero), with the model named. A cost is also unknown where a session did not report one of the kinds.
-- The sums by clause of the goal ledger are not there yet (see "What was left out").
+- The screen model also shows, for each clause of a project's goal ledger, what the tasks that served it have cost (the four sums, the share from cache and the cost, as for a task) and the pull requests of those tasks that landed, in the order they landed. makibad records the clause an Issue names when it dispatches the task. A clause number belongs to one project, so two projects' G1 are two rows. Tasks dispatched before this release have no recorded clause, and so do tasks whose Issue names none: they are summed together under "no clause". A task is not moved to a clause afterwards.
 
 ### Questions that keep a pull request from landing
 
@@ -40,6 +40,11 @@ New settings, all set with `makiba config set <key> <value>` (add `--project <sl
 - Setup lists every requirement of a repository at once, with what each mode loses, and proposes makiba's lists in `.makiba/` under `limits`.
 - A second, different answer to the same question replaces a first that nothing has acted on yet.
 
+### Limits, and closing after your own merge
+
+- Under `repository_mode` `limits`, makibad no longer sends a branch's test commit alone to origin, and you are not asked about it. It runs the local acceptance check at the test commit. If the declared tests fail there, that is the test-first proof, and the worker goes on to the fix; you are asked once, about the head that holds the fix. If the check cannot show it, you are asked, in an entry of its own, whether the task goes on without the proof; after a no nothing is pushed and the task waits. Either way the merge gate gives the pull request the verdict `ci_not_failed`, which only your key lands, unless CI failed at the test commit. Under `adapt` nothing changes. See [start-on-your-own-repository.md](../start-on-your-own-repository.md).
+- When you accept a review finding as a known limit of a task for one head, the question names that head. If you answer yes and that very head then lands by your own merge, the run closes as completed on that one yes, without a second question. Another head, or a merge that was makibad's, still needs the usual question.
+
 ### Running makiba
 
 - The secretary is not renewed in the middle of a multi-step task it marked, up to a hard limit. A starved project you left idle is not asked about again while its open Issues stay the same.
@@ -49,7 +54,6 @@ New settings, all set with `makiba config set <key> <value>` (add `--project <sl
 
 ## What was left out
 
-- The cost by clause of the goal ledger, with the landed pull requests under it (Issue 2483), is not in this release; nor is closing a run without a second question after your own hand merge of an accepted limit (Issue 2491): you may still be asked twice then.
 - The settings `usage_prices`, `triage_lanes`, `deps_fetch` and makiba's lists have no row on the screen: set them with `makiba config` in your shell.
 - The install steps of the screen for Linux and macOS are still untried on a real host (the Windows plus WSL steps are tried).
 - makiba makes no copy of your state database before migrating it (see below).
@@ -60,6 +64,7 @@ What was checked, from the code between v0.6.0 and this release:
 
 - **Stored data.** The schema goes from version 14 to 16, and makibad does it by itself when it opens the database. Version 15 adds three tables (`usage_calls`, `usage_folders`, `usage_reads`) that hold the recorded tokens; no existing table, column or row is changed. Version 16 makes `usage_calls` again so that a call of no launched session (a review round's reader) may be stored: it copies every row of that table, by name, into a new table inside one transaction, and rolls back, leaving the database as it was, if any row would break a foreign key. makiba makes no file copy of your state database before it migrates. If you want a copy to go back to (to return to 0.6.0, say), copy the state database yourself while makiba is down (`makiba down`), before the update. Pending entries you left open carry on.
 - **Settings.** Added: `repository_mode`, `triage_lanes`, `deps_fetch`, `usage_prices`, `review_diff_rounds_max`, `review_design_rounds_max` and makiba's lists. Nothing was renamed or removed, and a value you set keeps working. Nothing sets a new key for you; until you set `repository_mode`, makiba works as in 0.6.0.
+- **The three late changes** (the limits test-first proof, closing after your own merge, the cost by clause). No migration, no new setting and no changed default: the schema stays at 16, and the clause is stored in the record makibad already keeps of a dispatch. The limits change reaches only a project whose `repository_mode` you set to `limits`, which does not exist in 0.6.0, so nothing changes for you until you choose it.
 - **The base.** herdr-core stays at the pinned 0.1.22, so `makiba base upgrade` is not needed. `makiba restart` restarts makibad onto the installed binary and keeps the runs and terminals.
 - **The screen.** The screen model's interface is 3 (it was 2). Every change in it is an added field, but the screen mod of makiba-screen reads only interface 3 now: a screen older than that shows a message that it reads another interface instead of drawing, and a new screen with makiba 0.6.0 does not draw either. makiba-screen has no releases: update it from its main in the same sitting, as its README says ("To update": `git pull`, then `sh install.sh`), then restart herdr-app.
 
