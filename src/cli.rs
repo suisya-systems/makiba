@@ -430,7 +430,7 @@ pub enum Command {
         /// With --json: the calls at or after this time (as 2026-12-14T00:00:00Z).
         #[arg(long, requires = "json")]
         usage_from: Option<String>,
-        /// With --json: the calls before this time; a week from the start if only that is given.
+        /// With --json: the calls before this time (now if omitted); the start is a week before it if omitted.
         #[arg(long, requires = "json")]
         usage_to: Option<String>,
     },
