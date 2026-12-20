@@ -416,6 +416,10 @@ pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
     if !duties.is_empty() {
         v["duties"] = json!(duties);
     }
+    // Issue 2407: the tokens of each task's sessions and the overhead, absent when none.
+    if let Some(usage) = crate::daemon::usage::read_json(&conn).map_err(sql)? {
+        v["usage"] = usage;
+    }
     // Issue 2393: the task the secretary marked as under way, absent when none.
     if let Some((label, since)) = crate::daemon::secretary::standing_mark(&conn).map_err(sql)? {
         v["secretary_task"] = json!({"label": label, "since": since});

@@ -187,6 +187,90 @@ impl Agent for ClaudeCode {
     fn message_ids_seen(&self, folder: &Path, session: &str) -> Option<Vec<super::Seen>> {
         message_ids_at(&transcript_path(folder, session)?)
     }
+
+    /// Every transcript of the folder's project and its subagents' (Issue 2407).
+    fn usage_files(&self, folder: &Path) -> Option<Vec<PathBuf>> {
+        Some(usage_files_in(
+            &config_dir()?.join("projects").join(project_slug(folder)),
+        ))
+    }
+
+    fn usage_calls(&self, text: &str) -> Vec<super::UsageCall> {
+        usage_calls(text)
+    }
+}
+
+/// The transcripts Claude Code keeps in `project` (its folder under `<config>/projects`): every
+/// `*.jsonl` in it, and in `<session>/subagents/` for a subagent's own file (Issue 2407). A
+/// folder that is missing has none. Sorted, so a pass reads them in the same order each time.
+pub fn usage_files_in(project: &Path) -> Vec<PathBuf> {
+    let jsonl = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "jsonl") && p.is_file())
+            .collect()
+    };
+    let mut out = jsonl(project);
+    for entry in std::fs::read_dir(project).into_iter().flatten().flatten() {
+        let sub = entry.path().join("subagents");
+        if entry.path().is_dir() && sub.is_dir() {
+            out.extend(jsonl(&sub));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The model calls of Claude Code transcript lines `text` (Issue 2407): each `assistant` line
+/// with a `message.usage`, side chains included. Claude Code writes one call on several lines
+/// (one per content block) with the same `message.id` and the same usage; the id is the call's.
+/// A count the usage does not give is `None`; a `<synthetic>` line with no tokens is no call.
+/// A copy of a conversation written under new ids would show its calls twice: not measured.
+pub fn usage_calls(text: &str) -> Vec<super::UsageCall> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v["type"] != "assistant" {
+            continue;
+        }
+        let message = &v["message"];
+        let Some(usage) = message["usage"].as_object() else {
+            continue;
+        };
+        let n = |k: &str| usage.get(k).and_then(serde_json::Value::as_i64);
+        let model = message["model"].as_str().unwrap_or("unknown");
+        let counts = [
+            n("input_tokens"),
+            n("output_tokens"),
+            n("cache_creation_input_tokens"),
+            n("cache_read_input_tokens"),
+        ];
+        if model == "<synthetic>" && counts.iter().all(|c| c.unwrap_or(0) == 0) {
+            continue;
+        }
+        let Some(id) = message["id"]
+            .as_str()
+            .or_else(|| v["requestId"].as_str())
+            .or_else(|| v["uuid"].as_str())
+        else {
+            continue;
+        };
+        out.push(super::UsageCall {
+            id: id.to_string(),
+            model: model.to_string(),
+            input: counts[0],
+            output: counts[1],
+            cache_write: counts[2],
+            cache_read: counts[3],
+            at: v["timestamp"].as_str().unwrap_or("").to_string(),
+        });
+    }
+    out
 }
 
 /// The message ids the channel notices of the last `TRANSCRIPT_TAIL` bytes of the transcript at
@@ -470,6 +554,72 @@ mod tests {
         assert_eq!(last_usage(&t), Some(105));
         assert_eq!(last_usage(r#"{"type":"user"}"#), None);
         assert_eq!(last_usage(""), None);
+    }
+
+    /// Issue 2407: every assistant line with a usage is a call, side chains included, with its
+    /// id, model, time and the four counts; a missing count is none, a synthetic line with no
+    /// tokens, a user line and a cut line are no call.
+    #[test]
+    fn usage_calls_read_each_assistant_line_with_a_usage() {
+        let t = [
+            r#"{"type":"assistant","timestamp":"T1","message":{"id":"m1","model":"opus","usage":{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":4}}}"#,
+            r#"{"type":"assistant","isSidechain":true,"timestamp":"T2","message":{"id":"m2","model":"haiku","usage":{"input_tokens":5}}}"#,
+            r#"{"type":"assistant","message":{"id":"m3","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}"#,
+            r#"{"type":"assistant","requestId":"req","message":{"model":"opus","usage":{"output_tokens":6}}}"#,
+            r#"{"type":"user","message":{"content":"hi"}}"#,
+            r#"{"type":"assistant","message":{"id":"m4"}}"#,
+            r#"cut line"#,
+        ]
+        .join("\n");
+        let calls = usage_calls(&t);
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[0],
+            crate::agents::UsageCall {
+                id: "m1".into(),
+                model: "opus".into(),
+                input: Some(1),
+                output: Some(2),
+                cache_write: Some(3),
+                cache_read: Some(4),
+                at: "T1".into(),
+            }
+        );
+        assert_eq!(
+            (calls[1].id.as_str(), calls[1].input, calls[1].output),
+            ("m2", Some(5), None)
+        );
+        assert_eq!(
+            (calls[2].id.as_str(), calls[2].output, calls[2].at.as_str()),
+            ("req", Some(6), "")
+        );
+    }
+
+    /// Issue 2407: a project's transcripts and its subagents' files, sorted; nothing else.
+    #[test]
+    fn usage_files_are_the_projects_transcripts_and_its_subagents() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("s1/subagents")).unwrap();
+        std::fs::create_dir_all(p.join("memory")).unwrap();
+        for f in [
+            "s1.jsonl",
+            "s2.jsonl",
+            "notes.md",
+            "s1/subagents/a.jsonl",
+            "memory/x.jsonl",
+        ] {
+            std::fs::write(p.join(f), "").unwrap();
+        }
+        let got: Vec<PathBuf> = usage_files_in(p)
+            .into_iter()
+            .map(|f| f.strip_prefix(p).unwrap().to_path_buf())
+            .collect();
+        assert_eq!(
+            got,
+            ["s1/subagents/a.jsonl", "s1.jsonl", "s2.jsonl"].map(PathBuf::from)
+        );
+        assert!(usage_files_in(&p.join("missing")).is_empty());
     }
 
     /// The transcripts' folder, as Claude Code names it.

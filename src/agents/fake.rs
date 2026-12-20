@@ -114,6 +114,19 @@ impl Agent for Fake {
             Err(_) => super::PersonInput::Unreadable,
         }
     }
+
+    /// The files under `.fake-usage` of the folder, laid out as Claude Code lays out a
+    /// project's transcripts (Issue 2407).
+    fn usage_files(&self, folder: &Path) -> Option<Vec<PathBuf>> {
+        Some(super::claude_code::usage_files_in(
+            &folder.join(".fake-usage"),
+        ))
+    }
+
+    /// Lines in Claude Code's transcript shape.
+    fn usage_calls(&self, text: &str) -> Vec<super::UsageCall> {
+        super::claude_code::usage_calls(text)
+    }
 }
 
 #[cfg(test)]
