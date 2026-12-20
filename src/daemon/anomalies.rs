@@ -642,6 +642,27 @@ fn evaluate(w: &StateWriter, open: &HashSet<Subject>, now: i64) -> Result<Vec<Su
     Ok(out)
 }
 
+/// SQL (Issue 2468): makibad itself holds the push of `rep.head` of run `rep.run`: an `accepted`
+/// command has a `push_waits` for that head, and it has not been resumed `?1 - ?2` ms ago or more.
+/// So the hold, and the push that runs for the bound after the landing it waited for, are no
+/// unpushed head; past the bound it is told, with its cause.
+fn held_push_sql() -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM events pw
+           JOIN commands pc ON pc.status = 'accepted'
+            AND pc.id = CASE WHEN json_valid(pw.payload_json)
+                             THEN json_extract(pw.payload_json, '$.command') END
+          WHERE pw.run_id = rep.run AND pw.kind = 'push_waits'
+            AND json_extract(pw.payload_json, '$.head') = rep.head
+            AND NOT EXISTS (SELECT 1 FROM events px
+                  WHERE px.run_id = pw.run_id AND px.kind = 'push_resumes' AND px.id > pw.id
+                    AND CASE WHEN json_valid(px.payload_json)
+                             THEN json_extract(px.payload_json, '$.command') END = pc.id
+                    AND ?1 - {px_at} >= ?2))",
+        px_at = ms("px.occurred_at")
+    )
+}
+
 /// The runs in review (newest launch a code launch) whose newest done report names a head, at
 /// least `UNPUSHED_HEAD_MS` ago, that no record of the run puts at origin (Issue 1770). A run with
 /// no done report, or whose newest one names no head, has no row: NULL never matches.
@@ -669,12 +690,9 @@ fn unpushed_heads(w: &StateWriter, now: i64) -> Result<Vec<Subject>> {
                         AND json_extract(o.payload_json, '$.head_oid') = rep.head)))
             AND NOT EXISTS (SELECT 1 FROM pr_watches p
                              WHERE p.run_id = rep.run AND p.head_oid = rep.head)
-            AND NOT {waits}
+            AND NOT {held}
           ORDER BY run",
-        waits = super::serial::push_waits_sql!(
-            "rep.run",
-            " AND json_extract(pw.payload_json, '$.head') = rep.head"
-        ),
+        held = held_push_sql(),
         at = ms("e.occurred_at")
     ))?;
     let rows = q.query_map(params![now, UNPUSHED_HEAD_MS], |r| {
@@ -952,12 +970,33 @@ fn raise(
             holding_after_ms.unwrap_or(HOLDING_UNREADABLE_MS) / 1000
         )),
         (_, Some(key), true) => Some(unasked_notice(key, about.unwrap_or(&Value::Null))),
-        (_, _, true) if s.rule == Rule::UnpushedHead => Some(format!(
-            "Anomaly unpushed_head on {}: the head {} named by its done report is not at origin \
-             after 10 minutes; push it or ask the worker why it is not pushed.",
-            s.task.as_deref().unwrap_or(""),
-            s.head.as_deref().unwrap_or("")
-        )),
+        (_, _, true) if s.rule == Rule::UnpushedHead => {
+            let (task, head) = (
+                s.task.as_deref().unwrap_or(""),
+                s.head.as_deref().unwrap_or(""),
+            );
+            let held: bool = w.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM events pw JOIN runs r ON r.id = pw.run_id
+                  WHERE r.task_id = ?1 AND pw.kind = 'push_waits'
+                    AND json_valid(pw.payload_json)
+                    AND json_extract(pw.payload_json, '$.head') = ?2)",
+                params![task, head],
+                |r| r.get(0),
+            )?;
+            Some(if held {
+                format!(
+                    "Anomaly unpushed_head on {task}: makibad held the push of head {head} for \
+                     another task's landing, and the head is still not at origin 10 minutes after \
+                     the landing released it; ask the worker or makibad's log why it did not go."
+                )
+            } else {
+                format!(
+                    "Anomaly unpushed_head on {task}: the head {head} named by its done report is \
+                     not at origin after 10 minutes; push it or ask the worker why it is not \
+                     pushed."
+                )
+            })
+        }
         _ => None,
     };
     if let Some(body) = body {

@@ -115,7 +115,19 @@ pub fn read(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
                         params![run, event],
                         |r| r.get(0),
                     )?;
-                    if !followed {
+                    // Issue 2468: makibad holds the push itself (or runs it after the landing it
+                    // waited for): the secretary owes it nothing; `unpushed_head` tells it if
+                    // the push does not go.
+                    let held: bool = conn.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM events pw
+                           JOIN commands pc ON pc.status = 'accepted'
+                            AND pc.id = CASE WHEN json_valid(pw.payload_json)
+                                             THEN json_extract(pw.payload_json, '$.command') END
+                          WHERE pw.run_id = ?1 AND pw.id > ?2 AND pw.kind = 'push_waits')",
+                        params![run, event],
+                        |r| r.get(0),
+                    )?;
+                    if !followed && !held {
                         out.push(Duty {
                             task: task.clone(),
                             kind: "done_not_pushed",
