@@ -2047,6 +2047,10 @@ pub struct Verdict {
     /// (`evaluate_approved`): the landing on the person's signed approval of
     /// `acceptance_failures`; `None` on every other path.
     pub approved_in: Option<(i64, i64)>,
+    /// Issue 2395: the pull request's project is under `repository_mode` `limits`, read with the
+    /// gate's rows: a failed head lands on the person's approval that makibad checked itself
+    /// (`approval_signed_by`), and the ask that would sign one says so.
+    pub limits: bool,
     /// `owner/name` as GitHub spells it in the pull request's url (`github_repo_of`), which the
     /// approval text names; `None` when the url does not name the pull request.
     pub github_repo: Option<String>,
@@ -5180,6 +5184,156 @@ pub fn approval_text(repo: &str, pr: i64, head: &str, set: &[String], pending: i
     )
 }
 
+/// Issue 2395: why makibad did not take a signed acceptance approval under `repository_mode`
+/// `limits`. Each kind has fixed words: no path of the key and no output of `ssh-keygen` reaches
+/// a reason, the ledger or a pending entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotSigned {
+    /// No file at the approval key's path.
+    Missing,
+    /// `ssh-keygen -y` could not give the key's public line.
+    Unreadable,
+    /// `ssh-keygen -Y verify` did not accept the signature, or could not run.
+    NotBy,
+}
+
+impl NotSigned {
+    pub fn words(self) -> &'static str {
+        match self {
+            NotSigned::Missing => "the person's approval key is missing",
+            NotSigned::Unreadable => "the person's approval key cannot be read",
+            NotSigned::NotBy => "its signature is not by the person's approval key",
+        }
+    }
+}
+
+/// Issue 2395: the allowed-signers line of the person's approval key (`cli::approval_key_path`),
+/// read now with `ssh-keygen -y` in makibad's own process.
+pub fn person_signer() -> Result<String, NotSigned> {
+    let path = crate::cli::approval_key_path();
+    if !path.exists() {
+        return Err(NotSigned::Missing);
+    }
+    crate::cli::approval_signer_line(&path).map_err(|_| NotSigned::Unreadable)
+}
+
+/// Issue 2395: whether `signature` (an armored SSH signature) signs `text` in the namespace
+/// `makiba-acceptance-approval` by the key of the allowed-signers line `signer`, as the
+/// acceptance checker verifies it in CI: `ssh-keygen -Y verify -I makiba-owner`. Any failure,
+/// of the pipes, of the run or of the verification, is `NotBy`: nothing but exit 0 is taken.
+///
+/// No file is written: the allowed-signers line and the signature reach `ssh-keygen` through two
+/// pipes it inherits as its descriptors 3 and 4 (`-f /dev/fd/3 -s /dev/fd/4`), filled and closed
+/// by makibad before the start, and the text through its standard input. No path names them, so
+/// no other process can prepare or swap what is verified. Both stay far under a pipe's buffer:
+/// an input past `PIPE_MOST` is not checked.
+pub fn approval_signed_by(signer: &str, text: &str, signature: &str) -> Result<(), NotSigned> {
+    use std::io::Write as _;
+    use std::os::fd::{AsRawFd as _, OwnedFd};
+    use std::os::unix::process::CommandExt as _;
+    /// The most bytes put into either pipe before `ssh-keygen` starts (a pipe holds 4096 at least).
+    const PIPE_MOST: usize = 4096;
+    let no = |_| NotSigned::NotBy;
+    let signers = format!("{signer}\n");
+    let sig = if signature.ends_with('\n') {
+        signature.to_string()
+    } else {
+        format!("{signature}\n")
+    };
+    if signers.len() > PIPE_MOST || sig.len() > PIPE_MOST {
+        return Err(NotSigned::NotBy);
+    }
+    // A pipe (std's, closed on exec on every platform, macOS included); its read end, once its
+    // write end wrote `body` and was closed.
+    let filled = |body: &str| -> std::io::Result<OwnedFd> {
+        let (read, mut write) = std::io::pipe()?;
+        write.write_all(body.as_bytes())?;
+        drop(write);
+        Ok(OwnedFd::from(read))
+    };
+    let signers_in = filled(&signers).map_err(no)?;
+    let sig_in = filled(&sig).map_err(no)?;
+    let (a, b) = (signers_in.as_raw_fd(), sig_in.as_raw_fd());
+    let mut cmd = Command::new("ssh-keygen");
+    cmd.args([
+        "-Y",
+        "verify",
+        "-f",
+        "/dev/fd/3",
+        "-I",
+        "makiba-owner",
+        "-n",
+        crate::cli::APPROVAL_NAMESPACE,
+        "-s",
+        "/dev/fd/4",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    // SAFETY: fcntl(2) and dup2(2) are async-signal-safe and touch no memory of the parent. Each
+    // read end is first copied above 4 (closed on exec), so that neither copy into 3 and 4
+    // overwrites the other; dup2's copies are not closed on exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            let a2 = libc::fcntl(a, libc::F_DUPFD_CLOEXEC, 5);
+            let b2 = libc::fcntl(b, libc::F_DUPFD_CLOEXEC, 5);
+            if a2 == -1 || b2 == -1 || libc::dup2(a2, 3) == -1 || libc::dup2(b2, 4) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let spawned = cmd.spawn();
+    drop((signers_in, sig_in));
+    let mut child = spawned.map_err(no)?;
+    let written = child.stdin.take().map(|mut i| i.write_all(text.as_bytes()));
+    let status = child.wait().map_err(no)?;
+    if status.success() && matches!(written, Some(Ok(()))) {
+        Ok(())
+    } else {
+        Err(NotSigned::NotBy)
+    }
+}
+
+/// Issue 2395: under `repository_mode` `limits`, whether the `acceptance_approved` payload `a` of
+/// head `head` is taken for the failure set `set` that failed there: it approved exactly `set`,
+/// its comment is the approval text makibad rebuilds (`github`'s spelling, `pr`, `head`, `set`,
+/// its pending entry) then `---` and a signature, and that signature is by the person's approval
+/// key read now. Its pending entry, or the words of why it is not taken.
+pub fn limits_approval(
+    github: &str,
+    pr: i64,
+    head: &str,
+    set: &[String],
+    a: &Value,
+) -> Result<i64, String> {
+    let pending = a["pending_id"].as_i64().unwrap_or_default();
+    let approved: Vec<&str> = a["set"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if approved != set.iter().map(String::as_str).collect::<Vec<_>>() {
+        return Err("it approved another failure set".into());
+    }
+    let text = approval_text(github, pr, head, set, pending);
+    let signature = a["comment"]
+        .as_str()
+        .and_then(|c| c.strip_prefix(text.as_str()))
+        .and_then(|rest| rest.strip_prefix("---\n"))
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "its comment is not the approval text of head {} with a signature",
+                &head[..head.len().min(12)]
+            )
+        })?;
+    let signer = person_signer().map_err(|e| e.words().to_string())?;
+    approval_signed_by(&signer, &text, signature).map_err(|e| e.words().to_string())?;
+    Ok(pending)
+}
+
 /// `owner/name` as GitHub spells it in a pull request's url
 /// (`https://github.com/<owner>/<name>/pull/<n>`), when it names `repo` (in any case) and `pr`.
 pub fn github_repo_of(url: &str, repo: &str, pr: i64) -> Option<String> {
@@ -5568,6 +5722,48 @@ mod tests {
 
     fn writer() -> StateWriter {
         StateWriter::new(crate::db::open_in_memory().unwrap()).unwrap()
+    }
+
+    /// Issue 2395: a key made with `ssh-keygen` in `dir`, its allowed-signers line and its
+    /// signature of `text`.
+    fn signed(dir: &Path, text: &str) -> (String, String) {
+        let key = dir.join("approval.key");
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "t", "-f"])
+            .arg(&key)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let signer = crate::cli::approval_signer_line(&key).unwrap();
+        (signer, crate::cli::sign_approval(&key, text).unwrap())
+    }
+
+    /// Issue 2395, diff review round 1: the check takes exactly a signature of the text by the
+    /// signer's key, through the two pipes, and nothing else: another text, another key, a
+    /// signature that is none, an empty signer and an input past what a pipe is filled with.
+    #[test]
+    fn the_approval_check_takes_only_the_signers_signature_of_the_text() {
+        let keys = tempfile::tempdir().unwrap();
+        let (signer, sig) = signed(keys.path(), "the text\n");
+        assert_eq!(approval_signed_by(&signer, "the text\n", &sig), Ok(()));
+        // The same with the armor's final newline left off.
+        assert_eq!(
+            approval_signed_by(&signer, "the text\n", sig.trim_end()),
+            Ok(())
+        );
+        let no = Err(NotSigned::NotBy);
+        assert_eq!(approval_signed_by(&signer, "another text\n", &sig), no);
+        assert_eq!(
+            approval_signed_by(&signer, "the text\n", "not a signature"),
+            no
+        );
+        assert_eq!(approval_signed_by("", "the text\n", &sig), no);
+        let other = tempfile::tempdir().unwrap();
+        let (other_signer, other_sig) = signed(other.path(), "the text\n");
+        assert_eq!(approval_signed_by(&signer, "the text\n", &other_sig), no);
+        assert_eq!(approval_signed_by(&other_signer, "the text\n", &sig), no);
+        let long = format!("{sig}{}", "A".repeat(5000));
+        assert_eq!(approval_signed_by(&signer, "the text\n", &long), no);
     }
 
     fn event(w: &StateWriter, kind: &str, task: &str, payload: Value) {

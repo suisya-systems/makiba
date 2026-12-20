@@ -245,6 +245,12 @@ fn samples() -> Vec<(&'static str, &'static str, &'static str, Value)> {
             q,
             json!({"repo": "o/p", "pr": 7, "text": "the text", "approval": "the approval text"}),
         ),
+        (
+            "merge_sign_limits",
+            "merge",
+            q,
+            json!({"repo": "o/p", "pr": 7, "text": "the text", "approval": "the approval text", "limits": true}),
+        ),
         // Issue 2176: a step for the person's own shell, written by `pending shell_step`.
         (
             "shell_step",
@@ -426,7 +432,7 @@ fn every_case_of_an_entry_of_makibads_own_has_words_in_japanese() {
     for case in cases {
         for part in PLAIN_PARTS {
             // A merge has no recommendation.
-            if matches!(case, "merge" | "merge_sign" | "hand")
+            if matches!(case, "merge" | "merge_sign" | "merge_sign_limits" | "hand")
                 && matches!(part, "recommend" | "why")
             {
                 continue;
