@@ -103,8 +103,15 @@ enum Step {
         rx: Receiver<std::result::Result<String, String>>,
     },
     /// The model is asked. Not waited for at a stop: its boundary dies with `makibad`.
-    Asking(Receiver<std::result::Result<String, String>>),
+    Asking(Receiver<Asked>),
 }
+
+/// What one call of the model gave: its answer or why it failed, and the model calls its result
+/// reported (Issue 2489), also where it failed.
+type Asked = (
+    std::result::Result<String, String>,
+    Vec<crate::agents::UsageCall>,
+);
 
 struct Job {
     want: Want,
@@ -243,16 +250,20 @@ impl Translate {
 
     fn advance(&mut self, w: &StateWriter, mut job: Job, model: String) -> Result<()> {
         let got = match &job.step {
-            Step::Reading { rx, .. } | Step::Asking(rx) => rx.try_recv(),
+            Step::Reading { rx, .. } => rx.try_recv().map(|r| (r, Vec::new())),
+            Step::Asking(rx) => rx.try_recv(),
         };
-        let got = match got {
+        let (got, usage) = match got {
             Err(TryRecvError::Empty) => {
                 self.job = Some(job);
                 return Ok(());
             }
-            Err(TryRecvError::Disconnected) => Err("the job ended with no answer".into()),
+            Err(TryRecvError::Disconnected) => {
+                (Err("the job ended with no answer".into()), Vec::new())
+            }
             Ok(got) => got,
         };
+        record_usage(w, &usage);
         let text = match got {
             Ok(text) => text,
             Err(why) => {
@@ -419,13 +430,42 @@ fn read_body(
         .ok_or_else(|| "gh gave no body".into())
 }
 
-/// One call of the model for `want`: what the program printed.
-fn ask(
+/// Record the calls a result reported (Issue 2489): no task, no launch, role `words`. A failure
+/// loses only these calls.
+fn record_usage(w: &StateWriter, calls: &[crate::agents::UsageCall]) {
+    if calls.is_empty() {
+        return;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let calls: Vec<_> = calls
+        .iter()
+        .cloned()
+        .map(|mut c| {
+            c.id = format!("words:{stamp}:{}", c.id);
+            c
+        })
+        .collect();
+    if let Err(e) = w.transaction(|w| super::usage::record(w, None, None, "words", &calls)) {
+        eprintln!("makibad: usage: the words call was not recorded: {e}");
+    }
+}
+
+/// One call of the model for `want`: what the program printed, and the usage its result shows.
+fn ask(places: &Places, programs: &Programs, model: &str, want: &Want, body: &str) -> Asked {
+    let mut usage = Vec::new();
+    let answer = ask_run(places, programs, model, want, body, &mut usage);
+    (answer, usage)
+}
+
+fn ask_run(
     places: &Places,
     programs: &Programs,
     model: &str,
     want: &Want,
     body: &str,
+    usage: &mut Vec<crate::agents::UsageCall>,
 ) -> std::result::Result<String, String> {
     let boundary = review::boundary_starts(&programs.boundary)
         .map_err(|why| format!("the boundary cannot start: {why}"))?;
@@ -455,6 +495,8 @@ fn ask(
     let body: String = body.chars().take(BODY_MAX).collect();
     let input = format!("Title: {}\n\n{body}", want.title);
     let ran = review::bounded(c, Some(&input), CALL_BOUND)?;
+    // What it printed counts, however the call ended; a call cut short printed no whole result.
+    *usage = crate::agents::claude_code::result_usage(&ran.out);
     if ran.timed_out {
         return Err("the model did not answer in time".into());
     }
