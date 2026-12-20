@@ -518,13 +518,13 @@ fn a_v14_ledger_is_brought_to_v15_with_its_rows_kept() {
                  DROP TABLE usage_reads;
                  DROP TABLE usage_calls;
                  DROP TABLE usage_folders;
-                 DELETE FROM schema_migrations WHERE version = 15;",
+                 DELETE FROM schema_migrations WHERE version >= 15;",
             )
             .unwrap();
     }
     let w = StateWriter::open(&db).unwrap();
     let n = |sql: &str| -> i64 { w.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
-    assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 15);
+    assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 16);
     assert_eq!(n("SELECT COUNT(*) FROM projects"), 1);
     for table in ["usage_calls", "usage_folders", "usage_reads"] {
         assert_eq!(
