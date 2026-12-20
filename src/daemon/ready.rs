@@ -276,6 +276,21 @@ pub fn read(
     read_with_peers(repo, task, base, branch, head, covered, None, cancel)
 }
 
+/// `read` with the check paths set at the door (Issue 2394).
+#[allow(clippy::too_many_arguments)]
+pub fn read_with_door(
+    repo: &Path,
+    task: &str,
+    base: &str,
+    branch: &str,
+    head: &str,
+    covered: Option<&str>,
+    door: &super::design_approval::Door,
+    cancel: &AtomicBool,
+) -> Result<Reading, String> {
+    read_with_peers_door(repo, task, base, branch, head, covered, None, door, cancel)
+}
+
 /// The ref a reading of `task` fetches the branch of its peer `pr` into (Issue 573).
 pub fn peer_ref(task: &str, pr: i64) -> String {
     format!("refs/makiba/ready/{task}/peer/{pr}")
@@ -293,6 +308,32 @@ pub fn read_with_peers(
     head: &str,
     covered: Option<&str>,
     peers: Option<&[Peer]>,
+    cancel: &AtomicBool,
+) -> Result<Reading, String> {
+    read_with_peers_door(
+        repo,
+        task,
+        base,
+        branch,
+        head,
+        covered,
+        peers,
+        &super::design_approval::Door::none(),
+        cancel,
+    )
+}
+
+/// `read_with_peers` with the check paths set at the door (Issue 2394) as a third place.
+#[allow(clippy::too_many_arguments)]
+pub fn read_with_peers_door(
+    repo: &Path,
+    task: &str,
+    base: &str,
+    branch: &str,
+    head: &str,
+    covered: Option<&str>,
+    peers: Option<&[Peer]>,
+    door: &super::design_approval::Door,
     cancel: &AtomicBool,
 ) -> Result<Reading, String> {
     let g = Git::new(repo, cancel);
@@ -359,7 +400,7 @@ pub fn read_with_peers(
     let ci_base = g.run(&["merge-base", head, &base_tip])?;
     // The project's check paths at the base tip (Issue 2275): for the head's own changes and for
     // the landings alike.
-    let check_list = super::landing::CheckPaths::at(repo, &base_tip);
+    let check_list = super::landing::CheckPaths::at_with(repo, &base_tip, door);
     let own_checks: Vec<String> = g
         .run(&[
             "diff-tree",

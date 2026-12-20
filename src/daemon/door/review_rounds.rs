@@ -371,8 +371,10 @@ fn short_round(
     let gitdir = super::run_repo::dir(&places.settings, task);
     let clone = places.repos.join(&run.project);
     let git = || super::run_repo::git(&gitdir, &run.workplace);
+    // Issue 2394: the trust list the person set at the door is a third place of the list.
+    let door = super::design_approval::Door::load(w.conn(), &run.project)?;
     Ok(
-        super::super::words_only::classify(&clone, &git, &snap.base, &from, &snap.head)
+        super::super::words_only::classify_with(&clone, &git, &snap.base, &from, &snap.head, &door)
             .map(|paths| (round, from, paths)),
     )
 }

@@ -11,6 +11,8 @@ pub(super) struct Reader {
     key: ReadKey,
     peers: Vec<super::ready::Peer>,
     held: bool,
+    /// Issue 2394: the door stamp the reader's candidate had when it was started.
+    door_stamp: i64,
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) handle: Option<JoinHandle<()>>,
 }
@@ -74,7 +76,7 @@ fn read_ready(
     mut covered: Option<String>,
     interval: Duration,
     cancel: &AtomicBool,
-    tx: &Sender<(ReadDone, Vec<super::ready::Peer>)>,
+    tx: &Sender<(ReadDone, Vec<super::ready::Peer>, i64)>,
 ) {
     use super::ready::Reading;
     let watch = c.watches();
@@ -91,7 +93,7 @@ fn read_ready(
         }
         let peers = first.then_some(c.peers.as_slice());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            super::ready::read_with_peers(
+            super::ready::read_with_peers_door(
                 &c.dir,
                 &c.f.task,
                 &c.base,
@@ -99,6 +101,7 @@ fn read_ready(
                 &c.head,
                 covered.as_deref(),
                 peers,
+                &c.door,
                 cancel,
             )
         }))
@@ -146,7 +149,7 @@ fn read_ready(
                 watch,
                 result,
             };
-            let _ = tx.send((done, c.peers.clone()));
+            let _ = tx.send((done, c.peers.clone(), c.door_stamp));
             if stop {
                 return;
             }
@@ -162,13 +165,28 @@ impl PrWatch {
         while let Ok(d) = self.ready_rx.try_recv() {
             self.ready_queued.push(d);
         }
-        for (d, peers) in std::mem::take(&mut self.ready_queued) {
-            if let Err(e) = self.ready_done_against(w, &d, Some(&peers)) {
+        for (d, peers, stamp) in std::mem::take(&mut self.ready_queued) {
+            // Issue 2394: a reading made before the person set one of the lists at the door is
+            // dropped, not recorded: its base tip was judged by the old lists, and a reader of the
+            // new stamp reads the head again.
+            let now = match crate::daemon::gate::project_of(w.conn(), &d.task) {
+                Ok(Some(slug)) => crate::daemon::design_approval::Door::stamp(w.conn(), &slug),
+                Ok(None) => Ok(stamp),
+                Err(e) => Err(e),
+            };
+            if now.as_ref().is_ok_and(|n| *n != stamp) {
+                self.covered.remove(&told_key(&d.repo, d.pr, &d.head));
+                continue;
+            }
+            self.reading_stamp = Some(stamp);
+            let done = self.ready_done_against(w, &d, Some(&peers));
+            self.reading_stamp = None;
+            if let Err(e) = done {
                 eprintln!(
                     "makibad: pr watch {}#{}: cannot record its queue readiness: {e}",
                     d.repo, d.pr
                 );
-                self.ready_queued.push((d, peers));
+                self.ready_queued.push((d, peers, stamp));
             }
         }
         let candidates = ready_candidates(w.conn(), &self.repos, None)?;
@@ -179,6 +197,16 @@ impl PrWatch {
                 .any(|c| told_key(&c.f.repo, c.f.pr, &c.head) == *k)
         };
         self.covered.retain(|k, _| still(k));
+        self.covered_door.retain(|k, _| still(k));
+        // Issue 2394: what a base tip covered was judged by the lists of its time; a head's
+        // coverage is dropped when the project's door stamp is not the one it was last seen under,
+        // whether or not a reader of it lives.
+        for c in &candidates {
+            let k = told_key(&c.f.repo, c.f.pr, &c.head);
+            if self.covered_door.insert(k.clone(), c.door_stamp) != Some(c.door_stamp) {
+                self.covered.remove(&k);
+            }
+        }
         self.read_failing.retain(|k, _| still(k));
         self.gates.retain(|k, _| still(k));
         let mut wanted: Vec<ReadyCand> = Vec::new();
@@ -261,9 +289,21 @@ impl PrWatch {
             let keep = self.readers.get(&task).is_some_and(|r| {
                 !r.handle.as_ref().is_none_or(JoinHandle::is_finished)
                     && wanted.iter().any(|c| {
-                        c.key() == r.key && c.peers == r.peers && c.held.is_some() == r.held
+                        c.key() == r.key
+                            && c.peers == r.peers
+                            && c.held.is_some() == r.held
+                            && c.door_stamp == r.door_stamp
                     })
             });
+            // Issue 2394: a reader of a list the person has since set at the door is read again
+            // whole: what its base tip covered is not known to hold.
+            if !keep
+                && let Some(r) = self.readers.get(&task)
+                && let Some(c) = wanted.iter().find(|c| c.key() == r.key)
+                && c.door_stamp != r.door_stamp
+            {
+                self.covered.remove(&told_key(&c.f.repo, c.f.pr, &c.head));
+            }
             // A reader no longer wanted is told to stop and let go: it may be in a fetch, which
             // the loop does not wait for; what it still sends is checked again when written.
             if !keep && let Some(r) = self.readers.remove(&task) {
@@ -284,7 +324,7 @@ impl PrWatch {
                 .and_then(|tip| self.covered.get(&key).cloned().or_else(|| tip.clone()));
             let cancel = Arc::new(AtomicBool::new(false));
             let (task, read_key) = (c.f.task.clone(), c.key());
-            let (peers, held) = (c.peers.clone(), c.held.is_some());
+            let (peers, held, door_stamp) = (c.peers.clone(), c.held.is_some(), c.door_stamp);
             let handle = {
                 let (tx, cancel, interval) =
                     (self.ready_tx.clone(), Arc::clone(&cancel), self.interval);
@@ -296,6 +336,7 @@ impl PrWatch {
                     key: read_key,
                     peers,
                     held,
+                    door_stamp,
                     cancel,
                     handle: Some(handle),
                 },
@@ -539,7 +580,17 @@ impl PrWatch {
         {
             return Ok(());
         }
-        if decide_for(w, &self.repos, &d.key, read, no_queue, &class, &decision)? {
+        let door = self.reading_stamp;
+        if decide_for_door(
+            w,
+            &self.repos,
+            &d.key,
+            read,
+            no_queue,
+            &class,
+            &decision,
+            door,
+        )? {
             self.read_failing.remove(&key);
             // Issue 919: a `ready` this process wrote counts, once committed. A failed read leaves
             // it uncounted (makibad does not ask for it) rather than deciding the reading again.
@@ -629,6 +680,22 @@ pub(super) fn decide_for(
     class: &str,
     d: &Decision,
 ) -> Result<bool> {
+    decide_for_door(w, repos, key, read, no_queue, class, d, None)
+}
+
+/// `decide_for` for a reading made under the door stamp `door` (Issue 2394): written only while
+/// the project's stamp, read inside the transaction, is still that one.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decide_for_door(
+    w: &StateWriter,
+    repos: &Path,
+    key: &ReadKey,
+    read: Option<&[super::ready::Peer]>,
+    no_queue: bool,
+    class: &str,
+    d: &Decision,
+    door: Option<i64>,
+) -> Result<bool> {
     let (task, watched) = (key.f.task.as_str(), key.watch);
     w.transaction(|w| {
         let Some(c) = ready_candidates(w.conn(), repos, Some(task))?
@@ -637,6 +704,9 @@ pub(super) fn decide_for(
         else {
             return Ok(false);
         };
+        if door.is_some_and(|s| s != c.door_stamp) {
+            return Ok(false);
+        }
         // Issue 1589: read inside the transaction, so a request made while a reader read holds.
         let conflict = matches!(
             d,
