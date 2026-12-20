@@ -197,6 +197,16 @@ impl PrWatch {
                 .any(|c| told_key(&c.f.repo, c.f.pr, &c.head) == *k)
         };
         self.covered.retain(|k, _| still(k));
+        self.covered_door.retain(|k, _| still(k));
+        // Issue 2394: what a base tip covered was judged by the lists of its time; a head's
+        // coverage is dropped when the project's door stamp is not the one it was last seen under,
+        // whether or not a reader of it lives.
+        for c in &candidates {
+            let k = told_key(&c.f.repo, c.f.pr, &c.head);
+            if self.covered_door.insert(k.clone(), c.door_stamp) != Some(c.door_stamp) {
+                self.covered.remove(&k);
+            }
+        }
         self.read_failing.retain(|k, _| still(k));
         self.gates.retain(|k, _| still(k));
         let mut wanted: Vec<ReadyCand> = Vec::new();
