@@ -363,8 +363,10 @@ pub(super) fn ready_candidates(
         {
             continue;
         }
-        let door = crate::daemon::design_approval::Door::load(c, &slug)?;
+        // The stamp first, then the lists: a set between the two pairs the old stamp with newer
+        // lists, which a later read finds different and reads again; never new stamp, old lists.
         let door_stamp = crate::daemon::design_approval::Door::stamp(c, &slug)?;
+        let door = crate::daemon::design_approval::Door::load(c, &slug)?;
         let (ready, ready_id, held) = match newest_readiness(c, &f.repo, f.pr, &head)? {
             None => (None, None, None),
             // A `ready` record of today's rule (Issue 914: its mark is `ready::RULE`) covers its
