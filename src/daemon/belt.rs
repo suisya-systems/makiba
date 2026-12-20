@@ -567,15 +567,31 @@ fn budget_waits(w: &StateWriter, id: i64, slug: &str, spent: Option<&str>) -> Re
         }
     }
     let keys: Vec<String> = asked.keys().map(|i| budget_waits_key(id, *i)).collect();
-    w.conn().execute(
-        "UPDATE pending SET status = 'withdrawn',
-           context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
-         WHERE status = 'escalated' AND json_valid(context_json)
-           AND json_extract(context_json, '$.range_id') = ?1
-           AND json_extract(context_json, '$.key') LIKE 'budget_waits:' || ?1 || ':%'
-           AND json_extract(context_json, '$.key') NOT IN (SELECT value FROM json_each(?2))",
-        params![id, json!(keys).to_string()],
-    )?;
+    let gone: Vec<i64> = w
+        .conn()
+        .prepare(
+            "SELECT id FROM pending
+             WHERE status = 'escalated' AND json_valid(context_json)
+               AND json_extract(context_json, '$.range_id') = ?1
+               AND json_extract(context_json, '$.key') LIKE 'budget_waits:' || ?1 || ':%'
+               AND json_extract(context_json, '$.key') NOT IN (SELECT value FROM json_each(?2))",
+        )?
+        .query_map(params![id, json!(keys).to_string()], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    withdraw_own(w, &gone)
+}
+
+/// Withdraw the entries `ids` as makibad's own. Nothing is written when there are none, so a fill
+/// with nothing to withdraw takes no write lock (Issue 578, `transaction_read_first`).
+fn withdraw_own(w: &StateWriter, ids: &[i64]) -> Result<()> {
+    for id in ids {
+        w.conn().execute(
+            "UPDATE pending SET status = 'withdrawn',
+               context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
+             WHERE id = ?1 AND status = 'escalated'",
+            [id],
+        )?;
+    }
     Ok(())
 }
 
@@ -1939,16 +1955,19 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
     };
     end_repeating_drafts(w)?;
     // Issue 2496: the question of a range that has ended, by whatever path, could start nothing.
-    w.conn().execute(
-        "UPDATE pending SET status = 'withdrawn',
-           context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
-         WHERE status = 'escalated' AND json_valid(context_json)
-           AND json_extract(context_json, '$.key') LIKE 'budget_waits:%'
-           AND EXISTS (SELECT 1 FROM ranges g
-                       WHERE g.id = json_extract(context_json, '$.range_id')
-                         AND g.status = 'ended')",
-        [],
-    )?;
+    let ended: Vec<i64> = w
+        .conn()
+        .prepare(
+            "SELECT id FROM pending
+             WHERE status = 'escalated' AND json_valid(context_json)
+               AND json_extract(context_json, '$.key') LIKE 'budget_waits:%'
+               AND EXISTS (SELECT 1 FROM ranges g
+                           WHERE g.id = json_extract(context_json, '$.range_id')
+                             AND g.status = 'ended')",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    withdraw_own(w, &ended)?;
     let mut out = Vec::new();
     for (id, at_once, budget, head, slug, recorded, past_now, approved_at, hours, project, lane) in
         ranges
