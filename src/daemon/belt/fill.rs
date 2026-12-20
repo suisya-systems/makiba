@@ -423,6 +423,17 @@ pub(super) fn next_candidate(w: &StateWriter, id: i64, slug: &str) -> Result<Opt
 /// `next_candidate`, and whether a ready candidate was passed over for a landing its base must
 /// hold (Issue 490): such a range is not used up.
 pub(super) fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>, bool)> {
+    pick_only(w, id, slug, None)
+}
+
+/// `pick`, of the one Issue `only` when it is given (Issue 2496): whether the range would take that
+/// Issue now but for its budget, by every check `pick` makes.
+pub(super) fn pick_only(
+    w: &StateWriter,
+    id: i64,
+    slug: &str,
+    only: Option<i64>,
+) -> Result<(Option<Next>, bool)> {
     let mut held = false;
     let repo = read_repo(w.conn(), id)?;
     let sql = format!(
@@ -439,6 +450,7 @@ pub(super) fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>
            AND NOT EXISTS (SELECT 1 FROM runs o
                  JOIN json_each(CASE WHEN json_valid(o.issue_refs) THEN o.issue_refs ELSE '[]' END) j
                  WHERE o.status NOT IN ('completed', 'abandoned') AND j.value = ?2 || '#' || c.issue)
+           AND (?3 IS NULL OR c.issue = ?3)
          ORDER BY c.waits_json IS NOT NULL, c.position"
     );
     type Row = (
@@ -453,7 +465,7 @@ pub(super) fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>
     let rows: Vec<Row> = w
         .conn()
         .prepare(&sql)?
-        .query_map(params![id, slug], |r| {
+        .query_map(params![id, slug, only], |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -582,6 +594,20 @@ pub(super) fn dispatch(
     head: &str,
     n: &Next,
 ) -> Result<String> {
+    dispatch_with(w, agent, id, slug, head, n, None)
+}
+
+/// `dispatch`, for a task the person's yes to entry `outside_budget` started outside the range's
+/// spent budget (Issue 2496), when one is given.
+pub(super) fn dispatch_with(
+    w: &StateWriter,
+    agent: &str,
+    id: i64,
+    slug: &str,
+    head: &str,
+    n: &Next,
+    outside_budget: Option<i64>,
+) -> Result<String> {
     let task = format!("r{id}-{}", n.issue);
     let spawn = crate::daemon::door::random_key()
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?[..32]
@@ -650,6 +676,11 @@ pub(super) fn dispatch(
     };
     if n.follow_up {
         payload["follow_up"] = json!(true);
+    }
+    // Issue 2496: started by the person's yes outside the budget, naming that entry; the
+    // dispatcher takes it on top of its counts.
+    if let Some(pending) = outside_budget {
+        payload["outside_budget"] = json!(pending);
     }
     event(w, "belt_dispatched", "makibad", Some(&task), payload)?;
     Ok(task)

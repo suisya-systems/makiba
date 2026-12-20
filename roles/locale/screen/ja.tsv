@@ -312,6 +312,11 @@ own.spent_hours.if_yes	窓口が残りの案を作り、あなたの承認を求
 own.spent_hours.if_no	指示があるまで、残りは取り込みません。
 own.spent_hours.recommend	推奨はありません。
 own.spent_hours.why	上限はあなたが決めたもので、広げられるのはあなただけです。
+own.spent_waits.question	まとめて任せた仕事のタスク {task} は Issue #{n} を待っていますが、#{n} は上限を使い切ったため取り込まれていません。#{n} を上限の外で、もう一つのタスクとしてすぐに始めますか?
+own.spent_waits.if_yes	#{n} を同じ仕事のタスクとして、同じ条件で、上限の外ですぐに始めます。同時に動く作業者が許可した数に達していても始めます。
+own.spent_waits.if_no	何も変わりません。#{n} は取り込まれず、タスクは待ち続けます。
+own.spent_waits.recommend	はい。そうしないと何も進みません。
+own.spent_waits.why	決めた上限を広げられるのはあなただけです。
 own.pause_gate.question	マージ前の確認で 2 件続けて不合格になったため、makiba は、まとめて任せた仕事 #{n} で新しいタスクを始めるのを止めました。実行中のタスクは続きます。新しいタスクの開始を再開しますか?
 own.pause_gate.if_yes	回答だけでは再開しません。ご自身で {cmd} を実行してください。
 own.pause_gate.if_no	そのコマンドを実行するか、この仕事を終了するまで、新しいタスクは始まりません。

@@ -106,6 +106,12 @@ fn lane_has_room(c: &rusqlite::Connection, run: i64) -> rusqlite::Result<bool> {
     )
 }
 
+/// SQL: the run `r` was dispatched by the person's yes outside its range's spent budget (Issue
+/// 2496): its `belt_dispatched` names the entry answered.
+const OUTSIDE_BUDGET: &str = "EXISTS (SELECT 1 FROM events ob WHERE ob.run_id = r.id
+    AND ob.kind = 'belt_dispatched'
+    AND json_extract(ob.payload_json, '$.outside_budget') IS NOT NULL)";
+
 pub struct Dispatch {
     capacity: usize,
     /// The repositories folder (Issue 2424): a project never scanned waits for its first landing's
@@ -148,25 +154,28 @@ impl Dispatch {
         // waits only for the person is not launched while it waits, and a lane's run only while
         // its lane has room (`lane_has_room`), nor a run of a project whose landed dependencies
         // are not fetched yet (Issue 2424, `deps_fetch::held`).
-        let rows: Vec<(i64, String, String, bool, i64)> = {
+        // Issue 2496: a run the person's yes started outside a range's spent budget is taken on top
+        // of both counts, as that yes said.
+        let rows: Vec<(i64, String, String, bool, i64, bool)> = {
             let mut st = w.conn().prepare(&format!(
-                "SELECT r.id, r.task_id, l.spawn_id, {lane}, r.project_id FROM runs r
+                "SELECT r.id, r.task_id, l.spawn_id, {lane}, r.project_id, {outside} FROM runs r
                  JOIN run_launch l ON l.id = (SELECT max(id) FROM run_launch WHERE run_id = r.id)
                  WHERE r.status = 'queued' AND l.stage = 'planned' AND NOT {TAKEN} AND NOT {}
-                   AND (?1 = 0 OR {lane})
+                   AND (?1 = 0 OR {lane} OR {outside})
                  ORDER BY r.dispatched_at, r.id",
                 super::belt::WAITING,
-                lane = super::belt::lane_run_sql("r")
+                lane = super::belt::lane_run_sql("r"),
+                outside = OUTSIDE_BUDGET
             ))?;
             st.query_map([lanes_only], |r| r.try_into())?
                 .collect::<rusqlite::Result<_>>()?
         };
         let mut next = None;
-        for (id, task, spawn, lane, project) in rows {
+        for (id, task, spawn, lane, project, outside) in rows {
             if super::deps_fetch::held(w.conn(), project, self.repos.as_deref())? {
                 continue;
             }
-            if !lane || lane_has_room(w.conn(), id)? {
+            if !lane || outside || lane_has_room(w.conn(), id)? {
                 next = Some((task, spawn));
                 break;
             }

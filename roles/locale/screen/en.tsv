@@ -314,6 +314,11 @@ own.spent_hours.if_yes	The secretary drafts new work for the rest, for you to ap
 own.spent_hours.if_no	What is left stays out until you say so.
 own.spent_hours.recommend	No recommendation.
 own.spent_hours.why	You set the limit, and only you widen it.
+own.spent_waits.question	Task {task} of approved work waits for Issue #{n}, which the work's spent limit keeps out. Should #{n} start now as one more task, outside the limit?
+own.spent_waits.if_yes	#{n} starts now as a task of the same work, on its lines, outside the limit, even when as many workers as you allow are already running.
+own.spent_waits.if_no	Nothing changes: #{n} stays out, and the task keeps waiting.
+own.spent_waits.recommend	Yes: otherwise nothing moves.
+own.spent_waits.why	Only you widen a limit you set.
 own.pause_gate.question	The check before merging refused two changes in a row, so makiba is no longer starting new tasks in approved work #{n}. Tasks already running go on. Should new tasks start again?
 own.pause_gate.if_yes	Answering alone starts nothing: use the command {cmd} yourself.
 own.pause_gate.if_no	No new task starts until you use that command, or you end this work.
