@@ -144,6 +144,7 @@ ids! {
     S_26 = Step 26,
     S_27 = Step 27,
     S_28 = Step 28,
+    S_29 = Step 29,
 }
 
 /// What holds a line or a step.
@@ -1986,6 +1987,28 @@ pub const ENTRIES: &[Entry] = &[
             Holder::Test {
                 file: "tests/merge_gate_redact_2082.rs",
                 func: Some("an_unreadable_list_withholds_the_words_and_the_refusal_stands"),
+            },
+        ],
+    },
+    Entry {
+        id: S_29,
+        statement: "A task's pull request does not land while a question of the task to the person waits for the answer: makibad does not ask for its merge and the merge gate refuses every merge request of it, until the entry is answered yes, withdrawn or set aside, or, after another answer, a new head is pushed.",
+        holders: &[
+            Holder::Test {
+                file: "tests/merge_waits_answer_2476.rs",
+                func: Some("an_unanswered_question_refuses_the_merge_and_its_yes_lets_makibad_ask"),
+            },
+            Holder::Test {
+                file: "tests/merge_waits_answer_2476.rs",
+                func: Some("an_answer_of_no_keeps_the_stop_until_a_new_head"),
+            },
+            Holder::Test {
+                file: "tests/merge_waits_answer_2476.rs",
+                func: Some("the_persons_own_request_and_approval_are_refused_while_it_waits"),
+            },
+            Holder::Test {
+                file: "tests/hand_waits_answer_2476.rs",
+                func: Some("a_question_escalated_while_the_gate_reads_gets_no_request"),
             },
         ],
     },

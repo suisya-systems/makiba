@@ -380,6 +380,8 @@ impl PrWatch {
         if self.no_queue(&f.repo, f.pr)
             || super::door::newest_diff_review(w.conn(), &f.task, true)?.is_none()
             || super::auto_merge::standing_hold(w.conn(), &f.task, &f.repo, f.pr, head)?.is_some()
+            // Issue 2476: nor while a question of a task that follows it waits for the person.
+            || super::auto_merge::answer_waits(w.conn(), &f.repo, f.pr)?.is_some()
         {
             return Ok(false);
         }
@@ -620,7 +622,9 @@ fn hand_stands(c: &Connection, repos: &Path, f: &Followed, head: &str) -> crate:
     )?;
     Ok(candidate
         && !abandoned
-        && super::auto_merge::standing_hold(c, &f.task, &f.repo, f.pr, head)?.is_none())
+        && super::auto_merge::standing_hold(c, &f.task, &f.repo, f.pr, head)?.is_none()
+        // Issue 2476: nor a question escalated while the gate read GitHub.
+        && super::auto_merge::answer_waits(c, &f.repo, f.pr)?.is_none())
 }
 
 /// A decision as the head's merge state `class` makes it: a conflict is an update, reason
