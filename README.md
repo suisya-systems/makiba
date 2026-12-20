@@ -33,6 +33,7 @@ makiba has a screen for you: [makiba-screen](https://github.com/suisya-systems/m
 ## Reading on
 
 - [docs/installing.md](docs/installing.md): install, update, and how a release is checked and made.
+- [docs/threat-model.md](docs/threat-model.md): for a security reader new to makiba, what it protects, from whom, by what, and where that protection ends.
 - [docs/goals.md](docs/goals.md): makiba's own goal ledger, an example of the format.
 - [docs/acceptance-check.md](docs/acceptance-check.md): the acceptance check makiba's own CI runs, how a pull request to makiba proves it is test-first.
 - [makiba-records](https://github.com/suisya-systems/makiba-records/tree/moved-2026-12-08/docs/design): the design documents, kept as dated decision records in their own repository, among them [the plan](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/plan.md) and [the specification](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/spec.md). A `docs/design/...` path anywhere in this repository names a file there. The code and the tests, not these records, say what makiba does.
