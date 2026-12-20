@@ -362,7 +362,10 @@ impl Host {
             let Some(i) = argv.iter().position(|a| *a == "--mcp-config") else {
                 continue;
             };
-            let config: Value = serde_json::from_str(argv[i + 1]).unwrap();
+            // The configuration is in the door file the argument names (Issue 2509).
+            let text =
+                fs::read_to_string(argv[i + 1]).unwrap_or_else(|e| panic!("{}: {e}", argv[i + 1]));
+            let config: Value = serde_json::from_str(&text).unwrap();
             let server = &config["mcpServers"]["makiba"];
             let token = server["headers"]["Authorization"]
                 .as_str()

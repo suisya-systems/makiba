@@ -179,7 +179,12 @@ fn a_claude_code_run_is_launched_with_the_role_rules_and_both_sets_of_denies() {
         Some("server:makiba-channel"),
         "{a:?}"
     );
-    let cfg: Value = serde_json::from_str(value(a, "--mcp-config").expect("--mcp-config")).unwrap();
+    // The configuration is in the door file the argument names (Issue 2509).
+    let door_file = value(a, "--mcp-config").expect("--mcp-config");
+    let cfg: Value = serde_json::from_str(
+        &std::fs::read_to_string(door_file).unwrap_or_else(|e| panic!("{door_file}: {e}")),
+    )
+    .unwrap();
     assert!(cfg["mcpServers"]["makiba"]["url"].is_string(), "{cfg}");
     assert!(cfg["mcpServers"]["makiba-channel"].is_object(), "{cfg}");
     assert!(
