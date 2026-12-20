@@ -141,6 +141,14 @@ In a repository with CI, a code task is test-first: its first commit is the test
 
 The second rule judges the CI job, not the test inside it: it does not prove that the declared test itself ran. So keep the tests in one job whose failure means a test failed. makiba's own repository runs an acceptance check as a job. How it works is in [acceptance-check.md](acceptance-check.md).
 
+In a project whose `repository_mode` is `limits`, nothing goes to origin under your name before your yes. `makibad` runs every check of the push as usual, then asks you about that exact head in an entry of its own. The entry shows:
+
+- the head;
+- what the local acceptance check found there (the side it judged and its last line), or why it judged nothing;
+- the commits that would go.
+
+Only your own yes lets the head go, and the pull request opens only after that push. A later head, a fix or a merge of the base is asked about again. While a push of the project is under way, `makiba config set repository_mode` is refused; set it again once the push has ended.
+
 ## 6. The goal ledger
 
 The goal ledger says what the project aims at, as a few clauses `G1..Gn`, the first served first. makiba orders the work it picks by the clause each Issue names.

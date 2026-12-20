@@ -49,6 +49,7 @@ mod project;
 mod prompts;
 pub mod prwatch;
 mod push;
+pub mod push_gate;
 pub mod range_words;
 pub mod read_extend;
 pub mod ready;

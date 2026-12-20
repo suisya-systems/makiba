@@ -432,6 +432,11 @@ own.admit.if_yes	タスク {task} のプッシュで、これとまったく同�
 own.admit.if_no	何も記録しません。プッシュはこれらのファイルを拒み続けます。
 own.admit.recommend	推奨はありません。
 own.admit.why	どの内容をタスクの外に出すかは、あなただけが決めます。
+own.push_gate.question	このプロジェクトはリポジトリモード limits のため、あなたが承認するまで、タスク {task} のものは何もあなたの名前で origin に送られません。下に示すヘッド（そこでローカルの受け入れチェックが見たことと、そのコミット）を makibad がプッシュしてよいですか?
+own.push_gate.if_yes	makibad はタスク {task} のこのヘッドだけをプッシュし、プルリクエストのないブランチなら新しく開きます。その前に、プッシュのチェックをすべてもう一度行います。後の新しいヘッドは、改めて確認します。
+own.push_gate.if_no	何も記録せず、origin には何も送りません。
+own.push_gate.recommend	推奨はありません。
+own.push_gate.why	リポジトリモード limits では、あなたの名前でヘッドを外に出せるのはあなただけです。
 own.shell_step.question	秘書との会話ではなく、ご自身のシェルで実行してください: {cmd}
 own.shell_step.if_yes	makibad が完了を確認すると、この一覧から外し、秘書に知らせます。
 own.shell_step.if_no	完了するか秘書が取り下げるまで、一覧に残ります。代わりに実行されることはありません。

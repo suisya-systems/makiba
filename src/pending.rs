@@ -53,6 +53,7 @@ impl PendingContext {
         "plain",
         "pr",
         "project",
+        "push_gate",
         "range_id",
         "read_path",
         "reason",
@@ -87,6 +88,13 @@ impl PendingContext {
     /// and `reason`, as `daemon::admit::ask` wrote them.
     pub fn admit(&self) -> Option<&Value> {
         Some(&self.0["admit"]).filter(|t| t.is_object())
+    }
+
+    /// What a push gate's entry asks the person to let go under `repository_mode` `limits`
+    /// (Issue 2402): `task`, `branch`, `head`, `base`, `repo`, `verb`, `args`, `command`,
+    /// `commits` and `evidence`, as `daemon::push_gate::wait` wrote them.
+    pub fn push_gate(&self) -> Option<&Value> {
+        Some(&self.0["push_gate"]).filter(|t| t.is_object())
     }
 
     /// The step a shell step's entry asks the person to run in their own shell (Issue 2176):
@@ -241,6 +249,19 @@ impl PendingContext {
                 let a = self.admit()?;
                 crate::daemon::admit::shown(a["files"].as_array()?, a["reason"].as_str()?)
             }
+            // Issue 2402: the head in full, what the local judgement found there, and the
+            // commits that go.
+            "push_gate" => {
+                let g = self.push_gate()?;
+                let mut lines = vec![
+                    g["head"].as_str()?.to_string(),
+                    crate::daemon::push_gate::evidence_words(&g["evidence"]),
+                ];
+                for c in g["commits"].as_array()? {
+                    lines.push(format!("- {}", c.as_str()?));
+                }
+                lines
+            }
             _ => Vec::new(),
         };
         let mut fixed = serde_json::json!({"case": case, "n": n, "pr": pr, "id": id});
@@ -263,6 +284,10 @@ impl PendingContext {
             let a = self.admit()?;
             fixed["task"] = serde_json::json!(a["task"].as_str()?);
             fixed["n"] = serde_json::json!(a["files"].as_array()?.len());
+        }
+        // Issue 2402: whose head; the head itself is the first shown line.
+        if case == "push_gate" {
+            fixed["task"] = serde_json::json!(self.push_gate()?["task"].as_str()?);
         }
         // Issue 2176: the parts the command is built from again (`shell_step::line_of`).
         if case == "shell_step" {
@@ -345,6 +370,8 @@ impl PendingContext {
             "transfer" => "transfer",
             // Issue 2185: files the push refused, which the secretary asks to let through.
             "admit" => "admit",
+            // Issue 2402: a head that waits for the person's yes under repository_mode limits.
+            crate::daemon::push_gate::LINE => "push_gate",
             // Issue 1586: of the secretary, which has no task to hold or end.
             AUTO if self.str("subject") == Some("secretary") && self.0["again"] == true => {
                 "auto_secretary_again"

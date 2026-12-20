@@ -1579,6 +1579,7 @@ fn earlier_answer(
         || super::read_extend::entry_path(c, id)?.is_some()
         || super::transfer::is_entry(c, id)?
         || super::admit::is_entry(c, id)?
+        || super::push_gate::is_entry(c, id)?
     {
         return Ok(None);
     }
@@ -1643,6 +1644,17 @@ pub(super) fn answer(w: &StateWriter, actor: &str, role: Role, args: &Value) -> 
         return Err(refuse(
             ErrorKind::Conflict,
             format!("the files are not let through: {why}; nothing was recorded"),
+            "withdraw the entry (pending, action withdraw)",
+        ));
+    }
+    // Issue 2402: the person's yes to a push gate lets that exact head go.
+    if q.answer == "yes"
+        && super::push_gate::is_entry(w.conn(), q.id).map_err(internal)?
+        && let Err(why) = super::push_gate::granted(w, q.id).map_err(internal)?
+    {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!("the head is not let go: {why}; nothing was recorded"),
             "withdraw the entry (pending, action withdraw)",
         ));
     }
