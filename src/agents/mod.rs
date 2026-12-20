@@ -7,6 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub mod claude_code;
+pub mod codex;
 pub mod fake;
 pub mod person_grants;
 pub mod read_scope;

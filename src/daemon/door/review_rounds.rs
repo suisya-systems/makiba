@@ -1744,6 +1744,26 @@ impl Door {
             let _ = w.rollback();
             let _ = write_ends(&w);
         }
+        // Issue 2481: the tokens of the round's readers, under its task, once its records are
+        // final, in a transaction of their own: a failure loses only these calls.
+        if let Some(started) = started.filter(|_| !a.usage.is_empty()) {
+            let calls: Vec<_> = a
+                .usage
+                .iter()
+                .cloned()
+                .map(|mut c| {
+                    c.id = format!("review:{started}:{}", c.id);
+                    c
+                })
+                .collect();
+            if let Err(e) = w.transaction(|w| {
+                crate::daemon::usage::record(w, None, Some(&task), "reviewer", &calls)
+            }) {
+                eprintln!(
+                    "makibad: usage: the calls of review round {round} of {task} were not recorded: {e}"
+                );
+            }
+        }
         r
     }
 }

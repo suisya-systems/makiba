@@ -275,6 +275,15 @@ pub fn usage_calls(text: &str) -> Vec<super::UsageCall> {
     out
 }
 
+/// The model calls of what `claude -p --output-format stream-json` printed, `out` (Issue 2481):
+/// its `assistant` lines carry the same `message` (id, model, usage) as a transcript's, so they
+/// are read as `usage_calls` reads a transcript. One message printed on several lines keeps one
+/// id. The `result` line's total is not read, so nothing is counted twice. The stream gives no
+/// time: `at` is empty. A stream cut short gives the calls it printed before the cut.
+pub fn print_usage(out: &str) -> Vec<super::UsageCall> {
+    usage_calls(out)
+}
+
 /// The message ids the channel notices of the last `TRANSCRIPT_TAIL` bytes of the transcript at
 /// `path` open, each with its line's time, oldest first (Issue 2298); `None` when it cannot be
 /// read. A channel notice is a main-chain `user` line with `isMeta` true and `origin.kind`
@@ -595,6 +604,25 @@ mod tests {
             (calls[2].id.as_str(), calls[2].output, calls[2].at.as_str()),
             ("req", Some(6), "")
         );
+    }
+
+    /// Issue 2481: the stream of `claude -p`: each assistant line with a usage is a call by its
+    /// message id; one message on two lines gives one id twice; the result's total is not a call.
+    #[test]
+    fn print_usage_reads_the_assistant_lines_of_the_stream_and_not_the_result() {
+        let out = [
+            r#"{"type":"system","subtype":"init","model":"opus"}"#,
+            r#"{"type":"assistant","message":{"id":"m1","model":"opus","usage":{"input_tokens":1,"output_tokens":3,"cache_creation_input_tokens":2,"cache_read_input_tokens":4}},"session_id":"s"}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"u1"}]}}"#,
+            r#"{"type":"assistant","message":{"id":"m1","model":"opus","usage":{"input_tokens":1,"output_tokens":5,"cache_creation_input_tokens":2,"cache_read_input_tokens":4}},"session_id":"s"}"#,
+            r#"{"type":"result","subtype":"success","usage":{"input_tokens":100,"output_tokens":100}}"#,
+        ]
+        .join("\n");
+        let calls = print_usage(&out);
+        let ids: Vec<(&str, Option<i64>)> =
+            calls.iter().map(|c| (c.id.as_str(), c.output)).collect();
+        assert_eq!(ids, [("m1", Some(3)), ("m1", Some(5))]);
+        assert!(calls.iter().all(|c| c.model == "opus" && c.at.is_empty()));
     }
 
     /// Issue 2407: a project's transcripts and its subagents' files, sorted; nothing else.

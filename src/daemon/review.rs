@@ -1255,6 +1255,10 @@ pub struct Answer {
     /// its own last error names a lost connection, with no FINDINGS line. Never set on an
     /// established round, nor on one that is `unavailable` or stopped at the bound.
     pub cut: bool,
+    /// Issue 2481: the model calls every reader run of the round reported, a failed or cut run's
+    /// included, as the agent module reads its program's output; each id is
+    /// `<pass>:<other|same>:<the reader's id>`, so one call of one run is one id.
+    pub usage: Vec<crate::agents::UsageCall>,
 }
 
 /// What a reader's event stream showed.
@@ -1274,6 +1278,9 @@ struct Stream {
     /// `turn.failed` messages, the text of the fresh session's error result. Never a
     /// message of the model.
     diagnostics: Vec<String>,
+    /// Issue 2481: the model calls the run reported, as the agent module reads its program's
+    /// output (`agents::codex::exec_usage`, `agents::claude_code::print_usage`).
+    usage: Vec<crate::agents::UsageCall>,
 }
 
 /// The files whose opening proves a read: the canonical tree and the canonical files in it that
@@ -2623,7 +2630,8 @@ fn run_other(
         &snap.round_prompt(design, question),
     ]);
     let ran = bounded(c, None, until.saturating_duration_since(Instant::now()))?;
-    let read = read_other(&ran.out, &Targets::of(snap, design));
+    let mut read = read_other(&ran.out, &Targets::of(snap, design));
+    read.usage = crate::agents::codex::exec_usage(&ran.out);
     Ok((ran, read))
 }
 
@@ -2663,7 +2671,8 @@ fn run_same(
         Some(&snap.round_prompt(design, question)),
         until.saturating_duration_since(Instant::now()),
     )?;
-    let read = read_same(&ran.out, &Targets::of(snap, design));
+    let mut read = read_same(&ran.out, &Targets::of(snap, design));
+    read.usage = crate::agents::claude_code::print_usage(&ran.out);
     Ok((ran, read))
 }
 
@@ -2772,6 +2781,7 @@ fn judge(reader: String, ran: &Ran, read: Stream) -> Answer {
         attempts: 1,
         cut,
         reason,
+        usage: Vec::new(),
     }
 }
 
@@ -2805,28 +2815,35 @@ pub fn run(
     let mut attempt: u32 = 1;
     let mut waited: usize = 0;
     let mut cut_retried = false;
+    // Issue 2481: the calls of every pass, the round's answer carries them all.
+    let mut usage = Vec::new();
     loop {
         let mut a = pass(plan, places, snap, design, question, until, attempt);
         a.attempts = attempt;
+        usage.append(&mut a.usage);
         if a.unavailable {
             match waits.get(waited) {
                 Some(wait) if Instant::now() + *wait < until => {
                     std::thread::sleep(*wait);
                     waited += 1;
                 }
-                _ => return a,
+                _ => {
+                    a.usage = usage;
+                    return a;
+                }
             }
         } else if a.cut && !cut_retried && Instant::now() < until {
             cut_retried = true;
         } else {
+            a.usage = usage;
             return a;
         }
         attempt += 1;
     }
 }
 
-/// One pass over the readers of `plan`: the other model's program, then, when it was not usable,
-/// the fresh session. `attempt` is the pass's number in its round.
+/// One pass over the readers of `plan` (`reading`), with the model calls each reader's run
+/// reported (Issue 2481).
 fn pass(
     plan: &Plan,
     places: &Places,
@@ -2835,6 +2852,40 @@ fn pass(
     question: Option<&str>,
     until: Instant,
     attempt: u32,
+) -> Answer {
+    let mut usage = Vec::new();
+    let mut a = reading(
+        plan, places, snap, design, question, until, attempt, &mut usage,
+    );
+    a.usage = usage;
+    a
+}
+
+/// The calls a reader's run reported, each id prefixed with the pass and the reader (Issue 2481).
+fn calls_of(
+    attempt: u32,
+    reader: &str,
+    calls: Vec<crate::agents::UsageCall>,
+) -> impl Iterator<Item = crate::agents::UsageCall> + use<'_> {
+    calls.into_iter().map(move |mut c| {
+        c.id = format!("{attempt}:{reader}:{}", c.id);
+        c
+    })
+}
+
+/// One pass over the readers of `plan`: the other model's program, then, when it was not usable,
+/// the fresh session. `attempt` is the pass's number in its round. The calls of each run that
+/// ran are added to `usage`.
+#[allow(clippy::too_many_arguments)]
+fn reading(
+    plan: &Plan,
+    places: &Places,
+    snap: &Snapshot,
+    design: bool,
+    question: Option<&str>,
+    until: Instant,
+    attempt: u32,
+    usage: &mut Vec<crate::agents::UsageCall>,
 ) -> Answer {
     let asks = snap.asks_same_checks(design, question);
     let boundary = match &plan.boundary {
@@ -2853,6 +2904,7 @@ fn pass(
                 unavailable: false,
                 attempts: 1,
                 cut: false,
+                usage: Vec::new(),
             });
         }
     };
@@ -2864,7 +2916,8 @@ fn pass(
         Ok(program) => match run_other(
             &boundary, program, places, snap, design, question, until, attempt,
         ) {
-            Ok((ran, read)) => {
+            Ok((ran, mut read)) => {
+                usage.extend(calls_of(attempt, "other", std::mem::take(&mut read.usage)));
                 let before_reading = !ran.ok && read.reads == 0;
                 let why = read
                     .error
@@ -2903,6 +2956,7 @@ fn pass(
             unavailable: false,
             attempts: 1,
             cut: false,
+            usage: Vec::new(),
         });
     };
     // A fresh session that could not review either (it could not start, or failed before it read
@@ -2911,7 +2965,8 @@ fn pass(
     let mut a = match run_same(
         &boundary, same, places, snap, design, question, until, attempt,
     ) {
-        Ok((ran, read)) => {
+        Ok((ran, mut read)) => {
+            usage.extend(calls_of(attempt, "same", std::mem::take(&mut read.usage)));
             let before_reading = !ran.ok && read.reads == 0;
             let mut a = judge(FRESH.into(), &ran, read);
             if other_unavailable && before_reading && !a.unavailable {
@@ -2949,6 +3004,7 @@ fn pass(
             unavailable: other_unavailable,
             attempts: 1,
             cut: other_cut && !other_unavailable,
+            usage: Vec::new(),
         },
     };
     a.fallback_reason = Some(fallback_reason);

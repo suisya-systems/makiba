@@ -1,5 +1,7 @@
 //! The tokens of each launched session (Issue 2407): one writer of `usage_calls`, `usage_folders`
-//! and `usage_reads` (`src/db/schema_v15.sql`).
+//! and `usage_reads` (`src/db/schema_v15.sql`). `record` is the one upsert of `usage_calls`; the
+//! door also calls it at a review round's end with the calls of the round's readers, under no
+//! launch (Issue 2481, `src/db/schema_v16.sql`).
 //!
 //! Each launch's folder (`run_launch.worktree`) is read through the launch's agent: the agent says
 //! which files hold the model calls of the conversations run there (`Agent::usage_files`) and
@@ -224,32 +226,15 @@ impl Pass {
         }
         w.transaction(|w| {
             let c = w.conn();
-            let mut upsert = c.prepare_cached(
-                "INSERT INTO usage_calls (call_id, launch_id, task_id, role, model, input, output,
-                                          cache_write, cache_read, at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(call_id) DO UPDATE SET
-                   input = COALESCE(MAX(input, excluded.input), input, excluded.input),
-                   output = COALESCE(MAX(output, excluded.output), output, excluded.output),
-                   cache_write = COALESCE(MAX(cache_write, excluded.cache_write), cache_write,
-                                          excluded.cache_write),
-                   cache_read = COALESCE(MAX(cache_read, excluded.cache_read), cache_read,
-                                         excluded.cache_read)",
-            )?;
             for (i, call) in &calls {
                 let f = &folders[*i];
-                upsert.execute(params![
-                    call.id,
-                    f.launch_id,
-                    f.task_id,
-                    f.role,
-                    call.model,
-                    call.input,
-                    call.output,
-                    call.cache_write,
-                    call.cache_read,
-                    call.at,
-                ])?;
+                record(
+                    w,
+                    Some(f.launch_id),
+                    f.task_id.as_deref(),
+                    &f.role,
+                    std::slice::from_ref(call),
+                )?;
             }
             let mut store = c.prepare_cached(
                 "INSERT INTO usage_reads (path, worktree, offset, skipping, seen_size, skipped)
@@ -323,6 +308,48 @@ impl Pass {
         }
         Ok((next, text, used))
     }
+}
+
+/// Record `calls` in `usage_calls` (Issue 2481: the one upsert of every writer): under `launch`
+/// (none: a call of no launched session, such as a review round's reader), `task` (none:
+/// overhead) and `role`. A call already recorded by its id keeps, for each count, the larger of
+/// the two, a missing count giving way to a reported one. An empty `at` is the time of this
+/// record. It writes in the caller's transaction, or in none.
+pub fn record(
+    w: &StateWriter,
+    launch: Option<i64>,
+    task: Option<&str>,
+    role: &str,
+    calls: &[UsageCall],
+) -> Result<()> {
+    let mut upsert = w.conn().prepare_cached(
+        "INSERT INTO usage_calls (call_id, launch_id, task_id, role, model, input, output,
+                                  cache_write, cache_read, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                 COALESCE(NULLIF(?10, ''), strftime('%Y-%m-%dT%H:%M:%fZ','now')))
+         ON CONFLICT(call_id) DO UPDATE SET
+           input = COALESCE(MAX(input, excluded.input), input, excluded.input),
+           output = COALESCE(MAX(output, excluded.output), output, excluded.output),
+           cache_write = COALESCE(MAX(cache_write, excluded.cache_write), cache_write,
+                                  excluded.cache_write),
+           cache_read = COALESCE(MAX(cache_read, excluded.cache_read), cache_read,
+                                 excluded.cache_read)",
+    )?;
+    for call in calls {
+        upsert.execute(params![
+            call.id,
+            launch,
+            task,
+            role,
+            call.model,
+            call.input,
+            call.output,
+            call.cache_write,
+            call.cache_read,
+            call.at,
+        ])?;
+    }
+    Ok(())
 }
 
 /// Fold the launches made since the newest one taken in into `usage_folders`: a new folder is
