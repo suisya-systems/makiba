@@ -18,7 +18,9 @@
 //!   last by this start; after each `pr_merged` of the project newer than the one its last read
 //!   began after (a hand merge too); and every `MAKIBA_REQUIRED_CHECKS_INTERVAL_MS` (default ten
 //!   minutes) while a pull request of the project is followed (`prwatch::followed`) or the newest
-//!   read of its rules lacks a history rule (Issue 1460). A result for a repository or branch that
+//!   read of its rules lacks a history rule (Issue 1460); not for that rule under the project's
+//!   `repository_mode` `limits` (Issue 2354: its loss is told once, and a change of mode reads
+//!   again). A result for a repository or branch that
 //!   is no longer the project's is dropped.
 //! - Each read writes `required_checks_read`. A failed one is written with `ok` false and its
 //!   error, and logged; it tells nothing, and the last good read stays in force.
@@ -81,6 +83,16 @@ pub(super) fn rule_names(types: &[String]) -> String {
         .join(" and ")
 }
 
+/// Issue 2354: whether the person set the project's `repository_mode` to `limits`, read now.
+/// Unset, `adapt` and a failed read are all "not limits": today's behaviour.
+fn limits(c: &Connection, slug: &str) -> bool {
+    super::language::get(c, slug, super::settings::REPOSITORY_MODE_KEY)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("limits")
+}
+
 /// The newest read of `t` whose rules read succeeded (it has `history_missing`): its payload and
 /// when it was made.
 fn newest_history(c: &Connection, t: &Target) -> rusqlite::Result<Option<(Value, String)>> {
@@ -107,6 +119,9 @@ fn newest_history(c: &Connection, t: &Target) -> rusqlite::Result<Option<(Value,
 /// The line of `makiba status` under project `slug` while its default branch lacks a history
 /// rule (Issue 242), from the newest read that read the rules.
 pub fn history_line(c: &Connection, slug: &str) -> Option<String> {
+    if limits(c, slug) {
+        return None;
+    }
     let t = targets(c).ok()?.into_iter().find(|t| t.slug == slug)?;
     let (v, at) = newest_history(c, &t).ok()??;
     let missing = names(&v["history_missing"]);
@@ -295,6 +310,7 @@ pub fn surface(c: &Connection, slug: &str) -> Value {
            "failed_at": failed.as_ref().map(|(at, _)| at),
            "error": failed.as_ref().map(|(_, e)| e),
            "history_missing": newest_history(c, &t).ok().flatten()
+               .filter(|_| !limits(c, slug))
                .map(|(p, _)| p["history_missing"].clone())})
 }
 
@@ -552,6 +568,8 @@ struct Last {
     landed: i64,
     at: Instant,
     history_missing: bool,
+    /// The mode of the project when it was read: a change reads it again (Issue 2354).
+    limits: bool,
 }
 
 impl RequiredChecks {
@@ -591,6 +609,7 @@ impl RequiredChecks {
                         landed: job.landed,
                         at: Instant::now(),
                         history_missing,
+                        limits: limits(w.conn(), &job.target.slug),
                     },
                 );
             }
@@ -600,13 +619,15 @@ impl RequiredChecks {
         let mut due = Vec::new();
         for t in targets(w.conn())? {
             let landed = newest_landing(w.conn(), &t.slug)?;
+            let limited = limits(w.conn(), &t.slug);
             let (go, at) = match self.last.get(&t.slug) {
                 None => (true, None),
                 Some(last) => (
                     last.target != t
                         || landed > last.landed
+                        || last.limits != limited
                         || (now.duration_since(last.at) >= self.interval
-                            && (last.history_missing
+                            && ((last.history_missing && !limited)
                                 || followed
                                     .iter()
                                     .any(|f| f.repo.eq_ignore_ascii_case(&t.repo)))),
@@ -781,11 +802,26 @@ fn history_fields(
         return Ok(None);
     };
     let missing = history_missing(found);
-    let prev = newest_history(c, t)?.map(|(p, _)| names(&p["history_missing"]));
-    let differs = !missing.is_empty() && prev.as_ref() != Some(&missing);
+    // Issue 2354: told again when the mode changed between the reads (older reads: adapt).
+    let limited = limits(c, &t.slug);
+    let prev = newest_history(c, t)?.map(|(p, _)| {
+        (
+            names(&p["history_missing"]),
+            p["history_limits"] == json!(true),
+        )
+    });
+    let differs = !missing.is_empty() && prev.as_ref() != Some(&(missing.clone(), limited));
     let gate = super::notify_gate::decide(KIND);
     let body = (differs && gate.send).then(|| {
         let rules = rule_names(&missing);
+        if limited {
+            return format!(
+                "The default branch {branch} of {repo} (project {slug}) has no active ruleset rule {rules} (line L-K3). The project's repository_mode is limits, so makiba changes no repository setting: a force push or deletion by anyone outside makiba is not stopped on GitHub. This is told once; makibad does not re-read the rules for it nor show it on every status.",
+                branch = t.branch,
+                repo = t.repo,
+                slug = t.slug,
+            );
+        }
         format!(
             "The default branch {branch} of {repo} (project {slug}) has no active ruleset rule {rules} (line L-K3: no history-breaking change reaches the remote; makibad reads rulesets only, not classic branch protection). The person adds a ruleset on {branch} in the repository's settings (Rules, Rulesets) with {rules}, applied to everyone.",
             branch = t.branch,
@@ -796,6 +832,7 @@ fn history_fields(
     payload["history_rules"] = json!(found);
     payload["history_missing"] = json!(missing);
     payload["history_noticed"] = json!(body.is_some());
+    payload["history_limits"] = json!(limited);
     if differs && !gate.send {
         payload["suppressed"] = gate.reason.into();
     }
