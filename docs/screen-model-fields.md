@@ -96,6 +96,11 @@ Paths are from `model`; `[]` stands for each entry of a list.
 | `usage.days` | the same sums per day of the calls' times, in the host's local time zone |
 | `usage.days[].day` | the day, `YYYY-MM-DD`, or null for a time that could not be read |
 | `usage.days[].cost` | the day's cost, as `usage.tasks[].cost` |
+| `usage.clauses` | what each goal-ledger clause has cost so far, one entry per clause its tasks' Issues named at dispatch, by number, and a last one with `clause` null for tasks whose Issue named none (Issue 2483) |
+| `usage.clauses[].clause` | the clause's number (`G<n>`), or null for "no clause"; a clause the ledger no longer has still shows under its number |
+| `usage.clauses[].input` | the four token sums of the clause's tasks (`output`, `cache_write` and `cache_read` likewise), with `cost`, `cost_unknown` and `cache_share` as `usage.tasks[]` has them |
+| `usage.clauses[].prs` | the landed pull requests of the clause's tasks, in the order they landed, each `{task_id, repo, pr}` |
+| `usage.clauses[].words.label` | the clause's name in the person's language |
 | `ready.rows` | the Issues makiba could start next |
 | `ready.rows[].ref` | the Issue as `<project slug>#N`, or `<repo>#N` where it has no project |
 | `ready.rows[].issue` | the Issue's number |

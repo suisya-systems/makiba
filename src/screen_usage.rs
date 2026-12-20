@@ -115,9 +115,55 @@ pub fn part(status: &Value, w: &Words) -> Option<Value> {
     }
     Some(json!({
         "tasks": tasks, "overhead": overhead, "days": days,
+        "clauses": clauses(u, w),
         "words": {"heading": w.get("usage.heading"), "overhead": w.get("usage.overhead"),
-                  "at_api_prices": w.get("usage.at_api_prices")},
+                  "at_api_prices": w.get("usage.at_api_prices"),
+                  "clauses_heading": w.get("usage.clauses_heading")},
     }))
+}
+
+/// Issue 2483: the sums per goal clause, read from the status read's `usage`: each task is under
+/// the clause its Issue named at dispatch (`task_clauses`), else under `clause` null ("no
+/// clause"). A clause shows under its id whether or not the ledger still has it. `prs` are the
+/// landed pull requests of the clause's tasks, in the order they landed. Clauses go by number, the
+/// null one last.
+fn clauses(u: &Value, w: &Words) -> Vec<Value> {
+    let clause_of = |task: &str| u["task_clauses"][task].as_u64();
+    let mut groups: Vec<(Option<u64>, Vec<&Value>, Vec<Value>)> = Vec::new();
+    fn group(groups: &mut Vec<(Option<u64>, Vec<&Value>, Vec<Value>)>, c: Option<u64>) -> usize {
+        groups.iter().position(|g| g.0 == c).unwrap_or_else(|| {
+            groups.push((c, Vec::new(), Vec::new()));
+            groups.len() - 1
+        })
+    }
+    for t in u["tasks"].as_array().into_iter().flatten() {
+        let i = group(&mut groups, t["task_id"].as_str().and_then(clause_of));
+        groups[i].1.extend(rows_of(t));
+    }
+    if let Some(m) = u["task_clauses"].as_object() {
+        for c in m.values().filter_map(Value::as_u64) {
+            group(&mut groups, Some(c));
+        }
+    }
+    for p in u["landed"].as_array().into_iter().flatten() {
+        let i = group(&mut groups, p["task_id"].as_str().and_then(clause_of));
+        groups[i].2.push(p.clone());
+    }
+    groups.sort_by_key(|g| (g.0.is_none(), g.0));
+    groups
+        .into_iter()
+        .map(|(c, rows, prs)| {
+            let label = match c {
+                Some(n) => w.fill("usage.clause", &[("n", n.to_string())]),
+                None => w.get("usage.no_clause"),
+            };
+            let mut v = sums(&rows, &u["prices"], w);
+            v["clause"] = json!(c);
+            v["prs"] = json!(prs);
+            v["words"] = json!({"label": label});
+            v
+        })
+        .collect()
 }
 
 /// Each range of `ranges` gets `usage`: the sums of the tasks of its items, read from the status
