@@ -151,6 +151,10 @@ struct Before {
     /// changed after the test commit (Issue 1436): the head refused, the test commit and the
     /// paths, which the job's record (`check_change_first`) keeps for the merge order.
     refused_first: std::cell::RefCell<Option<(String, String, Vec<String>)>>,
+    /// Issue 2402: set by the job's thread once it knows the head it would send, before the checks
+    /// that may refuse it: `finish` withdraws a gate entry of another head of the task, whatever
+    /// the job's end.
+    candidate: std::cell::RefCell<Option<String>>,
     /// Issue 2010: the known private strings (`private_strings::read`), read when the job starts,
     /// or why they cannot be, which refuses the job. `None` only where no pass started the job
     /// (this module's own tests): nothing is known then.
@@ -331,6 +335,7 @@ impl Before {
             local: None,
             unjudged: Default::default(),
             refused_first: Default::default(),
+            candidate: Default::default(),
             // Set by the pass that starts the job (`Push::private_strings`).
             private: None,
             tracked: super::tracked_files::Ledger::read(c, task)?,
@@ -1389,6 +1394,7 @@ fn work(places: &Places, j: &Job) -> Outcome {
                     m.clone()
                 }
             };
+            *j.before.candidate.borrow_mut() = Some(sent.clone());
             before_ci(&repo, j, &base, &sent)?;
             first_push(&repo, j, &base, &sent)?;
             approved_changes(&repo, j, &base, &sent)?;
@@ -2902,6 +2908,7 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
             Merged::Conflict(files) => return Ok(Done::Conflict { files }),
         }
     };
+    *j.before.candidate.borrow_mut() = Some(new.clone());
     if new == old {
         return Ok(Done::Current {
             shared: shared_at_origin(dir, j, &new),
@@ -3628,6 +3635,19 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
         )?;
         if n == 0 {
             return Ok(());
+        }
+        // Issue 2402: a gate entry of another head of the task is withdrawn by any end of a job
+        // that tried a newer one, also one refused before the gate (`push_gate::wait` withdraws
+        // them when the newer head waits). A job that waits keeps its own entry.
+        let tried = match outcome {
+            Ok(Done::NotPushed { head, .. }) => Some(head.clone()),
+            _ => j.before.candidate.borrow().clone(),
+        };
+        if j.before.limits
+            && !matches!(outcome, Ok(Done::AwaitsPerson { .. }))
+            && let Some(head) = tried
+        {
+            super::push_gate::withdraw_others(w, &j.task, &head)?;
         }
         // Issue 2246: a refusal for protected paths changed after the test commit (Issue 1436) is
         // recorded, so the merge order of the pull request that change goes to first leaves this
