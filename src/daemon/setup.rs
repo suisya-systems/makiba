@@ -1472,6 +1472,20 @@ fn files_change(branch: &str, files: &[PullFile]) -> String {
     )
 }
 
+/// Issue 2396: move the trust list file of `files`, made for `.github/`, to `.makiba/`, once the
+/// project is known to be under `limits`. False when there is none.
+fn retarget_trust(files: &mut [PullFile]) -> bool {
+    let to = super::design_approval::TRUST_FILES[1];
+    match files.iter_mut().find(|f| f.path == TRUST_FILE) {
+        Some(f) => {
+            f.words = f.words.replacen(TRUST_FILE, to, 1);
+            f.path = to;
+            true
+        }
+        None => false,
+    }
+}
+
 /// Issue 2396: the place of the trust list a kept `pull` record adds: one of
 /// `design_approval::TRUST_FILES`; a record with none says `.github/`, as before.
 pub(super) fn trust_place_of(pull: &Value) -> &'static str {
@@ -1658,16 +1672,26 @@ fn apply_after(
             );
             Ok(())
         }
-        Ok(files) => match open_pull(gh, repo, kept, commit, &files) {
-            Ok(url) => {
-                let _ = writeln!(out, "Applied {k}: pull request {}", shown(&url));
-                Ok(())
+        Ok(mut files) => {
+            // Issue 2396: a project set to `limits` since this read was kept has its trust list in
+            // `.makiba/`; the mode is read again here, and a read that fails applies nothing.
+            if !slug.is_empty()
+                && files.iter().any(|f| f.path == TRUST_FILE)
+                && mode_is_limits(slug, door)?
+            {
+                retarget_trust(&mut files);
             }
-            Err(e) => {
-                let _ = writeln!(out, "Not applied {k}: {}.", shown(&e));
-                Err((ErrorKind::Unavailable, e))
+            match open_pull(gh, repo, kept, commit, &files) {
+                Ok(url) => {
+                    let _ = writeln!(out, "Applied {k}: pull request {}", shown(&url));
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "Not applied {k}: {}.", shown(&e));
+                    Err((ErrorKind::Unavailable, e))
+                }
             }
-        },
+        }
     }
 }
 
@@ -2216,7 +2240,7 @@ pub fn run_offering(
         required,
     } = read_proposal(repo, slug, gh, door, &AtomicBool::new(false))?;
     let items = item_lines(&record);
-    let (base, pull) = match &offer {
+    let (base, mut pull) = match &offer {
         Some(o) => pull_files(
             gh,
             repo,
@@ -2382,6 +2406,20 @@ pub fn run_offering(
     }
     if pull.is_empty() {
         return Ok(());
+    }
+    // Issue 2396: `limits` chosen just now, or set meanwhile, puts the trust list in `.makiba/`.
+    let limits_for_pull = pull.iter().any(|f| f.path == TRUST_FILE)
+        && (mode == Some("limits")
+            || match (&project, mode) {
+                (Some(p), None) => mode_is_limits(p, door)?,
+                _ => false,
+            });
+    if limits_for_pull && retarget_trust(&mut pull) {
+        let _ = writeln!(
+            out,
+            "The trust list goes to {} in the pull request, as `limits` puts makiba's lists there.",
+            super::design_approval::TRUST_FILES[1]
+        );
     }
     match open_pull(gh, repo, &branch, &base, &pull) {
         Ok(url) => {
