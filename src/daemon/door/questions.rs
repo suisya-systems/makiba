@@ -1086,6 +1086,25 @@ pub(super) fn missing_entry_words(c: &Connection, id: i64) -> Result<(), DoorErr
     ))
 }
 
+/// Issue 2504: refuses to put the design entry `id` to the person while its design lists a path
+/// under `.github/` beside a path that needs a test placed first
+/// (`design_approval::design_github_step`): a task's branch may change `.github/` neither in its
+/// test commit nor after it, so the step lands first on main as its own change.
+pub(super) fn missing_github_step(c: &Connection, id: i64) -> Result<(), DoorError> {
+    let Some((github, other)) =
+        super::design_approval::design_github_step(c, id).map_err(internal)?
+    else {
+        return Ok(());
+    };
+    Err(refuse(
+        ErrorKind::Usage,
+        format!(
+            "pending entry {id} is a design whose Files: name {github} beside {other}, which needs a test placed first; nothing was escalated. A task's branch may change .github/ neither in its test commit nor after it, so the hooks would refuse this design's step as approved"
+        ),
+        "such a step lands first on main as its own change: send the design back to the worker, which takes the .github/ step out of its Files: and proposes it as its own task (its files only under .github/, documents, tests or manifests, with no test commit); that change lands first, then a new design round of this one, and escalate again. A listed folder that may hold other files than tests or documents (such as test/) counts as code: list the files themselves if they are only tests",
+    ))
+}
+
 /// Refuses to escalate an entry made by `add` whose context lacks a part, naming those parts.
 /// An entry made from a screen (`prompt_text`) is not checked: its screen is its context.
 pub(super) fn missing_context(c: &Connection, id: i64) -> Result<(), DoorError> {

@@ -20,6 +20,10 @@
 //! `SCREEN_WORDS` files, or its note says `NO_PENDING_WRITER` (`entry_words_missing`); the door
 //! refuses to put such a design to the person too.
 //!
+//! Issue 2504: the door refuses to put to the person a design whose listed files hold a path under
+//! `.github/` beside a path that needs a test placed first (`github_step`): the hooks would refuse
+//! that step at the test commit, so it lands first on main as its own change.
+//!
 //! Issue 1758: a design whose listed files that touch, and whose `edits_tests`, are all everyday
 //! existing tests (`everyday_test`) is approved too, when that round's reader also said
 //! `SAME-CHECKS: yes` and `PERSON-WORDS: none` of the design (`same_checks` true, `adds_words`
@@ -363,6 +367,38 @@ pub fn design_entry_words(
     repos: &Path,
     id: i64,
 ) -> rusqlite::Result<Option<(String, Vec<&'static str>)>> {
+    let Some((project, note, Some(base))) = newest_design(c, id)? else {
+        return Ok(None);
+    };
+    Ok(entry_words_missing(&note, &repos.join(&project), &base))
+}
+
+/// Issue 2504: for a design whose note is `note`, the first listed path under `.github/` and the
+/// first listed path whose change needs a test placed first (`push::needs_test_first`, the
+/// push's own rule): a task's branch may change `.github/` neither in its test commit nor after
+/// it, so such a design cannot be built as approved. `None` when the note has no `Files:` in the
+/// strict form, or lacks either path: a `.github/` step beside only documents, tests and
+/// manifests is a change of its own with no test commit, which the push admits.
+pub fn github_step(note: &str) -> Option<(String, String)> {
+    let files = files_of(note)?;
+    let github = files.iter().find(|f| overlaps(f, ".github/"))?;
+    let other = files.iter().find(|f| super::push::needs_test_first(f))?;
+    Some((github.clone(), other.clone()))
+}
+
+/// Issue 2504: `github_step` for the design entry `id` (open or escalated), on its task's newest
+/// done design round's note; `None` when `id` is no design entry or that round or note is missing.
+pub fn design_github_step(c: &Connection, id: i64) -> rusqlite::Result<Option<(String, String)>> {
+    Ok(newest_design(c, id)?.and_then(|(_, note, _)| github_step(&note)))
+}
+
+/// The design entry `id` (open or escalated, `context_json.kind` `design`): its project's slug,
+/// and its task's newest done design round's note and base (`None` when empty or missing).
+/// `None` when `id` is no such entry, or that round or its note is missing.
+fn newest_design(
+    c: &Connection,
+    id: i64,
+) -> rusqlite::Result<Option<(String, String, Option<String>)>> {
     let entry: Option<(String, String)> = c
         .query_row(
             "SELECT r.task_id, pr.slug FROM pending p
@@ -392,13 +428,14 @@ pub fn design_entry_words(
     };
     let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
     let result: Value = serde_json::from_str(&result).unwrap_or(Value::Null);
-    let (Some(note), Some(base)) = (
-        args["note"].as_str(),
-        result["result"]["base"].as_str().filter(|b| !b.is_empty()),
-    ) else {
+    let Some(note) = args["note"].as_str() else {
         return Ok(None);
     };
-    Ok(entry_words_missing(note, &repos.join(&project), base))
+    let base = result["result"]["base"]
+        .as_str()
+        .filter(|b| !b.is_empty())
+        .map(str::to_string);
+    Ok(Some((project, note.to_string(), base)))
 }
 
 /// Issue 2053: every quoted `tests/` file path in `LINES_FILE` as the tree `rev` holds it, none
