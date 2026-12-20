@@ -3681,6 +3681,12 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
         "abandoned"
     };
     let abandon_reason = if abandon { reason.as_deref() } else { None };
+    // Issue 2472: the close records how the pull request stood, as observed.
+    let landing = if retry {
+        Value::Null
+    } else {
+        landing_at_close(w, run)?
+    };
     let store = || -> crate::db::Result<()> {
         if retry {
             return Ok(());
@@ -3741,6 +3747,7 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
             Some(task),
             &json!({
                 "task_id": task, "status": outcome, "reason": abandon_reason, "limit": record,
+                "landing": landing,
             }),
         )?;
         // Issue 1754: the run's close ends its holds, and the questions of its holds for the
@@ -3768,6 +3775,73 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
         .query_row("SELECT status FROM runs WHERE id = ?1", [run], |r| r.get(0))
         .map_err(internal)?;
     Ok(json!({"task_id": task, "status": now}))
+}
+
+/// Issue 2472: how the current pull request of run `run` stood when its task was closed, as
+/// makibad observed it: `merged` (a `pr_merged` of it, of any run), `merge_done` (makibad's own
+/// merge act recorded the landing and the watch has not read it yet), `closed` (read closed
+/// without a merge) or `open`. Null when the run has no pull request.
+fn landing_at_close(w: &StateWriter, run: i64) -> Result<Value, DoorError> {
+    let repo = super::belt::current_pr_sql("r", "repo");
+    let pr = super::belt::current_pr_sql("r", "pr");
+    let (r, p): (Option<String>, Option<i64>) = w
+        .conn()
+        .query_row(
+            &format!("SELECT {repo}, {pr} FROM runs r WHERE r.id = ?1"),
+            [run],
+            |x| Ok((x.get(0)?, x.get(1)?)),
+        )
+        .map_err(internal)?;
+    let (Some(r), Some(p)) = (r, p) else {
+        return Ok(Value::Null);
+    };
+    let found = |sql: &str| -> Result<Option<(i64, String, String)>, DoorError> {
+        w.conn()
+            .query_row(sql, params![r, p], |x| {
+                Ok((x.get(0)?, x.get(1)?, x.get(2)?))
+            })
+            .optional()
+            .map_err(internal)
+    };
+    let merged = found(
+        "SELECT id, occurred_at, payload_json FROM events WHERE kind = 'pr_merged'
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_extract(payload_json, '$.pr') = ?2 ORDER BY id DESC LIMIT 1",
+    )?;
+    if let Some((event, at, payload)) = merged {
+        let v: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+        return Ok(json!({
+            "state": "merged", "repo": r, "pr": p, "event": event,
+            "merge_commit": v["merge_commit"], "by": v["merged_by"],
+            "at": v["merged_at"].as_str().map_or(at.clone(), str::to_string),
+        }));
+    }
+    let done = found(
+        "SELECT d.id, d.occurred_at, d.payload_json FROM events d JOIN events a
+           ON a.id = json_extract(d.payload_json, '$.attempt') AND a.kind = 'merge_attempted'
+         WHERE d.kind = 'merge_done'
+           AND lower(json_extract(a.payload_json, '$.repo')) = lower(?1)
+           AND json_extract(a.payload_json, '$.pr') = ?2 ORDER BY d.id DESC LIMIT 1",
+    )?;
+    if let Some((event, at, payload)) = done {
+        let v: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+        return Ok(json!({
+            "state": "merge_done", "repo": r, "pr": p, "event": event,
+            "merge_commit": v["merge_commit"], "by": "makibad", "at": at,
+        }));
+    }
+    let closed: bool = w
+        .conn()
+        .query_row(
+            &format!(
+                "SELECT {} FROM runs r WHERE r.id = ?1",
+                super::belt::pr_closed_sql("r")
+            ),
+            [run],
+            |x| x.get(0),
+        )
+        .map_err(internal)?;
+    Ok(json!({"state": if closed { "closed" } else { "open" }, "repo": r, "pr": p}))
 }
 
 /// makibad's own close of `task` at its landing (Issue 1557): `close` with no abandon and no
