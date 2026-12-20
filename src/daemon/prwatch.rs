@@ -1144,6 +1144,11 @@ struct ReadyCand {
     peers: Vec<super::ready::Peer>,
     /// A hand-merge request for the head waits for the person (Issue 1589).
     hand: bool,
+    /// Issue 2394: the lists the person set at the door for the project, and `Door::stamp` (the id
+    /// of the newest `config_set` of them). A `ready` record older than the stamp covers no base
+    /// tip, and a reader started before the stamp changed is read again.
+    door: super::design_approval::Door,
+    door_stamp: i64,
 }
 
 mod ready_read;

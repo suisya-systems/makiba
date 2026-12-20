@@ -17,6 +17,9 @@ pub(super) struct GateRows {
     pub(super) unproven: std::collections::BTreeSet<String>,
     pub(super) pin: Option<super::gate::Pin>,
     pub(super) projects: Vec<(String, Option<String>)>,
+    /// Issue 2394: the lists the person set at the door, for each active project (by slug); read
+    /// again when the verdict is recorded, a difference there is "ask again".
+    pub(super) doors: Vec<(String, super::design_approval::Door)>,
     pub(super) task: Option<String>,
     pub(super) review: ReviewRows,
     /// The other open pull requests of the repository (Issue 331), as `prwatch::followed` reads
@@ -174,6 +177,8 @@ pub(super) fn changed_while_gate_ran(
         && Some(&p.digest) != v.manifest_digest.as_ref()
     {
         Some("another verdict pinned a different test commit while the gate ran - ask the person")
+    } else if now.doors != rows.doors {
+        Some("a list the person set at the door changed while the gate ran; ask again")
     } else if now.task != rows.task || now.review != rows.review {
         Some("the PR's task or its reviews changed while the gate ran; ask again")
     } else if now.others != rows.others || now.sent_first != rows.sent_first {
@@ -581,10 +586,14 @@ pub(super) fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Resul
             paths: v["paths"].clone(),
             digest: text(&v, "manifest_digest"),
         });
-    let projects = c
+    let projects: Vec<(String, Option<String>)> = c
         .prepare("SELECT slug, origin_url FROM projects WHERE status = 'active' ORDER BY slug")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
+    let doors = projects
+        .iter()
+        .map(|(slug, _)| Ok((slug.clone(), super::design_approval::Door::load(c, slug)?)))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let task: Option<String> = c
         .query_row(
             "SELECT r.task_id FROM pr_watches p JOIN runs r ON r.id = p.run_id
@@ -656,6 +665,7 @@ pub(super) fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Resul
         unproven: unproven_heads(c, repo, pr)?,
         pin,
         projects,
+        doors,
         task,
         review,
         others,
@@ -1553,10 +1563,18 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
             ));
         }
     }
+    // Issue 2394: the lists the person set at the door for this project.
+    let door = rows
+        .doors
+        .iter()
+        .find(|(slug, _)| clone.file_name().is_some_and(|n| n == slug.as_str()))
+        .map(|(_, d)| d.clone())
+        .unwrap_or_default();
     let mut v = gate::Verdict {
         base: base.clone(),
         head: head.to_string(),
         github_repo: gate::github_repo_of(&url, repo, pr),
+        door: door.clone(),
         ..Default::default()
     };
     let mut ci = gate::Ci::new(&program);
@@ -1758,8 +1776,8 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
         .map(String::as_str)
         .chain(v.helpers_changed.iter().map(|c| c.path.as_str()))
         .collect();
-    let everyday =
-        v.merged_tests.is_empty() && gate::everyday_only(&clone, &base, head, &asked_files);
+    let everyday = v.merged_tests.is_empty()
+        && gate::everyday_only_with(&clone, &base, head, &asked_files, &door);
     v.everyday = everyday;
     match gate::own_paths(&clone, &base, head) {
         Ok(own) => {
@@ -1785,7 +1803,7 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
         .into_iter()
         .filter(|(_, n)| seen.insert(*n))
         .collect();
-    match gate::merge_order(
+    match gate::merge_order_with(
         &program,
         &clone,
         repo,
@@ -1794,6 +1812,7 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
         head,
         &others,
         &rows.sent_first,
+        &door,
     ) {
         // A pull request that could not be read from GitHub (Issue 512) is kept in the order:
         // `judge` decides what it means once every rule on the content has been applied.

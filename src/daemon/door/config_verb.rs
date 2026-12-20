@@ -87,6 +87,14 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
         }
         return triage_lanes_setting(w, actor, action, args);
     }
+    // Issue 2394: one of makiba's four lists, set at the door for a project, with no screen row.
+    if super::design_approval::DOOR_KEYS.contains(&key) {
+        let action = str_arg(args, "action")?;
+        if !["get", "set"].contains(&action) {
+            return Err(usage(format!("action is get or set, not {action:?}")));
+        }
+        return door_list_setting(w, key, actor, action, args);
+    }
     // Issue 2424: a project's dependency fetch command, with no screen row yet.
     if key == crate::daemon::deps_fetch::KEY {
         let action = str_arg(args, "action")?;
@@ -428,6 +436,69 @@ fn generators(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Respo
         "at the next launch of each worker of the project (makiba down, then makiba up, relaunches running ones)"
     );
     Ok(v)
+}
+
+/// `config get|set trust-paths|check-paths|serial-folders|acceptance-check --project <slug>`
+/// (Issue 2394): one of makiba's own lists, which the person may also set at the door instead of
+/// in `.github/` or `.makiba/` of the repository. Every reader of the list takes it as a third
+/// place (`design_approval::Door`). It decides what the person is asked, so only the person's own
+/// key sets it: a worker or the secretary is refused. The value is checked as the list's file is
+/// read; an empty value removes it.
+fn door_list_setting(
+    w: &StateWriter,
+    key: &str,
+    actor: &str,
+    action: &str,
+    args: &Value,
+) -> Response {
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    if action == "get" {
+        let v = super::language::get(w.conn(), project, key)
+            .map_err(internal)?
+            .filter(|v| !v.is_empty());
+        return Ok(json!({"key": key, "project": project, "value": v}));
+    }
+    if actor != crate::spec::AGENT_PERSON {
+        return Err(refuse(
+            ErrorKind::Denied,
+            format!("only the person sets {key}, with the person key"),
+            format!("the person runs makiba config set {key} in their own shell"),
+        ));
+    }
+    let value = str_arg(args, "value")?;
+    if !value.is_empty() {
+        if key == super::design_approval::DOOR_ACCEPTANCE {
+            let names = super::gate::acceptance_names(value);
+            if names.len() != 1 {
+                return Err(usage(format!(
+                    "{key} names exactly one check, not {}: one non-blank line",
+                    names.len()
+                )));
+            }
+        } else if matches!(
+            super::design_approval::parse_list(value),
+            super::design_approval::Place::Unreadable
+        ) {
+            return Err(usage(format!(
+                "{key} is one plain path, or folder ending in /, per line (blank lines and lines starting with # say nothing), not {value:?}"
+            )));
+        }
+    }
+    active_project(w, project)?;
+    write_event(
+        w,
+        "config_set",
+        actor,
+        None,
+        &json!({"project": project, "key": key, "value": value}),
+    )
+    .map_err(internal)?;
+    Ok(json!({"key": key, "project": project, "value": value}))
 }
 
 /// `config get|set deps_fetch --project <slug>` (Issue 2424): the command makibad runs on the host

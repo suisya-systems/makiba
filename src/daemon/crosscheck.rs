@@ -230,6 +230,8 @@ impl Crosscheck {
         };
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        // Issue 2394: the acceptance check the person set at the door, read once here.
+        let door = super::design_approval::Door::load(w.conn(), &due.slug)?;
         let handle = {
             let (places, d, cancel, cap) = (
                 self.places.clone(),
@@ -239,7 +241,7 @@ impl Crosscheck {
             );
             std::thread::spawn(move || {
                 let f = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run(&places, &d, &cancel, cap)
+                    run_with(&places, &d, &door, &cancel, cap)
                 }))
                 .unwrap_or_else(|_| {
                     let why = "the check failed unexpectedly (a panic)".to_string();
@@ -687,7 +689,25 @@ fn kept(lines: &[String]) -> Vec<String> {
 }
 
 /// The job on its thread.
+#[cfg(test)]
 fn run(places: &Places, d: &Due, cancel: &AtomicBool, cap: Duration) -> Found {
+    run_with(
+        places,
+        d,
+        &super::design_approval::Door::none(),
+        cancel,
+        cap,
+    )
+}
+
+/// `run` with the acceptance check set at the door (Issue 2394).
+fn run_with(
+    places: &Places,
+    d: &Due,
+    door: &super::design_approval::Door,
+    cancel: &AtomicBool,
+    cap: Duration,
+) -> Found {
     let start = Instant::now();
     let clone = places.repos.join(&d.slug);
     let tracking = format!("refs/remotes/origin/{}", d.branch);
@@ -725,7 +745,7 @@ fn run(places: &Places, d: &Due, cancel: &AtomicBool, cap: Duration) -> Found {
             f => f,
         }
     };
-    match super::gate::repo_check(&clone, &base) {
+    match super::gate::repo_check_with(&clone, &base, door) {
         Ok(Some(_)) => {}
         Ok(None) => {
             // No acceptance check on the base: no declared test to run.

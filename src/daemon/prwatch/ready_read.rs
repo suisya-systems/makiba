@@ -11,6 +11,8 @@ pub(super) struct Reader {
     key: ReadKey,
     peers: Vec<super::ready::Peer>,
     held: bool,
+    /// Issue 2394: the door stamp the reader's candidate had when it was started.
+    door_stamp: i64,
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) handle: Option<JoinHandle<()>>,
 }
@@ -91,7 +93,7 @@ fn read_ready(
         }
         let peers = first.then_some(c.peers.as_slice());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            super::ready::read_with_peers(
+            super::ready::read_with_peers_door(
                 &c.dir,
                 &c.f.task,
                 &c.base,
@@ -99,6 +101,7 @@ fn read_ready(
                 &c.head,
                 covered.as_deref(),
                 peers,
+                &c.door,
                 cancel,
             )
         }))
@@ -261,9 +264,21 @@ impl PrWatch {
             let keep = self.readers.get(&task).is_some_and(|r| {
                 !r.handle.as_ref().is_none_or(JoinHandle::is_finished)
                     && wanted.iter().any(|c| {
-                        c.key() == r.key && c.peers == r.peers && c.held.is_some() == r.held
+                        c.key() == r.key
+                            && c.peers == r.peers
+                            && c.held.is_some() == r.held
+                            && c.door_stamp == r.door_stamp
                     })
             });
+            // Issue 2394: a reader of a list the person has since set at the door is read again
+            // whole: what its base tip covered is not known to hold.
+            if !keep
+                && let Some(r) = self.readers.get(&task)
+                && let Some(c) = wanted.iter().find(|c| c.key() == r.key)
+                && c.door_stamp != r.door_stamp
+            {
+                self.covered.remove(&told_key(&c.f.repo, c.f.pr, &c.head));
+            }
             // A reader no longer wanted is told to stop and let go: it may be in a fetch, which
             // the loop does not wait for; what it still sends is checked again when written.
             if !keep && let Some(r) = self.readers.remove(&task) {
@@ -284,7 +299,7 @@ impl PrWatch {
                 .and_then(|tip| self.covered.get(&key).cloned().or_else(|| tip.clone()));
             let cancel = Arc::new(AtomicBool::new(false));
             let (task, read_key) = (c.f.task.clone(), c.key());
-            let (peers, held) = (c.peers.clone(), c.held.is_some());
+            let (peers, held, door_stamp) = (c.peers.clone(), c.held.is_some(), c.door_stamp);
             let handle = {
                 let (tx, cancel, interval) =
                     (self.ready_tx.clone(), Arc::clone(&cancel), self.interval);
@@ -296,6 +311,7 @@ impl PrWatch {
                     key: read_key,
                     peers,
                     held,
+                    door_stamp,
                     cancel,
                     handle: Some(handle),
                 },

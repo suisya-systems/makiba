@@ -1646,13 +1646,16 @@ pub(super) fn early_line(c: &Connection, slug: &str) -> rusqlite::Result<String>
         "refs/remotes/origin/{}",
         branch.as_deref().unwrap_or("main")
     );
-    Ok(match super::design_approval::trust_list(&clone, &base) {
-        Some(_) if phase.as_deref() == Some(super::door::PHASE_EARLY) => {
-            format!("\n{}\n", super::gate::everyday_words())
-        }
-        Some(_) => format!("\n{}\n", super::gate::same_checks_words()),
-        None => String::new(),
-    })
+    let door = super::design_approval::Door::load(c, slug)?;
+    Ok(
+        match super::design_approval::trust_list_with(&clone, &base, &door) {
+            Some(_) if phase.as_deref() == Some(super::door::PHASE_EARLY) => {
+                format!("\n{}\n", super::gate::everyday_words())
+            }
+            Some(_) => format!("\n{}\n", super::gate::same_checks_words()),
+            None => String::new(),
+        },
+    )
 }
 
 /// The line that ends a range's brief and a one-off dispatch's brief that names an Issue: the

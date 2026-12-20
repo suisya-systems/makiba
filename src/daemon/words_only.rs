@@ -73,7 +73,20 @@ pub fn classify(
     from: &str,
     to: &str,
 ) -> Option<Vec<(String, Kind)>> {
-    let out = classify_inner(clone, git, base, from, to);
+    classify_with(clone, git, base, from, to, &design_approval::Door::none())
+}
+
+/// `classify` with the trust list set at the door (Issue 2394) as a third place: a path it
+/// covers is no words-only change.
+pub fn classify_with(
+    clone: &Path,
+    git: &dyn Fn() -> Command,
+    base: &str,
+    from: &str,
+    to: &str,
+    door: &design_approval::Door,
+) -> Option<Vec<(String, Kind)>> {
+    let out = classify_inner(clone, git, base, from, to, door);
     // The spans of each parse stay in a table of this thread until it is cleared.
     proc_macro2::extra::invalidate_current_thread_spans();
     out
@@ -85,6 +98,7 @@ fn classify_inner(
     base: &str,
     from: &str,
     to: &str,
+    door: &design_approval::Door,
 ) -> Option<Vec<(String, Kind)>> {
     let id = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
     if !id(base) || !id(from) || !id(to) || from == to {
@@ -104,7 +118,7 @@ fn classify_inner(
     if ancestor.code() != Some(0) {
         return None;
     }
-    let trust = design_approval::trust_list(clone, base)?;
+    let trust = design_approval::trust_list_with(clone, base, door)?;
     let words = word_list(clone, base)?;
     let raw = run(&[
         "diff",

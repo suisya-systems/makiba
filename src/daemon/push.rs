@@ -89,6 +89,9 @@ struct Readiness {
 /// The binding is the recording run's project and branch, as the door recorded it.
 #[derive(Clone, Default)]
 struct Before {
+    /// Issue 2394: the lists the person set at the door for the task's project, which every list
+    /// the push reads takes as a third place.
+    door: super::design_approval::Door,
     default_branch: String,
     failed: BTreeSet<String>,
     /// Issue 2329: of the same pull requests, the test commits whose CI did not fail and that may
@@ -291,7 +294,13 @@ impl Before {
             )
             .optional()?
             .flatten();
+        // Issue 2394: the lists the person set at the door for the task's project.
+        let door = match gate::project_of(c, task)? {
+            Some(slug) => super::design_approval::Door::load(c, &slug)?,
+            None => Default::default(),
+        };
         Ok(Before {
+            door,
             bare: prs.is_empty(),
             origin_url,
             acceptance: gate::project_mode(c, gate::project_of(c, task)?.as_deref())?
@@ -1369,7 +1378,8 @@ fn work(places: &Places, j: &Job) -> Outcome {
                 });
             }
             // Issue 1845: last of the checks, so that a refusal is told at once.
-            let shared = serial::shared(&repo, &base, &sent, &j.before.design_files)?;
+            let shared =
+                serial::shared_with(&repo, &base, &sent, &j.before.design_files, &j.before.door)?;
             if shared && j.before.held_back {
                 return Ok(Done::Waits { head: sent });
             }
@@ -1427,7 +1437,13 @@ fn approved_changes(
     if !j.before.makibad_approved {
         return Ok(());
     }
-    match super::design_approval::push_refusal(dir, base, sent, &j.before.designed_tests) {
+    match super::design_approval::push_refusal_with(
+        dir,
+        base,
+        sent,
+        &j.before.designed_tests,
+        &j.before.door,
+    ) {
         Some(why) => Err(why),
         None => Ok(()),
     }
@@ -1529,7 +1545,7 @@ fn local_acceptance(
     base: &str,
     sent: &str,
 ) -> std::result::Result<Local, String> {
-    match gate::repo_check(dir, base) {
+    match gate::repo_check_with(dir, base, &j.before.door) {
         Ok(Some(_)) => {}
         Ok(None) => return Ok(Local::Go),
         Err(e) => return Ok(Local::Unjudged(e.0)),
@@ -2109,7 +2125,7 @@ fn not_ready(
     };
     // Issue 2277: the folders the project names at the base, not makiba's own two; Issue 2330:
     // the file named is the one whose entry covers the path (or that closed the list).
-    let folders = serial::Folders::at(dir, base);
+    let folders = serial::Folders::at_with(dir, base, &j.before.door);
     Ok(paths
         .iter()
         .find_map(|p| folders.file_of(p).map(|file| (p, file)))
@@ -2728,7 +2744,7 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
         }
     }
     // Issue 1845.
-    let shared = serial::shared(dir, &judged, &new, &j.before.design_files)?;
+    let shared = serial::shared_with(dir, &judged, &new, &j.before.design_files, &j.before.door)?;
     if shared && j.before.held_back {
         // Not the merge commit, which no report names: the head it was made from waits.
         return Ok(Done::Waits {
@@ -2752,7 +2768,9 @@ fn update(dir: &Path, j: &Job, base: &str, head: &str) -> Outcome {
 /// changes is not known.
 fn shared_at_origin(dir: &Path, j: &Job, head: &str) -> bool {
     judged_base(dir, j)
-        .and_then(|base| serial::shared(dir, &base, head, &j.before.design_files))
+        .and_then(|base| {
+            serial::shared_with(dir, &base, head, &j.before.design_files, &j.before.door)
+        })
         .unwrap_or_else(|e| {
             eprintln!("makibad: update of {}: {e}", j.task);
             true
