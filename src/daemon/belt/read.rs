@@ -618,6 +618,8 @@ pub(super) fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
                    OR (e.kind = 'range_issues_closed'
                     AND json_extract(e.payload_json, '$.range_id') = ?1
                     AND json_extract(e.payload_json, '$.reopened') = 1)
+                   OR (e.kind = 'belt_budget_extended'
+                    AND json_extract(e.payload_json, '$.range_id') = ?1)
                    OR (e.kind IN ('run_closed', 'pr_opened') AND e.run_id IN
                        (SELECT r.id FROM runs r WHERE r.range_id IN (SELECT id FROM chain)))
                    OR (e.kind = 'landed_in_clone' AND e.run_id IN

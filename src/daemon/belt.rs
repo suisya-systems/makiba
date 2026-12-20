@@ -448,6 +448,228 @@ fn withdraw_budget(w: &StateWriter, id: i64) -> Result<()> {
     Ok(())
 }
 
+// ---- a spent budget that keeps out what a task waits for (Issue 2496) -------------------------
+
+/// The key of the question about Issue `issue` of range `id`.
+fn budget_waits_key(id: i64, issue: i64) -> String {
+    format!("budget_waits:{id}:{issue}")
+}
+
+/// The Issues of the project `slug` the task `task` waits for, from records only: its standing
+/// ordinary hold that waits for an Issue (`until`, as `door::lift_holds_landed` reads it), and
+/// each merge order of the person on its current pull request after an Issue, while that Issue has
+/// not landed (`gate::order_landed`). A wait that only a report's text names, or one after a pull
+/// request, is not known here.
+fn waits_of(c: &Connection, task: &str, slug: &str) -> Result<Vec<i64>> {
+    let mut out = Vec::new();
+    if let Some(hold) = super::auto_merge::ordinary_hold(c, task)? {
+        let until: Option<String> = c.query_row(
+            "SELECT json_extract(payload_json, '$.until') FROM events WHERE id = ?1",
+            [hold],
+            |r| r.get(0),
+        )?;
+        if let Some(until) = until.and_then(|u| serde_json::from_str::<Value>(&u).ok())
+            && until["after"] == "issue"
+            && until["project"] == slug
+            && let (Some(number), Some(repo)) = (until["number"].as_i64(), until["repo"].as_str())
+            && !super::gate::order_landed(c, repo, "issue", number, Some(slug))?
+        {
+            out.push(number);
+        }
+    }
+    let pr: Option<(Option<String>, Option<i64>)> = c
+        .query_row(
+            &format!(
+                "SELECT {}, {} FROM runs r WHERE r.task_id = ?1",
+                current_pr_sql("r", "repo"),
+                current_pr_sql("r", "pr")
+            ),
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((Some(repo), Some(pr))) = pr {
+        for o in super::gate::person_orders(c, &repo, pr)? {
+            if o.after == "issue"
+                && o.project.as_deref() == Some(slug)
+                && !o.landed
+                && !out.contains(&o.number)
+            {
+                out.push(o.number);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the candidate `n` waits, for its design only, for the task `task` itself: the two would
+/// wait for each other, and starting it unblocks nothing.
+fn waits_for_task(n: &fill::Next, task: &str) -> bool {
+    n.waits
+        .as_ref()
+        .is_some_and(|(_, tasks)| tasks.iter().any(|t| t == task))
+}
+
+/// Range `id` of `slug`, whose budget `spent` names when it is spent: for each Issue an open task
+/// of its chain waits for (`waits_of`) that the range would take now but for its budget
+/// (`pick_only`), and that does not wait for that task itself, one stop for the person, once per
+/// range and Issue (`stop` keeps the newest entry of a key). An escalated one whose wait is gone,
+/// or whose budget is no longer spent, is withdrawn as makibad's own, so that it may ask again.
+fn budget_waits(w: &StateWriter, id: i64, slug: &str, spent: Option<&str>) -> Result<()> {
+    let mut asked: BTreeMap<i64, String> = BTreeMap::new();
+    if let Some(which) = spent {
+        let tasks: Vec<String> = w
+            .conn()
+            .prepare(&format!(
+                "{CHAIN} SELECT r.task_id FROM runs r WHERE r.range_id IN (SELECT id FROM chain)
+                   AND r.status NOT IN ('completed', 'abandoned') ORDER BY r.id"
+            ))?
+            .query_map([id], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        for task in tasks {
+            for issue in waits_of(w.conn(), &task, slug)? {
+                if asked.contains_key(&issue) {
+                    continue;
+                }
+                let Some(next) = fill::pick_only(w, id, slug, Some(issue))?.0 else {
+                    continue;
+                };
+                if waits_for_task(&next, &task) {
+                    continue;
+                }
+                stop(
+                    w,
+                    &Stop {
+                        range: id,
+                        task: None,
+                        line: "budget",
+                        key: budget_waits_key(id, issue),
+                        question: format!(
+                            "Range {id} of {slug} has spent its {which}, and its task {task} waits for #{issue}, which the range leaves out only for its budget. Should #{issue} start now as one more task of the range, outside the budget and on top of the worker count?"
+                        ),
+                        background: format!(
+                            "Nothing moves: the task cannot land before #{issue} lands, makibad starts nothing new in a range whose budget is spent, and the range cannot end while the task is open."
+                        ),
+                        if_yes: format!(
+                            "makibad starts #{issue} as a task of range {id} on the range's lines (brief head, model), outside its budget, at the next fill, and its worker starts even when the worker count is full."
+                        ),
+                        if_no: format!(
+                            "Nothing changes: #{issue} stays out, and task {task} keeps waiting for it."
+                        ),
+                        recommend: "Yes: otherwise the range stands still.",
+                        why: "Only you widen a range.",
+                        recommend_answer: "yes",
+                        more: json!({"waits_task": task, "waits_issue": issue}),
+                    },
+                )?;
+                asked.insert(issue, task.clone());
+            }
+        }
+    }
+    let keys: Vec<String> = asked.keys().map(|i| budget_waits_key(id, *i)).collect();
+    w.conn().execute(
+        "UPDATE pending SET status = 'withdrawn',
+           context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
+         WHERE status = 'escalated' AND json_valid(context_json)
+           AND json_extract(context_json, '$.range_id') = ?1
+           AND json_extract(context_json, '$.key') LIKE 'budget_waits:' || ?1 || ':%'
+           AND json_extract(context_json, '$.key') NOT IN (SELECT value FROM json_each(?2))",
+        params![id, json!(keys).to_string()],
+    )?;
+    Ok(())
+}
+
+/// Issue 2496: the person's yes to the question `pending` (a `budget_waits` stop), in the
+/// answer's transaction: `belt_budget_extended`, which makes the range's read due and which the
+/// fill takes up (`budget_extended`). Nothing for any other entry or answer.
+pub(super) fn budget_waits_answered(
+    w: &StateWriter,
+    actor: &str,
+    pending: i64,
+    answer: &str,
+) -> Result<()> {
+    if actor != crate::spec::AGENT_PERSON || answer != "yes" {
+        return Ok(());
+    }
+    let row: Option<(Option<i64>, Option<i64>)> = w
+        .conn()
+        .query_row(
+            "SELECT json_extract(context_json, '$.range_id'),
+                    json_extract(context_json, '$.waits_issue')
+             FROM pending WHERE id = ?1 AND json_valid(context_json)
+               AND json_extract(context_json, '$.by') = 'makibad'
+               AND json_extract(context_json, '$.stop_line') = 'budget'
+               AND json_extract(context_json, '$.key') LIKE 'budget_waits:%'",
+            [pending],
+            |r| r.try_into(),
+        )
+        .optional()?;
+    let Some((Some(range), Some(issue))) = row else {
+        return Ok(());
+    };
+    event(
+        w,
+        "belt_budget_extended",
+        actor,
+        None,
+        json!({"range_id": range, "issue": issue, "pending_id": pending}),
+    )?;
+    Ok(())
+}
+
+/// Issue 2496: the Issues the person's yes (`belt_budget_extended`) started outside the budget of
+/// range `id`, dispatched once a read begun after the yes still lets the range take them
+/// (`pick_only`), and while they do not wait for the task that waits for them; whatever the
+/// budget, the hours and the room. Returns the task ids dispatched.
+fn budget_extended(
+    w: &StateWriter,
+    agent: &str,
+    id: i64,
+    slug: &str,
+    head: &str,
+) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let Some(read) = fresh_read(w, id)? else {
+        return Ok(out);
+    };
+    let through: i64 = w.conn().query_row(
+        "SELECT coalesce(json_extract(payload_json, '$.through'), 0) FROM events WHERE id = ?1",
+        [read],
+        |r| r.get(0),
+    )?;
+    let yeses: Vec<(i64, i64, Option<String>)> = w
+        .conn()
+        .prepare(
+            "SELECT json_extract(e.payload_json, '$.issue'),
+                    json_extract(e.payload_json, '$.pending_id'),
+                    (SELECT json_extract(p.context_json, '$.waits_task') FROM pending p
+                     WHERE p.id = json_extract(e.payload_json, '$.pending_id'))
+             FROM events e WHERE e.kind = 'belt_budget_extended'
+               AND json_extract(e.payload_json, '$.range_id') = ?1 AND e.id <= ?2
+             ORDER BY e.id",
+        )?
+        .query_map(params![id, through], |r| r.try_into())?
+        .collect::<std::result::Result<_, _>>()?;
+    for (issue, pending, task) in yeses {
+        let Some(next) = fill::pick_only(w, id, slug, Some(issue))?.0 else {
+            continue;
+        };
+        if task.as_deref().is_some_and(|t| waits_for_task(&next, t)) {
+            continue;
+        }
+        out.push(fill::dispatch_with(
+            w,
+            agent,
+            id,
+            slug,
+            head,
+            &next,
+            Some(pending),
+        )?);
+    }
+    Ok(out)
+}
+
 // ---- the stop of a range task ----------------------------------------------------------------
 
 /// The belt's fields of `pending add` (belt.md 5.2) as context keys: `stop_kind` as `kind`, and
@@ -1716,6 +1938,17 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
         .collect::<std::result::Result<_, _>>()?
     };
     end_repeating_drafts(w)?;
+    // Issue 2496: the question of a range that has ended, by whatever path, could start nothing.
+    w.conn().execute(
+        "UPDATE pending SET status = 'withdrawn',
+           context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
+         WHERE status = 'escalated' AND json_valid(context_json)
+           AND json_extract(context_json, '$.key') LIKE 'budget_waits:%'
+           AND EXISTS (SELECT 1 FROM ranges g
+                       WHERE g.id = json_extract(context_json, '$.range_id')
+                         AND g.status = 'ended')",
+        [],
+    )?;
     let mut out = Vec::new();
     for (id, at_once, budget, head, slug, recorded, past_now, approved_at, hours, project, lane) in
         ranges
@@ -1762,6 +1995,8 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
                 };
                 out.push(dispatch(w, agent, id, &slug, &head, &next)?);
             }
+            // Issue 2496: what the person's yes starts outside the budget.
+            out.extend(budget_extended(w, agent, id, &slug, &head)?);
             // A spent budget is the person's to widen: its stop asks them, and no draft is made.
             if !lane && !hours_past && taken(w)? < budget {
                 draft_successor(w, id, project, &slug)?;
@@ -1805,6 +2040,10 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
                     },
                 )?;
             }
+            // Issue 2496: a spent budget that keeps out an Issue a task of the range waits for
+            // asks the person at once, also in a lane the setting started; a wait gone, or a
+            // budget no longer spent, withdraws the question.
+            budget_waits(w, id, &slug, spent)?;
         }
         if open_runs(w, id)? > 0 {
             continue;

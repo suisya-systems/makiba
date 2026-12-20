@@ -721,6 +721,46 @@ fn abandon_answer_refusal(
     }))
 }
 
+/// Issue 2496: why `actor` may not answer the entry `args` names, makibad's question to start an
+/// Issue outside a range's spent budget (key `budget_waits:`), or `None`. Only the person's own
+/// answer counts, and none is taken once the range has ended: a yes could start nothing.
+fn budget_waits_answer_refusal(
+    w: &StateWriter,
+    v: Verb,
+    actor: &str,
+    args: &Value,
+) -> rusqlite::Result<Option<String>> {
+    if v != Verb::Answer {
+        return Ok(None);
+    }
+    let Some(id) = args["id"].as_i64() else {
+        return Ok(None);
+    };
+    let range: Option<(i64, bool)> = w
+        .conn()
+        .query_row(
+            "SELECT g.id, g.status = 'ended' FROM pending p
+             JOIN ranges g ON g.id = json_extract(p.context_json, '$.range_id')
+             WHERE p.id = ?1 AND json_valid(p.context_json)
+               AND json_extract(p.context_json, '$.by') = 'makibad'
+               AND json_extract(p.context_json, '$.stop_line') = 'budget'
+               AND json_extract(p.context_json, '$.key') LIKE 'budget_waits:%'",
+            [id],
+            |r| r.try_into(),
+        )
+        .optional()?;
+    Ok(match range {
+        None => None,
+        Some((range, true)) => Some(format!(
+            "pending entry {id} asks to start an Issue in range {range}, which has ended: a yes could start nothing"
+        )),
+        Some((range, false)) if actor != crate::spec::AGENT_PERSON => Some(format!(
+            "pending entry {id} asks to start an Issue outside the budget of range {range}: only the person answers it"
+        )),
+        Some(_) => None,
+    })
+}
+
 /// Issue 1754: the end of the hold for the person that entry `id` asks, in the caller's
 /// transaction: `merge_hold_lifted` with the entry's id, when the entry is such a question.
 fn hold_question_ended(
@@ -1337,6 +1377,19 @@ impl Door {
                 ErrorKind::Denied,
                 message,
                 "the person answers it with makiba answer in their own shell",
+            ));
+            let _ = record(&w, &actor, verb, &args, idem, &r);
+            return r;
+        }
+        // Issue 2496: the question to start an Issue outside a spent budget is the person's
+        // alone, and is not answered once its range has ended.
+        if let Some(message) =
+            budget_waits_answer_refusal(&w, v, &actor, &args).map_err(internal)?
+        {
+            let r = Err(refuse(
+                ErrorKind::Denied,
+                message,
+                "the person answers it with makiba answer in their own shell, while its range has not ended",
             ));
             let _ = record(&w, &actor, verb, &args, idem, &r);
             return r;

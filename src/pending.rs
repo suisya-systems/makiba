@@ -73,6 +73,8 @@ impl PendingContext {
         "to",
         "transfer",
         "unavailable",
+        "waits_issue",
+        "waits_task",
         "warning_parts",
         "warnings",
         "why",
@@ -236,6 +238,7 @@ impl PendingContext {
                 Some(self.0["range_id"].as_i64()?)
             }
             "ahead" => Some(self.0["ahead_issue"].as_i64()?),
+            "spent_waits" => Some(self.0["waits_issue"].as_i64()?),
             _ => None,
         };
         let pr = match case {
@@ -327,6 +330,10 @@ impl PendingContext {
             fixed["task"] = serde_json::json!(a["task"].as_str()?);
             fixed["n"] = serde_json::json!(a["files"].as_array()?.len());
         }
+        // Issue 2496: the task that waits for the Issue.
+        if case == "spent_waits" {
+            fixed["task"] = serde_json::json!(self.str("waits_task")?);
+        }
         // Issue 2402: whose head; the head itself is the first shown line.
         if case == "push_gate" {
             fixed["task"] = serde_json::json!(self.push_gate()?["task"].as_str()?);
@@ -391,6 +398,8 @@ impl PendingContext {
             "budget" if key.starts_with("fixes:") => "fixes",
             "budget" if key.starts_with("budget_tasks:") => "spent_tasks",
             "budget" if key.starts_with("budget_hours:") => "spent_hours",
+            // Issue 2496: an Issue a spent budget keeps out, which a task of the range waits for.
+            "budget" if key.starts_with("budget_waits:") => "spent_waits",
             // Issue 1665: why makibad paused, which only the question keeps.
             "pause" if question.contains(PAUSED_BY_REFUSALS) => "pause_gate",
             "pause" if question.contains(PAUSED_BY_LAUNCHES) => "pause_launch",

@@ -96,6 +96,17 @@ fn samples() -> Vec<(&'static str, &'static str, &'static str, Value)> {
             q,
             stop("budget", "fixes:t:3", json!({"pr": "o/p#7"})),
         ),
+        // Issue 2496: an Issue a spent budget keeps out, which a task of the range waits for.
+        (
+            "spent_waits",
+            "question",
+            q,
+            stop(
+                "budget",
+                "budget_waits:1:9",
+                json!({"waits_task": "r1-3", "waits_issue": 9}),
+            ),
+        ),
         (
             "pause_gate",
             "question",

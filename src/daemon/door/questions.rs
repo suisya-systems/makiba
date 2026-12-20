@@ -1243,6 +1243,8 @@ impl Question {
         }
         // A `no` to a failed dependency's question releases a design-only wait (Issue 284).
         super::ahead::answered(w, self.id, &self.answer).map_err(internal)?;
+        // Issue 2496: the person's yes to start an Issue a spent budget keeps out.
+        super::belt::budget_waits_answered(w, actor, self.id, &self.answer).map_err(internal)?;
         // A stop answered to the secretary may have been a parked run's last (Issue 283).
         super::park::settle(w).map_err(internal)?;
         Ok(json!({"id": self.id, "status": "answered", "message": message}))
