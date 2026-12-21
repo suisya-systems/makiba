@@ -2,12 +2,15 @@
 
 Each tool here prints all it should and then exits 2. The branch is one the checker passes, so the
 only thing against it is the tool's status. test_acceptance_bash32_2549.py holds the branches that
-are refused."""
+are refused. The last test fails every call of every tool in turn, so a new call whose status
+nobody reads is found without being listed."""
 
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+import test_acceptance_approval_carry as carry
 from test_acceptance_bash32_2549 import on_linux, run, stand_ins
 from test_acceptance_check import RS_BODY, Repo, last
 
@@ -71,3 +74,94 @@ def test_a_projects_pytest_config_does_not_hang_on_a_tool(repo, tmp_path):
     env = stand_ins(tmp_path / "fails", {"dirname": "exit 1"})
     rc, out, err = run(repo, repo.base, repo.rev("HEAD"), env=env)
     assert (rc, last(out)) == (0, "ACCEPTANCE: pass"), out + err
+
+
+# ---- every call in turn ------------------------------------------------------------------------
+
+TOOLS = (
+    "git sed grep find sort head tail awk tr wc cut readlink dirname basename cmp cat mkdir mktemp "
+    "sha256sum ssh-keygen"
+).split()
+# What may fail with no harm to the judgment: the worktrees are taken away after it.
+CLEANUP = ("worktree remove ",)
+
+
+def counted(folder, tools, fail=0):
+    """Stand-ins that note each call of `tools`; the call numbered `fail` exits 2 after its work, if
+    it did not fail by itself. What a tool runs in turn (git's own git) is not counted."""
+    log = folder.parent / f"{folder.name}.log"
+    body = (
+        'if [ -z "${{IN_A_TOOL:-}}" ]; then export IN_A_TOOL=1\n'
+        'echo "$*" | {tr} "\\n" " " >>"{log}.{tool}"; echo >>"{log}.{tool}"\n'
+        'n=$({wc} -l <"{log}.{tool}")\n'
+        '{real} "$@"; rc=$?\n'
+        '[ "$n" -eq {fail} ] && [ "$rc" -eq 0 ] && exit 2\n'
+        "exit $rc; fi"
+    )
+    fill = {"tr": shutil.which("tr"), "wc": shutil.which("wc"), "log": log, "fail": fail}
+    have = [t for t in tools if shutil.which(t)]
+    env = stand_ins(folder, {t: body.format(tool=t, real=shutil.which(t), **fill) for t in have})
+
+    def calls(tool):
+        f = folder.parent / f"{log.name}.{tool}"
+        return f.read_text(encoding="utf-8").splitlines() if f.exists() else []
+
+    return env, calls
+
+
+def passing(tmp_path):
+    """A declared folder, a kept test, a changed helper and a merge of the base."""
+    r = Repo(tmp_path / "r")
+    r.main_commit("tests/test_k.py", "def test_k():\n    pass\n")
+    r.g("checkout", "-q", "-B", "feat/x", "main")
+    r.write("tests/test_k.py", "def test_k():\n    assert True\n")
+    r.add_test("tests/unit/test_a.py")
+    r.g("add", "tests")
+    r.g("commit", "-q", "-m", "test: x\n\nAcceptance-Test: tests/unit\nAcceptance-Kept: tests/test_k.py")
+    r.fix()
+    r.write("tests/common/h.py", "x = 1\n")
+    r.g("add", "tests")
+    r.g("commit", "-q", "-m", "helper")
+    r.main_commit("docs/x.md", "x\n")
+    r.g("merge", "-q", "--no-ff", "--no-edit", "main")
+    return r, (r.base, r.rev("HEAD")), {}
+
+
+def scope(tmp_path):
+    r = Repo(tmp_path / "r")
+    r.declare("tests/test_new.py")
+    return r, ("--scope", r.base, r.rev("HEAD")), {}
+
+
+def approved(tmp_path):
+    """A head the owner signed, and a merge of the base after it."""
+    (tmp_path / "keys").mkdir()
+    key = carry.make_key(tmp_path / "keys", "a")
+    r = carry.Repo(tmp_path / "r", carry.signers_line(key))
+    text = carry.approval_text(carry.CHANGED, carry.edited(r))
+    d = carry.approvals_dir(tmp_path, key, text)
+    r.landing(1)
+    r.merge_main()
+    said = {k: carry.ENV[k] for k in ("GITHUB_REPOSITORY", "GITHUB_REF")}
+    return r, ("--approvals", str(d), r.base, r.rev("HEAD")), said
+
+
+@on_linux
+@pytest.mark.parametrize("branch", [passing, scope, approved])
+def test_no_call_of_a_tool_may_fail_unread(tmp_path, branch):
+    r, args, said = branch(tmp_path)
+    env, calls = counted(tmp_path / "all", TOOLS)
+    rc, out, err = run(r, *args, env={**env, **said})
+    assert rc == 0, out + err
+    jobs = [(t, n) for t in TOOLS for n in range(1, len(calls(t)) + 1)]
+    assert len(jobs) > 15, jobs
+
+    def unread(job):
+        tool, n = job
+        env, calls = counted(tmp_path / f"{tool}-{n}", [tool], fail=n)
+        rc, _, _ = run(r, *args, env={**env, **said})
+        call = calls(tool)[n - 1]
+        return None if rc != 0 or call.startswith(CLEANUP) else f"{tool} {call}"
+
+    with ThreadPoolExecutor(4) as pool:
+        assert [u for u in pool.map(unread, jobs) if u] == []

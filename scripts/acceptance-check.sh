@@ -108,6 +108,8 @@ TAB=$'\t'
 tmp_file() { mktemp "${TMPDIR:-/tmp}/acceptance-check.XXXXXXXXXX"; }
 # after_first: the commits of $commits (one per line) after its first.
 after_first() { case $commits in *"$NL"*) printf '%s\n' "${commits#*$NL}" ;; esac; }
+# with_parents <commit>: sets ids to the commit and its parents; fails when git does.
+with_parents() { local l; ids=(); l=$(git rev-list --parents -n 1 "$1") && read -r -a ids <<<"$l"; }
 # The declared paths, each trimmed and with empty and "." segments dropped, as the merge gate reads
 # them (src/daemon/gate.rs, find_manifest): "./tests/a.rs" and "tests//a.rs" declare tests/a.rs.
 # A declaration that is nothing but such segments ("." or "./") stays declared, as ".", and fails
@@ -354,7 +356,8 @@ if [ "${1:-}" = --scope ]; then
   commits=$(git rev-list --first-parent "$head" --not "$base") || { echo "acceptance-check: cannot list the commits of $3" >&2; exit 2; }
   [ "$commits" = "$head" ] || full "the head has $(printf '%s\n' "$commits" | sed '/^$/d' | wc -l | tr -d ' ') own commits, not one"
   # 2. not a merge (nor a commit without a parent)
-  [ "$(git rev-list --parents -n 1 "$head" | wc -w)" -eq 2 ] || full "the head $head is a merge or has no parent"
+  with_parents "$head" || { echo "acceptance-check: cannot read the parents of $3" >&2; exit 2; }
+  [ "${#ids[@]}" -eq 2 ] || full "the head $head is a merge or has no parent"
   # 3. it declares
   paths=$(declared "$head") || { echo "acceptance-check: cannot read the declarations of $3" >&2; exit 2; }
   [ -n "$paths" ] || full "the head $head declares no Acceptance-Test path"
@@ -632,17 +635,17 @@ sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum 
 # object) at <signed> and at the head. The same rule as the merge gate's `acceptance_carries`.
 # Prints why not.
 carries() {
-  local signed=$1 c=$head n=0 ids merged r path was is
+  local signed=$1 c=$head n=0 ids merged tree r path was is
   git merge-base --is-ancestor "$signed" "$head" 2>/dev/null || { echo "it is not an ancestor of the head"; return 1; }
   while [ "$c" != "$signed" ]; do
     n=$((n + 1))
     [ "$n" -le 64 ] || { echo "more than 64 merges follow it"; return 1; }
-    ids=()
-    read -r -a ids < <(git rev-list --parents -n 1 "$c")
+    with_parents "$c" || { echo "the parents of $c cannot be read"; return 1; }
     [ "${#ids[@]}" -eq 3 ] || { echo "$c is not a merge"; return 1; }
     git merge-base --is-ancestor "${ids[2]}" "$base" 2>/dev/null || { echo "$c merges ${ids[2]}, which the base does not hold"; return 1; }
     merged=$(git merge-tree --write-tree "${ids[1]}" "${ids[2]}" 2>/dev/null) || { echo "$c is not a clean merge"; return 1; }
-    [ "${merged%%$NL*}" = "$(git rev-parse "$c^{tree}")" ] || { echo "$c is not git's clean merge of its parents"; return 1; }
+    tree=$(git rev-parse "$c^{tree}") || { echo "the tree of $c cannot be read"; return 1; }
+    [ "${merged%%$NL*}" = "$tree" ] || { echo "$c is not git's clean merge of its parents"; return 1; }
     c=${ids[1]}
   done
   for r in ${records[@]+"${records[@]}"} "changed scripts/acceptance-check.sh"; do
@@ -655,7 +658,7 @@ carries() {
 # approved: 0 when a file of $approvals holds the owner's signed approval of this run's failure set
 # (4.3). The signers come from the base only. Prints why each file is not accepted.
 approved() {
-  local repo=${GITHUB_REPOSITORY:-} ref=${GITHUB_REF:-} pr set names r digest signers f name text sig p expect at why
+  local repo=${GITHUB_REPOSITORY:-} ref=${GITHUB_REF:-} pr set names r digest signers files f name text sig p expect at why
   if [ "$other" -ne 0 ] || [ "${#records[@]}" -eq 0 ]; then
     echo "acceptance-check: approvals not read: a failure is not approvable"; return 1
   fi
@@ -672,17 +675,21 @@ approved() {
   names=
   for r in ${records[@]+"${records[@]}"}; do set+=$r$NL; names+="${names:+;}$r"; done
   names=${names//;/; }
-  digest=$(printf '%s' "$set" | sha256)
-  text=$(tmp_file) && sig=$(tmp_file) || { rm -f "$signers"; return 1; }
+  digest=$(set -o pipefail; printf '%s' "$set" | sha256) && files=$(tmp_file) && text=$(tmp_file) && sig=$(tmp_file) &&
+    (set -o pipefail; find "$approvals" -mindepth 1 -maxdepth 1 -print0 | LC_ALL=C sort -z) >"$files" ||
+    { echo "acceptance-check: approvals not read: a tool failed"; rm -f "$signers" "${files:-}" "${text:-}" "${sig:-}"; return 1; }
   while IFS= read -r -d '' f; do
     name=${f##*/}
     [ -f "$f" ] && [ ! -L "$f" ] || continue
     # The approval text: the lines before the first line "---"; the signature: the lines after it.
-    awk -v t="$text" -v s="$sig" 'f { print > s; next } $0 == "---" { f = 1; next } { print > t }' "$f" </dev/null
-    p=$(sed -n '6s/^pending \([0-9][0-9]*\)$/\1/p' "$text")
-    # Issue 1801: a text that names an earlier head is judged as signed there, and accepted only
-    # when the head carries it.
-    at=$(sed -n '4s/^head \([0-9a-f]\{40\}\)$/\1/p' "$text")
+    # Issue 1801: a text that names an earlier head ($at) is judged as signed there, and accepted
+    # only when the head carries it.
+    if ! awk -v t="$text" -v s="$sig" 'f { print > s; next } $0 == "---" { f = 1; next } { print > t }' "$f" </dev/null ||
+      ! p=$(sed -n '6s/^pending \([0-9][0-9]*\)$/\1/p' "$text") ||
+      ! at=$(sed -n '4s/^head \([0-9a-f]\{40\}\)$/\1/p' "$text"); then
+      echo "acceptance-check: approval $name not accepted: it cannot be read"
+      : >"$text"; : >"$sig"; continue
+    fi
     [ -n "$at" ] || at=$head
     expect="makiba-acceptance-approval v1${NL}repo $repo${NL}pr $pr${NL}head $at${NL}failures $digest${NL}pending $p$NL$set"
     if [ -z "$p" ]; then
@@ -695,14 +702,14 @@ approved() {
       echo "acceptance-check: approval $name not accepted: signed at $at, which $head does not carry ($why)"
     elif [ "$at" != "$head" ]; then
       echo "acceptance-check: approved by the owner (pending $p, signed at $at, carried over clean merges of the base): $names"
-      rm -f "$signers" "$text" "$sig"; return 0
+      rm -f "$signers" "$files" "$text" "$sig"; return 0
     else
       echo "acceptance-check: approved by the owner (pending $p): $names"
-      rm -f "$signers" "$text" "$sig"; return 0
+      rm -f "$signers" "$files" "$text" "$sig"; return 0
     fi
     : >"$text"; : >"$sig"
-  done < <(find "$approvals" -mindepth 1 -maxdepth 1 -print0 | LC_ALL=C sort -z)
-  rm -f "$signers" "$text" "$sig"
+  done <"$files"
+  rm -f "$signers" "$files" "$text" "$sig"
   return 1
 }
 # finish: the canonical lines (4.1), the approval when asked (4.3), and the last line.
@@ -766,7 +773,8 @@ fi
 echo "acceptance-check: test commit $first declares: $(echo $paths)"
 [ -z "$kept" ] || echo "acceptance-check: test commit $first declares as kept: $(echo $kept)"
 [ -z "$builds" ] || echo "acceptance-check: test commit $first declares as build: $(echo $builds)"
-[ "$(git rev-list --parents -n 1 "$first" | wc -w)" -eq 2 ] || no "test commit $first is a merge; no join commit may come before or at the test commit"
+with_parents "$first" || no "cannot read the parents of the test commit $first"
+[ "${#ids[@]}" -eq 2 ] || no "test commit $first is a merge; no join commit may come before or at the test commit"
 
 # 1. the test commit changes only declared paths, test helpers and declared build manifests
 if read_refused "$first"; then
@@ -830,7 +838,11 @@ gitdir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && g
   { envfail "cannot make a work folder under the repository's git folder"; finish; }
 trap 'git worktree remove --force "$work/t" >/dev/null 2>&1; git worktree remove --force "$work/h" >/dev/null 2>&1; rm -rf "$work"; rmdir "$gitdir/acceptance-check" 2>/dev/null' EXIT
 if root=$(tmp_root "$work"); then
-  if top=$(git rev-parse --show-toplevel 2>/dev/null) && top=$(cd -P "$top" && pwd -P) && ! tmp_root "$top" >/dev/null; then
+  top= # a bare repository has no checkout to compare with
+  in_tree=$(git rev-parse --is-inside-work-tree 2>/dev/null) &&
+    { [ "$in_tree" != true ] || { top=$(git rev-parse --show-toplevel 2>/dev/null) && top=$(cd -P "$top" && pwd -P); }; } ||
+    { envfail "cannot read the checkout's folder"; finish; }
+  if [ -n "$top" ] && ! tmp_root "$top" >/dev/null; then
     envfail "the git folder $gitdir is under a temporary folder ($root) while the checkout $top is not; declared tests would see a path the tests job does not"
     finish
   fi
