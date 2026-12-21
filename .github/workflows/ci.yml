@@ -843,10 +843,17 @@ jobs:
           overwrite: true
       - name: What makiba needs to know of a Mac
         # Part 1 of the probe of Issue 2528. It reports and does not judge: a probe that ends early is
-        # a warning. After the verdict and the reports, so that one that hangs hides neither.
+        # a warning. After the verdict and the reports, so that one that hangs hides neither. The step
+        # ends one that hangs itself, before timeout-minutes, which would fail the job. `set -m` gives
+        # each background command a process group, so what the probe started ends with it.
         if: ${{ !cancelled() }}
         timeout-minutes: 10
-        run: bash scripts/probes/macos-facts.sh || echo "::warning title=macos-facts ended early::exit $?"
+        run: |
+          set -m
+          bash scripts/probes/macos-facts.sh & probe=$!
+          (sleep 480; kill -KILL -- "-$probe") & bound=$!
+          wait "$probe" || echo "::warning title=macos-facts ended early::exit $?"
+          kill -KILL -- "-$bound" 2>/dev/null || true
       - name: Keep only the dependencies in the cache
         run: |
           cargo clean --locked -p makiba
