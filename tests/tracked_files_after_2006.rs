@@ -642,6 +642,35 @@ fn git_only_calls_are_accepted() {
     assert_eq!(r.stop_count(), 0);
 }
 
+/// Issue 2588: the line the landing notice names to lay out the base's files and the declared
+/// files in a folder of `$TMPDIR` passes the hook and does what it says, while a checkout of the
+/// base in a clone, which would move a branch, is still refused.
+#[test]
+fn the_landing_notices_layout_line_passes_and_a_clone_checkout_is_refused() {
+    let r = run("t07b");
+    assert!(r.edit("a.txt", "alpha", "alpha test").passed());
+    assert!(r.bash("git commit -qam test").passed());
+    let test_commit = r.head();
+    let line = makiba::daemon::landing::layout_command(
+        "abc",
+        &r.base,
+        &test_commit,
+        &["a.txt".to_string()],
+    );
+    let out = r.bash(&line);
+    assert!(out.passed(), "{out:?}");
+    let at = r.tmp.join("at-abc");
+    assert_eq!(
+        std::fs::read_to_string(at.join("a.txt")).unwrap(),
+        "alpha test\n"
+    );
+    assert_eq!(std::fs::read_to_string(at.join("b.txt")).unwrap(), BETA);
+    assert_eq!(r.stop_count(), 0);
+    let clone = format!("git -C \"$TMPDIR/c\" checkout -q --detach {}", r.base);
+    let (_, pre) = r.pre("Bash", &json!({"command": clone}));
+    assert!(pre.refused(), "{pre:?}");
+}
+
 /// A git-only registration that went stale keeps only the checkout rule, not the kept patch's.
 #[test]
 fn a_stale_git_only_registration_grants_only_the_checkout_rule() {
