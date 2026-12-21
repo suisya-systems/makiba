@@ -48,6 +48,34 @@ fn lay(attrs: &str) -> (bool, bool) {
     (out.status.success(), tmp.join("at-x/tests/a.txt").exists())
 }
 
+/// A repository with a declared file whose name holds `$` and a quote; the line is run twice.
+#[test]
+fn an_odd_name_is_compared_as_it_is_and_a_second_run_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let tmp = dir.path().join("tmp");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&tmp).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let odd = "a$b'c.txt";
+    std::fs::write(repo.join(odd), "x\n").unwrap();
+    git(&repo, &["add", odd]);
+    git(&repo, &["commit", "-q", "-m", "c"]);
+    let line = layout_command("x", "HEAD", "HEAD", &[odd.to_string()]);
+    let run = || {
+        Command::new("bash")
+            .args(["-c", &line])
+            .current_dir(&repo)
+            .env("TMPDIR", &tmp)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(run());
+    assert!(!run(), "a folder that is there already is not reused");
+}
+
 #[test]
 fn an_ordinary_repository_is_laid_out() {
     assert_eq!(lay("*.rs text\n"), (true, true));

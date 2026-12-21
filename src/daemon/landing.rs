@@ -169,7 +169,8 @@ pub fn holds_open_tests(paths: &[String]) -> bool {
 /// `export-ignore` and `export-subst` (tried: a temporary index is refused by the hooks, and
 /// `--attr-source` does not change what archive reads), so the line ends by comparing each
 /// declared file with its blob and fails, with its output, when one is missing or differs. Files
-/// of the base that `export-ignore` leaves out are not detected.
+/// of the base that `export-ignore` leaves out are not detected. `mkdir` without `-p` fails when
+/// the folder is there, so a retry cannot test a tree with leftovers: remove the folder first.
 pub fn layout_command(
     name: &str,
     base_rev: &str,
@@ -180,17 +181,14 @@ pub fn layout_command(
     let dir = format!("\"$TMPDIR/at-{name}\"");
     let files: Vec<String> = declared.iter().map(|d| word(d)).collect();
     let mut line = format!(
-        "mkdir -p {dir} && git archive {} | tar -x -C {dir} && git archive {} -- {} | tar -x -C {dir}",
+        "mkdir {dir} && git archive {} | tar -x -C {dir} && git archive {} -- {} | tar -x -C {dir}",
         word(base_rev),
         word(test_commit),
         files.join(" ")
     );
     for d in declared {
         let blob = word(&format!("{test_commit}:{d}"));
-        let laid = format!(
-            "\"$TMPDIR/at-{name}/{}\"",
-            d.replace(['"', '$', '`', '\\'], "")
-        );
+        let laid = format!("\"$TMPDIR\"/at-{name}/{}", crate::shell::quote(d));
         line.push_str(&format!(" && git show {blob} | cmp - {laid}"));
     }
     line
@@ -771,7 +769,7 @@ fn write(w: &StateWriter, d: &Due, s: &Scan) -> Result<()> {
         super::door::notice(w, AGENT_SECRETARY, &d.task, &body)?;
         for t in &tasks {
             let body = format!(
-                "{landed}; origin/{base} is now {tip}, and it changed {paths}. Your test commit {m} declares {declared}, which cannot change after it. Before you write or push your fix: git fetch origin, then lay out origin/{base} and your declared files as your test commit has them in a folder of your $TMPDIR, with this one line from your worktree (a checkout of another commit is refused there): {layout} -- then in your sandbox run in that folder the repository's checks that read its tests (the commands of its CI jobs that the changed paths above hold or set up); remove the folder by its literal path afterwards. If one fails on your declared files, report blocked naming the check and the lines; else report done in one line: \"checked at {tip}: the declared tests pass the checks\".",
+                "{landed}; origin/{base} is now {tip}, and it changed {paths}. Your test commit {m} declares {declared}, which cannot change after it. Before you write or push your fix: git fetch origin, then lay out origin/{base} and your declared files as your test commit has them in a folder of your $TMPDIR, with this one line from your worktree (a checkout of another commit is refused there): {layout} -- then in your sandbox run in that folder the repository's checks that read its tests (the commands of its CI jobs that the changed paths above hold or set up); remove the folder by its literal path afterwards (the line fails, rather than reuse it, when the folder is there already, or when a declared file is missing from it or differs from your test commit's). If one fails on your declared files, report blocked naming the check and the lines; else report done in one line: \"checked at {tip}: the declared tests pass the checks\".",
                 base = d.branch,
                 tip = short(&s.tip),
                 m = short(&t.test_commit),
