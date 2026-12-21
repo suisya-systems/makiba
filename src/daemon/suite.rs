@@ -372,7 +372,9 @@ fn suite_cwds() -> Vec<PathBuf> {
     process::pids()
         .into_iter()
         .filter_map(|pid| {
-            let suite = process::name(pid).is_some_and(|n| SUITE_PROGRAMS.contains(&n.trim()))
+            // A process whose name cannot be read is skipped, as its `/proc` entry was.
+            let name = process::name(pid)?;
+            let suite = SUITE_PROGRAMS.contains(&name.trim())
                 || process::cmdline(pid).is_some_and(|c| cmdline_is_suite(&c));
             suite.then(|| process::cwd(pid))?
         })
