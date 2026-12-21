@@ -180,10 +180,22 @@ pub fn unsupported(what: &str) -> BaseError {
 /// session). On macOS the temporary folder is a long path under `/var/folders` and the session
 /// holds a longer pid, so over 103 bytes even in a short root; `/tmp` is short there. That `/tmp`
 /// fits rests on that arithmetic and was not measured on a Mac (the 115 bytes of the first macOS
-/// run, Issue 2530, fit it). Elsewhere the temporary folder is kept.
-fn short_tmp() -> PathBuf {
+/// run, Issue 2530, fit it). `/tmp` is shared, so the folder is `/tmp/mk<uid>`, made 0700, and
+/// `make_short_root` makes its `m` under it: two users of one Mac do not meet. Elsewhere the
+/// temporary folder is kept.
+pub fn short_tmp() -> PathBuf {
     if cfg!(target_os = "macos") {
-        PathBuf::from("/tmp")
+        use std::os::unix::fs::DirBuilderExt;
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let own = PathBuf::from(format!("/tmp/mk{uid}"));
+        // not an executable: a folder only its user may enter
+        match fs::DirBuilder::new().mode(0o700).create(&own) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("cannot make {}: {e}", own.display()),
+        }
+        own
     } else {
         std::env::temp_dir()
     }
