@@ -2,7 +2,16 @@
 //! with a Linux and a macOS body (`system`), so that no caller asks which system it runs on.
 //!
 //! The macOS bodies rest on the kernel's published source and libc's bindings. They were not
-//! measured on a Mac.
+//! measured on a Mac. To measure them, run there, in a checkout:
+//!
+//! ```text
+//! cargo test --locked --test process_facts_2529 -- --nocapture
+//! ```
+//!
+//! It says when the system shows nothing of a started process's environment. The macOS CI job
+//! (Issue 2530) is to run that target and the two whose expected values on macOS rest on
+//! `peer_pid`: `up_approval_key_not_sessions` and `up_approval_key_state_layout_1926`. The owner
+//! chose that this code lands before such a run, as Issue 2529 allows.
 
 use std::io;
 use std::os::unix::net::UnixStream;
