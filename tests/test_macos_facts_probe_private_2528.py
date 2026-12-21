@@ -70,6 +70,36 @@ def test_no_words_of_another_program_are_printed(probe):
     assert "Operation not permitted" in out  # the known words of an error are kept
 
 
+@pytest.mark.parametrize("part", ["1", "2"])
+def test_a_program_asked_for_its_version_keeps_its_files_out_of_the_home(probe, part):
+    # As newer programs do at any call, --version and --help among them.
+    writes = """for d in "$HOME" "${XDG_STATE_HOME:-$HOME}" "${XDG_CONFIG_HOME:-$HOME}" "${GH_CONFIG_DIR:-$HOME}" "${TMPDIR:-$HOME}"; do
+  mkdir -p "$d/kept"; done; echo 'tool 7.8.9'"""
+    names = ("claude", "gh", "git", "curl", "tar", "codex", "hc", "shasum", "ssh") if part == "1" else ("codex",)
+    kept = probe.tmp / "person"
+    kept.mkdir()
+    own = {k: str(kept) for k in ("XDG_STATE_HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "TMPDIR")}
+    guard = 'case "$*" in *--version*|*--help*) ;; *) exit 1 ;; esac\n' if part == "2" else ""
+    run = probe("--part", part, programs={name: guard + writes for name in names}, **own)
+    out = run.communicate(timeout=100)[0]
+    assert run.returncode == 0, out
+    assert list(probe.home.iterdir()) == [] and list(kept.iterdir()) == [], out
+    if part == "1":
+        assert "program gh: found, elsewhere, version: 7.8.9" in out, out
+
+
+def test_the_process_read_is_the_program_itself(probe):
+    # Its pid, not that of a shell that started it: the script ends that pid, and nothing is left.
+    seen = probe.tmp / "seen"
+    node = f"""case "$*" in *--version*) exit 0 ;; esac
+trap 'echo "$1 $3 ended by pid" > "{seen}"; exit 0' TERM
+while :; do sleep 0.1; done"""
+    run = probe(programs={"node": node})
+    out = run.communicate(timeout=100)[0]
+    assert run.returncode == 0 and "process/node-elsewhere" in out, out
+    assert seen.read_text() == "-e argmark-2528 ended by pid\n"
+
+
 def test_a_result_folder_that_cannot_be_made_is_not_named(probe):
     (probe.tmp / "file").write_text("")
     run = probe(str(probe.tmp / "file" / "acct-1234"))

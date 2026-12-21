@@ -137,6 +137,7 @@ Two forms of the boundary are measured: `named` refuses everything but what is n
 - `process/git-from-hook-*`: whether a commit hook reads the arguments of the git that runs it, outside and in the two forms. Claude Code's own sandbox is not measured: the script cannot build its profile, and says so.
 - The place `write-outside` writes to is inside the script's scratch folder but outside what the profile lets the command write, so that nothing else changes even when it is not held.
 - Of what any other program prints, only an exit code, a version number and words of a fixed list are passed on: the rest may name an account.
+- A program is asked for its version with an empty home inside the scratch folder, since some write files of their own at any call. One that a version manager starts from the real home may then say `not read`.
 - Stopped half way (Ctrl-C, a closed terminal, `kill`), the script ends the processes it started and removes its scratch folder, then says so. It does not find a process that left both its group and its parent, and `kill -9` leaves it no time for either.
 
 ## TODO(confirm)

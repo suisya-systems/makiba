@@ -79,6 +79,10 @@ bounded() { "$PERL" -e 'alarm shift; exec @ARGV or exit 127' "$@"; }
 inside() { local p=$1; shift; bounded "$LIMIT" "$SEATBELT" -f "$SCRATCH/$p.sb" "$@"; }
 LIMIT=20
 
+# apart <command...>: with a home and a temporary folder in the scratch folder and nothing else of
+# this shell's environment, since a program may write files of its own even when asked its version.
+apart() { /usr/bin/env -i PATH="$PATH" LC_ALL=C HOME="$SCRATCH/apart" TMPDIR="$SCRATCH/tmp" "$@"; }
+
 real_path() { "$PERL" -MCwd=abs_path -e 'print abs_path($ARGV[0]) || $ARGV[0]' "$1"; }
 
 place() { # where a program lies, without its path
@@ -278,8 +282,8 @@ environment() {
     if ! path=$(type -P "$p"); then echo "program $p: not found"; continue; fi
     if is_stub "$path"; then echo "program $p: a stub of the system; the Command Line Tools are not installed"; continue; fi
     case "$p" in
-      ssh-keygen) v=$(ssh -V 2>&1 </dev/null) ;;
-      *) v=$(CODEX_HOME=$SCRATCH CLAUDE_CONFIG_DIR=$SCRATCH bounded 20 "$path" --version 2>/dev/null </dev/null) ;;
+      ssh-keygen) v=$(apart ssh -V 2>&1 </dev/null) ;;
+      *) v=$(apart "$PERL" -e 'alarm 20; exec @ARGV' "$path" --version 2>/dev/null </dev/null) ;;
     esac
     echo "program $p: found, $(place "$path"), version: $(echo "$v" | version)"
   done
@@ -379,10 +383,13 @@ processes() {
   for p in node python3; do
     path=$(type -P "$p") || continue
     is_stub "$path" && continue
+    # As `apart` does, but written out: $! must be the program itself, not a shell that runs a function.
+    set -- /usr/bin/env -i PATH="$PATH" HOME="$SCRATCH/apart" TMPDIR="$SCRATCH/tmp" MAKIBA_PROBE_ENV=envmark-2528 "$path"
     case "$p" in
-      node) MAKIBA_PROBE_ENV=envmark-2528 "$path" -e 'setTimeout(()=>{},60000)' argmark-2528 >/dev/null & pid=$! ;;
-      *) MAKIBA_PROBE_ENV=envmark-2528 "$path" -c 'import time; time.sleep(60)' argmark-2528 >/dev/null & pid=$! ;;
+      node) set -- "$@" -e 'setTimeout(()=>{},60000)' ;;
+      *) set -- "$@" -c 'import time; time.sleep(60)' ;;
     esac
+    "$@" argmark-2528 >/dev/null & pid=$!
     PIDS="$PIDS $pid"; sleep 1
     read_process "$p-$(place "$path" | tr ' ' '-')" "$pid" "$p"
     return
@@ -442,7 +449,7 @@ codex_part() {
   path=$(type -P codex) || { result codex NOT-RUN "codex is not on PATH"; return; }
   CODEX_FLAGS=""
   for f in --ephemeral --ignore-user-config; do
-    CODEX_HOME=$SCRATCH bounded 20 "$path" exec --help 2>/dev/null | grep -q -- "$f" && CODEX_FLAGS="$CODEX_FLAGS $f"
+    apart "$PERL" -e 'alarm 20; exec @ARGV' "$path" exec --help 2>/dev/null | grep -q -- "$f" && CODEX_FLAGS="$CODEX_FLAGS $f"
   done
   codex_run codex/outside read-only bounded "$LIMIT" "$path" \
     || { result codex/inside NOT-RUN "the control outside failed"; return; }
@@ -552,6 +559,8 @@ remove_scratch() { case "$SCRATCH" in */makiba-probe.*) rm -rf "$SCRATCH" ;; esa
 main() {
   local p
   plan
+  mkdir "$SCRATCH/apart" "$SCRATCH/tmp"
+  export TMPDIR="$SCRATCH/tmp"
   if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then CPU="Apple silicon"; else CPU=Intel; fi
   CPU="$CPU, $(sysctl -n machdep.cpu.brand_string 2>/dev/null)"
   [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" != 1 ] || CPU="$CPU, under Rosetta"
