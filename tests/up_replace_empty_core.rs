@@ -48,19 +48,16 @@ fn in_range() -> String {
     format!("{a}.{b}.{c} (Claude Code)")
 }
 
-/// Whether the process `pid` has ended: no `/proc/<pid>/stat`, or a zombie (`Z` or `X`).
+/// Whether the process `pid` has ended: the system shows no file it runs. A zombie shows none on
+/// Linux (its `/proc/<pid>/exe` is gone once its memory is released). On macOS that a zombie shows
+/// none through `proc_pidpath` is not measured; a reaped process shows none on either system.
 fn ended(pid: u32) -> bool {
-    match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Err(_) => true,
-        Ok(stat) => stat
-            .rfind(')')
-            .and_then(|i| stat[i + 1..].trim_start().chars().next())
-            .is_none_or(|state| matches!(state, 'Z' | 'X')),
-    }
+    makiba::base::process::exe(pid).is_none()
 }
 
 /// Whether every thread of the process `pid` has ended, so that its descriptors are closed: it
-/// has `ended` and `/proc/<pid>/task` lists no thread but its zombie main thread. A main thread
+/// has `ended` and `/proc/<pid>/task` (Linux only; where it is not there, `ended` is all) lists no
+/// thread but its zombie main thread. A main thread
 /// reads as a zombie while the process's other threads still exit and hold its descriptors, its
 /// listener among them (Issue 1289).
 fn all_threads_ended(pid: u32) -> bool {

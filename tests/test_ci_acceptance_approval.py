@@ -250,7 +250,8 @@ def test_the_read_step_writes_each_approval_comment_by_its_id(tmp_path):
     args = (tmp_path / "gh.args").read_text().splitlines()
     assert args == ["api", "--paginate", "repos/o/r/issues/7/comments?per_page=100"]
     assert (tmp_path / "gh.token").read_text() == "the-token\n"
-    assert "approval comments: 2" in r.stdout
+    # `wc -l` pads its number with spaces on macOS and not on Linux.
+    assert re.search(r"approval comments: +2$", r.stdout, re.MULTILINE), r.stdout
 
 
 # Each failed read, built only when its case runs, so that a case's fixture is the only one in its
