@@ -24,6 +24,15 @@ const MANIFEST: &str = "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\nedit
 const MAIN: &str = "fn main() {}\n";
 const TEST: &str = "#[test]\nfn it() { assert!(!env!(\"CARGO_BIN_EXE_fixture\").is_empty()); }\n";
 
+/// Sets the flag when dropped.
+struct Stops<'a>(&'a AtomicBool);
+
+impl Drop for Stops<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Run cargo with `args` in `dir`, its target folder `target`; it must succeed.
 fn cargo(dir: &Path, target: &Path, args: &[&str]) {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -72,6 +81,8 @@ fn a_nested_build_leaves_the_program_under_debug_as_it_is() {
             }
             missing
         });
+        // Stops the reader also when the call panics, or the scope would wait for it for ever.
+        let _stops = Stops(&stop);
         let executable = nested_cargo::test_executable(&pkg, "it", Some(&target));
         stop.store(true, Ordering::Relaxed);
         (executable, reader.join().unwrap())
