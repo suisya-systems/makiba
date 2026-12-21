@@ -467,6 +467,7 @@ impl PrWatch {
                 class.as_deref(),
                 f.infra.as_ref(),
                 &f.checks,
+                &f.failed,
             ) {
                 Ok(()) => {
                     if let Some(class) = class {
@@ -708,6 +709,16 @@ impl PrWatch {
                         }
                         _ => Vec::new(),
                     };
+                    // Issue 2566: which checks failed, and whether GitHub requires each.
+                    let failed = match &outcome {
+                        Outcome::Concluded(s, _) if s.status == "failed" => {
+                            match failed_checks(&gh, &repo, pr, &head, &seen, &cancel) {
+                                Some(f) => f,
+                                None => return,
+                            }
+                        }
+                        _ => Value::Null,
+                    };
                     let _ = tx.send(Finished {
                         done: Done {
                             id,
@@ -724,6 +735,7 @@ impl PrWatch {
                         acceptance_lines,
                         infra,
                         checks,
+                        failed,
                     });
                 })
             };
