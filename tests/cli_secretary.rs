@@ -521,7 +521,38 @@ impl Daemon {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(open, "the door did not open (socket: {socket})");
-        d
+        // The person's local status takes the mode and the organization from the
+        // `dispatcher_started` event, which makibad writes with `subscribed = 1` only after the
+        // base's subscription: later than the door and the first heartbeat (Issue 2577).
+        let until = Instant::now() + Duration::from_secs(30);
+        let (mut subscribed, mut started) = (false, false);
+        while Instant::now() < until {
+            (subscribed, started) = d.start_records();
+            if subscribed && started {
+                return d;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!(
+            "watchdog: makibad did not record its start: dispatcher.subscribed = 1 {}; \
+             dispatcher_started event {}",
+            if subscribed { "present" } else { "missing" },
+            if started { "present" } else { "missing" },
+        );
+    }
+
+    /// Whether `dispatcher.subscribed` is 1 and whether a `dispatcher_started` event exists.
+    fn start_records(&self) -> (bool, bool) {
+        Connection::open_with_flags(self.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT COALESCE((SELECT subscribed FROM dispatcher WHERE id = 1), 0) = 1,
+                            EXISTS (SELECT 1 FROM events WHERE kind = 'dispatcher_started')",
+                    [],
+                    |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+                )
+            })
+            .unwrap_or((false, false))
     }
 
     fn db_path(&self) -> PathBuf {
