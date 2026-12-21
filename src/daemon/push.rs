@@ -2537,10 +2537,14 @@ mod destination {
 fn scan(dir: &Path, head: &str, private: &[Known]) -> std::result::Result<(), String> {
     let refs = destination::heads_and_tags(dir)?;
     // On standard input: a remote with many branches and tags would not fit in the arguments.
-    let range: String = [head, "--not"]
-        .into_iter()
-        .chain(refs.lines().filter_map(|l| l.split_whitespace().next()))
-        .map(|r| format!("{r}\n"))
+    // Each of the remote's ids is left out as `^<id>`, not after a line `--not`: by git's release
+    // notes that input takes an option only from 2.42 on, above `run_repo::GIT_LOWEST` (Issue 2569).
+    let range: String = std::iter::once(format!("{head}\n"))
+        .chain(
+            refs.lines()
+                .filter_map(|l| l.split_whitespace().next())
+                .map(|id| format!("^{id}\n")),
+        )
         .collect();
     let objects = git_in(
         dir,
@@ -2674,13 +2678,14 @@ fn entries(raw: &str) -> std::result::Result<Vec<Entry>, String> {
     Ok(out)
 }
 
-/// Issue 2010: whether pushing `range` (`head --not <remote refs>`, one per line) would raise the
-/// count of a known private string. Each new commit is judged against each of its parents (the
-/// empty tree for a root commit): per kind, the occurrences in the paths and contents of the
-/// entries that differ, new side minus old side, a gitlink's path counted and its content not
-/// read. A kind that rises against every parent refuses, naming the commit, the first path whose
-/// own count rose (redacted) and its line; any occurrence in a commit's message refuses too.
-/// Commit headers (author, committer) are not read: git publishes authorship there by design.
+/// Issue 2010: whether pushing `range` (`<head>`, then `^<id>` per branch and tag of the remote,
+/// one per line) would raise the count of a known private string. Each new commit is judged
+/// against each of its parents (the empty tree for a root commit): per kind, the occurrences in the
+/// paths and contents of the entries that differ, new side minus old side, a gitlink's path counted
+/// and its content not read. A kind that rises against every parent refuses, naming the commit, the
+/// first path whose own count rose (redacted) and its line; any occurrence in a commit's message
+/// refuses too. Commit headers (author, committer) are not read: git publishes authorship there by
+/// design.
 fn private_scan(dir: &Path, range: &str, private: &[Known]) -> std::result::Result<(), String> {
     if private.is_empty() {
         return Ok(());
