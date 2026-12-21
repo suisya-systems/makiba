@@ -192,22 +192,18 @@ fn org() -> &'static Org {
             let stop = Arc::new(AtomicBool::new(false));
             std::thread::spawn(move || makibad::run_until(&dir, &|| Box::new(base.clone()), stop));
         }
-        wait_for("the secretary was launched", || {
-            base.0
-                .launched
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|s| s.name == "secretary")
+        // Wait on the list itself: the stand-in records a launch before it makes the terminal.
+        let found = Mutex::new(None);
+        wait_for("the stand-in lists the secretary's terminal", || {
+            let listed = base.list().unwrap();
+            let t = listed.into_iter().find(|t| t.name == "secretary");
+            *found.lock().unwrap() = t.map(|t| t.id.0);
+            found.lock().unwrap().is_some()
         });
-        let terminal = base
-            .list()
+        let terminal = found
+            .into_inner()
             .unwrap()
-            .into_iter()
-            .find(|t| t.name == "secretary")
-            .expect("the stand-in lists the secretary's terminal")
-            .id
-            .0;
+            .expect("the wait saw the terminal");
         // The base's folder: the secretary terminal's attachments and what must not be copied.
         let files = session_dir.join("files");
         let own = files.join(&terminal);
