@@ -293,8 +293,8 @@ def run_scope(cwd, event, tmp, base="", head=""):
     else:
         assert checkout == [], steps
     steps = [s for s in steps if not is_checkout(s)]
-    # The step `reach` (#1723) is run by tests/test_ci_reach.py.
-    ids = ["scope", "reach"] if event == "pull_request" else ["scope"]
+    # The step `reach` (#1723) is run by tests/test_ci_reach.py, `macos` by tests/test_ci_macos.py.
+    ids = ["scope", "reach", "macos"] if event == "pull_request" else ["scope"]
     assert [s.get("id") for s in steps] == ids, steps
     step = steps[0]
     assert "${{" not in step["run"], step["run"]
