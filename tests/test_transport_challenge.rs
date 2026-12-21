@@ -113,9 +113,9 @@ fn pending_rows(root: &Path) -> i64 {
 }
 
 /// What a plain client reads after its request: every byte until the peer closes, or until
-/// `NO_ANSWER` passes with nothing more.
+/// `NO_ANSWER` passes with nothing more. The caller sets that limit right after it connects and
+/// before it writes: macOS refuses a timeout once the peer has closed (Issue 2590).
 fn read_answer(s: &mut TcpStream) -> Vec<u8> {
-    s.set_read_timeout(Some(NO_ANSWER)).unwrap();
     let mut got = Vec::new();
     let mut b = [0u8; 4096];
     loop {
@@ -146,6 +146,7 @@ fn the_door_serves_no_client_that_did_not_prove_the_token() {
 
     let e = transport::read_endpoint(&door).unwrap();
     let mut plain = TcpStream::connect(e.addr).unwrap();
+    plain.set_read_timeout(Some(NO_ANSWER)).unwrap();
     // The door refuses this client after the first 60 bytes and closes with the rest of the request
     // unread, which resets the connection: a reset or broken pipe on this write is that refusal.
     if let Err(err) = writeln!(plain, "{request}") {
@@ -273,6 +274,7 @@ fn the_listener_gives_its_token_to_no_one() {
         format!("makiba-test-endpoint-probe {}\n", "a".repeat(32)),
     ] {
         let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(NO_ANSWER)).unwrap();
         s.write_all(line.as_bytes()).unwrap();
         let got = String::from_utf8_lossy(&read_answer(&mut s)).into_owned();
         assert!(
@@ -308,12 +310,14 @@ fn the_listener_serves_only_a_client_that_proved_the_token() {
 
     // A request with no challenge.
     let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(NO_ANSWER)).unwrap();
     s.write_all(b"{\"v\":1,\"verb\":\"pending\"}\n").unwrap();
     let got = read_answer(&mut s);
     assert!(got.is_empty(), "{}", String::from_utf8_lossy(&got));
 
     // A challenge, then a wrong proof.
     let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(NO_ANSWER)).unwrap();
     s.write_all(format!("makiba-test-endpoint-probe {}\n", "b".repeat(32)).as_bytes())
         .unwrap();
     s.write_all(format!("makiba-test-endpoint-proof {}\n", "c".repeat(32)).as_bytes())
