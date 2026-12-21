@@ -219,7 +219,7 @@ mod unix_socket {
         ]);
         let out = s.up();
         let said = said(&out);
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
             let created = format!(
                 "approval key: {} (created); its line for .github/acceptance-approvers: {SIGNER}",
                 s.key().display()

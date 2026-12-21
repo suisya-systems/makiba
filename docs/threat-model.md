@@ -168,7 +168,7 @@ Not measured:
 
 - **Refusal counts.** No count of refusals is recorded in this repository. makiba counts the refusals of its agent-program hooks per line (`makiba holder-cost`), but no reading of it is recorded here; the refusals of the door and of the git hooks have no count per line yet (#1709, in the backlog).
 - **The current versions.** No measurement above was taken on the base version makiba now pins (0.1.22), or on an agent program newer than 2.1.330.
-- **macOS.** Not measured.
+- **macOS.** Not measured. From reading only, two checks of `makiba up` are weaker there. The process behind a socket is told by the last user of the socket, not by its opener, and `up` says so before it uses it. The system may show nothing of the environment of the base's core, and then `up` says that it was not checked and goes on; on Linux a core with a wrong environment is refused.
 - **The secretary's reach.** Not measured: no probe has run from a secretary's launch (#1085).
 - **The network list against a real outside host** (for example that GitHub's hosts are refused to a worker's command): not measured; only the settings are tested.
 - **The agent program's shared temporary folder** from outside the sandbox: not measured (#243).

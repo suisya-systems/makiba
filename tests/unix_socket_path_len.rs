@@ -1,6 +1,8 @@
 //! Issue 946 (docs/design/test-transports.md, B3): the length of a Unix-only test's socket path.
-//! A path over sun_path's 107 bytes fails with a message naming the path and its length; under a
-//! TMPDIR of 56 bytes, the longest stand-in core socket path the helper makes is 104 bytes.
+//! A path over the platform's sun_path limit (107 bytes on Linux, 103 on macOS; Issue 974) fails
+//! with a message naming the path and its length, and so do the sockets makiba itself opens;
+//! under a TMPDIR of 56 bytes, the longest stand-in core socket path the helper makes is 104
+//! bytes (a case run off macOS, where 104 is over the limit).
 
 use makiba::base::socket_len::{self, ROOT_MAX, SESSION_MAX, SUN_PATH_MAX};
 use std::os::unix::ffi::OsStrExt;
@@ -18,17 +20,45 @@ fn path_of(bytes: usize) -> PathBuf {
     p
 }
 
+/// The platform's limit, written out here: 107 on Linux (seen), 103 on macOS (from the system's
+/// documentation, not measured here; Issue 974).
+const LIMIT: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+
 #[test]
-fn a_path_over_sun_path_fails_naming_it_and_its_length_and_107_bytes_is_accepted() {
-    assert_eq!(SUN_PATH_MAX, 107);
-    let long = path_of(108);
-    let err = socket_len::check(&long).expect_err("108 bytes must fail");
+fn a_path_over_sun_path_fails_naming_it_and_its_length_and_the_limit_is_accepted() {
+    assert_eq!(SUN_PATH_MAX, LIMIT);
+    let long = path_of(LIMIT + 1);
+    let err = socket_len::check(&long).expect_err("one byte over must fail");
     assert!(err.contains(&long.display().to_string()), "{err}");
-    assert!(err.contains("108 bytes"), "{err}");
-    assert!(err.contains("107"), "{err}");
-    socket_len::check(&path_of(107)).expect("107 bytes fits sun_path");
+    assert!(err.contains(&format!("{} bytes", LIMIT + 1)), "{err}");
+    assert!(err.contains(&LIMIT.to_string()), "{err}");
+    socket_len::check(&path_of(LIMIT)).expect("the limit fits sun_path");
 }
 
+#[test]
+fn the_sockets_makiba_opens_are_checked_and_the_message_says_what_to_do() {
+    let ok_door = path_of(LIMIT);
+    let long_door = path_of(LIMIT + 1);
+    assert_eq!(socket_len::own_sockets_problem(None, None), None);
+    assert_eq!(
+        socket_len::own_sockets_problem(Some(&ok_door), Some(&ok_door)),
+        None
+    );
+    let msg = socket_len::own_sockets_problem(Some(&long_door), None).expect("door too long");
+    assert!(msg.contains("door"), "{msg}");
+    assert!(msg.contains(&long_door.display().to_string()), "{msg}");
+    assert!(msg.contains(&format!("{} bytes", LIMIT + 1)), "{msg}");
+    assert!(msg.contains(&format!("over the {LIMIT} bytes")), "{msg}");
+    assert!(
+        msg.contains("XDG_RUNTIME_DIR") && msg.contains(".makiba-run"),
+        "{msg}"
+    );
+    let msg = socket_len::own_sockets_problem(Some(&ok_door), Some(&long_door))
+        .expect("base socket too long");
+    assert!(msg.contains("base session"), "{msg}");
+}
+
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn the_longest_core_socket_under_a_56_byte_tmpdir_is_104_bytes() {
     assert_eq!(SESSION_MAX, 24);
@@ -62,8 +92,11 @@ fn values_past_the_bounds_are_refused_with_a_clear_message() {
     }
     // A TMPDIR long enough that even a short name passes sun_path fails on the length.
     let root = socket_len::short_root(&path_of(90), 1).unwrap();
-    let err = socket_len::core_socket(&root, "s").expect_err("over 107 bytes");
-    assert!(err.contains("bytes") && err.contains("107"), "{err}");
+    let err = socket_len::core_socket(&root, "s").expect_err("over the limit");
+    assert!(
+        err.contains("bytes") && err.contains(&LIMIT.to_string()),
+        "{err}"
+    );
 }
 
 #[test]

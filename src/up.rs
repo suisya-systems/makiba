@@ -14,9 +14,10 @@
 //! ledger is opened and before the base is started, naming what to run (Issue 418): `up` never stops a core.
 //! A core of another version that the base's own start started (an older server found first,
 //! Issue 382) stops `up` too, before a run is resumed or `makibad` started; the message names the
-//! server's file (Linux) and its version, and the core is left running. So does a core, found
+//! server's file and its version, and the core is left running. So does a core, found
 //! running or started meanwhile by another client, that does not carry the environment the base's
-//! start gives the core (Issue 1236).
+//! start gives the core (Issue 1236). Where the system shows nothing of that environment, which
+//! macOS is reported to do and nobody measured, `up` says so and goes on (Issue 2529).
 
 use crate::agents::version;
 use crate::base::{self, BaseError};
@@ -208,7 +209,7 @@ pub(crate) fn check_git() -> Result<(), Failure> {
 pub(crate) fn check_door_place(verb: &str) -> Result<(), Failure> {
     let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     if set("XDG_RUNTIME_DIR") || set("MAKIBA_DOOR") {
-        return Ok(());
+        return check_socket_lengths();
     }
     Err((
         ErrorKind::Denied,
@@ -221,6 +222,27 @@ pub(crate) fn check_door_place(verb: &str) -> Result<(), Failure> {
             crate::prereq::MKDIR_LINE
         ),
     ))
+}
+
+/// Issue 974: the door's socket and the base's session socket fit `sun_path` on this system
+/// (`socket_len::SUN_PATH_MAX`), else the verb is refused before anything is started. Not asked on
+/// the test transport (the places hold endpoint files) or for the stand-in base.
+fn check_socket_lengths() -> Result<(), Failure> {
+    if crate::transport::test_endpoints_on() {
+        return Ok(());
+    }
+    let door = if crate::cli::door_off() {
+        None
+    } else {
+        crate::cli::door_path()
+    };
+    let session = std::env::var("MAKIBA_BASE_SESSION").unwrap_or_else(|_| "makiba".into());
+    let base_socket = (std::env::var("MAKIBA_BASE").as_deref() != Ok("stub"))
+        .then(|| base::session_socket(&session));
+    match base::socket_len::own_sockets_problem(door.as_deref(), base_socket.as_deref()) {
+        None => Ok(()),
+        Some(m) => Err((ErrorKind::Denied, m)),
+    }
 }
 
 /// Whether a `makibad` holds the lock of the state folder `dir`.
@@ -445,8 +467,12 @@ fn started_other_version(session: &str, found: &str) -> Failure {
 /// (Issue 1236). A core that lacks it and holds no terminal when read is stopped, the base is
 /// started again and the new core judged once more, with a notice to the secretary when it
 /// carries the environment (Issue 1259); any other core that lacks it is refused, and never
-/// stopped.
-fn core_environment(session: &str, the_base: &dyn base::Base, dir: &Path) -> Result<(), Failure> {
+/// stopped. The line for `up` to print, if any (`judged`).
+fn core_environment(
+    session: &str,
+    the_base: &dyn base::Base,
+    dir: &Path,
+) -> Result<Option<String>, Failure> {
     let timeout = Duration::from_secs(10);
     let found = base::core_environment_of(session, timeout);
     let base::CoreEnvironment::Lacks { pid, gaps } = &found else {
@@ -491,33 +517,34 @@ fn core_environment(session: &str, the_base: &dyn base::Base, dir: &Path) -> Res
             }) {
                 keep_notice(dir, "base", NOTICE, std::slice::from_ref(&body), &e);
             }
-            Ok(())
+            Ok(None)
         }
         again => judged(session, again, Some(base::started_in_place_of(pid))),
     }
 }
 
-/// What `up` does with the core's environment as found: goes on when it is carried, says it was
-/// not checked when no process is named, and refuses it otherwise (Issue 1236). `more` is said
-/// after the refusal of a core that lacks it (Issue 1259).
-fn judged(
+/// What `up` does with the core's environment as found: goes on when it is carried; goes on and
+/// prints the line given, that it was not checked, when no process is named or the system showed
+/// nothing of it (Issue 2529); and refuses it otherwise (Issue 1236). `more` is said after the
+/// refusal of a core that lacks it (Issue 1259).
+pub fn judged(
     session: &str,
     found: base::CoreEnvironment,
     more: Option<String>,
-) -> Result<(), Failure> {
+) -> Result<Option<String>, (ErrorKind, String)> {
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "makiba".into());
     let stopped = "`up` stopped there: no run was resumed and makibad was not started";
     match found {
-        base::CoreEnvironment::Carried => Ok(()),
-        base::CoreEnvironment::NoPid => {
-            println!(
-                "base: the environment of the core of session {session} was not checked: no \
-                 process serving {} could be read",
-                base::session_socket(session).display()
-            );
-            Ok(())
+        base::CoreEnvironment::Carried => Ok(None),
+        base::CoreEnvironment::NoPid => Ok(Some(format!(
+            "base: the environment of the core of session {session} was not checked: no process \
+             serving {} could be read",
+            base::session_socket(session).display()
+        ))),
+        base::CoreEnvironment::Withheld { pid } => {
+            Ok(Some(base::environment_withheld(session, pid)))
         }
         base::CoreEnvironment::Lacks { pid, gaps } => {
             let more = more.map(|m| format!("{m} ")).unwrap_or_default();
@@ -613,6 +640,13 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
         None => BaseScan::not_read(),
         Some(_) => base_agents_that_may_read(&dir),
     };
+    // Issue 2529: once, before the first use of the pid of a socket's process: the key step tells
+    // the base's own sockets by it, and the check of the core's environment finds the core by it.
+    if probe.is_some()
+        && let Some(line) = base::socket_process_told(base::process::TOLD_BY)
+    {
+        println!("{line}");
+    }
     let (needs_person, pass) = approval_key(&dir, &scan_base);
     // Issue 664: what needs the person reaches the secretary as a notice and the person as a
     // pending entry, written here, before makibad starts or beside a running one. A failed write
@@ -675,8 +709,10 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
     // Issue 1236: the core that listens now, found running or started by another client meanwhile,
     // must carry the environment the base's start gives the core, which its terminals inherit.
     // Issue 1259: one that lacks it and holds no terminal is stopped and the base started again.
-    if probe.is_some() {
-        core_environment(&session, &*the_base, &dir)?;
+    if probe.is_some()
+        && let Some(line) = core_environment(&session, &*the_base, &dir)?
+    {
+        println!("{line}");
     }
     // Printed only: the app's machine list is the person's (Issue 196). The line is for the app's
     // Windows beside a WSL base, so only there (Issue 1913).
@@ -1542,6 +1578,7 @@ fn operator_key_make() -> Result<(), Failure> {
     let on_base = if std::env::var("MAKIBA_BASE").as_deref() == Ok("stub") {
         Ok(Vec::new())
     } else {
+        say_socket_process_told();
         base_agents_that_may_read_key(&dir, &key).agents
     };
     if let Some(why) = approval_refusal(&dir, &on_base, &lacking_deny(&dir, &key)) {
@@ -1566,6 +1603,14 @@ fn operator_key_make() -> Result<(), Failure> {
 fn say(line: &str) {
     use std::io::Write as _;
     let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+/// The line `up` prints before it uses the pid of a socket's process, for the two verbs that run
+/// the key step's scan by themselves (Issue 2529).
+fn say_socket_process_told() {
+    if let Some(line) = base::socket_process_told(base::process::TOLD_BY) {
+        say(line);
+    }
 }
 
 fn approval_key_make() -> Result<(), Failure> {
@@ -1595,6 +1640,7 @@ fn approval_key_make() -> Result<(), Failure> {
     let on_base = if std::env::var("MAKIBA_BASE").as_deref() == Ok("stub") {
         Ok(Vec::new())
     } else {
+        say_socket_process_told();
         base_agents_that_may_read(&dir).agents
     };
     let scan = approval_refusal(&dir, &on_base, &lacking_deny(&dir, &key));

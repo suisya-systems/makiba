@@ -10,6 +10,7 @@ use std::time::Duration;
 pub mod app;
 pub mod compat;
 mod herdr;
+pub mod process;
 pub mod settings_names;
 pub mod socket_len;
 pub mod stub;
@@ -62,7 +63,7 @@ pub use app::app_register_command;
 
 /// What `makiba up` says when the core that `Base::start` started for `session` runs `found`, not
 /// the pinned release (Issue 382): the versions, the file and pid of the process serving the
-/// socket (Linux), and the way out, naming makiba by `exe`.
+/// socket, and the way out, naming makiba by `exe`.
 pub fn started_other_version(session: &str, found: &str, exe: &str) -> String {
     let server = herdr::server_process(&session_socket(session));
     herdr::started_other_version(session, found, exe, server)
@@ -77,6 +78,9 @@ pub enum CoreEnvironment {
     Lacks { pid: u32, gaps: Vec<String> },
     /// The process `pid` serves the socket, and its environment cannot be read.
     Unreadable { pid: u32, error: String },
+    /// The process `pid` serves the socket, and the system showed nothing of its environment
+    /// (`process::environment`, Issue 2529). No read on Linux answers so.
+    Withheld { pid: u32 },
     /// No process serving the socket could be named.
     NoPid,
 }
@@ -150,21 +154,44 @@ pub fn started_in_place_of(stopped: u32) -> String {
     )
 }
 
-/// The environment of the core listening at `session`'s socket against the one `Base::start`
-/// gives the core. The process is the one the kernel names (`SO_PEERCRED`); where it names none
-/// (a test endpoint), the one the core names (`server.status`). Only Linux shows a process's
-/// environment: on another system no process is named, and nothing is checked.
-pub fn core_environment_of(session: &str, timeout: Duration) -> CoreEnvironment {
-    if !cfg!(target_os = "linux") {
-        return CoreEnvironment::NoPid;
+/// What `makiba up` prints of a core of `session`, served by `pid`, whose environment the system
+/// showed nothing of (Issue 2529): the check was skipped.
+pub fn environment_withheld(session: &str, pid: u32) -> String {
+    format!(
+        "base: the environment of the core of session {session} (pid {pid}) was not checked: this \
+         system showed nothing of it"
+    )
+}
+
+/// What makiba says before it uses the pid of a process that serves a socket, where the system
+/// tells it by a weaker sign than who opened the socket (Issue 2529); `None` where it does not.
+pub fn socket_process_told(by: process::ToldBy) -> Option<&'static str> {
+    match by {
+        process::ToldBy::LastUser => Some(
+            "base: this system tells which process serves a socket by the last user of the \
+             socket, not by its opener; makiba tells the core and the base's other sockets by that",
+        ),
+        process::ToldBy::Opener | process::ToldBy::Nobody => None,
     }
+}
+
+/// The environment of the core listening at `session`'s socket against the one `Base::start`
+/// gives the core. The process is the one the kernel names (`process::peer_pid`); where it names
+/// none (a test endpoint), the one the core names (`server.status`).
+pub fn core_environment_of(session: &str, timeout: Duration) -> CoreEnvironment {
     let socket = session_socket(session);
     let pid = socket_server_pid(&socket)
         .or_else(|| server_status(&socket, timeout).ok().and_then(|s| s.pid));
     let Some(pid) = pid else {
         return CoreEnvironment::NoPid;
     };
-    match herdr::environment_of(pid) {
+    judge_environment(pid, process::environment(pid))
+}
+
+/// What the read `found` of the environment of the core's process `pid` says of it.
+pub fn judge_environment(pid: u32, found: std::io::Result<process::Variables>) -> CoreEnvironment {
+    match found {
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => CoreEnvironment::Withheld { pid },
         Err(e) => CoreEnvironment::Unreadable {
             pid,
             error: e.to_string(),
@@ -332,8 +359,8 @@ pub fn session_socket(session: &str) -> PathBuf {
     session_socket_in(&socket_place(), session)
 }
 
-/// The process serving the Unix socket `socket`, by its pid (`SO_PEERCRED`, Linux only; nothing
-/// is sent). `None` when nothing listens, or it cannot be read.
+/// The process serving the Unix socket `socket`, by its pid, as the system tells it
+/// (`process::TOLD_BY`: on macOS the socket's last user; nothing is sent). `None` when nothing listens, or it cannot be read.
 pub fn socket_server_pid(socket: &Path) -> Option<u32> {
     herdr::server_process(socket).map(|(pid, _)| pid)
 }

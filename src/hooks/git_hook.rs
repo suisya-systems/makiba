@@ -613,6 +613,7 @@ pub fn main(name: &str, args: &[String]) -> ExitCode {
 pub const FLAG_HOOK: &str = "prepare-commit-msg";
 
 /// The line the flag check holds.
+#[cfg(target_os = "linux")]
 const FLAG_LINE: crate::lines::Id = crate::lines::L_K3;
 
 /// git commit's short options that take a value (required `m F C c t`, stuck-optional `S u`):
