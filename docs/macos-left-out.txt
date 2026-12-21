@@ -840,20 +840,6 @@ tests.test_acceptance_side_language_2272 test_an_existing_ruby_spec_kept_beside_
 tests.test_acceptance_side_language_2272 test_the_main_mode_still_refuses_a_ruby_spec
 tests.test_ci_test_commit_scope test_scope_answers_true_with_the_targets_at_a_test_commit_head
 
-[#2550] the real base's test place lies in macOS's long temporary folder, so its socket path is over the system's 103 bytes
-makiba::base_compat every_use_is_in_the_definition
-makiba::base_fixture a_run_leaves_the_persons_folders_as_they_were
-makiba::base_fixture a_terminal_prints_a_line_which_is_read_and_then_ended
-makiba::base_fixture dropping_the_fixture_removes_the_place
-makiba::base_fixture two_fixtures_alive_at_once_do_not_share_a_base
-makiba::fake_agent a_lone_esc_refuses_a_prompt
-makiba::fake_agent a_script_of_working_blocked_done_is_seen_in_order_through_get
-makiba::fake_agent keys_sent_to_a_scripted_dialog_arrive_in_the_record_file_in_order
-makiba::real_base_wire a_send_to_a_terminal_in_the_wrong_status_is_refused_with_its_kind
-makiba::real_base_wire events_subscribe_sends_a_snapshot_then_notices_and_heartbeats
-makiba::real_base_wire hello_answers_the_pinned_version_and_generation_and_refuses_another_generation
-makiba::real_base_wire the_terminal_methods_answer_in_the_shapes_makiba_reads
-
 [#2551] the test makes a file whose name is not UTF-8, and the file system refuses that name (error 92)
 makiba daemon::deps_fetch::tests::the_changed_lock_files_are_read_in_one_call
 makiba daemon::landing::tests::paths_git_would_quote_are_read_and_matched
