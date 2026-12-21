@@ -332,7 +332,13 @@ fn a_git_apply_that_makes_a_new_file_passes_only_with_a_file_tools_bytes() {
     assert_eq!(out.code, 0, "the Write's bytes are put back: {out:?}");
     assert_eq!(r.read("m.txt"), "made\n");
     // Put back from a file tool's bytes, it is held as a file the Write tool made.
-    let out = r.bash("sed -i 's/made/sed/' m.txt");
+    // GNU's `-i` takes no suffix word, macOS's takes one (here empty).
+    let sed = if cfg!(target_os = "macos") {
+        "sed -i '' 's/made/sed/' m.txt"
+    } else {
+        "sed -i 's/made/sed/' m.txt"
+    };
+    let out = r.bash(sed);
     assert_eq!(out.code, 2, "a later Bash change of it is refused: {out:?}");
     assert_eq!(r.read("m.txt"), "made\n");
     assert!(!r.stopped());
