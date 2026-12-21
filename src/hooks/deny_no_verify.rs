@@ -514,7 +514,11 @@ mod tests {
             assert!(check_code_run(&bash(&push)).is_err(), "{push}");
             // The worker's commit flag is git's prepare-commit-msg's, on Linux and on macOS.
             let commit = format!("git commit {f} -m x");
-            assert!(check_code_run(&bash(&commit)).is_ok(), "{commit}");
+            assert_eq!(
+                check_code_run(&bash(&commit)).is_ok(),
+                cfg!(any(target_os = "linux", target_os = "macos")),
+                "{commit}"
+            );
         }
         for c in [
             "git commit --mes '-n'",
