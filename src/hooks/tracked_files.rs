@@ -40,7 +40,8 @@
 //! (`<call>.<n>`, with the field `call`), registered, posted and replaced together. The bytes it
 //! leaves are not computed: they are certified only when the call succeeded with no Bash call in
 //! its span, it wrote the path, and they differ from the bytes before it; an Update's or a Move's
-//! with the file it started from as the source, as an Edit's.
+//! with the file it started from as the source, as an Edit's. A patch is refused while another call
+//! that changes one of its paths is in flight, so neither certifies the other's bytes.
 //!
 //! Choices of the build, inside the approved design: a forbidden path stops the run when its own
 //! index or HEAD-tree entry changed during the batch (the change may have been staged or
@@ -1875,7 +1876,7 @@ fn register(p: &Places, call: &str, recs: Vec<Rec>) -> Result<(), Fail> {
 
 /// Issue 2517: the records of the `apply_patch` call `name`, one per path its patch changes, from
 /// the fields `base` every record has. A patch that is not in the accepted form, or that names a
-/// path outside the worktree, is refused.
+/// path outside the worktree or one that another call in flight changes, is refused.
 fn patch_recs(
     p: &Places,
     payload: &Value,
@@ -1904,8 +1905,11 @@ fn patch_recs(
         .any(|r| r.tool() == "Bash" && !r.b("judged"));
     let bash_open = inflight.iter().any(|r| r.tool() == "Bash");
     let mut out = Vec::new();
+    let mut given_up = Vec::new();
     for (n, t) in targets.iter().enumerate() {
-        let (Some(_), Some(_), Some(file)) = (rel(&t.stands), rel(&t.lands), rel(t.file())) else {
+        let (Some(stands), Some(lands), Some(file)) =
+            (rel(&t.stands), rel(&t.lands), rel(t.file()))
+        else {
             return Err(Fail::Refuse(refusal(
                 call,
                 format!(
@@ -1914,6 +1918,25 @@ fn patch_recs(
                 ),
             )));
         };
+        // Two calls that may change one path at once: neither could tell its bytes from the
+        // other's. A stale one, whose end was never seen, gives the path up instead.
+        for r in inflight.iter().filter(|r| {
+            r.is_file_tool()
+                && r.call() != name
+                && [&stands, &lands].iter().any(|p| r.s("file") == p.as_str())
+                && !refused(&p.dir, r)
+        }) {
+            if !r.b("stale") {
+                return Err(Fail::Refuse(refusal(
+                    call,
+                    format!(
+                        "another call that changes {} is still running, and nothing of the patch ran; send it again once that call has ended (a call whose end was not seen holds the file for at most a minute)",
+                        t.name
+                    ),
+                )));
+            }
+            given_up.push(r);
+        }
         let mut v = base.clone();
         v["call"] = json!(name);
         v["writes"] = json!(t.writes);
@@ -1934,6 +1957,12 @@ fn patch_recs(
             name: format!("{name}.{n}"),
             v,
         });
+    }
+    for r in given_up {
+        let mut v = r.v.clone();
+        v["given_up"] = json!(true);
+        let name = r.name.clone();
+        write_rec(&p.dir, INFLIGHT, &Rec { name, v })?;
     }
     Ok(out)
 }
@@ -2161,9 +2190,11 @@ fn note_after(
                     // from content the push does not let through.
                     let bash_near = rec.b("bash_seen") || rec.b("bash_open");
                     // Issue 2517: a patch that left a path as it was vouches for nothing there, nor
-                    // for what stands where it removed a file.
+                    // for what stands where it removed a file, nor for a path it gave up to a later
+                    // patch.
                     let by_patch = rec.tool() == apply_patch::TOOL;
-                    let untouched = by_patch && (!rec.b("writes") || rec.s("before") == raw);
+                    let untouched = by_patch
+                        && (!rec.b("writes") || rec.s("before") == raw || rec.b("given_up"));
                     if succeeded && (matches || !bash_near) && tool != "NotebookEdit" && !untouched
                     {
                         let clean = clean_id(p, &rel, bytes)?;

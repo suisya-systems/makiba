@@ -1964,6 +1964,10 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/apply_patch_hooks_2517.rs",
                 func: None,
             },
+            Holder::Test {
+                file: "tests/apply_patch_overlap_2517.rs",
+                func: None,
+            },
         ],
     },
     Entry {
