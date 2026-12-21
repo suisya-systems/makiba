@@ -195,6 +195,14 @@ pub fn short_tmp() -> PathBuf {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => panic!("cannot make {}: {e}", own.display()),
         }
+        // Only a folder of this user, not a link, that others cannot write is used.
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(&own).expect("read the short folder");
+        assert!(
+            meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0,
+            "{} is not a folder of this user that others cannot write",
+            own.display()
+        );
         own
     } else {
         std::env::temp_dir()
