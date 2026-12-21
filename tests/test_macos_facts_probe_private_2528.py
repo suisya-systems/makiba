@@ -95,6 +95,37 @@ def test_a_home_that_is_not_there_is_not_named(probe, dry, home):
     silent(out)
 
 
+@pytest.mark.parametrize("name", ["a$(touch ran)", "a`touch ran`", "a$PATH", 'a"b', "a'b", "a\\b", "a\nb"])
+def test_a_home_whose_path_would_be_read_as_code_is_refused(probe, name):
+    home = probe.tmp / name
+    home.mkdir()
+    run = probe(HOME=str(home))
+    out = run.communicate(timeout=60)[0]
+    assert run.returncode == 2 and "precondition-failed" in out, out
+    assert name not in out and list(home.iterdir()) == []
+
+
+def test_a_codex_folder_with_a_quote_makes_no_profile(probe):
+    folder = probe.tmp / 'a"b'
+    folder.mkdir()
+    (folder / "auth.json").write_text(SECRET)
+    ran = '{"type":"command_execution","aggregated_output":"marker-2528"}'
+    codex = f"""case "$*" in *--help*) exit 0 ;; esac; echo '{ran}'"""
+    run = probe("--part", "2", programs={"codex": codex}, CODEX_HOME=str(folder))
+    out = run.communicate(timeout=60)[0]
+    assert "part2/codex/outside: YES" in out and "part2/codex/inside: NOT-RUN" in out, out
+    silent(out)
+
+
+def test_the_hook_holds_no_path_and_runs_in_a_home_with_a_space(probe):
+    assert "../../given/read.pl" in PROBE.read_text()
+    home = probe.tmp / "with space"
+    home.mkdir()
+    run = probe(programs={"seatbelt": 'shift 2; exec "$@"'}, HOME=str(home))
+    out = run.communicate(timeout=60)[0]
+    assert run.returncode == 0 and "git-from-hook-outside: NOT-JUDGED (known words in its output: not macOS;)" in out, out
+
+
 def test_a_dry_run_does_not_print_the_value_of_tmpdir(probe):
     folder = probe.tmp / "acct-1234"
     folder.mkdir()

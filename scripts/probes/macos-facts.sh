@@ -340,7 +340,8 @@ git_hook() {
   "$@" init -q --template= "$repo" >/dev/null && mkdir -p "$repo/.git/hooks"
   set -- "$@" -C "$repo" -c core.hooksPath="$repo/.git/hooks" -c commit.gpgSign=false \
     -c user.name=probe -c user.email=probe@example.invalid commit -q --allow-empty -m argmark-2528
-  printf '#!/bin/sh\n%s "%s" "$PPID" git > "%s" 2>&1\n' "$PERL" "$SCRATCH/given/read.pl" "$SCRATCH/work/hook.txt" > "$repo/.git/hooks/pre-commit"
+  # git runs a hook in the top folder of the repository, so the hook needs no path of the home.
+  printf '%s\n' '#!/bin/sh' '/usr/bin/perl ../../given/read.pl "$PPID" git > ../hook.txt 2>&1' > "$repo/.git/hooks/pre-commit"
   chmod 700 "$repo/.git/hooks/pre-commit"
   for f in outside named masked; do
     rm -f "$SCRATCH/work/hook.txt"
@@ -409,6 +410,7 @@ said() { echo "exit $1$([ "$1" -eq 142 ] && echo ', out of time'); $(known < "$S
 
 rules_for() { # the rules that let a program's own files be read: its link, its file, its install
   local real root; real=$(real_path "$1")
+  case "$1$real" in *[\"\\]*) return ;; esac   # no rule from a path that would end its own quotes
   case "$real" in
     */node_modules/*) root=${real%%/node_modules/*}/node_modules ;;
     */bin/node) root=$(dirname "$(dirname "$real")") ;;
@@ -446,6 +448,7 @@ codex_part() {
     || { result codex/inside NOT-RUN "the control outside failed"; return; }
   login=${CODEX_HOME:-$HOME/.codex}/auth.json
   [ -f "$login" ] || { result codex/inside NOT-RUN "codex keeps its login in no auth.json"; return; }
+  case "$login$(real_path "$login")" in *[\"\\]*) result codex/inside NOT-RUN "the path of codex's folder has a quote in it"; return ;; esac
   # A link, not a copy; the boundary lets it be read only. The run outside has just renewed it if due.
   mkdir -p "$SCRATCH/work/home/.codex"
   ln -s "$login" "$SCRATCH/work/home/.codex/auth.json"
@@ -562,6 +565,8 @@ main() {
 STOP=""
 trap 'STOP=1' INT TERM HUP
 HOME=$(cd "${HOME:-/none}" 2>/dev/null && pwd -P) || stop_early "the home folder cannot be entered"
+# The path goes into sandbox-exec profiles, so it may hold nothing a profile reads as its own.
+case "$HOME" in *[!A-Za-z0-9/._@\ +-]*) stop_early "the home's path has a character this script does not take" ;; esac
 BASE=$HOME
 [ "$DRY" != 1 ] || BASE=${TMPDIR:-/tmp}   # a dry run prints the folder, so it is not in the home
 SCRATCH=$(trap '' INT TERM HUP; mktemp -d "${BASE%/}/makiba-probe.XXXXXX" 2>/dev/null) \
