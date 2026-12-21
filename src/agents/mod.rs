@@ -360,17 +360,36 @@ fn fake_from_env() -> Option<fake::Fake> {
 
 /// `<share>/makiba`, the entry point the role hooks run (spec section 2): a link to this binary.
 /// A link to another file is pointed here; a file that is not a link is the person's and is kept.
+///
+/// The hooks of agents launched before run it meanwhile, and Claude Code lets a tool call go on
+/// when its hook's program is missing, so a link is never removed first (Issue 2581): the new one
+/// is made beside it and renamed over it. rename(2) replaces the name in one step and acts on the
+/// link, not on the file it leads to (on macOS by its manual page, not measured). A failure leaves
+/// the old link.
 pub fn link_entry_point() -> io::Result<()> {
+    use std::os::unix::fs::symlink;
     let exe = crate::daemon::exe::started_path()
         .ok_or_else(|| io::Error::other("cannot tell the path of its own executable"))?;
-    let link = crate::cli::share_dir().join("makiba");
+    let share = crate::cli::share_dir();
+    let link = share.join("makiba");
     match std::fs::symlink_metadata(&link) {
         Ok(m) if !m.file_type().is_symlink() => return Ok(()),
         Ok(_) if std::fs::read_link(&link).is_ok_and(|t| t == exe) => return Ok(()),
-        Ok(_) => std::fs::remove_file(&link)?,
-        Err(_) => std::fs::create_dir_all(crate::cli::share_dir())?,
+        Ok(_) => {}
+        Err(_) => {
+            std::fs::create_dir_all(&share)?;
+            return symlink(exe, link);
+        }
     }
-    std::os::unix::fs::symlink(exe, link)
+    // A name no earlier process left behind: `symlink` refuses one that is there.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let fresh = share.join(format!("makiba.{}.{nanos}.new", std::process::id()));
+    symlink(exe, &fresh)?;
+    std::fs::rename(&fresh, &link).inspect_err(|_| {
+        let _ = std::fs::remove_file(&fresh);
+    })
 }
 
 /// `name` as `PATH` finds it, as `makiba up` runs it, made absolute: the agent starts in its
