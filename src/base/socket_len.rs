@@ -11,9 +11,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-/// The bytes a socket path may have on Linux: `sun_path` is 108 bytes with the closing NUL.
-/// (Other systems allow fewer: 103 on macOS.)
-pub const SUN_PATH_MAX: usize = 107;
+/// The bytes a socket path may have on this system, without the closing NUL. Linux: `sun_path` is
+/// 108 bytes, so 107 (seen on Linux). macOS: `sun_path` is 104 bytes, so 103; this rests on the
+/// system's `<sys/un.h>` documentation and was not measured here (Issue 974). Other systems keep
+/// the Linux value; none is claimed for them.
+pub const SUN_PATH_MAX: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
 /// The longest session name `core_socket` accepts.
 pub const SESSION_MAX: usize = 24;
 /// The largest `n` of a short root `<tmp>/m/<n>`.
@@ -29,6 +31,28 @@ pub fn check(path: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// What is wrong with the sockets makiba itself opens (outside the tests): `None` when each path
+/// given fits `sun_path`, else a message that names the path, its length and what to do. `door` is
+/// the door's socket (`None` when it is off), `base` the base's session socket (`None` for the
+/// stand-in base). Used by `makiba up` and `makiba base upgrade`, before anything is started.
+pub fn own_sockets_problem(door: Option<&Path>, base: Option<&Path>) -> Option<String> {
+    let too_long = |what: &str, path: &Path| {
+        let len = path.as_os_str().as_bytes().len();
+        (len > SUN_PATH_MAX).then(|| {
+            format!(
+                "the {what} socket {} would be {len} bytes, over the {SUN_PATH_MAX} bytes a Unix \
+                 socket path may have on this system (sun_path); nothing was started. Set \
+                 XDG_RUNTIME_DIR to a shorter folder only you can read (for example \
+                 $HOME/.makiba-run, made with mkdir -p -m 700), open a new login shell and run \
+                 makiba again from there",
+                path.display()
+            )
+        })
+    };
+    door.and_then(|p| too_long("door", p))
+        .or_else(|| base.and_then(|p| too_long("base session", p)))
 }
 
 /// The short root `<tmp>/m/<n>`; nothing is made. Refuses `n` over 9999.
