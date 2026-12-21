@@ -24,7 +24,12 @@ REPORTS = [f"target/nextest/ci/{f}" for f in ("list.json", "junit.xml", "pytest.
 CLIPPY = "cargo clippy --locked --all-targets -- -D warnings"
 SUITE = "MAKIBA_TEST_REAL_BASE=1 cargo nextest run --locked --profile ci --no-fail-fast || status=$?"
 LIST = 'cargo nextest list --locked --profile ci --message-format json > "$dir/list.json"'
-PYTEST = 'python3 -m pytest -q tests --junitxml="$dir/pytest.xml" || status=$?'
+# Prints what a passing test says (Issue 2529); the suite judges the same tests.
+FACTS = (
+    "cargo nextest run --locked --no-fail-fast --success-output immediate --test process_facts_2529"
+    " || [ $? -eq 100 ]"
+)
+PYTEST ='python3 -m pytest -q tests --junitxml="$dir/pytest.xml" || status=$?'
 VERDICT = "Verdict by the list of what cannot pass on macOS yet"
 NEGATIVE = "The real base is what ran (a missing hc must fail the fixture)"
 WIRE = "makiba::real_base_wire"
@@ -109,6 +114,7 @@ def problems(text):
         at("clippy", CLIPPY),
         at("the suite", SUITE),
         at("the suite's list", LIST),
+        at("what macOS shows of a process", FACTS),
         at("the doctests", "cargo test --locked --doc"),
         at("the Python tests", PYTEST),
     ]

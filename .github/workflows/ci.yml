@@ -702,6 +702,12 @@ jobs:
           df -h .
           cargo nextest list --locked --profile ci --message-format json > "$dir/list.json"
           [ "$status" -eq 100 ] || exit "$status"
+      - name: What macOS shows of another process
+        # nextest hides what a passing test prints, and process_facts_2529 says there whether macOS
+        # shows the environment of a started process (Issue 2529). The suite judges its tests.
+        if: ${{ !cancelled() }}
+        run: |
+          cargo nextest run --locked --no-fail-fast --success-output immediate --test process_facts_2529 || [ $? -eq 100 ]
       - name: The real base is what ran (a missing hc must fail the fixture)
         # As in real-base-shard.
         if: ${{ !cancelled() }}
