@@ -75,11 +75,19 @@ def test_no_words_of_another_program_are_printed(probe):
 def test_a_wrapper_of_a_system_command_gets_no_words_out(probe, part):
     talks = f"echo '{SECRET}'; echo '{SECRET}' >&2"
     programs = {name: talks for name in ("sw_vers", "sysctl", "date", "xcode-select", "xcrun")}
-    programs["uname"] = f'case "$1" in -s) echo Darwin ;; *) {talks} ;; esac'
+    programs["uname"] = f'case "$1" in -s) echo Darwin; echo "{SECRET}" >&2 ;; *) {talks} ;; esac'
+    # Those the script calls before its filter starts and after it ends, on stderr.
+    for name in ("mktemp", "ps", "awk", "id", "sleep", "rm"):
+        programs[name] = f"echo '{SECRET}' >&2; PATH=/usr/bin:/bin exec {name} \"$@\""
     run = probe("--part", part, programs=programs)
     out = run.communicate(timeout=100)[0]
     assert run.returncode == 0 and "SUMMARY" in out, out
     silent(out)
+
+
+def test_a_number_inside_other_words_is_no_version_of_the_system(probe):
+    out = probe(programs={"sw_vers": "echo ACCOUNT_ID=1234.5678"}).communicate(timeout=100)[0]
+    assert "macOS: not read (not read)" in out and "1234" not in out, out
 
 
 @pytest.mark.parametrize(

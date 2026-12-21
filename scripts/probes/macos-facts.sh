@@ -40,6 +40,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 case "$PART" in 1|2) ;; *) usage >&2; exit 2 ;; esac
+exec 2>/dev/null   # no error text of a program called below reaches the terminal unread
 DRY=${PROBE_DRY_RUN:-}
 SEATBELT=${PROBE_SANDBOX_EXEC:-/usr/bin/sandbox-exec}   # the variable is for the test's stand-in
 PERL=/usr/bin/perl
@@ -74,7 +75,7 @@ shaped() { local s; s=$(grep -Ex "$1" | head -n 1); echo "${s:-not read}"; }
 # The words processors are named with ("Stand-in" is the test's); any other word drops the name.
 BRAND='Apple|VirtualApple|[AM][0-9]{1,2}|Pro|Max|Ultra|\(Virtual\)|Intel\(R\)|Core\(TM\)2?|Xeon\(R\)|Duo|Quad|Gold|Silver|Platinum'
 BRAND="$BRAND|i[3579]-[0-9]{3,5}[A-Z]{0,2}[0-9]?|m[357]-[0-9A-Z]{4,5}|[EW][357]?-[0-9]{4,5}[A-Z]?|[0-9]{4}[A-Z]?|v[0-9]|CPU|@|[0-9.]{1,5}GHz|Stand-in"
-os_name() { echo "macOS: $(sw_vers -productVersion | version) ($(sw_vers -buildVersion | shaped '[0-9]{2}[A-Z][0-9]{1,5}[a-z]?'))"; }
+os_name() { echo "macOS: $(sw_vers -productVersion | shaped '[0-9]{2}(\.[0-9]{1,2}){0,2}') ($(sw_vers -buildVersion | shaped '[0-9]{2}[A-Z][0-9]{1,5}[a-z]?'))"; }
 
 result() { echo "RESULT part$PART/$1: $2${3:+ ($3)} [$CPU]"; }
 
