@@ -480,6 +480,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.via",
     "$.waiting",
     "$.waits_for",
+    "$.waits_for_round",
     "$.waits_on",
     "$.waits_tasks",
     "$.watch_id",

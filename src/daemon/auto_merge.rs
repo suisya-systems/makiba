@@ -29,6 +29,12 @@
 //! once per newest such entry (`tests_idem`), under every other condition above. Issue 2406: the
 //! person's yes to the `tests` stop makibad wrote for that head (the gate's `tests_answer`, the
 //! newest answer of the pull request) counts the same; a no or another head asks nothing.
+//!
+//! A head whose newest request the gate refused until a diff round reads it (Issue 2511: the
+//! `acceptance_gate` record's `waits_for_round`) is asked for again once its worker reported done
+//! after that refusal, naming no newer head: once per such report (`round_idem`), under every other
+//! condition above. Where the round passed the gate allows it; where it did not, or never ran, the
+//! gate stops it as it did before, so no such refusal waits for good.
 
 use super::door::{self, Door};
 use super::prwatch::ReadyCounted;
@@ -91,6 +97,12 @@ pub(super) fn tests_idem(repo: &str, pr: i64, head: &str, entry: i64) -> String 
     format!("{}#tests-{entry}", idem(repo, pr, head, None))
 }
 
+/// Issue 2511: the idem of makibad's request of `head` of `repo#pr` asked again because its worker
+/// reported done (`report`, the `worker_reported` event) after a refusal that waited for a round.
+pub(super) fn round_idem(repo: &str, pr: i64, head: &str, report: i64) -> String {
+    format!("{}#round-{report}", idem(repo, pr, head, None))
+}
+
 /// `MAKIBA_AUTO_MERGE_AFTER_MS`, read once at start.
 pub fn after_from_env() -> Duration {
     std::env::var(AFTER_ENV)
@@ -116,6 +128,19 @@ pub(super) struct Waiting {
     /// Issue 2252: the `tests_edited` refusal a yes now covers, when the head is asked for again
     /// after it.
     pub after_tests: Option<TestsYes>,
+    /// Issue 2511: the refusal that waited for a diff round, when the head is asked for again
+    /// after its worker's done report.
+    pub after_round: Option<RoundReported>,
+}
+
+/// Issue 2511: a refusal of the gate that waited for a diff round of the head, and the done report
+/// that followed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RoundReported {
+    /// The refusal's `acceptance_gate` record.
+    pub gate: i64,
+    /// The report's `worker_reported` event: the request's idem names it.
+    pub report: i64,
 }
 
 /// Issue 2252: a refusal of the gate for edited tests that the yes to pending entries covers.
@@ -385,6 +410,64 @@ fn tests_yes_due(
         entries,
         paths,
     }))
+}
+
+/// Issue 2511: the refusal of `head` of `repo#pr` that waited for a diff round, once its worker has
+/// had its turn: the head's newest `merge` judgement (`record`, when given) has `waits_for_round`,
+/// the newest report of `task` came after it and says done, with the run in review, and makibad
+/// has not asked on that report. A report that names another head, not held at origin already
+/// (`head_covered`), asks nothing: that head is still to be pushed. Whatever the round gave, the
+/// gate judges again: it allows a head that is read, and stops one that is not.
+fn round_due(
+    c: &Connection,
+    task: &str,
+    (repo, pr, head): (&str, i64, &str),
+    record: Option<i64>,
+) -> Result<Option<RoundReported>> {
+    let row: Option<(i64, bool)> = c
+        .query_row(
+            "SELECT id, json_type(payload_json, '$.waits_for_round') IS 'true' FROM events
+             WHERE kind = 'acceptance_gate'
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2
+               AND lower(json_extract(payload_json, '$.head')) = lower(?3)
+               AND json_extract(payload_json, '$.via') = 'merge'
+               AND (?4 IS NULL OR id = ?4)
+             ORDER BY id DESC LIMIT 1",
+            params![repo, pr, head, record],
+            |q| q.try_into(),
+        )
+        .optional()?;
+    let Some((gate, true)) = row else {
+        return Ok(None);
+    };
+    let newest: Option<(i64, String)> = c
+        .query_row(
+            "SELECT e.id, e.payload_json FROM events e JOIN runs r ON r.id = e.run_id
+             WHERE r.task_id = ?1 AND r.status = 'review' AND e.kind = 'worker_reported'
+             ORDER BY e.id DESC LIMIT 1",
+            [task],
+            |q| q.try_into(),
+        )
+        .optional()?;
+    let Some((report, payload)) = newest.filter(|(id, _)| *id > gate) else {
+        return Ok(None);
+    };
+    let payload: Value = serde_json::from_str(&payload).unwrap_or_default();
+    let newer_head = payload["head"]
+        .as_str()
+        .is_some_and(|h| !h.eq_ignore_ascii_case(head))
+        && payload["head_covered"] != json!(true);
+    if payload["state"] != json!("done") || newer_head {
+        return Ok(None);
+    }
+    let asked: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'merge' AND actor = 'makibad'
+           AND idem = ?1)",
+        [round_idem(repo, pr, head, report)],
+        |q| q.get(0),
+    )?;
+    Ok((!asked).then_some(RoundReported { gate, report }))
 }
 
 /// Issue 2406: the newest `tests` stop makibad wrote for `repo#pr` on the run of `task`, when the
@@ -760,12 +843,13 @@ pub(super) fn waiting(
     head: &str,
     after_gate: Option<i64>,
 ) -> Result<Option<Waiting>> {
-    waiting_after(c, repo, pr, head, after_gate, None)
+    waiting_after(c, repo, pr, head, after_gate, None, None)
 }
 
-/// `waiting`, with the record a request asked again after a merge-order wait (`after_gate`) or
-/// after a `tests_edited` refusal a yes covers (`after_tests`, Issue 2252) names: the door's
-/// final transaction of makibad's request.
+/// `waiting`, with the record a request asked again after a merge-order wait (`after_gate`),
+/// after a `tests_edited` refusal a yes covers (`after_tests`, Issue 2252) or after a refusal
+/// that waited for a diff round (`after_round`, Issue 2511) names: the door's final transaction
+/// of makibad's request.
 pub(super) fn waiting_after(
     c: &Connection,
     repo: &str,
@@ -773,13 +857,15 @@ pub(super) fn waiting_after(
     head: &str,
     after_gate: Option<i64>,
     after_tests: Option<i64>,
+    after_round: Option<i64>,
 ) -> Result<Option<Waiting>> {
-    waiting_in(
-        c,
-        &super::prwatch::followed(c, None)?,
-        (repo, pr, head),
-        after_gate,
-        after_tests,
+    let follows = super::prwatch::followed(c, None)?;
+    let of = (repo, pr, head);
+    Ok(
+        match judge_in(c, &follows, of, after_gate, after_tests, after_round)? {
+            Judged::Waits(wt) => Some(wt),
+            _ => None,
+        },
     )
 }
 
@@ -793,7 +879,7 @@ fn waiting_in(
     after_tests: Option<i64>,
 ) -> Result<Option<Waiting>> {
     Ok(
-        match judge_in(c, follows, (repo, pr, head), after_gate, after_tests)? {
+        match judge_in(c, follows, (repo, pr, head), after_gate, after_tests, None)? {
             Judged::Waits(wt) => Some(wt),
             _ => None,
         },
@@ -817,6 +903,7 @@ fn judge_in(
     (repo, pr, head): (&str, i64, &str),
     after_gate: Option<i64>,
     after_tests: Option<i64>,
+    after_round: Option<i64>,
 ) -> Result<Judged> {
     let Some(f) = follows
         .iter()
@@ -845,7 +932,15 @@ fn judge_in(
         return Ok(Judged::No);
     }
     let of = (f.repo.as_str(), pr, head);
+    let mut round = None;
     let (after_gate, again, after_tests) = if !requested(c, &f.repo, pr, head)? {
+        (None, None, None)
+    } else if after_round.is_some() {
+        // Issue 2511: a request that follows such a refusal is that refusal's or nothing.
+        round = round_due(c, &f.task, of, after_round)?;
+        if round.is_none() {
+            return Ok(Judged::No);
+        }
         (None, None, None)
     } else if after_tests.is_some() {
         // Issue 2252: a request that follows a `tests_edited` refusal is that refusal's or nothing.
@@ -868,7 +963,13 @@ fn judge_in(
                             again: a,
                         });
                     }
-                    None => return Ok(Judged::No),
+                    None => {
+                        round = round_due(c, &f.task, of, None)?;
+                        if round.is_none() {
+                            return Ok(Judged::No);
+                        }
+                        (None, None, None)
+                    }
                 },
             },
         }
@@ -888,6 +989,7 @@ fn judge_in(
         after_gate,
         again,
         after_tests,
+        after_round: round,
     }))
 }
 
@@ -964,6 +1066,7 @@ fn failed_waiting_in(
         after_gate: None,
         again: None,
         after_tests: None,
+        after_round: None,
     }))
 }
 
@@ -1276,7 +1379,8 @@ impl AutoMerge {
             if self.running.contains_key(&key) {
                 continue;
             }
-            let waiting = match judge_in(w.conn(), &follows, (&f.repo, f.pr, &head), None, None)? {
+            let of = (f.repo.as_str(), f.pr, head.as_str());
+            let waiting = match judge_in(w.conn(), &follows, of, None, None, None)? {
                 Judged::Waits(wt) => Some(wt),
                 Judged::Spent { task, again } => {
                     spent(w, &task, &f.repo, f.pr, &head, &again)?;
@@ -1347,6 +1451,11 @@ impl AutoMerge {
                 auto["tests_yes"] = json!(t.entry);
                 auto["tests_entries"] = json!(t.entries);
                 auto["tests_paths"] = json!(t.paths);
+            }
+            // Issue 2511: nor here, the worker's report did.
+            if let Some(r) = &wt.after_round {
+                auto["after_round"] = json!(r.gate);
+                auto["round_report"] = json!(r.report);
             }
             if let Some(id) = wt.after_gate {
                 if self
@@ -1494,6 +1603,8 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
     };
     // A head of a failed acceptance is not asked for again after a merge-order wait.
     let waits = status == "refused" && r["waits"] == json!(true) && !auto["approvable"].is_i64();
+    // Issue 2511: refused until a diff round of the worker reads the head.
+    let round = status == "refused" && r["waits_for_round"] == json!(true);
     let answer = match status.as_str() {
         "accepted" => {
             // Issue 1499: what the gate showed without asking.
@@ -1515,6 +1626,11 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
         ),
         "refused" if waits => format!(
             "The gate refused it ({}): {}. It waits for the pull requests it names, and makibad asks again once they are gone: nothing to do, and nothing to ask the person.",
+            text(&verdict),
+            text(&reason)
+        ),
+        "refused" if round => format!(
+            "The gate refused it ({}): {}. It waits for the worker's diff round at that head, and makibad asks again once the worker has reported done: nothing to ask the person.",
             text(&verdict),
             text(&reason)
         ),
@@ -1560,6 +1676,9 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
             list(&auto["tests_paths"]),
             list(&auto["tests_entries"])
         )
+    } else if auto["after_round"].is_i64() {
+        "the gate refused that head until a diff round reads it, and its worker has reported done since"
+            .to_string()
     } else if auto["approvable"].is_i64() {
         "its CI failed in acceptance alone, and every acceptance-check line of its log is approvable"
             .to_string()
