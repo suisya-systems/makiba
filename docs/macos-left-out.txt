@@ -901,8 +901,5 @@ makiba base::herdr::events::tests::a_subscription_yields_a_snapshot_then_events_
 makiba::close_step_slow a_close_held_at_one_step_writes_one_line_naming_it
 makiba::close_step_slow a_close_with_no_hold_writes_no_line_under_the_threshold
 
-[#2556] the hook does not refuse a search of /home there
-makiba::read_scope_1995 a_worker_reads_only_its_own_places_and_the_build_tools
-
 [#2557] a tick of makibad took 5.7 s and 7.1 s on this runner, over the 5 s the test allows
 makiba::prwatch_tick_cost followed_pull_requests_on_a_large_ledger_leave_no_slow_tick
