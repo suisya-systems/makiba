@@ -74,7 +74,7 @@ def test_no_words_of_another_program_are_printed(probe):
 @pytest.mark.parametrize("part", ["1", "2"])
 def test_a_program_asked_for_its_version_keeps_its_files_out_of_the_home(probe, part):
     # As newer programs do at any call, --version and --help among them.
-    writes = """for d in . "$HOME""${XDG_STATE_HOME:-$HOME}" "${XDG_CONFIG_HOME:-$HOME}" "${GH_CONFIG_DIR:-$HOME}" "${TMPDIR:-$HOME}"; do
+    writes = """for d in . "$HOME" "${XDG_STATE_HOME:-$HOME}" "${XDG_CONFIG_HOME:-$HOME}" "${GH_CONFIG_DIR:-$HOME}" "${TMPDIR:-$HOME}"; do
   mkdir -p "$d/kept"; done; echo 'tool 7.8.9'"""
     names = ("claude", "gh", "git", "curl", "tar", "codex", "hc", "shasum", "ssh") if part == "1" else ("codex",)
     kept = probe.tmp / "person"
