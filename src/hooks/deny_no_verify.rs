@@ -17,16 +17,18 @@
 //! expanded value never clears a command. A command that cannot be cut into words is read as
 //! before (`check_text`), where quoted text counts too.
 //!
-//! `makiba hook deny-no-verify-code-run` (Issue 300) is the worker's: on Linux it leaves out the
-//! two checks of `git commit`'s flag, which git's own `prepare-commit-msg` holds in a code run
-//! from git's argv (`git_hook::skipping_flag`), so a message holding the letters commits.
-//! Elsewhere it is this hook.
+//! `makiba hook deny-no-verify-code-run` (Issue 300) is the worker's: on Linux and macOS (Issue
+//! 2541) it leaves out the two checks of `git commit`'s flag, which git's own
+//! `prepare-commit-msg` holds in a code run from git's argv (`git_hook::skipping_flag`), so a
+//! message holding the letters commits. Elsewhere it is this hook. Both decide by
+//! `process::SHOWS_ARGV`.
 
 use super::Refusal;
 use super::deny_dangerous_git::has_git_subcmd;
 use super::re::Re;
 use super::shell;
 use super::words::{self, Command};
+use crate::base::process;
 use serde_json::Value;
 
 /// The line this hook holds.
@@ -52,9 +54,10 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     check_with(payload, true)
 }
 
-/// The worker's hook: git's `prepare-commit-msg` holds `git commit`'s flag (Linux only).
+/// The worker's hook: git's `prepare-commit-msg` holds `git commit`'s flag where the system shows
+/// it git's argv, and this hook holds it elsewhere.
 pub fn check_code_run(payload: &Value) -> Result<(), Refusal> {
-    check_with(payload, !cfg!(target_os = "linux"))
+    check_with(payload, !process::SHOWS_ARGV)
 }
 
 /// git's subcommands whose hooks the flag and the switches skip.
@@ -509,13 +512,9 @@ mod tests {
             }
             let push = format!("git push {f} origin x");
             assert!(check_code_run(&bash(&push)).is_err(), "{push}");
-            // The worker's commit flag is git's prepare-commit-msg's on Linux.
+            // The worker's commit flag is git's prepare-commit-msg's, on Linux and on macOS.
             let commit = format!("git commit {f} -m x");
-            assert_eq!(
-                check_code_run(&bash(&commit)).is_ok(),
-                cfg!(target_os = "linux"),
-                "{commit}"
-            );
+            assert!(check_code_run(&bash(&commit)).is_ok(), "{commit}");
         }
         for c in [
             "git commit --mes '-n'",

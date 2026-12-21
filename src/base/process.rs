@@ -59,10 +59,18 @@ pub fn name(pid: u32) -> Option<String> {
 
 /// The arguments the process `pid` was started with, each followed by a NUL, as
 /// `/proc/<pid>/cmdline` holds them: read from it on Linux, cut from `KERN_PROCARGS2` on macOS.
-/// Empty for a process that shows none (a zombie's).
-pub fn cmdline(pid: u32) -> Option<Vec<u8>> {
+/// Empty for a process that shows none (a zombie's, on Linux). The error is the system's, or of
+/// kind `InvalidData` for a macOS buffer that cannot be cut.
+pub fn cmdline(pid: u32) -> io::Result<Vec<u8>> {
     system::cmdline(pid)
 }
+
+/// Whether `cmdline` can answer on this system. It decides who holds the flag that skips git's
+/// hooks on a worker's `git commit` (line L-K3, Issue 2541): where true, git's own hook reads it
+/// from git's argv, and refuses a commit whose argv it cannot read (`hooks::git_hook`); where
+/// false, the worker's Bash hook reads it in the command's text (`hooks::deny_no_verify`). Both
+/// ask this constant, so no system has neither.
+pub const SHOWS_ARGV: bool = system::SHOWS_ARGV;
 
 /// The working folder of the process `pid`: `/proc/<pid>/cwd` on Linux, `PROC_PIDVNODEPATHINFO`
 /// on macOS. None where the system does not show it to this user.
@@ -158,6 +166,7 @@ mod system {
     use std::os::fd::AsRawFd;
 
     pub const TOLD_BY: ToldBy = ToldBy::Opener;
+    pub const SHOWS_ARGV: bool = true;
 
     pub fn peer_pid(stream: &UnixStream) -> Option<u32> {
         let mut cred = libc::ucred {
@@ -203,8 +212,8 @@ mod system {
         Some(comm.trim_end_matches('\n').to_string())
     }
 
-    pub fn cmdline(pid: u32) -> Option<Vec<u8>> {
-        std::fs::read(format!("/proc/{pid}/cmdline")).ok()
+    pub fn cmdline(pid: u32) -> io::Result<Vec<u8>> {
+        std::fs::read(format!("/proc/{pid}/cmdline"))
     }
 
     pub fn cwd(pid: u32) -> Option<PathBuf> {
@@ -220,6 +229,7 @@ mod system {
     use std::os::unix::ffi::OsStringExt;
 
     pub const TOLD_BY: ToldBy = ToldBy::LastUser;
+    pub const SHOWS_ARGV: bool = true;
 
     pub fn peer_pid(stream: &UnixStream) -> Option<u32> {
         let mut pid: libc::pid_t = 0;
@@ -256,8 +266,8 @@ mod system {
         environment_in(&procargs_buffer(pid)?)
     }
 
-    pub fn cmdline(pid: u32) -> Option<Vec<u8>> {
-        cmdline_in(&procargs_buffer(pid).ok()?)
+    pub fn cmdline(pid: u32) -> io::Result<Vec<u8>> {
+        cmdline_in(&procargs_buffer(pid)?).ok_or_else(|| io::ErrorKind::InvalidData.into())
     }
 
     pub fn pids() -> Vec<u32> {
@@ -369,6 +379,7 @@ mod system {
     use super::{PathBuf, ToldBy, UnixStream, Variables, io};
 
     pub const TOLD_BY: ToldBy = ToldBy::Nobody;
+    pub const SHOWS_ARGV: bool = false;
 
     pub fn peer_pid(_stream: &UnixStream) -> Option<u32> {
         None
@@ -390,8 +401,8 @@ mod system {
         None
     }
 
-    pub fn cmdline(_pid: u32) -> Option<Vec<u8>> {
-        None
+    pub fn cmdline(_pid: u32) -> io::Result<Vec<u8>> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     pub fn cwd(_pid: u32) -> Option<PathBuf> {
