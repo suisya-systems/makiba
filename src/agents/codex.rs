@@ -4,6 +4,7 @@
 
 use super::UsageCall;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// The most of a session file that is read (a round's own file is far smaller).
@@ -71,6 +72,11 @@ fn adds_up(turn: &[UsageCall], stream: &UsageCall) -> bool {
 /// The text of the one regular file `rollout-*-<thread>.jsonl` under `dir` (three levels of
 /// folders), or none. Links are not followed.
 fn session_text(dir: &Path, thread: &str) -> Option<String> {
+    // The reader wrote its home: `.codex` and `sessions` themselves must not be links either.
+    let real_dir = |d: &Path| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir());
+    if !real_dir(dir) || !dir.parent().is_some_and(real_dir) {
+        return None;
+    }
     let suffix = format!("-{thread}.jsonl");
     let subdirs = |d: &Path| -> Vec<std::path::PathBuf> {
         let mut v: Vec<_> = std::fs::read_dir(d)
@@ -98,8 +104,19 @@ fn session_text(dir: &Path, thread: &str) -> Option<String> {
                 continue;
             }
             let mut text = String::new();
-            let read = std::fs::File::open(e.path())
-                .and_then(|f| f.take(SESSION_CAP).read_to_string(&mut text));
+            // No link followed and no wait on a pipe swapped in after the check; the opened
+            // file is checked to be a regular one.
+            let read = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(e.path())
+                .and_then(|f| {
+                    if f.metadata()?.is_file() {
+                        f.take(SESSION_CAP).read_to_string(&mut text).map(|_| ())
+                    } else {
+                        Err(std::io::ErrorKind::InvalidInput.into())
+                    }
+                });
             if read.is_ok() {
                 return Some(text);
             }
@@ -236,6 +253,34 @@ mod tests {
                 at: String::new(),
             }]
         );
+    }
+
+    /// Issue 2521: a link in place of `.codex` or of `sessions` is not followed.
+    #[test]
+    fn a_link_for_the_codex_folder_or_its_sessions_folder_is_not_followed() {
+        let stream = r#"{"type":"thread.started","thread_id":"T-1"}"#;
+        let rec = r#"{"timestamp":"t","type":"token_usage_record","payload":{"response_id":"r1","model":"m","usage":{"input_tokens":5,"cached_input_tokens":0,"output_tokens":1}}}"#;
+        let outside = tempfile::tempdir().unwrap();
+        let day = outside.path().join("sessions/2026/12/21");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("rollout-x-T-1.jsonl"), rec).unwrap();
+        // control: the same tree as a real folder is read
+        let calls = exec_usage_in(stream, outside.path());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].model, "m");
+        // `.codex` a link
+        let home = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), home.path().join(".codex")).unwrap();
+        assert!(exec_usage_in(stream, &home.path().join(".codex")).is_empty());
+        // `sessions` a link
+        let home2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home2.path().join(".codex")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("sessions"),
+            home2.path().join(".codex/sessions"),
+        )
+        .unwrap();
+        assert!(exec_usage_in(stream, &home2.path().join(".codex")).is_empty());
     }
 
     /// A line with no cache write leaves it unknown; a model on the stream is the calls'; each
