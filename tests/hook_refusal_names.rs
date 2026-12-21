@@ -97,8 +97,7 @@ impl Place {
     }
 }
 
-/// The hooks `makiba hook` lists that can refuse: all but the three that only print or record,
-/// and, off Linux, the one that reads git's argv.
+/// The hooks `makiba hook` lists that can refuse: all but the three that only print or record.
 fn refusing_hooks(p: &Place) -> BTreeSet<String> {
     let (_, usage) = p.run(&["no-such-hook"], b"");
     let list = usage
@@ -108,7 +107,6 @@ fn refusing_hooks(p: &Place) -> BTreeSet<String> {
         .0;
     list.split('|')
         .filter(|n| !["premise-check", "conversation-language", "auto-refused"].contains(n))
-        .filter(|n| cfg!(target_os = "linux") || *n != "prepare-commit-msg")
         .map(str::to_string)
         .collect()
 }
@@ -394,16 +392,14 @@ fn each_hooks_refusal_names_the_hook_the_line_and_what_matched() {
         command,
     ));
     // git's flag hook, given an id it cannot read the argv of.
-    if cfg!(target_os = "linux") {
-        covered.insert("prepare-commit-msg".into());
-        wrong.extend(check(
-            "an unreadable argv",
-            p.run(&["prepare-commit-msg", "x"], b""),
-            "prepare-commit-msg",
-            "L-K3",
-            "the argv of git",
-        ));
-    }
+    covered.insert("prepare-commit-msg".into());
+    wrong.extend(check(
+        "an unreadable argv",
+        p.run(&["prepare-commit-msg", "x"], b""),
+        "prepare-commit-msg",
+        "L-K3",
+        "the argv of git",
+    ));
     // The refusal an installed script writes itself, when its makiba is missing.
     let installed = p.home.join("installed");
     let missing = p.home.join("no-makiba");

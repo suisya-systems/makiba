@@ -6,7 +6,7 @@
 //! behind `env`, through a variable, as the words of an unquoted `eval` and in a substitution the
 //! shell runs. `git commit`'s flag is refused by deny-no-verify (the secretary's and the
 //! curator's); the worker's deny-no-verify-code-run leaves it to git's own prepare-commit-msg on
-//! Linux.
+//! Linux and macOS.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
