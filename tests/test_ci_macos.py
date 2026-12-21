@@ -30,8 +30,8 @@ FACTS = (
     " || [ $? -eq 100 ]"
 )
 PYTEST ='python3 -m pytest -q tests --junitxml="$dir/pytest.xml" || status=$?'
-PROBE = "bash scripts/probes/macos-facts.sh & probe=$!"
-BOUND = "(sleep 480; "  # shorter than the step's timeout-minutes
+PROBE = 'bash scripts/probes/macos-facts.sh > "$said" 2>&1 & probe=$!'
+BOUND = '(sleep 480; kill -TERM "$probe"; sleep 30; '  # shorter than the step's timeout-minutes
 FACTS_STEP = "What makiba needs to know of a Mac"
 VERDICT = "Verdict by the list of what cannot pass on macOS yet"
 NEGATIVE = "The real base is what ran (a missing hc must fail the fixture)"
@@ -176,7 +176,7 @@ def test_the_macos_job_builds_lints_and_tests():
         ("needs.scope.outputs.macos != 'skip'", "needs.scope.outputs.macos == 'run'"),
         ("timeout-minutes: 90", "continue-on-error: true"),
         ("        timeout-minutes: 10\n", ""),
-        (BOUND, "(sleep 900; "),
+        (BOUND, BOUND.replace("480", "900")),
         (PROBE, "true"),
         ("persist-credentials: false", "persist-credentials: true"),
         ("if: ${{ !cancelled() }}", "if: success()"),
@@ -312,23 +312,28 @@ def test_the_python_step_leaves_only_failed_tests_to_the_verdict(tmp_path, exits
 
 
 @pytest.mark.parametrize(
-    "probe, bound, says",
+    "probe, short, ends, says",
     [
-        ("echo RESULT", "480", ["RESULT"]),
-        ("echo RESULT; exit 2", "480", ["RESULT", "::warning title=macos-facts ended early::exit 2"]),
-        # It hangs, with a child that holds the step's output: both end at the bound.
-        ("echo RESULT; sleep 300 & sleep 300", "1", ["RESULT", "::warning title=macos-facts ended early::exit 137"]),
+        ("echo RESULT", False, 0, ["RESULT"]),
+        ("echo RESULT; exit 2", False, 2, ["RESULT"]),
+        # Two that hang with a child in a process group of its own, as the probe's run is: one ends it
+        # at TERM as the probe does, one hears no TERM and leaves the child behind.
+        ("trap 'kill -KILL -- -$!; echo ENDED; exit 130' TERM; set -m; sleep 90 & wait", True, 130, ["ENDED"]),
+        ("trap '' TERM; echo RESULT; set -m; sleep 90 & wait", True, 137, ["RESULT"]),
     ],
 )
-def test_the_probe_never_fails_the_job_and_ends_at_its_bound(tmp_path, probe, bound, says):
+def test_the_probe_never_fails_the_job_and_ends_at_its_bound(tmp_path, probe, short, ends, says):
     program(tmp_path / "scripts" / "probes" / "macos-facts.sh", probe + "\n")
-    script = step(FACTS_STEP)["run"].replace(BOUND, f"(sleep {bound}; ")
+    script = step(FACTS_STEP)["run"]
+    if short:
+        script = script.replace(BOUND, BOUND.replace("480", "1").replace("30", "1"))
     r = subprocess.run(
-        ["bash", "-e", "-c", script], cwd=tmp_path, env={"PATH": "/usr/bin:/bin"},
-        capture_output=True, text=True, timeout=60,
+        ["bash", "-e", "-c", script], cwd=tmp_path, env={"PATH": "/usr/bin:/bin", "RUNNER_TEMP": str(tmp_path)},
+        capture_output=True, text=True, timeout=60,  # less than the child that is left behind lives
     )
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.splitlines() == says
+    warning = [f"::warning title=macos-facts ended early::exit {ends}"] if ends else []
+    assert r.stdout.splitlines() == says + warning
 
 
 # The verdict, on made-up reports.
