@@ -7,13 +7,22 @@
 # Exit 0 installed; 1 refused or failed, nothing installed; 2 usage.
 set -eu
 VERSION=0.9.152
+# One pin per machine: x86_64 Linux, and macOS (the universal archive serves Intel and Apple silicon;
+# its digest is the one GitHub gives for that release file, not measured on a Mac here).
 SHA256=d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
-TARGET=x86_64-unknown-linux-gnu
+SHA256_MACOS=2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) TARGET=x86_64-unknown-linux-gnu ;;
+  Darwin-arm64|Darwin-x86_64) TARGET=universal-apple-darwin; SHA256=$SHA256_MACOS ;;
+  *)
+    echo "install-nextest: the pin is for x86_64 Linux and macOS, not $(uname -s)-$(uname -m); nothing installed" >&2
+    exit 1 ;;
+esac
 
 [ $# -eq 1 ] || { echo "usage: install-nextest.sh PREFIX" >&2; exit 2; }
 bin=$1/bin
-[ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] \
-  || { echo "install-nextest: the pin is for $TARGET, not $(uname -s)-$(uname -m); nothing installed" >&2; exit 1; }
+if command -v sha256sum >/dev/null 2>&1; then sha() { sha256sum "$1" | cut -d' ' -f1; }
+else sha() { shasum -a 256 "$1" | cut -d' ' -f1; }; fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -26,7 +35,7 @@ until curl -fsSL --retry 3 "$url" -o "$work/archive"; do
   attempt=$((attempt + 1))
   sleep "${NEXTEST_RETRY_DELAY:-2}"
 done
-got=$(sha256sum "$work/archive" | cut -d' ' -f1)
+got=$(sha "$work/archive")
 if [ "$got" != "$SHA256" ]; then
   echo "install-nextest: SHA-256 of $url is $got, the pin says $SHA256; nothing installed" >&2
   exit 1
