@@ -129,6 +129,7 @@ pub(super) fn record_result(
         None,
         None,
         &[],
+        &Value::Null,
     )
 }
 
@@ -303,6 +304,7 @@ fn infra_notice(d: &Done, infra: &InfraEnd) -> String {
 /// `record_result` with the acceptance job's lines of a failure not approvable (Issue 1948): kept
 /// in a failed `ci_completed` as `acceptance_check`, and named in its notice before the log's
 /// excerpt. `class` is the merge class of a passed head, as `merge_of` read it (none: not followed).
+/// `failed` goes into a failed `ci_completed` as `failed_checks` (Issue 2566), absent when null.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_result_lines(
     w: &StateWriter,
@@ -317,6 +319,7 @@ pub(super) fn record_result_lines(
     class: Option<&str>,
     infra: Option<&InfraEnd>,
     checks: &[String],
+    failed: &Value,
 ) -> Result<()> {
     w.transaction(|w| {
         let (status, conclusion) = match &d.outcome {
@@ -424,6 +427,10 @@ pub(super) fn record_result_lines(
             && s.status == "failed"
         {
             payload["acceptance_check"] = json!(lines);
+        }
+        // Issue 2566: read by the door when a done report names this head.
+        if !failed.is_null() {
+            payload["failed_checks"] = failed.clone();
         }
         write_event(w, kind, "makibad", task.as_deref(), &payload)?;
         // Issue 2329: a passed test commit alone did not show its test failing first.

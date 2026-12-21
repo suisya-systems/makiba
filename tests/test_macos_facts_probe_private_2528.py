@@ -5,6 +5,7 @@ way leaves no folder and no process. Run on Linux against stand-ins."""
 import os
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -183,7 +184,16 @@ def test_the_hook_holds_no_path_and_runs_in_a_home_with_a_space(probe):
     home.mkdir()
     run = probe(programs={"seatbelt": 'shift 2; exec "$@"'}, HOME=str(home))
     out = run.communicate(timeout=60)[0]
-    assert run.returncode == 0 and "git-from-hook-outside: NOT-JUDGED (known words in its output: not macOS;)" in out, out
+    # Each system has its answer: on Linux the probe's perl says it is not macOS; on macOS it reads
+    # git for real and answers in three lines, as a CI run showed (not seen by this change).
+    if sys.platform == "darwin":
+        said = [
+            "git-from-hook-outside/program-file: YES (the program expected)",
+            "git-from-hook-outside/arguments: YES (the mark is there)",
+        ]
+    else:
+        said = ["git-from-hook-outside: NOT-JUDGED (known words in its output: not macOS;)"]
+    assert run.returncode == 0 and all(s in out for s in said), out
 
 
 def test_a_dry_run_does_not_print_the_value_of_tmpdir(probe):

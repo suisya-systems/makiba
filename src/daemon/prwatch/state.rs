@@ -2,9 +2,9 @@
 
 use super::*;
 
-/// The fields of the state read: the state (Issue 388) and the merge state (Issue 387).
-const STATE_FIELDS: &str =
-    "state,mergedAt,mergedBy,headRefOid,mergeCommit,title,mergeable,mergeStateStatus,isDraft";
+/// The fields of the state read: the state (Issue 388), the merge state (Issue 387) and the base
+/// branch (Issue 2566).
+const STATE_FIELDS: &str = "state,mergedAt,mergedBy,headRefOid,mergeCommit,title,mergeable,mergeStateStatus,isDraft,baseRefName";
 
 /// A pull request a run follows, and the generation it is followed at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,7 +199,7 @@ impl StatePoller {
 /// it, its entry, and the timeline's additions to and removals from it). gh's `--json` has no
 /// queue field (merge-act.md section 10, claim 3). The timeline items and a removal's `reason` and
 /// `actor` were observed on landed pull requests (claim 5, Issue 1559).
-const STATE_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){state mergedAt mergedBy{login} headRefOid mergeCommit{oid} title mergeable mergeStateStatus isDraft isInMergeQueue mergeQueueEntry{id state position} timelineItems(last:50,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{createdAt reason actor{login}}}}}}}";
+const STATE_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){state mergedAt mergedBy{login} headRefOid mergeCommit{oid} title mergeable mergeStateStatus isDraft baseRefName isInMergeQueue mergeQueueEntry{id state position} timelineItems(last:50,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{createdAt reason actor{login}}}}}}}";
 
 /// The wall clock, in milliseconds since 1970.
 pub(super) fn now_ms() -> i64 {
@@ -546,6 +546,14 @@ pub(super) fn poll_state(
                             removal_reason: removal_reason(&v),
                             entry: v.get("mergeQueueEntry").filter(|e| e.is_object()).cloned(),
                         });
+                        // Its base branch (`pr_base_read`, Issue 2566): the poller goes on.
+                        if v["baseRefName"].is_string() {
+                            let _ = states.send(StateDone {
+                                f: f.clone(),
+                                read: v.clone(),
+                                started_ms,
+                            });
+                        }
                     }
                     if matches!(
                         (state, closed),
@@ -1117,7 +1125,40 @@ pub(super) fn apply_state(w: &StateWriter, d: &StateDone) -> Result<bool> {
                 )?;
                 Ok(true)
             }
+            // Issue 2566: the base branch of an open one, when it is not the one recorded last.
+            Some("OPEN") => {
+                let Some(base) = v["baseRefName"].as_str() else {
+                    return Ok(false);
+                };
+                if base_read(w.conn(), repo, pr)?.as_deref() == Some(base) {
+                    return Ok(false);
+                }
+                event(
+                    "pr_base_read",
+                    json!({"repo": repo, "pr": pr, "task_id": task, "base": base}),
+                )?;
+                Ok(true)
+            }
             _ => Ok(false),
         }
     })
+}
+
+/// Issue 2566: the base branch of `repo#pr` as an open read saw it last (`pr_base_read`, written
+/// when it changes), `None` before the first one.
+pub(in crate::daemon) fn base_read(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+) -> rusqlite::Result<Option<String>> {
+    c.query_row(
+        "SELECT json_extract(payload_json, '$.base') FROM events
+         WHERE kind = 'pr_base_read'
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_extract(payload_json, '$.pr') = ?2
+         ORDER BY id DESC LIMIT 1",
+        params![repo, pr],
+        |r| r.get(0),
+    )
+    .optional()
 }

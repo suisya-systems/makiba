@@ -106,6 +106,28 @@ fn gh_install() -> &'static str {
     }
 }
 
+/// What `up` lists of Homebrew where `PATH` has no `brew` (Issue 2573): nothing off macOS; on
+/// macOS what the machine's own `/opt/homebrew` and `/usr/local` decide, as the first with an
+/// executable `bin/brew` is where it is installed. It comes first, before the other items.
+fn brew_lines() -> Vec<String> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    let found = ["/opt/homebrew", "/usr/local"].into_iter().find(|p| {
+        fs::metadata(format!("{p}/bin/brew"))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    });
+    match found {
+        Some(p) => vec![
+            format!("- Homebrew is installed at {p} but is not on your PATH, so the lines below do not find brew: add this line to your login profile (~/.zprofile for macOS's zsh), open a new terminal and run makiba up again:"),
+            format!("    eval \"$('{p}/bin/brew' shellenv)\""),
+        ],
+        None => vec![
+            "- Homebrew (the command brew) is not installed, and the lines below need it: install it as https://brew.sh says (it installs to /opt/homebrew on Apple silicon and to /usr/local on Intel), open a new terminal and run makiba up again".to_string(),
+        ],
+    }
+}
+
 /// A host of the test's own: `bin` (the whole `PATH`), `home`, and the config and state folders.
 struct Host {
     root: PathBuf,
@@ -207,8 +229,9 @@ fn every_missing_program_is_listed_once_with_its_install_line_and_nothing_is_wri
     if cfg!(target_os = "linux") {
         programs.extend(["bwrap", "socat"]);
     }
-    let want = vec![
-        "makiba up: missing on this machine:".to_string(),
+    let mut want = vec!["makiba up: missing on this machine:".to_string()];
+    want.extend(brew_lines());
+    want.extend([
         "- Claude Code (the command claude) is not installed: curl -fsSL https://claude.ai/install.sh | bash".to_string(),
         format!(
             "- the GitHub CLI (the command gh) is not installed: {}, then gh auth login",
@@ -222,7 +245,7 @@ fn every_missing_program_is_listed_once_with_its_install_line_and_nothing_is_wri
         "- XDG_RUNTIME_DIR is not set: add these two lines to your shell's login profile, then open a new shell and run makiba up again from there:".to_string(),
         "    export XDG_RUNTIME_DIR=\"$HOME/.makiba-run\"".to_string(),
         "    mkdir -p -m 700 \"$XDG_RUNTIME_DIR\"".to_string(),
-    ];
+    ]);
     assert_eq!(listed(&out), want, "{}", text(&out));
     // Said once, before anything else of `up`.
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -290,15 +313,16 @@ fn each_found_problem_is_listed_with_its_own_remedy() {
     } else {
         install(&["git"])
     };
-    let mut want = vec![
-        "makiba up: missing on this machine:".to_string(),
+    let mut want = vec!["makiba up: missing on this machine:".to_string()];
+    want.extend(brew_lines());
+    want.extend([
         format!(
             "- Claude Code cannot be used (0.0.1 (Claude Code); makiba needs {}): claude update",
             makiba::agents::version::SUPPORTED
         ),
         format!("- git {a}.{b} or newer is needed (found: git version 2.30.1): {git}"),
         "- the GitHub CLI is not logged in: gh auth login".to_string(),
-    ];
+    ]);
     if cfg!(target_os = "linux") {
         want.push(
             "- bubblewrap cannot make a sandbox here, so the secretary and the workers cannot start. Let it make namespaces; this must succeed: bwrap --ro-bind / / --proc /proc --dev /dev --unshare-pid -- true".to_string(),

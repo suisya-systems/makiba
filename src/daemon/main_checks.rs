@@ -686,13 +686,13 @@ fn by_name(
 }
 
 /// The whole name, which tells one check from another; a notice shows it through `clean`.
-fn name_of(e: &Value) -> String {
+pub(super) fn name_of(e: &Value) -> String {
     let name = e["name"].as_str().or(e["context"].as_str());
     name.unwrap_or("?").to_string()
 }
 
 /// A text of GitHub's in a notice: no control character, cut at `NAME_CHARS`.
-fn clean(s: &str) -> String {
+pub(super) fn clean(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control())
         .take(NAME_CHARS)
