@@ -17,7 +17,8 @@
 //! - A commit has ended when two readings in a row find a check, none pending under any name, and
 //!   no run going; with no check and no run `EMPTY_AFTER` after the scan; and `GIVE_UP` after it
 //!   whatever is left, which is told. The newest commit of a project is read on, more slowly, while
-//!   a check of it is not passed or skipped, so a rerun by hand is seen.
+//!   a check of it is not passed or skipped, so a rerun by hand is seen; a rerun seen under way
+//!   opens the commit again.
 //! - `main_checks_read`, by this pass alone, holds the commit's states, whether it ended and what
 //!   was told of it, in the transaction that stores the notice: a restart tells nothing twice.
 //!   Commits are ordered by the id of their scan (`scan`), never by when a record was written.
@@ -662,8 +663,10 @@ fn by_name(
     out
 }
 
+/// The whole name, which tells one check from another; a notice shows it through `clean`.
 fn name_of(e: &Value) -> String {
-    clean(e["name"].as_str().or(e["context"].as_str()).unwrap_or("?"))
+    let name = e["name"].as_str().or(e["context"].as_str());
+    name.unwrap_or("?").to_string()
 }
 
 /// A text of GitHub's in a notice: no control character, cut at `NAME_CHARS`.
@@ -842,7 +845,10 @@ fn judge(fold: &Fold, tip: &Tip, reading: Reading, watch: &mut Watch) -> Option<
     }
     let quiet =
         waits.is_empty() && !seen.going && (!seen.checks.is_empty() || watch.age() >= EMPTY_AFTER);
-    if !known.ended {
+    if known.ended {
+        // A rerun under way opens the commit again, so that its end is read whatever lands next.
+        out.ended = quiet || watch.age() >= GIVE_UP;
+    } else {
         out.ended = quiet && watch.settled;
         if !out.ended && late {
             out.ended = true;
@@ -944,9 +950,9 @@ fn notice(tip: &Tip, lines: &[Line], landed: &HashMap<String, String>) -> String
         let names: Vec<String> = lines[TOLD..]
             .iter()
             .map(|l| match l {
-                Line::Red { check, .. } => format!("{check} is red"),
-                Line::NotStarted { check, .. } => format!("{check} was never started"),
-                Line::Green { check, .. } => format!("{check} is green again"),
+                Line::Red { check, .. } => format!("{} is red", clean(check)),
+                Line::NotStarted { check, .. } => format!("{} was never started", clean(check)),
+                Line::Green { check, .. } => format!("{} is green again", clean(check)),
                 Line::GivenUp(_) => "makibad reads this commit no more".into(),
             })
             .collect();
@@ -985,7 +991,7 @@ fn line(l: &Line, landed: &HashMap<String, String>) -> String {
             since,
             passed_at,
         } => {
-            let mut out = format!("{check} is red ({word}).{}", link(url));
+            let mut out = format!("{} is red ({word}).{}", clean(check), link(url));
             if *unsure {
                 out.push_str(
                     " makibad could not read whether GitHub started its job, so this may be a missing runner.",
@@ -1024,12 +1030,14 @@ fn line(l: &Line, landed: &HashMap<String, String>) -> String {
             out
         }
         Line::NotStarted { check, url } => format!(
-            "GitHub never started {check}: no runner took the job. This is not a failure of the change.{}",
+            "GitHub never started {}: no runner took the job. This is not a failure of the change.{}",
+            clean(check),
             link(url)
         ),
         Line::Green { check, red_at } => {
             format!(
-                "{check} is green again; it was last not green at {}.",
+                "{} is green again; it was last not green at {}.",
+                clean(check),
                 short(red_at)
             )
         }
@@ -1039,7 +1047,7 @@ fn line(l: &Line, landed: &HashMap<String, String>) -> String {
         }
         Line::GivenUp(Ok(names)) => format!(
             "not ended a day after the landing, and makibad waits for them no more: {}.",
-            capped(names)
+            capped(&names.iter().map(|n| clean(n)).collect::<Vec<_>>())
         ),
         Line::GivenUp(Err(why)) => format!(
             "makibad could not read the checks for a day after the landing, and reads them no more: {why}."
@@ -1072,6 +1080,69 @@ mod tests {
             },
         );
         Ok(seen)
+    }
+
+    /// A rerun under way on an ended commit opens it again, so that its end is read although a
+    /// newer landing came; a day after its scan it is not opened again.
+    #[test]
+    fn a_rerun_under_way_opens_an_ended_commit_again() {
+        let payload = |commit: &str, scan: i64, state: &str, ended: bool| {
+            json!({"project": "p", "repo": "o/p", "branch": "main", "commit": commit,
+                   "scan": scan, "from": "", "checks": {"mac": state}, "ended": ended, "told": []})
+        };
+        let going = || {
+            let mut seen = Seen {
+                going: true,
+                ..Default::default()
+            };
+            seen.pending.insert("mac".into());
+            let c = json!({"name": "mac", "status": "queued", "app": "github-actions"});
+            seen.checks.insert("mac".into(), check_of(&c));
+            Ok(seen)
+        };
+        let now = Instant::now();
+        let watch = |aged| Watch {
+            next: now,
+            aged,
+            made: now,
+            settled: true,
+            unsure: BTreeMap::new(),
+        };
+        let mut fold = Fold::default();
+        fold.apply(&payload("a", 1, FAILED, true));
+        let found = judge(&fold, &tip("a"), going(), &mut watch(Duration::ZERO)).unwrap();
+        assert!(!found.ended, "its rerun is not over");
+        assert!(found.lines.is_empty());
+        fold.apply(&payload("a", 1, PENDING, found.ended));
+        fold.apply(&payload("b", 2, PASSED, true));
+        assert_eq!(fold.to_read(), vec![tip("a")]);
+
+        let mut fold = Fold::default();
+        fold.apply(&payload("a", 1, FAILED, true));
+        let found = judge(&fold, &tip("a"), going(), &mut watch(GIVE_UP)).unwrap();
+        assert!(found.ended && found.lines.is_empty());
+    }
+
+    /// Two checks whose names differ only past the length a notice shows are two checks.
+    #[test]
+    fn long_names_are_cut_in_the_notice_only() {
+        let long = "x".repeat(NAME_CHARS);
+        let runs = [json!({"suite": 1, "event": "push", "workflow": 7})];
+        let one = |tail: &str, id: i64| {
+            json!({"name": format!("{long}{tail}"), "id": id, "suite": 1, "app": "github-actions",
+                   "status": "completed", "conclusion": "success"})
+        };
+        let named = by_name(&runs, vec![one(" a", 1), one("\nb", 2)], Vec::new());
+        assert_eq!(named.len(), 2);
+        let red = Line::NotStarted {
+            check: format!("m\nac{long}"),
+            url: String::new(),
+        };
+        let body = line(&red, &HashMap::new());
+        assert!(!body.contains('\n') && !body.contains(&long), "{body}");
+        let left = Line::GivenUp(Ok(vec![format!("m\nac{long}")]));
+        let body = line(&left, &HashMap::new());
+        assert!(!body.contains('\n') && !body.contains(&long), "{body}");
     }
 
     /// A failed check whose job cannot be read waits; after `UNSURE_AFTER` it is told as red with
