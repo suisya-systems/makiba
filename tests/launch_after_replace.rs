@@ -274,7 +274,11 @@ fn a_claude_code_launch_after_the_binary_was_replaced_names_the_path_on_disk() {
         .iter()
         .position(|a| a == "--mcp-config")
         .unwrap_or_else(|| panic!("no --mcp-config in {argv:?}"));
-    let config: Value = serde_json::from_str(&argv[at + 1]).unwrap();
+    // The configuration is in the door file the argument names (Issue 2509).
+    let config: Value = serde_json::from_str(
+        &std::fs::read_to_string(&argv[at + 1]).unwrap_or_else(|e| panic!("{}: {e}", argv[at + 1])),
+    )
+    .unwrap();
     assert_eq!(
         config["mcpServers"]["makiba-channel"]["command"],
         Value::String(exe_s.clone()),

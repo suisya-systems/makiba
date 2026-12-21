@@ -237,7 +237,8 @@ fn named_left_out(
 
 /// The `left_out` of `named` at the secretary's next launch (Issue 2096), by the deny list that
 /// launch writes: its role's, `runtime_denies` of `state_db` and the base's `denies`, the private
-/// places and the targets it closes. `None` when the list cannot be built.
+/// places, the doors folder (Issue 2509) and the targets it closes. `None` when the list cannot be
+/// built.
 pub(crate) fn secretary_left_out(
     named: &[PathBuf],
     state_db: &Path,
@@ -250,6 +251,12 @@ pub(crate) fn secretary_left_out(
     let home = read_scope::home()?;
     let (dirs, files) = runtime_denies(Role::Secretary, denies, state_db).ok()?;
     let mut deny = agents::secretary_deny_read(&dirs, &files).ok()?;
+    // The launch denies the doors folder beside its settings folder, `<state>/settings`.
+    deny.push(
+        agents::doors_dir(&state_db.with_file_name("settings").join("secretary.json"))
+            .display()
+            .to_string(),
+    );
     let closed = read_scope::tool_reach(&home).closed;
     deny.extend(closed.iter().map(|c| c.display().to_string()));
     let mount = Path::new(read_scope::MOUNT_ROOT);

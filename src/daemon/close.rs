@@ -355,6 +355,14 @@ impl Close {
             super::tracked_files::remove(&hooks, &j.task)
         })?;
         let settings = self.places.settings.join(format!("{}.json", j.task));
+        // The run's door file, with its last key (Issue 2509).
+        let door = crate::agents::door_config_path(&settings);
+        match timed(&j.task, "the door file delete", || {
+            std::fs::remove_file(&door)
+        }) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
         match timed(&j.task, "the settings file delete", || {
             std::fs::remove_file(&settings)
         }) {

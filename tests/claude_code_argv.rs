@@ -1,7 +1,8 @@
 //! Issue 114: the argv of the `claude_code` agent module for a worker, the curator and the
 //! secretary. The directions follow probes.md: `--setting-sources project,local` for a worker and
-//! the curator (P7), the token in the arguments (P11), the channel flag as P10 recorded it, the
-//! task as the last argument (P5). The Remote Control option is the secretary's, and only with
+//! the curator (P7), the channel flag as P10 recorded it, the task as the last argument (P5). The
+//! token is in no argument (Issue 2509): `--mcp-config` names the launch's door file, whose
+//! configuration (`Agent::mcp_config`) holds it. The Remote Control option is the secretary's, and only with
 //! `secretary.remote_control` on (spec section 9).
 
 use makiba::agents::claude_code::ClaudeCode;
@@ -28,6 +29,20 @@ fn argv(agent: &ClaudeCode, role: Role, brief: Option<&str>) -> Vec<String> {
         resume: None,
         door: &door(),
     })
+}
+
+/// The MCP configuration the module gives the launch, which makibad writes to its door file.
+fn config(agent: &ClaudeCode, role: Role, brief: Option<&str>) -> serde_json::Value {
+    let text = agent.mcp_config(&AgentLaunch {
+        role,
+        brief,
+        rules_file: Path::new("/r/rules.md"),
+        settings_file: Path::new("/s/task.json"),
+        model: None,
+        resume: None,
+        door: &door(),
+    });
+    serde_json::from_str(&text).unwrap()
 }
 
 fn agent(remote_control: bool) -> ClaudeCode {
@@ -63,8 +78,17 @@ fn a_worker_is_isolated_from_the_persons_settings_and_gets_the_door() {
         value(&a, "--dangerously-load-development-channels"),
         Some("server:makiba-channel")
     );
-    // P11: the token is in the arguments: the door's bearer and the channel server's own.
-    let cfg: serde_json::Value = serde_json::from_str(value(&a, "--mcp-config").unwrap()).unwrap();
+    // The door file of the launch, whose configuration holds the door's bearer and the channel
+    // server's own token, in its environment (Issue 2509).
+    assert_eq!(
+        value(&a, "--mcp-config"),
+        Some(
+            makiba::agents::door_config_path(Path::new("/s/task.json"))
+                .to_str()
+                .unwrap()
+        )
+    );
+    let cfg = config(&agent(true), Role::Worker, Some(TASK));
     let servers = &cfg["mcpServers"];
     assert_eq!(servers["makiba"]["url"], "http://127.0.0.1:47317/mcp");
     assert_eq!(
@@ -74,7 +98,11 @@ fn a_worker_is_isolated_from_the_persons_settings_and_gets_the_door() {
     assert_eq!(servers["makiba-channel"]["command"], "/bin/makiba");
     assert_eq!(
         servers["makiba-channel"]["args"],
-        serde_json::json!(["channel", "--door", "127.0.0.1:47317", "--token", TOKEN])
+        serde_json::json!(["channel", "--door", "127.0.0.1:47317"])
+    );
+    assert_eq!(
+        servers["makiba-channel"]["env"],
+        serde_json::json!({"MAKIBA_DOOR_TOKEN": TOKEN})
     );
     // Remote Control is the secretary's: never a worker's, even with the setting on.
     assert!(!a.iter().any(|x| x.starts_with("--remote-control")));
@@ -96,7 +124,15 @@ fn the_secretary_keeps_the_settings_sources_and_remote_control_follows_the_setti
     assert!(!off.iter().any(|x| x == "--setting-sources"));
     assert!(!off.iter().any(|x| x.starts_with("--remote-control")));
     // Everything else of the door and the channel is the same.
-    assert!(value(&off, "--mcp-config").unwrap().contains(TOKEN));
+    assert_eq!(
+        value(&off, "--mcp-config"),
+        value(&argv(&agent(false), Role::Worker, None), "--mcp-config")
+    );
+    assert!(
+        config(&agent(false), Role::Secretary, None)
+            .to_string()
+            .contains(TOKEN)
+    );
     assert_eq!(
         value(&off, "--dangerously-load-development-channels"),
         Some("server:makiba-channel")
@@ -112,12 +148,19 @@ fn the_secretary_keeps_the_settings_sources_and_remote_control_follows_the_setti
 }
 
 #[test]
-fn the_token_is_in_the_arguments_and_the_module_has_no_environment_to_put_it_in() {
-    // `Agent::argv` is all an agent module gives the launch; the environment of a launch is the
-    // base's (spec section 6.4) and carries no key (section 4).
+fn no_argument_holds_the_token_and_the_configuration_does() {
+    // Issue 2509: a process's arguments are readable by every user, so the token is never one;
+    // the environment of a launch is the base's (spec section 6.4) and carries no key (section
+    // 4). The configuration makibad writes to the door file holds it.
     for role in [Role::Worker, Role::Curator, Role::Secretary] {
         let a = argv(&agent(false), role, None);
-        assert!(a.iter().any(|x| x.contains(TOKEN)), "{role:?}");
+        assert!(!a.iter().any(|x| x.contains(TOKEN)), "{role:?}: {a:?}");
+        assert!(
+            config(&agent(false), role, None)
+                .to_string()
+                .contains(TOKEN),
+            "{role:?}"
+        );
     }
 }
 

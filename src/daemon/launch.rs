@@ -446,6 +446,38 @@ impl Launch {
             .map(|(_, v)| v.to_string()))
     }
 
+    /// Write the MCP configuration of `row`'s launch, with `token`, to its door file, readable by
+    /// its owner alone, and deny every agent the doors folder in the launch's settings (Issue
+    /// 2509): the agent program is given the file's path, so no token is ever an argument.
+    fn write_door(
+        &self,
+        row: &Row,
+        role: Role,
+        agent: &dyn Agent,
+        token: &str,
+    ) -> std::result::Result<(), String> {
+        let settings = settings_file(&self.settings, row.task.as_deref(), &row.role, &row.spawn);
+        let rules = agents::rules_path(role);
+        let door = DoorAccess {
+            address: self.door.clone(),
+            token: token.to_string(),
+        };
+        let text = agent.mcp_config(&AgentLaunch {
+            role,
+            brief: None,
+            rules_file: &rules,
+            settings_file: &settings,
+            model: row.model.as_deref(),
+            resume: row.resume.as_deref(),
+            door: &door,
+        });
+        let path = agents::door_config_path(&settings);
+        agents::write_door_config(&path, &text)
+            .map_err(|e| format!("the door file {}: {e}", path.display()))?;
+        agents::deny_door_files(&settings, &agents::doors_dir(&settings))
+            .map_err(|e| format!("the settings' door folder: {e}"))
+    }
+
     /// The launch spec of `row` with `token` in its argv (spec sections 4, 6.3, 6.4).
     fn spec(&self, row: &Row, role: Role, agent: &dyn Agent, token: String) -> LaunchSpec {
         let key_hash = super::door::sha256_hex(&token);
@@ -665,6 +697,11 @@ impl Launch {
             Err(why) => return Outcome::Down(why),
         };
         let hash = super::door::sha256_hex(&token);
+        // No launch starts without its door file; the key issued for it dies with it.
+        if let Err(why) = self.write_door(row, agent_role, &*agent, &token) {
+            let _ = super::resume::revoke_keys(w, &row.spawn);
+            return Outcome::Down(why);
+        }
         // After the skills are placed and before the terminal exists.
         self.keep_rules(row, prepared, &hash);
         match base.launch(&self.spec(row, agent_role, &*agent, token)) {
