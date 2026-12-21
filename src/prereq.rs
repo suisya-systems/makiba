@@ -36,6 +36,17 @@ pub enum Problem {
     Sandbox(Vec<String>),
     /// bubblewrap is found but cannot make namespaces: the line that must succeed.
     Bwrap(String),
+    /// macOS (Issue 2531): Homebrew is on no `PATH` folder and at neither prefix of
+    /// `BREW_PREFIXES`; what the install lines say needs it.
+    BrewMissing,
+    /// macOS: Homebrew is at this prefix but its `bin` is not on `PATH`.
+    BrewOffPath(PathBuf),
+    /// macOS: these of git and python3 are the stubs in `/usr/bin` that only start the installer
+    /// of Apple's Command Line Tools, which are not installed. Unmeasured on a Mac.
+    CommandLineTools(Vec<String>),
+    /// macOS: the sandbox (Seatbelt, `/usr/bin/sandbox-exec`) cannot start: the line that must
+    /// succeed. Whether it holds anything is not asked.
+    Seatbelt(String),
     /// Neither XDG_RUNTIME_DIR nor MAKIBA_DOOR is set.
     Runtime,
     /// XDG_RUNTIME_DIR is not a folder only this user can read; true when it is a directory of
@@ -119,6 +130,82 @@ pub fn this_family() -> Family {
         Ok(text) => family_of(&text),
         Err(_) => Family::Other,
     }
+}
+
+/// Homebrew's prefixes: Apple silicon's, then Intel's (Homebrew's documentation; not measured
+/// here). The build's architecture is not asked: an x86_64 build may run under Rosetta.
+pub const BREW_PREFIXES: [&str; 2] = ["/opt/homebrew", "/usr/local"];
+
+/// Where Homebrew is, said: nothing when `brew` is on `PATH`; else the prefix whose `bin/brew`
+/// was found (`BrewOffPath`); else `BrewMissing`.
+pub fn brew_problem(on_path: bool, at_prefix: Option<PathBuf>) -> Option<Problem> {
+    if on_path {
+        return None;
+    }
+    Some(match at_prefix {
+        Some(prefix) => Problem::BrewOffPath(prefix),
+        None => Problem::BrewMissing,
+    })
+}
+
+/// The first of `BREW_PREFIXES` whose `bin/brew` is an executable file.
+pub fn brew_prefix() -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    BREW_PREFIXES.iter().map(PathBuf::from).find(|p| {
+        std::fs::metadata(p.join("bin/brew"))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
+/// The names of git and python3 among `found` (name, path) whose path is exactly `/usr/bin/<name>`
+/// while the Command Line Tools are not installed: on macOS those are stubs that open the
+/// installer (documentation; unmeasured). `None` when no name is such a stub.
+pub fn command_line_tools_problem(
+    found: &[(&str, PathBuf)],
+    tools_installed: bool,
+) -> Option<Problem> {
+    if tools_installed {
+        return None;
+    }
+    let names: Vec<String> = found
+        .iter()
+        .filter(|(name, path)| {
+            ["git", "python3"].contains(name) && *path == Path::new("/usr/bin").join(name)
+        })
+        .map(|(name, _)| name.to_string())
+        .collect();
+    (!names.is_empty()).then_some(Problem::CommandLineTools(names))
+}
+
+/// Whether the Command Line Tools (or Xcode) are installed, as `xcode-select -p` says.
+pub fn tools_installed() -> bool {
+    Command::new("xcode-select")
+        .arg("-p")
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// macOS only: git on `PATH` is `/usr/bin/git` and the Command Line Tools are not installed, so
+/// running it would open Apple's installer (unmeasured). False on every other system.
+pub fn git_shim_without_tools() -> bool {
+    cfg!(target_os = "macos")
+        && crate::agents::on_path("git").is_some_and(|p| p == Path::new("/usr/bin/git"))
+        && !tools_installed()
+}
+
+/// The programs makiba needs that `has` does not find, by the name checked: `sha256sum` stands for
+/// it and `shasum` (macOS brings the latter), named only when both are absent.
+pub fn programs_missing(has: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let mut missing: Vec<String> = ["curl", "tar", "bash", "python3", "ssh-keygen"]
+        .into_iter()
+        .filter(|p| !has(p))
+        .map(String::from)
+        .collect();
+    if !has("sha256sum") && !has("shasum") {
+        missing.push("sha256sum".into());
+    }
+    missing
 }
 
 /// The package that holds `program` in `family`.
@@ -283,6 +370,27 @@ pub fn lines(family: Family, problems: &[Problem]) -> Vec<String> {
             Problem::Programs(_) | Problem::Sandbox(_) => {}
             Problem::Bwrap(line) => out.push(format!(
                 "- bubblewrap cannot make a sandbox here, so the secretary and the workers cannot start. Let it make namespaces; this must succeed: {}",
+                one_line(line)
+            )),
+            Problem::BrewMissing => out.push(
+                "- Homebrew (the command brew) is not installed, and the lines below need it: install it as https://brew.sh says (it installs to /opt/homebrew on Apple silicon and to /usr/local on Intel), open a new terminal and run makiba up again".into(),
+            ),
+            Problem::BrewOffPath(prefix) => {
+                let prefix = one_line(&prefix.display().to_string());
+                out.push(format!(
+                    "- Homebrew is installed at {prefix} but is not on your PATH, so the lines below do not find brew: add this line to your login profile (~/.zprofile for macOS's zsh), open a new terminal and run makiba up again:"
+                ));
+                out.push(format!(
+                    "    eval \"$({} shellenv)\"",
+                    quote(&format!("{prefix}/bin/brew"))
+                ));
+            }
+            Problem::CommandLineTools(names) => out.push(format!(
+                "- {} in /usr/bin only start the installer of Apple's Command Line Tools until those are installed: xcode-select --install, then run makiba up again",
+                names.join(" and ")
+            )),
+            Problem::Seatbelt(line) => out.push(format!(
+                "- the sandbox cannot start here (Seatbelt, /usr/bin/sandbox-exec), so the secretary and the workers cannot start. This must succeed: {}",
                 one_line(line)
             )),
             Problem::Runtime => {
@@ -706,7 +814,12 @@ fn identity() -> Option<Problem> {
 /// XDG_RUNTIME_DIR, whose question speaks of the lines above it. Nothing is looked at when git
 /// itself is already listed.
 pub fn add_identity(problems: &mut Vec<Problem>) {
-    if problems.iter().any(|p| matches!(p, Problem::Git(_))) {
+    if problems.iter().any(|p| match p {
+        Problem::Git(_) => true,
+        // git is a stub that opens Apple's installer: it is not run (Issue 2531).
+        Problem::CommandLineTools(names) => names.iter().any(|n| n == "git"),
+        _ => false,
+    }) {
         return;
     }
     let Some(found) = identity() else {

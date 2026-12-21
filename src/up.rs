@@ -180,6 +180,16 @@ pub(crate) fn check_claude() -> Result<(), Failure> {
 /// `git --version` must be at or above `run_repo::GIT_LOWEST` (Issue 241: `update` merges with
 /// `git merge-tree --write-tree`).
 pub(crate) fn check_git() -> Result<(), Failure> {
+    // Issue 2531: on macOS without the Command Line Tools /usr/bin/git only opens Apple's
+    // installer (unmeasured): it is not run. Denied is not recorded as a failure.
+    if crate::prereq::git_shim_without_tools() {
+        return Err((
+            ErrorKind::Denied,
+            "git is only the stub of Apple's Command Line Tools: run xcode-select --install, then \
+             run makiba up again; nothing was started"
+                .into(),
+        ));
+    }
     let out = Command::new("git")
         .arg("--version")
         .output()
@@ -239,7 +249,12 @@ fn check_socket_lengths() -> Result<(), Failure> {
     let session = std::env::var("MAKIBA_BASE_SESSION").unwrap_or_else(|_| "makiba".into());
     let base_socket = (std::env::var("MAKIBA_BASE").as_deref() != Ok("stub"))
         .then(|| base::session_socket(&session));
-    match base::socket_len::own_sockets_problem(door.as_deref(), base_socket.as_deref()) {
+    let door_from_env = std::env::var_os("MAKIBA_DOOR").is_some_and(|v| !v.is_empty());
+    match base::socket_len::own_sockets_problem_from(
+        door.as_deref(),
+        base_socket.as_deref(),
+        door_from_env,
+    ) {
         None => Ok(()),
         Some(m) => Err((ErrorKind::Denied, m)),
     }
