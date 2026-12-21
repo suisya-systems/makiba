@@ -652,6 +652,21 @@ fn untested(dir: &Path, j: &Job, base: &str, sent: &str) -> Option<String> {
         .flatten()
 }
 
+/// Whether a change of `path` needs a test placed first: it is not a document (`*.md`, under
+/// `docs/`), a test by `gate::is_test` (Issue 2274: what the gate takes for one, not a list of its
+/// own), under `.github/` or `.makiba/`, or a manifest. Issue 2504: the door asks it of a design's
+/// listed paths too; for a listed folder (ending in `/`) only the prefix rules can hold, so a
+/// folder counts as needing a test unless every file under it is exempt.
+pub(crate) fn needs_test_first(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    !(path.ends_with(".md")
+        || gate::is_test(path)
+        || ["docs/", ".github/", super::design_approval::MAKIBA_DIR]
+            .iter()
+            .any(|d| path.starts_with(d))
+        || MANIFESTS.contains(&name))
+}
+
 /// `untested`'s question, with the mode given (`acceptance`) and a read that fails returned as
 /// such. Issue 1640: makibad's own push of a reported first head asks it as under `acceptance`
 /// whatever the mode, and a read that fails refuses that push.
@@ -675,17 +690,7 @@ fn lacks_test(
     let Some(file) = gate::own_paths(dir, base, sent)
         .map_err(|e| e.0)?
         .into_iter()
-        .find(|p| {
-            let name = p.rsplit('/').next().unwrap_or(p);
-            // Issue 2274: a test is what the gate takes for one (`gate::is_test`), not a list
-            // of its own.
-            !(p.ends_with(".md")
-                || gate::is_test(p)
-                || ["docs/", ".github/", super::design_approval::MAKIBA_DIR]
-                    .iter()
-                    .any(|d| p.starts_with(d))
-                || MANIFESTS.contains(&name))
-        })
+        .find(|p| needs_test_first(p))
     else {
         return Ok(None);
     };

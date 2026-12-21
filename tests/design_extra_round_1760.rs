@@ -430,15 +430,17 @@ fn an_extra_round_that_leaves_a_major_is_put_to_the_person() {
 
 #[test]
 fn a_design_on_a_trust_path_or_an_existing_test_is_put_to_the_person() {
-    for (task, file) in [
-        ("x6", "src/guard.rs"),
-        ("x7", "tests/old.rs"),
-        ("x8", ".github/x.yml"),
+    // Issue 2504: a .github/ path beside code is refused at escalate, so the .github/ case lists
+    // that path alone, the form that still goes to the person.
+    for (task, files) in [
+        ("x6", &["src/plain.rs", "src/guard.rs"][..]),
+        ("x7", &["src/plain.rs", "tests/old.rs"][..]),
+        ("x8", &[".github/x.yml"][..]),
     ] {
         let o = org(task);
         o.three_rounds(0, 1);
         let n = note(
-            &["src/plain.rs", file],
+            files,
             &["the Major on the missing case: the test adds that case"],
         );
         // Issue 2417: no extra round runs; the call answers `fix-unread` once, and the design
