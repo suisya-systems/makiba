@@ -283,6 +283,13 @@ inside() {
     phys "$d" || return 1; d=$REPLY
     n=$(readlink "$t" && printf x) || return 1; n=${n%x}; n=${n%$'\n'}
     case $n in /*) t=$n ;; *) t=$d/$n ;; esac
+    # On macOS readlink adds no newline to a target that ends in one, so what it prints for the
+    # name with it and for the name without it is the same (Issue 2549). The link leads to a name
+    # that exists: the one of the two that does is followed, and where both do, none is.
+    if [ -e "$t$NL" ] || [ -L "$t$NL" ]; then
+      if [ -e "$t" ] || [ -L "$t" ]; then return 1; fi
+      t=$t$NL
+    fi
   done
   if [ -d "$t" ]; then phys "$t" || return 1; d=$REPLY
   else phys "$d" || return 1; d=$REPLY/${t##*/}
