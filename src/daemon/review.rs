@@ -2499,6 +2499,19 @@ pub(super) fn bounded_reader(
     bounded_reader_at(boundary, program, reader, places, snap, 1)
 }
 
+/// The home of the round's pass `attempt` of `reader`: a folder of its own under the round's.
+fn round_home_of(snap: &Snapshot, reader: Reader, attempt: u32) -> PathBuf {
+    let first = match reader {
+        Reader::Other => "home",
+        Reader::Same => "home-fallback",
+    };
+    snap.dir.join(if attempt <= 1 {
+        first.to_string()
+    } else {
+        format!("{first}-{attempt}")
+    })
+}
+
 /// `bounded_reader` for the round's pass `attempt` (Issue 2214): each attempt of each reader gets
 /// a home of its own.
 fn bounded_reader_at(
@@ -2514,15 +2527,7 @@ fn bounded_reader_at(
     let scratch = snap.dir.join("scratch");
     // Each reader gets a home of its own, made new here: what a first reader left in its home
     // (a link, a pipe) is never opened by makibad for the fallback, nor for a later attempt.
-    let first = match reader {
-        Reader::Other => "home",
-        Reader::Same => "home-fallback",
-    };
-    let round_home = snap.dir.join(if attempt <= 1 {
-        first.to_string()
-    } else {
-        format!("{first}-{attempt}")
-    });
+    let round_home = round_home_of(snap, reader, attempt);
     let mkdir = |d: &Path| std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()));
     mkdir(&scratch)?;
     std::fs::create_dir(&round_home).map_err(|e| format!("{}: {e}", round_home.display()))?;
@@ -2631,7 +2636,10 @@ fn run_other(
     ]);
     let ran = bounded(c, None, until.saturating_duration_since(Instant::now()))?;
     let mut read = read_other(&ran.out, &Targets::of(snap, design));
-    read.usage = crate::agents::codex::exec_usage(&ran.out);
+    // Issue 2521: the model of each call is in the session file the run left in its own home
+    // (its CODEX_HOME is `<home>/.codex`, a folder the boundary already binds read-write).
+    let home = round_home_of(snap, Reader::Other, attempt).join(".codex");
+    read.usage = crate::agents::codex::exec_usage_in(&ran.out, &home);
     Ok((ran, read))
 }
 
