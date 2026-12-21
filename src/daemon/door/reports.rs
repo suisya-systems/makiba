@@ -590,19 +590,76 @@ fn named_tip<'a>(w: &StateWriter, task: &str, ids: &[&'a str]) -> Option<&'a str
     (!later).then_some(tip)
 }
 
-/// Issue 1908: the pull request (`repo`, `pr`) of the newest `ci_completed` at `head`, when it is
-/// failed and nothing makes that failure expected. Read across every run of the task's project: a
-/// task that continues another task's pull request reuses the watch and results recorded under the
-/// earlier run (Issue 1125). Not refused: a watch of `head` still running (a rerun; a watch that
-/// ended or was superseded by a newer head does not count), the failed result's own
-/// `acceptance_approvable` (written right after it in one transaction, Issue 1816), or a head
-/// pushed as the declared test commit (`branch_pushed` `test_commit`, Issue 1564).
-fn failed_ci_at(
-    w: &StateWriter,
-    task: &str,
-    head: &str,
-) -> Result<Option<(String, i64)>, DoorError> {
-    w.conn()
+/// The failed CI at the head a done report names.
+struct FailedCi {
+    repo: String,
+    pr: i64,
+    /// Why the report is refused: the red checks that are required, or of which that is not
+    /// known. `None`: every red check is known not to be required (Issue 2566).
+    refuses: Option<String>,
+    /// The red checks, each with its link.
+    checks: Vec<String>,
+}
+
+/// Issue 2566: what the `failed_checks` of the failed result `p` mean for the report. A check is
+/// known not to be required only when GitHub said so of the pull request and the required checks
+/// of its base branch are known (`required_checks::known`) and do not hold its name. A pull request
+/// whose base is another now than the result was read for has nothing known.
+fn judged(c: &Connection, p: &Value) -> rusqlite::Result<FailedCi> {
+    let repo = p["repo"].as_str().unwrap_or_default().to_string();
+    let pr = p["pr"].as_i64().unwrap_or_default();
+    let failed = &p["failed_checks"];
+    let now = prwatch::base_read(c, &repo, pr)?;
+    let known = match failed["base"].as_str() {
+        Some(base) if now.is_none_or(|n| n == base) => required_checks::known(c, &repo, base)?,
+        _ => None,
+    };
+    let (mut required, mut unsure, mut checks) = (Vec::new(), Vec::new(), Vec::new());
+    for f in failed["checks"].as_array().into_iter().flatten() {
+        let name = f["name"].as_str().unwrap_or("?");
+        let shown = format!("`{}`", main_checks::clean(name));
+        match f["url"].as_str().filter(|u| !u.is_empty()) {
+            // Whole: a link that is cut leads nowhere.
+            Some(url) => checks.push(format!("{shown} {}", url.replace(char::is_control, ""))),
+            None => checks.push(format!("{shown} (no link)")),
+        }
+        if f["required"] == json!(true) || known.as_ref().is_some_and(|k| k.contains(name)) {
+            required.push(shown);
+        } else if f["required"] != json!(false) || known.is_none() {
+            unsure.push(shown);
+        }
+    }
+    let refuses = if !required.is_empty() {
+        Some(format!("Required and red: {}.", required.join(", ")))
+    } else if !unsure.is_empty() {
+        Some(format!(
+            "makibad cannot tell whether the base branch requires {}.",
+            unsure.join(", ")
+        ))
+    } else if checks.is_empty() {
+        Some("makibad cannot tell whether a required check is among the red ones.".to_string())
+    } else {
+        None
+    };
+    Ok(FailedCi {
+        repo,
+        pr,
+        refuses,
+        checks,
+    })
+}
+
+/// Issue 1908: the newest `ci_completed` at `head`, as `judged` reads it, when it is failed, its
+/// pull request has not merged (Issue 2566) and nothing makes that failure expected. Read across
+/// every run of the task's project: a task that continues another task's pull request reuses the
+/// watch and results recorded under the earlier run (Issue 1125). `None` for a watch of `head`
+/// still running (a rerun; a watch that ended or was superseded by a newer head does not count),
+/// the failed result's own `acceptance_approvable` (written right after it in one transaction,
+/// Issue 1816), or a head pushed as the declared test commit (`branch_pushed` `test_commit`,
+/// Issue 1564).
+fn failed_ci_at(w: &StateWriter, task: &str, head: &str) -> Result<Option<FailedCi>, DoorError> {
+    let failed: Option<String> = w
+        .conn()
         .query_row(
             "WITH runs_of AS (
                SELECT o.id FROM runs o
@@ -614,9 +671,15 @@ fn failed_ci_at(
                  AND lower(json_extract(e.payload_json, '$.head_oid')) = lower(?2)
                ORDER BY e.id DESC LIMIT 1
              )
-             SELECT json_extract(f.payload_json, '$.repo'), json_extract(f.payload_json, '$.pr')
+             SELECT f.payload_json
              FROM f
              WHERE json_extract(f.payload_json, '$.status') = 'failed'
+               AND NOT EXISTS (SELECT 1 FROM events m
+                               WHERE m.kind = 'pr_merged' AND m.run_id IN (SELECT id FROM runs_of)
+                                 AND lower(json_extract(m.payload_json, '$.repo'))
+                                     = lower(json_extract(f.payload_json, '$.repo'))
+                                 AND json_extract(m.payload_json, '$.pr')
+                                     = json_extract(f.payload_json, '$.pr'))
                AND NOT EXISTS (SELECT 1 FROM pr_watches p
                                WHERE lower(p.head_oid) = lower(?2) AND p.status = 'watching'
                                  AND p.run_id IN (SELECT id FROM runs_of))
@@ -630,10 +693,15 @@ fn failed_ci_at(
                                  AND json_extract(b.payload_json, '$.test_commit') = 1
                                  AND lower(json_extract(b.payload_json, '$.head')) = lower(?2))",
             params![task, head],
-            |r| r.try_into(),
+            |r| r.get(0),
         )
         .optional()
-        .map_err(internal)
+        .map_err(internal)?;
+    let Some(failed) = failed else {
+        return Ok(None);
+    };
+    let failed: Value = serde_json::from_str(&failed).map_err(internal)?;
+    judged(w.conn(), &failed).map(Some).map_err(internal)
 }
 
 /// Issue 1808: whether a done report's text is only the one-line report of a worker that took the
@@ -863,25 +931,36 @@ pub(super) fn report_saving(
         None => None,
     };
     let follow_up = role == Role::Worker && report_shape(w, task, state, text, &handed)?;
-    // Issue 1908: a done report at a head whose latest CI failed is refused before it is stored.
+    // Issue 1908: a done report at a head whose latest CI failed is refused before it is stored;
+    // not when every red check is known not to be required (Issue 2566): the report names them.
+    let mut red_unrequired = None;
     if state == "done"
         && role == Role::Worker
         && let Some((head, _)) = reported_head(w, task, text)
-        && let Some((repo, pr)) = failed_ci_at(w, task, head)?
+        && let Some(ci) = failed_ci_at(w, task, head)?
     {
-        return Err(refuse(
-            ErrorKind::Conflict,
-            format!(
-                "CI failed at {} ({repo}#{pr}), its latest result at that head, so this done \
-                 report is not taken and no landing is asked for it. If a path under .github/ \
-                 differs from the base because the base moved, bring the base in (a merge of the \
-                 base); if your own commits after the test commit changed .github/, a later \
-                 commit cannot undo that: report blocked. Otherwise fix the cause and commit, \
-                 then report done naming the new head.",
-                &head[..12]
-            ),
-            "if the failure is not of your change (a flaky job), report blocked naming it: a \
-             rerun is the secretary's choice",
+        let (repo, pr) = (ci.repo, ci.pr);
+        if let Some(why) = ci.refuses {
+            return Err(refuse(
+                ErrorKind::Conflict,
+                format!(
+                    "CI failed at {} ({repo}#{pr}), its latest result at that head, so this done \
+                     report is not taken and no landing is asked for it. {why} If a path under \
+                     .github/ differs from the base because the base moved, bring the base in (a \
+                     merge of the base); if your own commits after the test commit changed \
+                     .github/, a later commit cannot undo that: report blocked. Otherwise fix the \
+                     cause and commit, then report done naming the new head.",
+                    &head[..12]
+                ),
+                "if the failure is not of your change (a flaky job), report blocked naming it: a \
+                 rerun is the secretary's choice",
+            ));
+        }
+        red_unrequired = Some(format!(
+            "CI is red at {} ({repo}#{pr}) only in checks its base branch does not require: {}. \
+             The report is taken; the merge gate still counts these checks.",
+            &head[..12],
+            ci.checks.join(", ")
         ));
     }
     // A code task's done report carries the state of its review, recorded by the door (Issue 135).
@@ -910,6 +989,9 @@ pub(super) fn report_saving(
     }
     if let Some(r) = &review {
         body.push_str(&format!("\n\n[makiba] {}", review_line(r)));
+    }
+    if let Some(line) = &red_unrequired {
+        body.push_str(&format!("\n\n[makiba] {line}"));
     }
     if let super::ahead::Report::Design(line, _) = &ahead {
         body.push_str(&format!("\n\n{line}"));

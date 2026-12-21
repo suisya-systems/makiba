@@ -108,7 +108,7 @@ pub(super) fn observe(
             "--paginate",
             &format!("repos/{repo}/commits/{head}/check-runs?per_page=100"),
             "--jq",
-            ".check_runs[] | {name, status, conclusion, id, app: .app.slug, url: .html_url, suite: .check_suite.id}",
+            ".check_runs[] | {name, status, conclusion, id, node: .node_id, app: .app.slug, url: .html_url, suite: .check_suite.id}",
             "--hostname",
             "github.com",
         ],
@@ -122,7 +122,7 @@ pub(super) fn observe(
             "--paginate",
             &format!("repos/{repo}/commits/{head}/status?per_page=100"),
             "--jq",
-            ".statuses[] | {context, state}",
+            ".statuses[] | {context, state, url: .target_url}",
             "--hostname",
             "github.com",
         ],
@@ -133,6 +133,83 @@ pub(super) fn observe(
     all.retain(|e| e["suite"].as_i64().is_none_or(|s| !by_hand.contains(&s)));
     all.extend(json_lines(&statuses)?);
     Ok(all)
+}
+
+/// The base of a pull request, the checks of a commit, and of each whether GitHub requires it of
+/// the pull request.
+const REQUIRED_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!,$head:GitObjectID!){repository(owner:$owner,name:$name){pullRequest(number:$number){baseRefName} object(oid:$head){... on Commit{statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename ... on CheckRun{id name isRequired(pullRequestNumber:$number)} ... on StatusContext{context isRequired(pullRequestNumber:$number)}}}}}}}}";
+
+/// Issue 2566: the failed checks among `entries`, as a failed `ci_completed` carries them
+/// (`failed_checks`): `{base, checks: [{name, url, required}]}`, with the base branch of pull
+/// request `pr` and whether GitHub requires each check of it. `required` is true when GitHub
+/// requires any check of that name (two producers may share one); false when it does not and
+/// answers for this very check: a check run by its node id, a status by its context, which a
+/// commit holds once; else null, also when the list is longer than one page, whose rest may hold
+/// the name again. Null when GitHub gave no answer. `None`: cancelled.
+pub(super) fn failed_checks(
+    gh: &str,
+    repo: &str,
+    pr: i64,
+    head: &str,
+    entries: &[Value],
+    cancel: &AtomicBool,
+) -> Option<Value> {
+    let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
+    let answer = match run_gh(
+        gh,
+        &[
+            "api",
+            "graphql",
+            "--hostname",
+            "github.com",
+            "-f",
+            &format!("query={REQUIRED_QUERY}"),
+            "-f",
+            &format!("owner={owner}"),
+            "-f",
+            &format!("name={name}"),
+            "-F",
+            &format!("number={pr}"),
+            "-f",
+            &format!("head={head}"),
+        ],
+        cancel,
+    ) {
+        Err(GhError::Cancelled) => return None,
+        Err(_) => Value::Null,
+        Ok(text) => serde_json::from_str(&text).unwrap_or(Value::Null),
+    };
+    let repository = &answer["data"]["repository"];
+    let contexts = &repository["object"]["statusCheckRollup"]["contexts"];
+    let Some(nodes) = contexts["nodes"].as_array() else {
+        return Some(Value::Null);
+    };
+    let whole = contexts["pageInfo"]["hasNextPage"] == json!(false);
+    let name_of = super::super::main_checks::name_of;
+    let required = |e: &Value| {
+        let same: Vec<&Value> = nodes.iter().filter(|n| name_of(n) == name_of(e)).collect();
+        let is_it = |n: &Value| match e["context"].as_str() {
+            Some(_) => n["context"].is_string(),
+            None => e["node"].is_string() && n["id"] == e["node"],
+        };
+        if same.iter().any(|n| n["isRequired"] == json!(true)) {
+            Some(true)
+        } else if whole
+            && same
+                .iter()
+                .any(|n| is_it(n) && n["isRequired"] == json!(false))
+        {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let checks: Vec<Value> = entries
+        .iter()
+        .filter(|e| bucket(e) == "fail")
+        .map(|e| json!({"name": name_of(e), "url": e["url"], "required": required(e)}))
+        .collect();
+    Some(json!({"base": repository["pullRequest"]["baseRefName"], "checks": checks}))
 }
 
 /// Issue 2211: the check suites of the runs of `head` that its pull request's own events did not

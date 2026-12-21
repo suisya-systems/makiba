@@ -62,7 +62,7 @@ fn a_real_base_runs_in_a_place_of_its_own_under_a_temp_dir() {
                 "{} does not start with {prefix}",
                 place.session
             );
-            let temp = std::env::temp_dir();
+            let temp = common::short_tmp();
             for folder in place.folders() {
                 assert!(
                     folder.starts_with(&temp),

@@ -61,6 +61,30 @@ const HISTORY_RULES: [&str; 2] = ["deletion", "non_fast_forward"];
 /// The ruleset rule that gives a branch a merge queue; `read_rules` lists it among the rules it
 /// found, and the watch's read leaves it out.
 const MERGE_QUEUE_RULE: &str = "merge_queue";
+/// The rule types of a ruleset that require no check, or whose checks `read_rules` names. Any
+/// other type (`workflows`, `code_scanning`, one GitHub adds later) may require a check that the
+/// read does not name (Issue 2566).
+const NAMED_RULES: [&str; 19] = [
+    "branch_name_pattern",
+    "commit_author_email_pattern",
+    "commit_message_pattern",
+    "committer_email_pattern",
+    "copilot_code_review",
+    "creation",
+    "deletion",
+    "file_extension_restriction",
+    "file_path_restriction",
+    "max_file_path_length",
+    "max_file_size",
+    MERGE_QUEUE_RULE,
+    "non_fast_forward",
+    "pull_request",
+    "required_linear_history",
+    "required_signatures",
+    "required_status_checks",
+    "tag_name_pattern",
+    "update",
+];
 
 /// The history rules not among `found`.
 fn history_missing(found: &[String]) -> Vec<String> {
@@ -281,6 +305,33 @@ pub fn refusal(c: &Connection, repo: &str) -> rusqlite::Result<Option<String>> {
     Ok(None)
 }
 
+/// Issue 2566: the names of every check known to be required on `branch` of `repo`: those of the
+/// newest read and those the person expects. `None` when that is not known: a branch that is not
+/// the default one, no good read, a failed read after it, a read that found something it cannot
+/// name (`unnamed`, or a read made before it was recorded), or no name at all (a branch that
+/// requires nothing tells no check that matters from one that does not).
+pub(super) fn known(
+    c: &Connection,
+    repo: &str,
+    branch: &str,
+) -> rusqlite::Result<Option<BTreeSet<String>>> {
+    let mut all = BTreeSet::new();
+    for t in targets(c)? {
+        if !t.repo.eq_ignore_ascii_case(repo) || t.branch != branch {
+            continue;
+        }
+        let Some((read, _)) = newest_ok(c, &t)? else {
+            return Ok(None);
+        };
+        if read["unnamed"] != json!([]) || newest_failed(c, &t)?.is_some() {
+            return Ok(None);
+        }
+        all.extend(names(&read["read"]));
+        all.extend(expected(c, &t.slug)?.unwrap_or_default());
+    }
+    Ok((!all.is_empty()).then_some(all))
+}
+
 /// The read surface of one project (`makiba status`, `projects[].required_checks`).
 /// Always the same fields: with no GitHub repository, each is null.
 pub fn surface(c: &Connection, slug: &str) -> Value {
@@ -348,6 +399,9 @@ struct Found {
 struct Checks {
     protection: Vec<String>,
     rulesets: Vec<String>,
+    /// What may require a check that neither list names: a rule type outside `NAMED_RULES`, or a
+    /// protection GitHub does not show this login (Issue 2566).
+    unnamed: Vec<String>,
 }
 
 /// A 404 of the protection read: no protection, or no required checks on it.
@@ -433,9 +487,9 @@ pub(super) fn readiness(gh: &str, repo: &str, branch: &str, cancel: &AtomicBool)
     let queue = rules
         .as_ref()
         .ok()
-        .map(|(_, found)| found.iter().any(|k| k == MERGE_QUEUE_RULE));
+        .map(|(_, found, _)| found.iter().any(|k| k == MERGE_QUEUE_RULE));
     Readiness {
-        rules: rules.map(|(checks, history)| (checks, history_missing(&history))),
+        rules: rules.map(|(checks, history, _)| (checks, history_missing(&history))),
         protection: read_protection(gh, repo, &branch, cancel),
         queue,
     }
@@ -448,7 +502,7 @@ fn read(gh: &str, t: &Target, cancel: &AtomicBool) -> std::result::Result<Found,
     let rules = read_rules(gh, &t.repo, &branch, cancel);
     let history = rules
         .as_ref()
-        .map(|(_, h)| {
+        .map(|(_, h, _)| {
             h.iter()
                 .filter(|k| *k != MERGE_QUEUE_RULE)
                 .cloned()
@@ -456,15 +510,20 @@ fn read(gh: &str, t: &Target, cancel: &AtomicBool) -> std::result::Result<Found,
         })
         .map_err(Clone::clone);
     let checks = read_protection(gh, &t.repo, &branch, cancel).and_then(|protection| {
-        let (rulesets, _) = rules?;
-        // Every 404 is none here (Issue 621).
+        let (rulesets, _, mut unnamed) = rules?;
+        // Every 404 is none here (Issue 621); one that may hide a protection is said.
         let protection = match protection {
             Protection::Checks(n) => n,
-            Protection::NoChecks | Protection::NotProtected | Protection::Hidden(_) => Vec::new(),
+            Protection::NoChecks | Protection::NotProtected => Vec::new(),
+            Protection::Hidden(_) => {
+                unnamed.push("protection".into());
+                Vec::new()
+            }
         };
         Ok(Checks {
             protection,
             rulesets,
+            unnamed,
         })
     });
     Ok(Found { history, checks })
@@ -503,19 +562,20 @@ fn read_protection(
     })
 }
 
-/// Every page of the rules that apply to the branch: the checks the rulesets require, and the
-/// history rules among them (`HISTORY_RULES`), sorted.
+/// Every page of the rules that apply to the branch: the checks the rulesets require, the
+/// history rules among them (`HISTORY_RULES`), sorted, and the types outside `NAMED_RULES`.
+#[allow(clippy::type_complexity)]
 fn read_rules(
     gh: &str,
     repo: &str,
     branch: &str,
     cancel: &AtomicBool,
-) -> std::result::Result<(Vec<String>, Vec<String>), String> {
+) -> std::result::Result<(Vec<String>, Vec<String>, Vec<String>), String> {
     let path = format!("repos/{repo}/rules/branches/{branch}");
     let args = ["api", "--paginate", "--hostname", "github.com", &path];
     let out = run_gh(gh, &args, cancel).map_err(|e| format!("reading {path}: {}", failure(e)))?;
     let mut rulesets = Vec::new();
-    let mut history = BTreeSet::new();
+    let (mut history, mut unnamed) = (BTreeSet::new(), BTreeSet::new());
     // `--paginate` writes one JSON array per page.
     for page in serde_json::Deserializer::from_str(&out).into_iter::<Value>() {
         let page = page.map_err(|e| format!("the rules' answer is not JSON: {e}"))?;
@@ -527,6 +587,13 @@ fn read_rules(
                 .iter()
                 .filter_map(|r| r["type"].as_str())
                 .filter(|k| HISTORY_RULES.contains(k) || *k == MERGE_QUEUE_RULE)
+                .map(String::from),
+        );
+        unnamed.extend(
+            rules
+                .iter()
+                .map(|r| r["type"].as_str().unwrap_or("?"))
+                .filter(|k| !NAMED_RULES.contains(k))
                 .map(String::from),
         );
         for r in rules
@@ -542,7 +609,11 @@ fn read_rules(
             );
         }
     }
-    Ok((rulesets, history.into_iter().collect()))
+    Ok((
+        rulesets,
+        history.into_iter().collect(),
+        unnamed.into_iter().collect(),
+    ))
 }
 
 struct Job {
@@ -751,7 +822,7 @@ fn write(w: &StateWriter, t: &Target, got: std::result::Result<Found, String>) -
         let gate = super::notify_gate::decide(KIND);
         let mut payload = json!({"project": t.slug, "repo": t.repo, "branch": t.branch, "ok": true,
             "read": read, "expected": expected, "missing": missing, "extra": extra,
-            "protection": found.protection, "rulesets": found.rulesets,
+            "protection": found.protection, "rulesets": found.rulesets, "unnamed": found.unnamed,
             "noticed": tell.filter(|_| gate.send)});
         if tell.is_some() && !gate.send {
             payload["suppressed"] = gate.reason.into();

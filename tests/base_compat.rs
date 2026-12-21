@@ -4,6 +4,8 @@
 //! base started in a place of its own (`MAKIBA_TEST_REAL_BASE=1`), or the vendored copy of the
 //! pinned release, `docs/base/hc.openrpc.json`.
 
+mod common;
+
 use makiba::base::uses::{Field, USES, Use};
 use makiba::base::version::PINNED;
 use serde_json::{Value, json};
@@ -186,7 +188,9 @@ fn vendored() -> Value {
 /// `hc schema` of a base in a place of its own, stopped afterwards. Honors `HC_BIN`.
 fn from_real_base() -> Value {
     let hc = std::env::var_os("HC_BIN").unwrap_or_else(|| "hc".into());
-    let root = std::env::temp_dir().join(format!("mk-compat-{}", std::process::id()));
+    // A short place (Issue 2550; see `short_tmp` in tests/common/mod.rs for why `/tmp` on macOS).
+    let root = makiba::base::socket_len::make_short_root(&common::short_tmp())
+        .expect("make the place's short root");
     let (config, state, run) = (root.join("config"), root.join("state"), root.join("run"));
     for d in [&config, &state, &run] {
         fs::create_dir_all(d.join("herdr-core")).expect("make the place's folders");
