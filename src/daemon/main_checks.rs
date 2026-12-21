@@ -155,8 +155,14 @@ impl Fold {
             branch: s("branch"),
             commit: s("commit"),
         };
+        let scan = p["scan"].as_i64().unwrap_or(0);
         for t in p["told"].as_array().into_iter().flatten() {
-            let key = told_key(&tip, t["check"].as_str().unwrap_or(""));
+            let check = t["check"].as_str().unwrap_or("");
+            // A newer commit's verdict stands: a late one on this commit changes nothing.
+            if self.standing(&tip, check).is_some_and(|s| s.1 > scan) {
+                continue;
+            }
+            let key = told_key(&tip, check);
             if t["state"] == json!(PASSED) {
                 self.unwell.remove(&key);
             } else {
@@ -164,7 +170,7 @@ impl Fold {
             }
         }
         let k = self.commits.entry(tip).or_default();
-        k.scan = p["scan"].as_i64().unwrap_or(0);
+        k.scan = scan;
         k.from = s("from");
         k.ended = p["ended"] == json!(true);
         k.checks = p["checks"]
@@ -829,7 +835,7 @@ fn judge(fold: &Fold, tip: &Tip, reading: Reading, watch: &mut Watch) -> Option<
                     .filter(|(_, _, s)| *s == PASSED)
                     .map(|(t, _, _)| t.commit.clone());
                 let new = !unwell || before.map(|b| b.2) != Some(state);
-                out.wakes |= passed_at.is_none() && new;
+                out.wakes |= newer.is_none() && new;
                 out.lines.push(if state == NOT_STARTED {
                     Line::NotStarted {
                         check: name.clone(),
@@ -1191,6 +1197,53 @@ mod tests {
         assert!(green(&step(&mut fold, "d", 4, "success").0));
         assert!(red(&step(&mut fold, "d", 4, "failure").0));
         assert!(green(&step(&mut fold, "d", 4, "success").0));
+    }
+
+    /// A verdict on an older commit that comes after a newer commit's is told and held, whatever
+    /// the newer one is, and does not change what the secretary was last told of the branch.
+    #[test]
+    fn a_late_verdict_on_an_older_commit_wakes_nobody() {
+        let mut fold = Fold::default();
+        assert!(step(&mut fold, "b", 2, "failure").1);
+        // `not_started` at the older commit, as its record has it.
+        let mut seen = Seen::default();
+        seen.checks.insert(
+            "mac".into(),
+            Check {
+                state: NOT_STARTED,
+                unsure: false,
+                word: String::new(),
+                url: String::new(),
+            },
+        );
+        fold.commits.entry(tip("a")).or_default().scan = 1;
+        let mut watch = Watch {
+            next: Instant::now(),
+            aged: Duration::ZERO,
+            made: Instant::now(),
+            settled: false,
+            unsure: BTreeMap::new(),
+        };
+        let found = judge(&fold, &tip("a"), Ok(seen), &mut watch).unwrap();
+        assert!(matches!(found.lines[..], [Line::NotStarted { .. }]) && !found.wakes);
+
+        // The other order: never started at the newer commit, red at the older one.
+        let mut fold = Fold::default();
+        let newer = json!({"project": "p", "repo": "o/p", "branch": "main", "commit": "b",
+            "scan": 2, "from": "", "checks": {"mac": NOT_STARTED}, "ended": true,
+            "told": [{"check": "mac", "state": NOT_STARTED}]});
+        fold.apply(&newer);
+        let (lines, wakes) = step(&mut fold, "a", 1, "failure");
+        assert!(matches!(lines[..], [Line::Red { .. }]) && !wakes);
+
+        // A newer pass stands: the late red leaves nothing that a green would have to end.
+        let mut fold = Fold::default();
+        step(&mut fold, "b", 2, "failure");
+        step(&mut fold, "b", 2, "success");
+        let (lines, wakes) = step(&mut fold, "a", 1, "failure");
+        assert!(matches!(lines[..], [Line::Red { .. }]) && !wakes);
+        assert_eq!(step(&mut fold, "b", 2, "failure").0, vec![]);
+        assert_eq!(step(&mut fold, "b", 2, "success").0, vec![]);
     }
 
     /// Two checks whose names differ only past the length a notice shows are two checks.
