@@ -55,9 +55,9 @@ mod tools;
 
 use super::{
     admit, ahead, auto_merge, auto_refused, belt, call, curator, delivery, design_approval,
-    dispatch, exe, gate, gh, language, park, person_key, prepare, project, prompts, prwatch, push,
-    push_gate, read_extend, required_checks, review, run_repo, secretary, settings, setup, suite,
-    transfer, triage,
+    dispatch, exe, gate, gh, language, main_checks, park, person_key, prepare, project, prompts,
+    prwatch, push, push_gate, read_extend, required_checks, review, run_repo, secretary, settings,
+    setup, suite, transfer, triage,
 };
 use config_verb::*;
 pub(crate) use dispatch_verb::*;

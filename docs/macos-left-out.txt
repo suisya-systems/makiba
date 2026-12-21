@@ -12,20 +12,6 @@
 # pass is red, listed or not. Only while it is listed here and fails is that not asked: the job then
 # warns that the run does not prove the real base.
 
-[#2550] the real base's test place lies in macOS's long temporary folder, so its socket path is over the system's 103 bytes
-makiba::base_compat every_use_is_in_the_definition
-makiba::base_fixture a_run_leaves_the_persons_folders_as_they_were
-makiba::base_fixture a_terminal_prints_a_line_which_is_read_and_then_ended
-makiba::base_fixture dropping_the_fixture_removes_the_place
-makiba::base_fixture two_fixtures_alive_at_once_do_not_share_a_base
-makiba::fake_agent a_lone_esc_refuses_a_prompt
-makiba::fake_agent a_script_of_working_blocked_done_is_seen_in_order_through_get
-makiba::fake_agent keys_sent_to_a_scripted_dialog_arrive_in_the_record_file_in_order
-makiba::real_base_wire a_send_to_a_terminal_in_the_wrong_status_is_refused_with_its_kind
-makiba::real_base_wire events_subscribe_sends_a_snapshot_then_notices_and_heartbeats
-makiba::real_base_wire hello_answers_the_pinned_version_and_generation_and_refuses_another_generation
-makiba::real_base_wire the_terminal_methods_answer_in_the_shapes_makiba_reads
-
 [#2551] the test makes a file whose name is not UTF-8, and the file system refuses that name (error 92)
 makiba daemon::deps_fetch::tests::the_changed_lock_files_are_read_in_one_call
 makiba daemon::landing::tests::paths_git_would_quote_are_read_and_matched
@@ -37,22 +23,6 @@ makiba::git_native_paths_2432 up_says_once_that_it_cannot_run_under_a_state_fold
 makiba::ignore_rule_removed_2364 a_new_file_named_in_other_bytes_stops_the_run
 makiba::tool_credential_targets_2100 a_target_no_deny_can_close_refuses_the_launch
 makiba::tool_parts_2044 a_version_child_that_is_no_plain_name_is_left_out
-
-[#2552] the test uses what this system does not have or does otherwise: /proc, setsid, GNU sed -i, wc's padding, a crate only Linux fetches
-makiba::bash_new_file_apply_2364 a_git_apply_that_makes_a_new_file_passes_only_with_a_file_tools_bytes
-makiba::landing_crosscheck_2078 a_stop_returns_while_a_descendant_holds_the_checkers_output
-makiba::release_install the_notices_name_each_crate_of_the_locked_tree_and_no_crate_that_is_not_locked
-makiba::untracked_bash_edit_2343 a_bash_edit_of_an_ignored_file_the_write_tool_made_runs
-makiba::untracked_bash_edit_2343 a_bash_sed_of_a_new_file_the_write_tool_made_is_refused
-makiba::untracked_bash_edit_2343 a_new_file_bash_made_and_rewrote_is_refused_at_the_push
-makiba::untracked_bash_edit_2343 a_write_inside_a_submodule_neither_stops_nor_refuses
-makiba::untracked_bash_edit_2343 the_same_bash_edits_of_a_kept_file_run
-makiba::up_replace_empty_core a_core_another_client_starts_in_its_place_is_refused_after_one_stop
-makiba::up_replace_empty_core a_core_listing_a_terminal_is_refused_and_kept
-makiba::up_replace_empty_core a_core_that_names_another_pid_on_the_stop_connection_is_not_stopped
-makiba::up_replace_empty_core a_core_whose_holder_counts_a_terminal_is_refused_and_kept
-makiba::up_replace_empty_core an_empty_core_without_makibas_environment_is_replaced
-tests.test_ci_acceptance_approval test_the_read_step_writes_each_approval_comment_by_its_id
 
 [#2553] the runner has no shellcheck and no Go
 tests.test_acceptance_languages_2308 test_real_go_a_test_file_a_build_constraint_leaves_out_was_not_run

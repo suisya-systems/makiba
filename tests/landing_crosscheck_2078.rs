@@ -95,7 +95,10 @@ const BOUNDARY: &str = r#"#!/bin/sh
 state=$(cd "$PWD/../../.." && pwd)
 echo "$PWD" >> "$state/runs"
 if [ -e "$state/linger" ]; then
-  setsid sh -c 'echo $$ > "$1/linger.pid"; exec sleep 60' sh "$state" &
+  # A session of its own: setsid where the system has the program (macOS has none), else perl's.
+  if command -v setsid >/dev/null 2>&1; then new_session="setsid"
+  else new_session="/usr/bin/perl -e 'use POSIX (); POSIX::setsid(); exec @ARGV or die' --"; fi
+  eval "$new_session sh -c 'echo \$\$ > \"\$1/linger.pid\"; exec sleep 60' sh \"\$state\" &"
 fi
 if [ -e "$state/hold" ]; then
   echo $$ > "$state/held"

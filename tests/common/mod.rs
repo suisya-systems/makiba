@@ -174,6 +174,42 @@ pub fn unsupported(what: &str) -> BaseError {
     })
 }
 
+/// The folder a real base's short place is made under (Issue 2550). hc refuses a socket path over
+/// `sun_path`, and its count was 16 bytes more than the path the tests build (seen on Linux:
+/// `<tmp>/m/0/run/herdr-core/<session>.sock` counted 113 bytes at a 56-byte tmp and a 16-byte
+/// session). On macOS the temporary folder is a long path under `/var/folders` and the session
+/// holds a longer pid, so over 103 bytes even in a short root; `/tmp` is short there. That `/tmp`
+/// fits rests on that arithmetic and was not measured on a Mac (the 115 bytes of the first macOS
+/// run, Issue 2530, fit it). `/tmp` is shared, so the folder is `/tmp/mk<uid>`, made 0700, and
+/// `make_short_root` makes its `m` under it: two users of one machine do not meet. Elsewhere the
+/// temporary folder is the parent, and the folder is `mk<uid>` under it as well, so that a shared
+/// `/tmp` on Linux does not make two users meet either.
+pub fn short_tmp() -> PathBuf {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let parent = if cfg!(target_os = "macos") {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let own = parent.join(format!("mk{uid}"));
+    // not an executable: a folder only its user may enter
+    match fs::DirBuilder::new().mode(0o700).create(&own) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => panic!("cannot make {}: {e}", own.display()),
+    }
+    // Only a folder of this user, not a link, that others cannot write is used.
+    let meta = fs::symlink_metadata(&own).expect("read the short folder");
+    assert!(
+        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0,
+        "{} is not a folder of this user that others cannot write",
+        own.display()
+    );
+    own
+}
+
 /// The number of the next real base this test process starts: each `Real::start` gets a session
 /// and a place of its own, so tests that run at once never share a base (#477).
 static NEXT_PLACE: AtomicU64 = AtomicU64::new(0);
@@ -193,7 +229,8 @@ impl Real {
             .unwrap_or_else(|| PathBuf::from("hc"));
         let pid = std::process::id();
         let n = NEXT_PLACE.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("mk-{pid}-{n}"));
+        let root = makiba::base::socket_len::make_short_root(&short_tmp())
+            .expect("make the place's short root");
         let place = Place {
             session: format!("makiba-test-{pid}-{n}"),
             config_home: root.join("config"),

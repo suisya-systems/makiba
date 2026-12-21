@@ -39,6 +39,9 @@ pub(super) struct Finished {
     /// Issue 2329: of a passed result of a lone test commit, the names of the checks it was
     /// concluded on (a check run's `name`, a status's `context`), sorted; else empty.
     pub(super) checks: Vec<String>,
+    /// Issue 2566: of a failed result, its failed checks (`failed_checks`), null when GitHub did
+    /// not say which it requires; else null.
+    pub(super) failed: Value,
 }
 
 /// Issue 2329: the names of the checks of `seen` (a check run's `name`, a status's `context`),

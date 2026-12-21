@@ -136,6 +136,7 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "repo_visibility_read",
     "range_hours_past",
     "pr_read",
+    "pr_base_read",
     "queue_readiness",
     "merge_attempted",
     "merge_done",
