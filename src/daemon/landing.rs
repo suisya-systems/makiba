@@ -162,11 +162,14 @@ pub fn holds_open_tests(paths: &[String]) -> bool {
     paths.iter().any(|p| p != CHECKER)
 }
 
-/// How long a merge recorded but not yet in the fetched tip holds the scan.
 /// Issue 2588: the one line that lays out `base_rev`'s files and then the `declared` files as
 /// `test_commit` has them, in the folder `at-<name>` of the worker's `$TMPDIR`. It reads objects
 /// with `git archive` and writes only with `tar -C` there: no checkout, so neither the worktree's
-/// hook step nor a clone is needed, and nothing can move the task's branch.
+/// hook step nor a clone is needed, and nothing can move the task's branch. `git archive` honours
+/// `export-ignore` and `export-subst` (tried: a temporary index is refused by the hooks, and
+/// `--attr-source` does not change what archive reads), so the line ends by comparing each
+/// declared file with its blob and fails, with its output, when one is missing or differs. Files
+/// of the base that `export-ignore` leaves out are not detected.
 pub fn layout_command(
     name: &str,
     base_rev: &str,
@@ -176,14 +179,24 @@ pub fn layout_command(
     use crate::shell::word;
     let dir = format!("\"$TMPDIR/at-{name}\"");
     let files: Vec<String> = declared.iter().map(|d| word(d)).collect();
-    format!(
+    let mut line = format!(
         "mkdir -p {dir} && git archive {} | tar -x -C {dir} && git archive {} -- {} | tar -x -C {dir}",
         word(base_rev),
         word(test_commit),
         files.join(" ")
-    )
+    );
+    for d in declared {
+        let blob = word(&format!("{test_commit}:{d}"));
+        let laid = format!(
+            "\"$TMPDIR/at-{name}/{}\"",
+            d.replace(['"', '$', '`', '\\'], "")
+        );
+        line.push_str(&format!(" && git show {blob} | cmp - {laid}"));
+    }
+    line
 }
 
+/// How long a merge recorded but not yet in the fetched tip holds the scan.
 const MERGE_WAIT: Duration = Duration::from_secs(60 * 60);
 /// At most this many changed paths are recorded.
 const MATCHED_KEPT: usize = 50;
