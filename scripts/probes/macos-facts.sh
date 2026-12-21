@@ -69,6 +69,12 @@ WORDS="$WORDS|token has expired|401 Unauthorized|usage limit|Could not resolve|e
 WORDS="$WORDS|certificate|unexpected argument|unknown option|panicked|dyld|Killed|Abort trap"
 known() { local w; w=$(grep -Eo "$WORDS" | sort -u | tr '\n' ';'); echo "known words in its output: ${w:-none}"; }
 version() { local v; v=$(grep -Eo '[0-9]+\.[0-9]+(\.[0-9]+)*(p[0-9]+)?' | head -n 1); echo "${v:-not read}"; }
+# shaped <pattern>: a line of a system command only when the whole of it has the shape expected.
+shaped() { local s; s=$(grep -Ex "$1" | head -n 1); echo "${s:-not read}"; }
+# The words processors are named with ("Stand-in" is the test's); any other word drops the name.
+BRAND='Apple|VirtualApple|[AM][0-9]{1,2}|Pro|Max|Ultra|\(Virtual\)|Intel\(R\)|Core\(TM\)2?|Xeon\(R\)|Duo|Quad|Gold|Silver|Platinum'
+BRAND="$BRAND|i[3579]-[0-9]{3,5}[A-Z]{0,2}[0-9]?|m[357]-[0-9A-Z]{4,5}|[EW][357]?-[0-9]{4,5}[A-Z]?|[0-9]{4}[A-Z]?|v[0-9]|CPU|@|[0-9.]{1,5}GHz|Stand-in"
+os_name() { echo "macOS: $(sw_vers -productVersion | version) ($(sw_vers -buildVersion | shaped '[0-9]{2}[A-Z][0-9]{1,5}[a-z]?'))"; }
 
 result() { echo "RESULT part$PART/$1: $2${3:+ ($3)} [$CPU]"; }
 
@@ -264,8 +270,8 @@ SUN_PATH='use Socket; my $dir=$ARGV[0]; my $size=length(sockaddr_un("/x"))-2; my
 
 environment() {
   local p path v at
-  echo "macOS: $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
-  echo "processor: $CPU; this shell runs as $(uname -m)"
+  os_name
+  echo "processor: $CPU; this shell runs as $(uname -m | shaped 'arm64|x86_64')"
   echo "over SSH: $([ -n "${SSH_CONNECTION:-}" ] && echo yes || echo no)"
   echo "shell under Rosetta: $([ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ] && echo yes || echo no)"
   echo "Command Line Tools: $(xcode-select -p >/dev/null 2>&1 && echo found || echo "not found")"
@@ -521,7 +527,7 @@ claude_part() {
 
 part2() {
   LIMIT=180
-  echo "macOS: $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+  os_name
   echo "over SSH: $([ -n "${SSH_CONNECTION:-}" ] && echo yes || echo no)"
   mkdir -p "$SCRATCH/given" "$SCRATCH/work/tmp" "$SCRATCH/work/home"
   echo marker-2528 > "$SCRATCH/work/marker.txt"
@@ -537,7 +543,7 @@ part2() {
 
 plan() {
   echo "probe: macos-facts, part $PART (Issue 2528)"
-  echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "date: $(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "It makes one scratch folder in your home, works in it, and removes it at the end."
   echo "It prints no key, token, account or user name, and never opens a login to show it."
   if [ "$PART" = 1 ]; then
@@ -565,7 +571,7 @@ main() {
   # or a shell inside would say "Operation not permitted" of its own folder.
   cd "$SCRATCH/work" || exit 2
   if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then CPU="Apple silicon"; else CPU=Intel; fi
-  CPU="$CPU, $(sysctl -n machdep.cpu.brand_string 2>/dev/null)"
+  CPU="$CPU, $(sysctl -n machdep.cpu.brand_string 2>/dev/null | shaped "($BRAND)( +($BRAND))*")"
   [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" != 1 ] || CPU="$CPU, under Rosetta"
   "part$PART"
   for p in $PIDS; do kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; done

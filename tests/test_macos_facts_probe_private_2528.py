@@ -72,6 +72,27 @@ def test_no_words_of_another_program_are_printed(probe):
 
 
 @pytest.mark.parametrize("part", ["1", "2"])
+def test_a_wrapper_of_a_system_command_gets_no_words_out(probe, part):
+    talks = f"echo '{SECRET}'; echo '{SECRET}' >&2"
+    programs = {name: talks for name in ("sw_vers", "sysctl", "date", "xcode-select", "xcrun")}
+    programs["uname"] = f'case "$1" in -s) echo Darwin ;; *) {talks} ;; esac'
+    run = probe("--part", part, programs=programs)
+    out = run.communicate(timeout=100)[0]
+    assert run.returncode == 0 and "SUMMARY" in out, out
+    silent(out)
+
+
+@pytest.mark.parametrize(
+    "brand",
+    ["Apple M4 Max", "Apple M1 (Virtual)", "VirtualApple @ 2.50GHz", "Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz"],
+)
+def test_the_name_of_a_processor_is_kept(probe, brand):
+    sysctl = f"""case "$2" in machdep.cpu.brand_string) echo '{brand}' ;; *) exit 1 ;; esac"""
+    out = probe(programs={"sysctl": sysctl}).communicate(timeout=100)[0]
+    assert f"[Intel, {brand}]" in out, out
+
+
+@pytest.mark.parametrize("part", ["1", "2"])
 def test_a_program_asked_for_its_version_keeps_its_files_out_of_the_home(probe, part):
     # As newer programs do at any call, --version and --help among them.
     writes = """for d in . "$HOME" "${XDG_STATE_HOME:-$HOME}" "${XDG_CONFIG_HOME:-$HOME}" "${GH_CONFIG_DIR:-$HOME}" "${TMPDIR:-$HOME}"; do
