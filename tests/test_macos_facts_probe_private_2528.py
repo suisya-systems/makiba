@@ -1,0 +1,135 @@
+"""What the macOS probe prints and leaves behind (Issue 2528), beside tests/test_macos_facts_probe_2528.py:
+no text of another program reaches the output, no repository but its own is written, and a stop half
+way leaves no folder and no process. Run on Linux against stand-ins."""
+# source-scan: no, it runs one script and lists only a scratch home of its own
+import os
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+PROBE = Path(__file__).resolve().parents[1] / "scripts" / "probes" / "macos-facts.sh"
+SECRET = "sk-secret-token person@example.com acct-1234"
+STAND_INS = {
+    "uname": 'case "$1" in -s) echo Darwin ;; *) echo x86_64 ;; esac',
+    "sw_vers": "echo 15.0",
+    "sysctl": "exit 1",
+    "xcode-select": "exit 0",
+    "xcrun": f"echo '{SECRET}' >&2; exit 1",
+    "id": "echo some-person",
+    "seatbelt": f"echo 'sandbox-exec: {SECRET}: Operation not permitted' >&2; exit 71",
+}
+
+
+@pytest.fixture
+def probe(tmp_path):
+    home = tmp_path / "some-person"
+    home.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+
+    def start(*args, programs=None, **env):
+        for name, body in {**STAND_INS, **(programs or {})}.items():
+            (bin_dir / name).write_text(f"#!/bin/bash\n{body}\n")
+            (bin_dir / name).chmod(0o755)
+        return subprocess.Popen(
+            ["/bin/bash", str(PROBE), *args],
+            env={
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "HOME": str(home),
+                "TMPDIR": str(tmp_path),
+                "PROBE_SANDBOX_EXEC": str(bin_dir / "seatbelt"),
+                **env,
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+
+    start.home = home
+    start.tmp = tmp_path
+    return start
+
+
+def silent(text):
+    for word in SECRET.split() + ["some-person"]:
+        assert word not in text, text
+
+
+def test_no_words_of_another_program_are_printed(probe):
+    talks = f"echo 'tool 7.8.9 {SECRET}'; echo '{SECRET}' >&2"
+    names = ("claude", "gh", "curl", "tar", "codex", "node", "hc", "shasum", "ssh")
+    run = probe(programs={name: talks for name in names} | {"brew": f"echo '/x/{SECRET}'"})
+    out = run.communicate(timeout=100)[0]
+    assert run.returncode == 0, out
+    silent(out)
+    assert "program claude: found" in out and "7.8.9" in out
+    assert "Operation not permitted" in out  # the known words of an error are kept
+
+
+def test_a_result_folder_that_cannot_be_made_is_not_named(probe):
+    (probe.tmp / "file").write_text("")
+    run = probe(str(probe.tmp / "file" / "acct-1234"))
+    out = run.communicate(timeout=60)[0]
+    assert run.returncode == 2 and "precondition-failed" in out
+    silent(out)
+    assert list(probe.home.iterdir()) == []
+
+
+def test_a_missing_boundary_program_is_not_named(probe):
+    run = probe(PROBE_SANDBOX_EXEC="/none/acct-1234")
+    out = run.communicate(timeout=60)[0]
+    assert run.returncode == 2 and "precondition-failed" in out
+    silent(out)
+
+
+def test_the_commit_of_part_1_reaches_no_other_repository(probe):
+    real = probe.tmp / "real"
+    git = ["git", "-c", "init.defaultBranch=main"]
+    subprocess.run([*git, "init", "-q", str(real)], check=True)
+    hook = real / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f"#!/bin/sh\ntouch '{probe.tmp}/ran'\n")
+    hook.chmod(0o755)
+    before = sorted(str(p.relative_to(real)) for p in real.rglob("*"))
+    run = probe(
+        programs={"seatbelt": 'shift 2; exec "$@"'},
+        GIT_DIR=str(real / ".git"),
+        GIT_WORK_TREE=str(real),
+        GIT_INDEX_FILE=str(real / ".git" / "index"),
+        GIT_CONFIG_COUNT="2",
+        GIT_CONFIG_KEY_0="core.hooksPath",
+        GIT_CONFIG_VALUE_0=str(hook.parent),
+        GIT_CONFIG_KEY_1="commit.gpgSign",
+        GIT_CONFIG_VALUE_1="true",
+    )
+    out = run.communicate(timeout=100)[0]
+    assert run.returncode == 0 and "git-from-hook-outside" in out, out
+    assert "the hook wrote nothing" not in out, out
+    assert sorted(str(p.relative_to(real)) for p in real.rglob("*")) == before
+    assert not (probe.tmp / "ran").exists()
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+@pytest.mark.parametrize("group", [True, False])
+def test_a_stop_half_way_leaves_nothing(probe, sig, group):
+    # codex starts a process in a session of its own, which a signal to the group does not reach.
+    pids = probe.tmp / "pids"
+    slow = f"""case "$*" in *--help*) exit 0 ;; esac
+setsid sleep 77 & echo $! > '{pids}.new'; mv '{pids}.new' '{pids}'; echo $$ >> '{pids}'; sleep 76"""
+    run = probe("--part", "2", programs={"codex": slow})
+    for _ in range(200):
+        if pids.exists() and len(pids.read_text().split()) == 2:
+            break
+        time.sleep(0.05)
+    assert list(probe.home.iterdir()), "the scratch folder is there while it runs"
+    (os.killpg if group else os.kill)(run.pid, sig)
+    out = run.communicate(timeout=20)[0]
+    assert run.returncode == 130, out
+    assert list(probe.home.iterdir()) == []
+    for pid in map(int, pids.read_text().split()):
+        stat = Path(f"/proc/{pid}/stat")
+        assert not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z"

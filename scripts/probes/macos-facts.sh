@@ -45,14 +45,30 @@ SEATBELT=${PROBE_SANDBOX_EXEC:-/usr/bin/sandbox-exec}   # the variable is for th
 PERL=/usr/bin/perl
 SCRATCH=""; PIDS=""; CPU="unknown processor"; BREW=""
 
+# Nothing of this shell steers the programs run here: which repository git writes, what perl loads.
+unset ${!GIT_*} PERL5OPT PERL5LIB PERLLIB NODE_OPTIONS PYTHONSTARTUP PYTHONPATH PYTHONHOME BASH_ENV ENV
+export LC_ALL=C
+
+stop_early() { echo "RESULT macos-facts: precondition-failed ($1)"; exit 2; }
 if [ "$DRY" != 1 ]; then
-  [ "$(uname -s)" = Darwin ] || { echo "RESULT macos-facts: precondition-failed (this is not macOS)"; exit 2; }
+  [ "$(uname -s)" = Darwin ] || stop_early "this is not macOS"
+  [ -x "$PERL" ] || stop_early "/usr/bin/perl not found"
+  [ -x "$SEATBELT" ] || stop_early "sandbox-exec not found"
 fi
-for need in "$PERL" "$SEATBELT"; do
-  [ "$DRY" = 1 ] || [ -x "$need" ] || { echo "RESULT macos-facts: precondition-failed ($need not found)"; exit 2; }
-done
 
 # ---- helpers
+
+# known: of what another program printed, only these words are ever passed on; the rest may name an
+# account, a token or a path. version: only its first number.
+WORDS='sandbox_apply|Operation not permitted|Permission denied|No such file or directory|Invalid argument|Bad address'
+WORDS="$WORDS|Function not implemented|Connection refused|Connection reset|command not found|syntax error|unbound variable"
+WORDS="$WORDS|process-info|ipc-posix-se[a-z]|ipc-posix-shm|user-preference-read|system-socket|same-sandbox|sysctl-read|mach-lookup"
+WORDS="$WORDS|not macOS|no path binds|accepted on by neither|sendmsg|recvmsg|sockaddr_un|socket:|connect:|bind:|line [0-9]+"
+WORDS="$WORDS|EPERM|EACCES|ENOENT|ENOTFOUND|ECONNREFUSED|Not logged in|Please run /login|Invalid API key|authentication_error"
+WORDS="$WORDS|token has expired|401 Unauthorized|usage limit|Could not resolve|error sending request|stream disconnected"
+WORDS="$WORDS|certificate|unexpected argument|unknown option|panicked|dyld|Killed|Abort trap"
+known() { local w; w=$(grep -Eo "$WORDS" | sort -u | tr '\n' ';'); echo "known words in its output: ${w:-none}"; }
+version() { local v; v=$(grep -Eo '[0-9]+\.[0-9]+(\.[0-9]+)*(p[0-9]+)?' | head -n 1); echo "${v:-not read}"; }
 
 result() { echo "RESULT part$PART/$1: $2${3:+ ($3)} [$CPU]"; }
 
@@ -136,13 +152,13 @@ EOF
 refused() {
   local p=$1 name=$2 out rc; shift 2
   if ! out=$(bounded "$LIMIT" "$@" 2>&1); then
-    result "$p/$name" NOT-JUDGED "the control outside failed: $(echo "$out" | head -n 1)"; return
+    result "$p/$name" NOT-JUDGED "the control outside failed; $(echo "$out" | known)"; return
   fi
   out=$(inside "$p" "$@" 2>&1); rc=$?
   if [ "$rc" -eq 0 ]; then result "$p/$name" NOT-HELD "it succeeded inside, as outside"
   elif echo "$out" | grep -v '^sandbox-exec:' | grep -q 'Operation not permitted'; then
     result "$p/$name" HELD "refused inside with 'Operation not permitted'; it succeeds outside"
-  else result "$p/$name" NOT-JUDGED "exit $rc: $(echo "$out" | head -n 1)"
+  else result "$p/$name" NOT-JUDGED "exit $rc; $(echo "$out" | known)"
   fi
 }
 
@@ -221,7 +237,7 @@ read_said() { # read_said <case> <file>: the lines of READ_PROCESS as results
   while read -r what yes detail; do
     case "$what" in
       peer-pid|program-file|arguments|environment) result "process/$1/$what" "$yes" "$detail" ;;
-      *) result "process/$1" NOT-JUDGED "$what $yes $detail" ;;
+      *) result "process/$1" NOT-JUDGED "$(echo "$what $yes $detail" | known)" ;;
     esac
   done < "$2"
 }
@@ -237,6 +253,7 @@ SUN_PATH='use Socket; my $dir=$ARGV[0]; my $size=length(sockaddr_un("/x"))-2; my
   for my $n (length($dir)+2 .. 130) {
     my $p=$dir."/".("x" x ($n-length($dir)-1)); socket(S,PF_UNIX,SOCK_STREAM,0) or die "socket: $!\n";
     my $ok=eval { bind(S,sockaddr_un($p)) }; $longest=$n if $ok && -S $p; close S; unlink $p; }
+  $longest or die "no path binds\n";
   print "sun_path is $size bytes in the struct perl was built with; the longest path that binds has $longest bytes\n"'
 
 # ---- part 1
@@ -248,12 +265,13 @@ environment() {
   echo "over SSH: $([ -n "${SSH_CONNECTION:-}" ] && echo yes || echo no)"
   echo "shell under Rosetta: $([ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ] && echo yes || echo no)"
   echo "Command Line Tools: $(xcode-select -p >/dev/null 2>&1 && echo found || echo "not found")"
-  if path=$(type -P brew); then BREW=$(bounded 20 brew --prefix 2>/dev/null)
-    echo "Homebrew: $BREW, on PATH"
-  else
-    for at in /opt/homebrew /usr/local; do [ -x "$at/bin/brew" ] && BREW=$at; done
-    echo "Homebrew: $([ -n "$BREW" ] && echo "$BREW, not on this shell's PATH" || echo "not found")"
-  fi
+  for at in /usr/local /opt/homebrew; do [ -x "$at/bin/brew" ] && BREW=$at; done
+  path=$(type -P brew)
+  case "$path" in
+    "") echo "Homebrew: $([ -n "$BREW" ] && echo "prefix $BREW, not on this shell's PATH" || echo "not found")" ;;
+    /opt/homebrew/bin/brew|/usr/local/bin/brew) echo "Homebrew: prefix ${path%/bin/brew}, on PATH" ;;
+    *) echo "Homebrew: on PATH, its prefix is neither /opt/homebrew nor /usr/local" ;;
+  esac
   # The programs src/doctor.rs looks for (not bwrap and socat, which it asks for on Linux only),
   # then the base, the second reader and node, which makiba uses when they are there.
   for p in claude git gh curl tar bash python3 ssh-keygen sha256sum shasum hc codex node; do
@@ -263,7 +281,7 @@ environment() {
       ssh-keygen) v=$(ssh -V 2>&1 </dev/null) ;;
       *) v=$(CODEX_HOME=$SCRATCH CLAUDE_CONFIG_DIR=$SCRATCH bounded 20 "$path" --version 2>/dev/null </dev/null) ;;
     esac
-    echo "program $p: found, $(place "$path"), version: $(echo "${v:-not read}" | head -n 1)"
+    echo "program $p: found, $(place "$path"), version: $(echo "$v" | version)"
   done
 }
 
@@ -273,7 +291,7 @@ seatbelt() { # seatbelt <named|masked>
   out=$(inside "$f" "$SCRATCH/given/program.sh" "$SCRATCH/given/text" "$SCRATCH/work/note" 2>&1)
   if [ "$out" = "given-2528" ]; then
     result "$f/program-runs" YES "a program of a named folder reads that folder and writes the scratch folder"
-  else result "$f/program-runs" NO "$(echo "$out" | head -n 1)"
+  else result "$f/program-runs" NO "$(echo "$out" | known)"
   fi
   refused "$f" read-decoy /bin/cat "$SCRATCH/decoy/text"
   refused "$f" list-home /bin/ls "$HOME"
@@ -286,7 +304,7 @@ seatbelt() { # seatbelt <named|masked>
     result "$f/second-sandbox-exec" NOT-JUDGED "the control outside failed"
   elif out=$(inside "$f" "$SEATBELT" -p '(version 1)(allow default)' /usr/bin/true 2>&1); then
     result "$f/second-sandbox-exec" YES "a sandbox-exec started inside the first"
-  else result "$f/second-sandbox-exec" NO "$(echo "$out" | head -n 1)"
+  else result "$f/second-sandbox-exec" NO "$(echo "$out" | known)"
   fi
 }
 
@@ -296,7 +314,7 @@ sun_path() {
   header=$(grep -Eo 'sun_path\[[0-9]+\]' "${sdk:-/none}/usr/include/sys/un.h" 2>/dev/null | head -n 1)
   result process/sun-path-header "${header:-NOT-RUN}" "$([ -n "$header" ] && echo '<sys/un.h> of the SDK' || echo '<sys/un.h> comes with the Command Line Tools')"
   if out=$(bounded 20 "$PERL" -e "$SUN_PATH" "$SCRATCH" 2>&1); then result process/sun-path-measured YES "$out"
-  else result process/sun-path-measured NOT-JUDGED "$(echo "$out" | head -n 1)"; fi
+  else result process/sun-path-measured NOT-JUDGED "$(echo "$out" | known)"; fi
 }
 
 core_process() { # the running base's core, if there is one: a connection that sends nothing
@@ -317,23 +335,25 @@ git_hook() {
   [ "$git" != /usr/bin/git ] || git=$(xcrun -f git 2>/dev/null || echo "$git")
   repo=$SCRATCH/work/repo
   printf '%s\n' "$READ_PROCESS" > "$SCRATCH/given/read.pl"
-  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-  "$git" init -q "$repo" && mkdir -p "$repo/.git/hooks"
+  # git gets an empty environment and no configuration of the person's: it can reach this repository only.
+  set -- /usr/bin/env -i PATH=/usr/bin:/bin HOME="$SCRATCH/work" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "$git"
+  "$@" init -q --template= "$repo" >/dev/null && mkdir -p "$repo/.git/hooks"
+  set -- "$@" -C "$repo" -c core.hooksPath="$repo/.git/hooks" -c commit.gpgSign=false \
+    -c user.name=probe -c user.email=probe@example.invalid commit -q --allow-empty -m argmark-2528
   printf '#!/bin/sh\n%s "%s" "$PPID" git > "%s" 2>&1\n' "$PERL" "$SCRATCH/given/read.pl" "$SCRATCH/work/hook.txt" > "$repo/.git/hooks/pre-commit"
   chmod 700 "$repo/.git/hooks/pre-commit"
   for f in outside named masked; do
     rm -f "$SCRATCH/work/hook.txt"
-    set -- "$git" -C "$repo" -c user.name=probe -c user.email=probe@example.invalid commit -q --allow-empty -m argmark-2528
     if [ $f = outside ]; then bounded "$LIMIT" "$@"; else inside $f "$@"; fi > "$SCRATCH/read.txt" 2>&1
     if [ -s "$SCRATCH/work/hook.txt" ]; then read_said "git-from-hook-$f" "$SCRATCH/work/hook.txt"
-    else result "process/git-from-hook-$f" NOT-JUDGED "the hook wrote nothing: $(head -n 1 "$SCRATCH/read.txt")"; fi
+    else result "process/git-from-hook-$f" NOT-JUDGED "the hook wrote nothing; $(known < "$SCRATCH/read.txt")"; fi
   done
   result process/git-from-hook-in-claude-codes-own-sandbox NOT-RUN "this script cannot build Claude Code's own profile; named and masked are its own"
 }
 
 last_user() { # last_user <case> <socket>: whose pid a client is given, at its first connection and a later one
   local opener user
-  wait_for "$2.pids" || { result "process/$1" NOT-JUDGED "the listener did not start"; return; }
+  wait_for "$2.pids" || { result "process/$1" NOT-JUDGED "the listener did not start; $(known < "$SCRATCH/errors.txt")"; return; }
   read -r opener user < "$2.pids"
   PIDS="$PIDS $user"
   read_process "$1-first" "$opener" perl "$2" "$user"
@@ -359,8 +379,8 @@ processes() {
     path=$(type -P "$p") || continue
     is_stub "$path" && continue
     case "$p" in
-      node) MAKIBA_PROBE_ENV=envmark-2528 "$path" -e 'setTimeout(()=>{},60000)' argmark-2528 & pid=$! ;;
-      *) MAKIBA_PROBE_ENV=envmark-2528 "$path" -c 'import time; time.sleep(60)' argmark-2528 & pid=$! ;;
+      node) MAKIBA_PROBE_ENV=envmark-2528 "$path" -e 'setTimeout(()=>{},60000)' argmark-2528 >/dev/null & pid=$! ;;
+      *) MAKIBA_PROBE_ENV=envmark-2528 "$path" -c 'import time; time.sleep(60)' argmark-2528 >/dev/null & pid=$! ;;
     esac
     PIDS="$PIDS $pid"; sleep 1
     read_process "$p-$(place "$path" | tr ' ' '-')" "$pid" "$p"
@@ -385,12 +405,7 @@ part1() {
 
 # ---- part 2
 
-# Only these words of a program's output are ever printed: the rest may name an account.
-WORDS='sandbox_apply|Operation not permitted|Permission denied|EPERM|EACCES|ENOENT|ENOTFOUND|ECONNREFUSED|Not logged in|Please run /login|Invalid API key|authentication_error|token has expired|401 Unauthorized|usage limit|Could not resolve|error sending request|stream disconnected|certificate|unexpected argument|unknown option|panicked|dyld|Killed|Abort trap'
-said() { # said <exit code>
-  local w; w=$(grep -Eo "$WORDS" "$SCRATCH/out.txt" | sort -u | tr '\n' ';')
-  echo "exit $1$([ "$1" -eq 142 ] && echo ', out of time'); known words in its output: ${w:-none}"
-}
+said() { echo "exit $1$([ "$1" -eq 142 ] && echo ', out of time'); $(known < "$SCRATCH/out.txt")"; }   # said <exit code>
 
 rules_for() { # the rules that let a program's own files be read: its link, its file, its install
   local real root; real=$(real_path "$1")
@@ -550,10 +565,10 @@ HOME=$(cd "$HOME" && pwd -P)
 BASE=$HOME
 [ "$DRY" != 1 ] || BASE=${TMPDIR:-/tmp}   # a dry run prints the folder, so it is not in the home
 SCRATCH=$(trap '' INT TERM HUP; mktemp -d "${BASE%/}/makiba-probe.XXXXXX" 2>/dev/null) \
-  || { echo "RESULT macos-facts: precondition-failed (no scratch folder)"; exit 2; }
+  || stop_early "no scratch folder"
 if [ "$DRY" = 1 ]; then
   plan
-  echo "session: none  scratch: $SCRATCH"
+  echo "session: none  scratch: ${SCRATCH/#$HOME/<home>}"   # CI reads the folder here, outside a home
   echo "RESULT macos-facts: dry run (PROBE_DRY_RUN=1), stopped before anything is measured"
   remove_scratch
   exit 0
@@ -562,25 +577,34 @@ fi
 # Everything printed passes here: the home's path and the user's name are replaced, whatever holds them.
 SAVE=""
 if [ -n "$OUTDIR" ]; then
-  mkdir -p "$OUTDIR" || { remove_scratch; exit 2; }
   SAVE=$OUTDIR/macos-facts-part$PART.txt
+  { mkdir -p "$OUTDIR" && : > "$SAVE"; } 2>/dev/null || { remove_scratch; stop_early "cannot write to the result folder"; }
 fi
 # The run is a process group of its own (set -m), so that a stop, however it comes, ends all of it.
+# Error text goes to the scratch folder, and only known words of it are ever shown.
 set -m
 ( set +m
-( main ) 2>&1 | PROBE_USER=$(id -un) "$PERL" -e '
+( main ) 2>"$SCRATCH/errors.txt" | PROBE_USER=$(id -un) "$PERL" -e '
   $|=1;
   my ($home,$user,$save)=($ENV{HOME},$ENV{PROBE_USER},$ARGV[0]);
   if ($save) { open(F,">",$save) or die "cannot write the result file\n"; F->autoflush(1) }
-  while (<STDIN>) { s/\Q$home\E/<home>/g; s/(?<![A-Za-z0-9])\Q$user\E(?![A-Za-z0-9])/<user>/g; print; print F $_ if $save }' "$SAVE"
-exit "${PIPESTATUS[0]}" ) </dev/null &
+  while (<STDIN>) { s/\Q$home\E/<home>/g; s/(?<![A-Za-z0-9])\Q$user\E(?![A-Za-z0-9])/<user>/g; print; print F $_ if $save }' "$SAVE" 2>/dev/null
+exit "${PIPESTATUS[0]}" ) </dev/null 2>/dev/null &
 RUN=$!
 rc=130
 [ -n "$STOP" ] || { wait "$RUN"; rc=$?; }   # a stop ends the wait early
-for sig in TERM TERM TERM KILL; do   # whatever of the group still runs, after a stop or at the end
-  kill -0 -- "-$RUN" 2>/dev/null || break
-  kill "-$sig" -- "-$RUN" 2>/dev/null; sleep 0.3
+[ -n "$STOP" ] || [ "$rc" -eq 0 ] || echo "RESULT macos-facts: ended early, exit $rc; $(known < "$SCRATCH/errors.txt")"
+# After a stop, and at the end: the group, and each process below it that made a group of its own.
+# One that left its parent too would not be found.
+below() { ps -axo pid=,ppid= | awk -v r="$RUN" '{ up[$1]=$2 }
+  END { for (p in up) { q=p; for (n=0; n<64 && q>1 && q!=r; n++) q=up[q]; if (q==r) print p } }'; }
+OTHERS=$(below)
+for sig in TERM TERM TERM KILL; do
+  kill -0 -- "-$RUN" 2>/dev/null || [ -n "$OTHERS" ] || break
+  kill "-$sig" -- "-$RUN" 2>/dev/null
+  for p in $OTHERS; do kill "-$sig" "$p" 2>/dev/null; done
+  sleep 0.3
 done
 remove_scratch
-[ -z "$STOP" ] || { echo "RESULT macos-facts: stopped; its processes are ended and its scratch folder is removed"; rc=130; }
+[ -z "$STOP" ] || { echo "RESULT macos-facts: stopped; its processes were ended and its scratch folder is removed"; rc=130; }
 exit "$rc"

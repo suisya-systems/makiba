@@ -136,7 +136,8 @@ Two forms of the boundary are measured: `named` refuses everything but what is n
 - `process/core/*` is a running herdr-core, when one is found: the script connects to its socket and sends nothing. Of an environment only the number of names in capitals is printed, and those of them that begin with `HC_`, `XDG_` or `MAKIBA_` or are `PATH`, `HOME` or `TMPDIR`; never a value.
 - `process/git-from-hook-*`: whether a commit hook reads the arguments of the git that runs it, outside and in the two forms. Claude Code's own sandbox is not measured: the script cannot build its profile, and says so.
 - The place `write-outside` writes to is inside the script's scratch folder but outside what the profile lets the command write, so that nothing else changes even when it is not held.
-- Of the output of `codex` and `claude` only an exit code and words of a fixed list are printed: the rest may name an account.
+- Of what any other program prints, only an exit code, a version number and words of a fixed list are passed on: the rest may name an account.
+- Stopped half way (Ctrl-C, a closed terminal, `kill`), the script ends the processes it started and removes its scratch folder, then says so. It does not find a process that left both its group and its parent, and `kill -9` leaves it no time for either.
 
 ## TODO(confirm)
 
