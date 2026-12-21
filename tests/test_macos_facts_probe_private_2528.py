@@ -86,6 +86,25 @@ def test_a_missing_boundary_program_is_not_named(probe):
     silent(out)
 
 
+@pytest.mark.parametrize("dry", ["", "1"])
+@pytest.mark.parametrize("home", ["/none/acct-1234", ""])
+def test_a_home_that_is_not_there_is_not_named(probe, dry, home):
+    run = probe(HOME=home, PROBE_DRY_RUN=dry)
+    out = run.communicate(timeout=60)[0]
+    assert run.returncode == 2 and "precondition-failed" in out, out
+    silent(out)
+
+
+def test_a_dry_run_does_not_print_the_value_of_tmpdir(probe):
+    folder = probe.tmp / "acct-1234"
+    folder.mkdir()
+    run = probe(PROBE_DRY_RUN="1", TMPDIR=str(folder))
+    out = run.communicate(timeout=60)[0]
+    assert run.returncode == 0 and ": dry run" in out, out
+    silent(out)
+    assert list(folder.iterdir()) == []
+
+
 def test_the_commit_of_part_1_reaches_no_other_repository(probe):
     real = probe.tmp / "real"
     git = ["git", "-c", "init.defaultBranch=main"]

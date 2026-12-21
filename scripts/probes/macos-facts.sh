@@ -46,7 +46,7 @@ PERL=/usr/bin/perl
 SCRATCH=""; PIDS=""; CPU="unknown processor"; BREW=""
 
 # Nothing of this shell steers the programs run here: which repository git writes, what perl loads.
-unset ${!GIT_*} PERL5OPT PERL5LIB PERLLIB NODE_OPTIONS PYTHONSTARTUP PYTHONPATH PYTHONHOME BASH_ENV ENV
+unset ${!GIT_*} PERL5OPT PERL5LIB PERLLIB NODE_OPTIONS PYTHONSTARTUP PYTHONPATH PYTHONHOME BASH_ENV ENV CDPATH
 export LC_ALL=C
 
 stop_early() { echo "RESULT macos-facts: precondition-failed ($1)"; exit 2; }
@@ -561,14 +561,15 @@ main() {
 # This shell makes the scratch folder, notes a stop, ends the run and removes the folder.
 STOP=""
 trap 'STOP=1' INT TERM HUP
-HOME=$(cd "$HOME" && pwd -P)
+HOME=$(cd "${HOME:-/none}" 2>/dev/null && pwd -P) || stop_early "the home folder cannot be entered"
 BASE=$HOME
 [ "$DRY" != 1 ] || BASE=${TMPDIR:-/tmp}   # a dry run prints the folder, so it is not in the home
 SCRATCH=$(trap '' INT TERM HUP; mktemp -d "${BASE%/}/makiba-probe.XXXXXX" 2>/dev/null) \
   || stop_early "no scratch folder"
 if [ "$DRY" = 1 ]; then
   plan
-  echo "session: none  scratch: ${SCRATCH/#$HOME/<home>}"   # CI reads the folder here, outside a home
+  # CI reads the folder here and looks that it is gone; a TMPDIR of the person's is not printed.
+  echo "session: none  scratch: $([ -n "${TMPDIR:-}" ] && echo "<TMPDIR>/${SCRATCH##*/}" || echo "$SCRATCH")"
   echo "RESULT macos-facts: dry run (PROBE_DRY_RUN=1), stopped before anything is measured"
   remove_scratch
   exit 0
@@ -588,7 +589,7 @@ set -m
   $|=1;
   my ($home,$user,$save)=($ENV{HOME},$ENV{PROBE_USER},$ARGV[0]);
   if ($save) { open(F,">",$save) or die "cannot write the result file\n"; F->autoflush(1) }
-  while (<STDIN>) { s/\Q$home\E/<home>/g; s/(?<![A-Za-z0-9])\Q$user\E(?![A-Za-z0-9])/<user>/g; print; print F $_ if $save }' "$SAVE" 2>/dev/null
+  while (<STDIN>) { s/\Q$home\E/<home>/g; s/(?<![A-Za-z0-9])\Q$user\E(?![A-Za-z0-9])/<user>/g if length $user; print; print F $_ if $save }' "$SAVE" 2>/dev/null
 exit "${PIPESTATUS[0]}" ) </dev/null 2>/dev/null &
 RUN=$!
 rc=130
