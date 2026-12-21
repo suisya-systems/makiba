@@ -31,6 +31,7 @@ pub mod form_landed;
 pub mod gate;
 pub mod gh;
 pub mod hook_refused;
+pub mod hooks_program;
 pub mod inbox;
 mod keep;
 pub mod landing;
@@ -460,8 +461,11 @@ fn serve_until(
     }
     let w = open_state(&dir.join("state.db"))?;
     // Issue 340: this start runs the file on disk, so a replacement an earlier makibad saw is over.
-    if let Err(e) = exe::clear_at_start(&w) {
-        eprintln!("makibad: cannot clear the earlier binary_replaced: {e}");
+    // Issue 2585: the hooks' program is looked at anew, so an earlier makibad's word on it is over.
+    for rule in [exe::RULE, hooks_program::RULE] {
+        if let Err(e) = exe::clear_at_start(&w, rule) {
+            eprintln!("makibad: cannot clear the earlier {rule}: {e}");
+        }
     }
     // Issue 701: the acts of `approval-key --make` kept only beside the ledger are taken in now;
     // the file keeps its lines, and one already taken is not taken again.
@@ -474,6 +478,7 @@ fn serve_until(
         ),
     }
     let mut exe_watch = exe::Watch::start(Arc::clone(&stop));
+    let mut hooks_program = hooks_program::HooksProgram::of_this_makibad();
     // Issue 272: calling the person back; its seams are read now.
     let mut person_call = call::Call::new(dir);
     let base = connect();
@@ -726,6 +731,13 @@ fn serve_until(
         clock.time("exe_watch", || {
             if let Err(e) = exe_watch.pass(&w) {
                 eprintln!("makibad: the executable's watch: {e}");
+            }
+        });
+        // Issue 2585: the program the role hooks run is put back when it is gone. Needs only
+        // state.db as well.
+        clock.time("hooks_program", || {
+            if let Err(e) = hooks_program.pass(&w) {
+                eprintln!("makibad: the hooks' program: {e}");
             }
         });
         // Needs only state.db as well (Issue 629): an answer's entry left answered with no key

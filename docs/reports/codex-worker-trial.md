@@ -40,7 +40,7 @@ The hook ran before one shell command (`PreToolUse`), with a timeout of 3 second
 | names a program that does not exist | yes |
 | is not trusted | yes, and nothing says so |
 
-- makiba's hooks already answer for this: each ends its check within 20 seconds and refuses with exit 2 by itself. For Codex, each hook's timeout must therefore be above 20 seconds.
+- makiba's hooks answer for this only once they run: each ends its check within 20 seconds and refuses with exit 2 by itself. One that is missing, killed or timed out does not (section 8, `onFailure`). For Codex, each hook's timeout must therefore be above 20 seconds.
 - Hooks given on the command line ran only with `--dangerously-bypass-hook-trust`.
 - Hooks in a project's own `.codex/hooks.json` did not run, because the project was not trusted.
 
@@ -116,7 +116,7 @@ Typing into the terminal program was not measured: in the one attempt the keys r
 - The after-hook of a file edit that fails.
 - Whether hooks see text typed into a shell that is already running.
 - Whether makiba's terminal base reports a Codex terminal as idle, and whether a line typed there is taken as one prompt.
-- The option that is said to make a failed hook refuse (`onFailure`). makiba does not need it, because its hooks refuse by themselves.
+- The option that is said to make a failed hook refuse (`onFailure`). makiba's hooks refuse by themselves only once they run: one that could not start, crashed or was timed out let the call go on. makiba's settings for Claude Code now set the option on every hook that goes before a tool call (Issue 2585); whether Codex does what it says is not measured.
 
 ## 9. What makiba's worker hooks would need
 
