@@ -1,8 +1,8 @@
 //! Issue 948 (docs/design/stop-pass.md sections 2 to 5.1 and 7.1): the person's `makiba pass`
 //! lets one stopped case of the merge gate past it, once, recorded.
 //!
-//! A range task's pull request under `merge_approval_mode` `acceptance` whose head has no diff
-//! review is refused `review_missing`: a stop of line `gate` whose entry carries the case (`pass`).
+//! A range task's pull request under `merge_approval_mode` `acceptance` whose head its diff review
+//! left unread (`not-established`) is refused `review_missing`: a stop of line `gate` whose entry carries the case (`pass`).
 //! The person passes it with `makiba pass` (the real binary, over the door's test endpoint): the
 //! entry is answered `passed` and `stop_passed` is written. The secretary's next `merge` request at
 //! that head is allowed by the pass, its attempt claims it (`stop_pass_used`), and makibad's merge
@@ -137,8 +137,8 @@ struct Case {
 
 impl Case {
     /// PR 7 of task `t1`, a task of a range approved under `acceptance`: the test commit failed
-    /// CI and the head passed it, but the worker ran no diff review, so the gate refuses the head
-    /// `review_missing`. GitHub reads it open at the head, and the REST merge lands.
+    /// CI and the head passed it, but the worker's diff review left it unread, so the gate refuses
+    /// the head `review_missing`. GitHub reads it open at the head, and the REST merge lands.
     fn new(name: &str) -> Case {
         let home = init();
         let tmp = tempfile::tempdir().unwrap();
@@ -219,6 +219,7 @@ impl Case {
         c.commit("fix", &[("calc.py", Some(FIXED))]);
         c.head = c.ci_all(7);
         c.tie(7, &c.head);
+        c.review_answers(&c.head, "not-established", 0);
         c.in_range();
         c.read(&c.head);
         c.put(
@@ -321,8 +322,13 @@ impl Case {
 
     /// A diff review of `head` by the worker of `t1` that passed with `blockers` blockers.
     fn review(&self, head: &str, blockers: i64) {
+        self.review_answers(head, "passed", blockers);
+    }
+
+    /// A diff review of `head` by the worker of `t1` that answered `verdict`.
+    fn review_answers(&self, head: &str, verdict: &str, blockers: i64) {
         let w = StateWriter::open(&self.db).unwrap();
-        let answer = json!({"verdict": "passed", "kind": "diff", "reader": "codex", "round": 1,
+        let answer = json!({"verdict": verdict, "kind": "diff", "reader": "codex", "round": 1,
                             "allowed": 3, "head": head,
                             "findings": {"blocker": blockers, "major": 0, "minor": 0}});
         w.conn()
@@ -731,6 +737,7 @@ fn a_new_head_is_stopped_again_and_the_pass_is_not_claimed() {
     c.passed();
     c.commit("more", &[("README", Some("x\n"))]);
     let head = c.ci_all(7);
+    c.review_answers(&head, "not-established", 0);
     c.append(
         "fix_pushed",
         Some("t1"),

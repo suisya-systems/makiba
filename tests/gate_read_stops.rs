@@ -526,6 +526,24 @@ impl Case {
             .unwrap();
     }
 
+    /// The one diff review of PR 7's head left it unread (`not-established`): the gate refuses it on
+    /// its content, and it is the person's (Issue 2511: a head no round read is the worker's first).
+    fn left_unread(&self) {
+        self.forget_reviews();
+        let answer = json!({"verdict": "not-established", "kind": "diff", "reader": "codex",
+                            "round": 1, "allowed": 3, "head": self.head, "reason": "cut"});
+        self.conn()
+            .execute(
+                "INSERT INTO commands (actor, verb, status, result_json)
+                 VALUES (?1, 'review', 'done', ?2)",
+                rusqlite::params![
+                    makiba::spec::worker_agent_id("t1"),
+                    json!({"result": answer}).to_string()
+                ],
+            )
+            .unwrap();
+    }
+
     /// The escalated stops: (id, question).
     fn escalated(&self) -> Vec<(i64, String)> {
         self.stops()
@@ -547,7 +565,7 @@ fn a_refusal_on_the_content_after_a_failed_read_is_the_one_question() {
     assert!(first[0].1.contains("could not read GitHub"), "{first:?}");
 
     c.heal("view");
-    c.forget_reviews();
+    c.left_unread();
     let v = answered(c.request(7, &c.head));
     assert_eq!(v["status"], json!("refused"), "{v}");
     let now = c.escalated();
@@ -561,7 +579,7 @@ fn a_refusal_on_the_content_after_a_failed_read_is_the_one_question() {
 #[test]
 fn a_failed_read_after_a_refusal_on_the_content_leaves_that_refusal_as_the_one_question() {
     let c = Case::new("refusedthenread");
-    c.forget_reviews();
+    c.left_unread();
     let v = answered(c.request(7, &c.head));
     assert_eq!(v["status"], json!("refused"), "{v}");
     let first = c.escalated();
