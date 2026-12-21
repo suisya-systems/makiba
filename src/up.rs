@@ -208,7 +208,7 @@ pub(crate) fn check_git() -> Result<(), Failure> {
 pub(crate) fn check_door_place(verb: &str) -> Result<(), Failure> {
     let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     if set("XDG_RUNTIME_DIR") || set("MAKIBA_DOOR") {
-        return Ok(());
+        return check_socket_lengths();
     }
     Err((
         ErrorKind::Denied,
@@ -221,6 +221,27 @@ pub(crate) fn check_door_place(verb: &str) -> Result<(), Failure> {
             crate::prereq::MKDIR_LINE
         ),
     ))
+}
+
+/// Issue 974: the door's socket and the base's session socket fit `sun_path` on this system
+/// (`socket_len::SUN_PATH_MAX`), else the verb is refused before anything is started. Not asked on
+/// the test transport (the places hold endpoint files) or for the stand-in base.
+fn check_socket_lengths() -> Result<(), Failure> {
+    if crate::transport::test_endpoints_on() {
+        return Ok(());
+    }
+    let door = if crate::cli::door_off() {
+        None
+    } else {
+        crate::cli::door_path()
+    };
+    let session = std::env::var("MAKIBA_BASE_SESSION").unwrap_or_else(|_| "makiba".into());
+    let base_socket = (std::env::var("MAKIBA_BASE").as_deref() != Ok("stub"))
+        .then(|| base::session_socket(&session));
+    match base::socket_len::own_sockets_problem(door.as_deref(), base_socket.as_deref()) {
+        None => Ok(()),
+        Some(m) => Err((ErrorKind::Denied, m)),
+    }
 }
 
 /// Whether a `makibad` holds the lock of the state folder `dir`.
