@@ -382,7 +382,7 @@ mod unix_socket {
         ]);
         let out = s.up();
         let said = said(&out);
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
             let created = created(s.root.path());
             assert!(
                 String::from_utf8_lossy(&out.stdout)
