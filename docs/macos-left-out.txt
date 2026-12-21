@@ -6,3 +6,8 @@
 #   [#N] <the reason>
 # Each line under it is one test as the JUnit reports name it, exact, with no wildcard:
 #   <classname> <name>          such as  makiba::door a_test  or  tests.test_x test_y[case]
+#
+# One test proves that the suite ran on the real base: makiba::real_base_wire
+# events_subscribe_sends_a_snapshot_then_notices_and_heartbeats must take 10 s or more, and a shorter
+# pass is red, listed or not. Only while it is listed here and fails is that not asked: the job then
+# warns that the run does not prove the real base.
