@@ -14,7 +14,7 @@ makiba runs its workers on Claude Code. Issue 2487 asks whether a worker can als
 ## 2. How it was measured
 
 - Program: codex-cli 0.178.0, the native Linux binary, on WSL2 with bubblewrap 0.9.0.
-- Three runs on 2026-12-21, each from a script that the operator read first and ran on the host, outside any sandbox. A worker's sandbox cannot run Codex's own sandbox inside it.
+- Three runs on 2026-12-21, each from a script that the operator read first and ran on the host, outside any sandbox. So Codex's own sandbox was measured alone; how it behaves inside another one was not measured (section 8).
 - Each command was a harmless one in a scratch repository. A marker file showed whether it ran.
 - Signed-in runs used the user's own sign-in in place. It was never copied, because a token refresh in a copy could end the original sign-in. The dialog cases of run 3 used a scratch `CODEX_HOME` with a made-up key and called no model.
 
@@ -123,3 +123,14 @@ Typing into the terminal program was not measured: in the one attempt the keys r
 - **As they are**: the hooks that read shell commands, and git's own hooks.
 - **To be taught the file edit**: `worker-boundary` and `tracked-files`, which know only Claude Code's file tools.
 - **Nothing to watch**: the hook on subagents and the one that records what Claude Code's auto mode refused. Codex has no counterpart to that automatic check, so its protection would be missing.
+
+## 10. The work that follows
+
+The rest of Issue 2487 is cut into four slices, each a follow-up Issue:
+
+- **A**: the code outside `src/agents` reaches Claude Code's own folders and dialogs only through the `Agent` trait.
+- **B**: the token usage of a Codex conversation, and nothing else: `usage_files` and `usage_calls`.
+- **C**: `apply_patch` in the hooks `worker-boundary` and `tracked-files`.
+- **D**: the launch of a Codex worker. It also holds the readers that only a launch uses: the conversation id with the hook `codex-session` that records it, the prompt line, and the startup dialogs.
+
+D waits for A, B and C, for measurements of the first six points in section 8, and for a sign-in of makiba's own. Each safety line that the measurements leave weaker is the person's decision.
