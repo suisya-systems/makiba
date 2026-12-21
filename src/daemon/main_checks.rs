@@ -120,6 +120,14 @@ struct Fold {
     /// The id of the newest record read.
     seen: i64,
     commits: HashMap<Tip, Known>,
+    /// The checks last told as red or never started, by project, repository, branch and name: a
+    /// green is told only for one of these, once. A red a rerun brings back at a commit is not
+    /// told twice, so the standing alone does not say what the secretary was told last.
+    unwell: BTreeSet<[String; 4]>,
+}
+
+fn told_key(tip: &Tip, check: &str) -> [String; 4] {
+    [&tip.project, &tip.repo, &tip.branch, check].map(String::from)
 }
 
 impl Fold {
@@ -147,6 +155,14 @@ impl Fold {
             branch: s("branch"),
             commit: s("commit"),
         };
+        for t in p["told"].as_array().into_iter().flatten() {
+            let key = told_key(&tip, t["check"].as_str().unwrap_or(""));
+            if t["state"] == json!(PASSED) {
+                self.unwell.remove(&key);
+            } else {
+                self.unwell.insert(key);
+            }
+        }
         let k = self.commits.entry(tip).or_default();
         k.scan = p["scan"].as_i64().unwrap_or(0);
         k.from = s("from");
@@ -805,13 +821,15 @@ fn judge(fold: &Fold, tip: &Tip, reading: Reading, watch: &mut Watch) -> Option<
         out.checks.insert(name.clone(), state.to_string());
         let before = fold.standing(tip, name);
         let newer = before.filter(|(_, scan, _)| *scan > known.scan);
+        let unwell = fold.unwell.contains(&told_key(tip, name));
         match state {
             FAILED | NOT_STARTED if !known.told.contains(&(name.clone(), state.into())) => {
                 out.told.push((name.clone(), state));
                 let passed_at = newer
                     .filter(|(_, _, s)| *s == PASSED)
                     .map(|(t, _, _)| t.commit.clone());
-                out.wakes |= passed_at.is_none() && before.map(|b| b.2) != Some(state);
+                let new = !unwell || before.map(|b| b.2) != Some(state);
+                out.wakes |= passed_at.is_none() && new;
                 out.lines.push(if state == NOT_STARTED {
                     Line::NotStarted {
                         check: name.clone(),
@@ -831,7 +849,7 @@ fn judge(fold: &Fold, tip: &Tip, reading: Reading, watch: &mut Watch) -> Option<
                     }
                 });
             }
-            PASSED if newer.is_none() => {
+            PASSED if newer.is_none() && unwell => {
                 if let Some((red, _, FAILED | NOT_STARTED)) = before {
                     out.told.push((name.clone(), PASSED));
                     out.lines.push(Line::Green {
@@ -866,21 +884,24 @@ fn judge(fold: &Fold, tip: &Tip, reading: Reading, watch: &mut Watch) -> Option<
 
 // ---- the record and the notice -----------------------------------------------------------------
 
-fn record(w: &StateWriter, tip: &Tip, known: &Known, found: &Found) -> Result<()> {
+fn payload_of(tip: &Tip, known: &Known, found: &Found) -> Value {
     let told: Vec<Value> = found
         .told
         .iter()
         .map(|(check, state)| json!({"check": check, "state": state}))
         .collect();
-    let payload = json!({
+    json!({
         "project": tip.project, "repo": tip.repo, "branch": tip.branch, "commit": tip.commit,
         "scan": known.scan, "from": known.from, "checks": found.checks, "ended": found.ended,
         "told": told,
-    });
+    })
+}
+
+fn record(w: &StateWriter, tip: &Tip, known: &Known, found: &Found) -> Result<()> {
     w.append_event(&NewEvent {
         kind: EVENT,
         actor: Some("makibad"),
-        payload: Some(&payload),
+        payload: Some(&payload_of(tip, known, found)),
         project_slug: Some(&tip.project),
         ..Default::default()
     })?;
@@ -1121,6 +1142,55 @@ mod tests {
         fold.apply(&payload("a", 1, FAILED, true));
         let found = judge(&fold, &tip("a"), going(), &mut watch(GIVE_UP)).unwrap();
         assert!(found.ended && found.lines.is_empty());
+    }
+
+    /// Reads `mac` as `conclusion` at `commit` and records what that changes; the notice's lines
+    /// and whether it wakes.
+    fn step(fold: &mut Fold, commit: &str, scan: i64, conclusion: &str) -> (Vec<Line>, bool) {
+        fold.commits.entry(tip(commit)).or_default().scan = scan;
+        let mut seen = Seen::default();
+        // Another check keeps the commit open.
+        seen.pending.insert("slow".into());
+        let c = json!({"name": "mac", "status": "completed", "conclusion": conclusion});
+        seen.checks.insert("mac".into(), check_of(&c));
+        let now = Instant::now();
+        let mut watch = Watch {
+            next: now,
+            aged: Duration::ZERO,
+            made: now,
+            settled: false,
+            unsure: BTreeMap::new(),
+        };
+        let Some(found) = judge(fold, &tip(commit), Ok(seen), &mut watch) else {
+            return (Vec::new(), false);
+        };
+        let known = fold.commits[&tip(commit)].clone();
+        fold.apply(&payload_of(&tip(commit), &known, &found));
+        (found.lines, found.wakes)
+    }
+
+    /// Reruns that go red, green, red, green at one commit tell one red and one green.
+    #[test]
+    fn a_green_is_told_once_for_each_red_told() {
+        let mut fold = Fold::default();
+        let red = |l: &[Line]| matches!(l, [Line::Red { .. }]);
+        let green = |l: &[Line]| matches!(l, [Line::Green { .. }]);
+        assert!(red(&step(&mut fold, "a", 1, "failure").0));
+        assert!(green(&step(&mut fold, "a", 1, "success").0));
+        assert_eq!(step(&mut fold, "a", 1, "failure").0, vec![]);
+        assert_eq!(step(&mut fold, "a", 1, "success").0, vec![]);
+
+        // A red that was not told again does not keep the next commit's from waking.
+        assert_eq!(step(&mut fold, "a", 1, "failure").0, vec![]);
+        let (lines, wakes) = step(&mut fold, "b", 2, "failure");
+        assert!(red(&lines) && wakes, "the secretary was last told green");
+        let (lines, wakes) = step(&mut fold, "c", 3, "failure");
+        assert!(red(&lines) && !wakes, "a repeat");
+
+        // Green at a commit, then red there by a rerun, then green: each is told.
+        assert!(green(&step(&mut fold, "d", 4, "success").0));
+        assert!(red(&step(&mut fold, "d", 4, "failure").0));
+        assert!(green(&step(&mut fold, "d", 4, "success").0));
     }
 
     /// Two checks whose names differ only past the length a notice shows are two checks.
