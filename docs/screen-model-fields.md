@@ -91,6 +91,9 @@ Paths are from `model`; `[]` stands for each entry of a list.
 | `usage.tasks[].cache_read` | cache read tokens |
 | `usage.tasks[].cost` | tokens times the price table the person set with `config set usage_prices` (price per million tokens, per model and kind), at API prices, not what a subscription charged; null, never zero, where a model has no price or a kind is unknown |
 | `usage.tasks[].cost_unknown` | `{models, kinds}`: the models with no price and the unreported kinds that make `cost` null |
+| `usage.tasks[].cost_priced` | the cost of the calls that can be priced, beside a `cost` that is null; equal to `cost` where nothing is left out; null, never zero, where no call can be priced. Every sum that has `cost` (tasks, overhead, days, clauses, ranges' `usage`) has it (Issue 2520) |
+| `usage.tasks[].left_out` | what `cost_priced` leaves out: `{calls, input, output, cache_write, cache_read, models, kinds}`, the calls and tokens of the rows with an unpriced model or an unknown kind, and the models and kinds as `cost_unknown` names them; `calls` is 0 where `cost` is complete |
+| `usage.tasks[].cost_priced_words` | the words that say the priced cost leaves calls out and how many; null where `cost` is complete or no call is priced |
 | `usage.tasks[].cache_share` | cache read / (input + cache write + cache read), or null |
 | `usage.overhead` | the same sums for what belongs to no task (the secretary, the curator), or null |
 | `usage.period` | `{from, to}` (UTC) when `makiba status --json --usage-week`, `--usage-from` or `--usage-to` asked for a period: every sum above is then of the calls at or after `from` and before `to`, a task spanning the bound split by its calls' times; a week ending now is the period when only the week is asked; null for all time, the default (Issue 2506). `usage.clauses` and their `prs` then hold only the tasks with a call in the period |
