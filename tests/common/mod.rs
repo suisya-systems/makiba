@@ -181,32 +181,33 @@ pub fn unsupported(what: &str) -> BaseError {
 /// holds a longer pid, so over 103 bytes even in a short root; `/tmp` is short there. That `/tmp`
 /// fits rests on that arithmetic and was not measured on a Mac (the 115 bytes of the first macOS
 /// run, Issue 2530, fit it). `/tmp` is shared, so the folder is `/tmp/mk<uid>`, made 0700, and
-/// `make_short_root` makes its `m` under it: two users of one Mac do not meet. Elsewhere the
-/// temporary folder is kept.
+/// `make_short_root` makes its `m` under it: two users of one machine do not meet. Elsewhere the
+/// temporary folder is the parent, and the folder is `mk<uid>` under it as well, so that a shared
+/// `/tmp` on Linux does not make two users meet either.
 pub fn short_tmp() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        use std::os::unix::fs::DirBuilderExt;
-        // SAFETY: geteuid has no preconditions.
-        let uid = unsafe { libc::geteuid() };
-        let own = PathBuf::from(format!("/tmp/mk{uid}"));
-        // not an executable: a folder only its user may enter
-        match fs::DirBuilder::new().mode(0o700).create(&own) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => panic!("cannot make {}: {e}", own.display()),
-        }
-        // Only a folder of this user, not a link, that others cannot write is used.
-        use std::os::unix::fs::MetadataExt;
-        let meta = fs::symlink_metadata(&own).expect("read the short folder");
-        assert!(
-            meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0,
-            "{} is not a folder of this user that others cannot write",
-            own.display()
-        );
-        own
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let parent = if cfg!(target_os = "macos") {
+        PathBuf::from("/tmp")
     } else {
         std::env::temp_dir()
+    };
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let own = parent.join(format!("mk{uid}"));
+    // not an executable: a folder only its user may enter
+    match fs::DirBuilder::new().mode(0o700).create(&own) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => panic!("cannot make {}: {e}", own.display()),
     }
+    // Only a folder of this user, not a link, that others cannot write is used.
+    let meta = fs::symlink_metadata(&own).expect("read the short folder");
+    assert!(
+        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0,
+        "{} is not a folder of this user that others cannot write",
+        own.display()
+    );
+    own
 }
 
 /// The number of the next real base this test process starts: each `Real::start` gets a session
