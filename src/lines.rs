@@ -442,6 +442,11 @@ pub const ENTRIES: &[Entry] = &[
                     "the_settings_of_a_prepared_run_deny_claude_codes_own_folder_in_the_shared_temporary_folder",
                 ),
             },
+            // Issue 2517: every path a Codex worker's patch names, before the patch runs.
+            Holder::Test {
+                file: "tests/apply_patch_hooks_2517.rs",
+                func: Some("a_patch_that_names_one_path_outside_the_worktree_is_refused_whole"),
+            },
         ],
     },
     Entry {
@@ -1908,7 +1913,7 @@ pub const ENTRIES: &[Entry] = &[
     },
     Entry {
         id: S_27,
-        statement: "A worker changes a tracked file only with the Edit or Write tool, or, for a file handed over with transfer, by makibad's place of those exact bytes, and never makes its keep folder where it is missing; the push sends only content a file tool wrote, content already trusted, or bytes the person approved for the task (with admit, or a file handed over with transfer).",
+        statement: "A worker changes a tracked file only with the Edit or Write tool (a Codex worker: with apply_patch), or, for a file handed over with transfer, by makibad's place of those exact bytes, and never makes its keep folder where it is missing; the push sends only content a file tool wrote, content already trusted, or bytes the person approved for the task (with admit, or a file handed over with transfer).",
         holders: &[
             Holder::Hook("worker-boundary"),
             Holder::Settings {
@@ -1952,6 +1957,15 @@ pub const ENTRIES: &[Entry] = &[
             // under the check's lock; a copy of other bytes or from another source is refused.
             Holder::Test {
                 file: "tests/place_transferred_2461.rs",
+                func: None,
+            },
+            // Issue 2517: a Codex worker's file tool, apply_patch, is held by both hooks.
+            Holder::Test {
+                file: "tests/apply_patch_hooks_2517.rs",
+                func: None,
+            },
+            Holder::Test {
+                file: "tests/apply_patch_overlap_2517.rs",
                 func: None,
             },
         ],

@@ -59,6 +59,7 @@ new candidate with no record yet is listed with 0 refusals, at the end.
 
 ## Allowlists or enforced below the shell
 
+- `src/hooks/apply_patch.rs` — hooks `worker-boundary` and `tracked-files`: reads the patch of Codex's `apply_patch` (not a shell command) for the files its header lines name; a patch with any line outside the listed forms is refused whole.
 - `src/hooks/tracked_files.rs` — hook `tracked-files`: compares the worktree after each call with the last accepted state and restores what a Bash call changed; its `git_only` lets a call through only in one exact git-only form, and anything else is judged by the comparison.
 
 ## Read a command, refuse nothing by parsing it
