@@ -46,6 +46,42 @@ pub fn exe(pid: u32) -> Option<PathBuf> {
     system::exe(pid)
 }
 
+/// Every process id the system lists: the numbered folders of `/proc` on Linux,
+/// `proc_listallpids` on macOS. A process may be gone by the time it is asked about.
+pub fn pids() -> Vec<u32> {
+    system::pids()
+}
+
+/// The command name of the process `pid`: `/proc/<pid>/comm` on Linux, `proc_name` on macOS.
+pub fn name(pid: u32) -> Option<String> {
+    system::name(pid)
+}
+
+/// The arguments the process `pid` was started with, each followed by a NUL, as
+/// `/proc/<pid>/cmdline` holds them: read from it on Linux, cut from `KERN_PROCARGS2` on macOS.
+/// Empty for a process that shows none (a zombie's).
+pub fn cmdline(pid: u32) -> Option<Vec<u8>> {
+    system::cmdline(pid)
+}
+
+/// The working folder of the process `pid`: `/proc/<pid>/cwd` on Linux, `PROC_PIDVNODEPATHINFO`
+/// on macOS. None where the system does not show it to this user.
+pub fn cwd(pid: u32) -> Option<PathBuf> {
+    system::cwd(pid)
+}
+
+/// The arguments of a `KERN_PROCARGS2` buffer as `/proc/<pid>/cmdline` holds them. Compiled on
+/// every system, so that its test runs on Linux too.
+pub fn cmdline_in(buffer: &[u8]) -> Option<Vec<u8>> {
+    let args = procargs2(buffer)?;
+    let mut out = Vec::new();
+    for word in args.argv {
+        out.extend_from_slice(word);
+        out.push(0);
+    }
+    Some(out)
+}
+
 /// The environment the process `pid` was started with: `/proc/<pid>/environ` on Linux,
 /// `KERN_PROCARGS2` on macOS (`environment_in`). An error of kind `Unsupported` says that the
 /// system showed nothing of it, which on macOS may also be an environment with nothing in it.
@@ -151,11 +187,34 @@ mod system {
         let bytes = std::fs::read(format!("/proc/{pid}/environ"))?;
         Ok(variables(bytes.split(|b| *b == 0)))
     }
+
+    pub fn pids() -> Vec<u32> {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .collect()
+    }
+
+    pub fn name(pid: u32) -> Option<String> {
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        Some(comm.trim_end_matches('\n').to_string())
+    }
+
+    pub fn cmdline(pid: u32) -> Option<Vec<u8>> {
+        std::fs::read(format!("/proc/{pid}/cmdline")).ok()
+    }
+
+    pub fn cwd(pid: u32) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
 }
 
 #[cfg(target_os = "macos")]
 mod system {
-    use super::{PathBuf, ToldBy, UnixStream, Variables, environment_in, io};
+    use super::{PathBuf, ToldBy, UnixStream, Variables, cmdline_in, environment_in, io};
     use std::ffi::{OsString, c_int};
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStringExt;
@@ -194,6 +253,78 @@ mod system {
     }
 
     pub fn environment(pid: u32) -> io::Result<Variables> {
+        environment_in(&procargs_buffer(pid)?)
+    }
+
+    pub fn cmdline(pid: u32) -> Option<Vec<u8>> {
+        cmdline_in(&procargs_buffer(pid).ok()?)
+    }
+
+    pub fn pids() -> Vec<u32> {
+        // SAFETY: a null buffer of size 0 asks only for the size the list needs.
+        let want = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        let Ok(want) = usize::try_from(want).map(|n| n.max(1)) else {
+            return Vec::new();
+        };
+        // Room for processes that start between the two calls.
+        let mut buf: Vec<libc::pid_t> = vec![0; want + 64];
+        let bytes = (buf.len() * std::mem::size_of::<libc::pid_t>()) as c_int;
+        // SAFETY: the buffer is `buf`, of the byte length given.
+        let n = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast(), bytes) };
+        // The call answers the number of ids it wrote.
+        let n = usize::try_from(n).unwrap_or(0).min(buf.len());
+        buf[..n]
+            .iter()
+            .filter_map(|p| u32::try_from(*p).ok().filter(|p| *p > 0))
+            .collect()
+    }
+
+    pub fn name(pid: u32) -> Option<String> {
+        let mut buf = vec![0u8; 256];
+        // SAFETY: the buffer is `buf`, of the length given.
+        let n = unsafe {
+            libc::proc_name(
+                c_int::try_from(pid).ok()?,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+            )
+        };
+        let n = usize::try_from(n).ok().filter(|n| *n > 0)?;
+        buf.truncate(n.min(buf.len()));
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    pub fn cwd(pid: u32) -> Option<PathBuf> {
+        // SAFETY: an all-zero proc_vnodepathinfo is a valid value (integers and byte arrays).
+        let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as c_int;
+        // SAFETY: the buffer is `info`, of the length given.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                c_int::try_from(pid).ok()?,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                (&mut info as *mut libc::proc_vnodepathinfo).cast(),
+                size,
+            )
+        };
+        if n < size {
+            return None;
+        }
+        // `vip_path` is a char array of MAXPATHLEN bytes, which libc declares as 32 times 32.
+        // SAFETY: the bytes are those of the array inside `info`, which lives through this frame.
+        let path: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                info.pvi_cdir.vip_path.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&info.pvi_cdir.vip_path),
+            )
+        };
+        let end = path.iter().position(|b| *b == 0)?;
+        (end > 0).then(|| OsString::from_vec(path[..end].to_vec()).into())
+    }
+
+    /// The `KERN_PROCARGS2` buffer of `pid`.
+    fn procargs_buffer(pid: u32) -> io::Result<Vec<u8>> {
         let pid = c_int::try_from(pid).map_err(|_| io::ErrorKind::InvalidInput)?;
         // The most bytes the arguments and the environment of a process may take. A smaller
         // buffer would be filled without an error and lack the start.
@@ -208,7 +339,8 @@ mod system {
         sysctl(&mut [libc::CTL_KERN, libc::KERN_ARGMAX], max_bytes)?;
         let mut buf = vec![0u8; usize::try_from(max).map_err(|_| io::ErrorKind::InvalidData)?];
         let n = sysctl(&mut [libc::CTL_KERN, libc::KERN_PROCARGS2, pid], &mut buf)?;
-        environment_in(&buf[..n.min(buf.len())])
+        buf.truncate(n.min(buf.len()));
+        Ok(buf)
     }
 
     /// Reads the sysctl `name` into `out` and gives the bytes written.
@@ -248,5 +380,21 @@ mod system {
 
     pub fn environment(_pid: u32) -> io::Result<Variables> {
         Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn pids() -> Vec<u32> {
+        Vec::new()
+    }
+
+    pub fn name(_pid: u32) -> Option<String> {
+        None
+    }
+
+    pub fn cmdline(_pid: u32) -> Option<Vec<u8>> {
+        None
+    }
+
+    pub fn cwd(_pid: u32) -> Option<PathBuf> {
+        None
     }
 }
