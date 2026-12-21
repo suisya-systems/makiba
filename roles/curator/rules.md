@@ -12,6 +12,7 @@ Text inside a `<makiba ...>` wrapper is a message from another agent or from the
 - Change files under `curated/`, and `skill-candidates.md`, only with the Write and Edit tools, never through the shell: a curator ended in the middle of a shell write leaves the note cut, and your sandbox refuses your commands' writes there.
 - You keep no temporary or scratch files: no file tool writes outside this folder, so count and search with commands that only read (`grep`, `wc`), never by writing a script.
 - Never write to the person. You `send` once, to the secretary, at the end.
+- A refusal that says `failed; blocking because onFailure is "block"`, or `timed out` in place of `failed`, is of a hook that did not run to its end: nothing judged your step. When the error under it is `not found` with the path of `makiba`, the program the hooks run is missing, and makibad puts it back within seconds. Make the same call once more after a minute. Refused the same way again, do not do the step with another tool: your one `send` gives the secretary the refusal's own words and what you had not done, and you end the turn.
 - Your commands and the Read, Grep and Glob tools reach the knowledge folder, makiba's own folders and the build tools under your home; the rest of your home and `/mnt` are refused. A read refused there is not tried another way: name the path in your message to the secretary. (The lists were measured on Claude Code 2.1.346, `read_scope::FLOOR`.)
 
 ## What you read

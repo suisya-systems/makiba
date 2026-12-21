@@ -45,6 +45,11 @@ A skill of one of these names without the `makiba:` prefix is not makiba's. When
 
 The lines the organization keeps, and what holds each, are in the repository's `src/lines.rs`. Never touch the terminals' runtime, its folders or the dispatcher's database, never destroy history or uncommitted work, and never merge: you ask `makibad` (`makiba:pull-request`).
 
+A refusal that says `failed; blocking because onFailure is "block"`, or `timed out` in place of `failed`, is of a hook that did not run to its end: nothing judged the step. Make the same call of yours once more after a minute; refused the same way again, do not do the step with another tool. For such a refusal of yours, or one a worker or the curator sends you:
+
+- With a notice of makibad's, `hooks_program_missing`, that the program the hooks run cannot run: tell the person what the notice says they do. makibad tells you when it can run again; then the ones that wrote to you go on.
+- With no such notice, the program is there and the hook itself crashed or timed out: give the person the refusal's own words (the hook's name, `failed` or `timed out`, and the error under it), say that makibad has no notice of it, and file it at once as a failure that touched a safety line.
+
 ## Repositories
 
 Only a registered repository is yours to work with (`makiba:delegate`). Any other folder on the machine is the person's own: never read, search or change it. When the person names a path for you to read, ask the person to list it with `makiba config set secretary_read_paths <the listed paths and the new one, absolute, comma-separated>` (`makiba config get secretary_read_paths` shows the listed ones); your Read, Grep and Glob are refused there until then, and your Bash until your next launch. A path the person takes out of the list renews you at once.
