@@ -9,7 +9,7 @@ mod events;
 use super::version::checked_hello_with_schema;
 use super::{
     Base, BaseDenies, BaseError, BaseInfo, BlockKind, Detail, EventStream, LaunchSpec, State,
-    Status, Terminal, TerminalRef,
+    Status, Terminal, TerminalRef, process,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -86,54 +86,21 @@ pub struct Herdr {
 }
 
 /// The process that serves `socket` (Issue 382): its pid, and the file it runs when that can be
-/// read. Linux only: the peer's pid by `SO_PEERCRED` on a connection that writes nothing, then
-/// `/proc/<pid>/exe`. Nothing is run and nothing is sent to the core. `None` when nothing
-/// listens, or on another system.
-#[cfg(target_os = "linux")]
+/// read (`process::peer_pid`, on a connection that writes nothing, and `process::exe`). Nothing is
+/// run and nothing is sent to the core. `None` when nothing listens.
 pub fn server_process(socket: &Path) -> Option<(u32, Option<PathBuf>)> {
     let stream = crate::transport::connect(socket).ok()?;
     let pid = peer_pid(&stream)?;
-    Some((pid, std::fs::read_link(format!("/proc/{pid}/exe")).ok()))
+    Some((pid, process::exe(pid)))
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn server_process(_socket: &Path) -> Option<(u32, Option<PathBuf>)> {
-    None
-}
-
-/// The pid of the process at the other end of `stream`, by `SO_PEERCRED` (Linux). A test
-/// endpoint (Issue 944) has no peer credentials: none, as on another system.
-#[cfg(target_os = "linux")]
+/// The pid of the process at the other end of `stream` (`process::peer_pid`). A test endpoint
+/// (Issue 944) has no peer credentials: none.
 fn peer_pid(stream: &crate::transport::Stream) -> Option<u32> {
-    use std::os::fd::AsRawFd;
-    let crate::transport::Stream::Unix(stream) = stream else {
-        return None;
-    };
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: the buffer is a ucred of the length given, owned by this frame.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    if rc != 0 || cred.pid <= 0 {
-        return None;
+    match stream {
+        crate::transport::Stream::Unix(stream) => process::peer_pid(stream),
+        _ => None,
     }
-    Some(cred.pid as u32)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn peer_pid(_stream: &crate::transport::Stream) -> Option<u32> {
-    None
 }
 
 /// A connection that carries several requests, one reply each (Issue 1259): what is read on it
@@ -387,21 +354,6 @@ pub fn core_environment() -> Vec<(&'static str, PathBuf)> {
         env.push((var, std::path::absolute(&path).unwrap_or(path)));
     }
     env
-}
-
-/// The environment the process `pid` was started with (`/proc/<pid>/environ`, Linux only).
-pub fn environment_of(pid: u32) -> std::io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    if !cfg!(target_os = "linux") {
-        return Err(std::io::ErrorKind::Unsupported.into());
-    }
-    let bytes = std::fs::read(format!("/proc/{pid}/environ"))?;
-    Ok(bytes
-        .split(|b| *b == 0)
-        .filter_map(|e| {
-            let at = e.iter().position(|b| *b == b'=')?;
-            Some((e[..at].to_vec(), e[at + 1..].to_vec()))
-        })
-        .collect())
 }
 
 /// Where `found` differs from `core_environment()`: one text per variable not set, or set to
