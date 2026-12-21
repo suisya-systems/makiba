@@ -57,6 +57,30 @@ impl Agent for Fake {
         &super::claude_code::DIALOGS
     }
 
+    /// Claude Code's places: the test agent is launched with the settings Claude Code gets.
+    fn memory_dir(&self, state: &Path, folder: &Path) -> io::Result<PathBuf> {
+        super::claude_code::memory_dir(state, folder)
+    }
+
+    fn default_memory_dir(&self, folder: &Path) -> Option<PathBuf> {
+        super::claude_code::default_memory_dir(folder)
+    }
+
+    fn shell_snapshots(&self, home: &Path) -> Option<PathBuf> {
+        Some(home.join(super::read_scope::SHELL_SNAPSHOTS))
+    }
+
+    fn config_shell_snapshots(&self) -> Option<PathBuf> {
+        super::claude_code::config_dir().map(|c| c.join("shell-snapshots"))
+    }
+
+    fn project_dir(&self, folder: &Path) -> Option<PathBuf> {
+        super::claude_code::config_dir().map(|c| {
+            c.join("projects")
+                .join(super::claude_code::project_slug(folder))
+        })
+    }
+
     fn recognize_prompt(&self, screen: &[String]) -> Option<PromptView> {
         let at = screen
             .iter()

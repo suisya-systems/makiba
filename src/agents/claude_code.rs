@@ -44,6 +44,26 @@ impl ClaudeCode {
 }
 
 impl Agent for ClaudeCode {
+    fn memory_dir(&self, state: &Path, folder: &Path) -> io::Result<PathBuf> {
+        memory_dir(state, folder)
+    }
+
+    fn default_memory_dir(&self, folder: &Path) -> Option<PathBuf> {
+        default_memory_dir(folder)
+    }
+
+    fn shell_snapshots(&self, home: &Path) -> Option<PathBuf> {
+        Some(home.join(super::read_scope::SHELL_SNAPSHOTS))
+    }
+
+    fn config_shell_snapshots(&self) -> Option<PathBuf> {
+        config_dir().map(|c| c.join("shell-snapshots"))
+    }
+
+    fn project_dir(&self, folder: &Path) -> Option<PathBuf> {
+        config_dir().map(|c| c.join("projects").join(project_slug(folder)))
+    }
+
     fn name(&self) -> &'static str {
         "claude_code"
     }

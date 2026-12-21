@@ -425,7 +425,14 @@ fn fail(w: &StateWriter, base: &dyn Base, row: &Row, why: &str, sight: &Sight) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::claude_code::DIALOGS;
+
+    /// The startup dialogs of the `claude_code` agent, as it lists them itself.
+    static DIALOGS: std::sync::LazyLock<Vec<DialogPolicy>> = std::sync::LazyLock::new(|| {
+        agents::by_name("claude_code")
+            .expect("the claude_code agent module")
+            .startup_dialogs()
+            .to_vec()
+    });
 
     fn screen(rows: &[&str]) -> Vec<String> {
         rows.iter().map(|r| r.to_string()).collect()
@@ -473,7 +480,7 @@ mod tests {
 
     #[test]
     fn every_entry_chooses_one_of_its_own_lines() {
-        for p in &DIALOGS {
+        for p in DIALOGS.iter() {
             assert!(p.options.contains(&p.choose), "{}", p.name);
         }
         let names: Vec<&str> = DIALOGS.iter().map(|p| p.name).collect();
@@ -752,7 +759,9 @@ mod tests {
     /// The owner's rule: no status, or the status the dialog itself is shown with, whole.
     #[test]
     fn a_key_is_allowed_with_no_status_or_with_the_dialogs_own_status_only() {
-        let [trust_d, channel_d] = &DIALOGS;
+        let [trust_d, channel_d] = &DIALOGS[..] else {
+            panic!("two startup dialogs");
+        };
         let t = |state, kind, msg: Option<&str>| Terminal {
             id: crate::base::TerminalRef("w".into()),
             name: "w".into(),

@@ -940,6 +940,34 @@ pub trait Agent: Send + Sync {
     fn usage_calls(&self, _text: &str) -> Vec<UsageCall> {
         Vec::new()
     }
+    /// The secretary's own memory folder for the working folder `folder`, under makibad's state
+    /// folder `state` (Issues 930, 1056). An agent with no memory folder refuses it.
+    fn memory_dir(&self, _state: &Path, _folder: &Path) -> io::Result<PathBuf> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this agent keeps no memory folder",
+        ))
+    }
+    /// The folder the program itself keeps a project's memory in, for the working folder
+    /// `folder`: where the secretary's memory was before Issue 1056.
+    fn default_memory_dir(&self, _folder: &Path) -> Option<PathBuf> {
+        None
+    }
+    /// The program's shell snapshots under the home folder `home`, which every command it runs
+    /// sources first: a place a launch reads.
+    fn shell_snapshots(&self, _home: &Path) -> Option<PathBuf> {
+        None
+    }
+    /// The shell snapshots under the program's configuration folder as makibad sees it (which
+    /// may differ from the one under home).
+    fn config_shell_snapshots(&self) -> Option<PathBuf> {
+        None
+    }
+    /// The folder under the program's configuration folder that holds the conversation records
+    /// of the working folder `folder`.
+    fn project_dir(&self, _folder: &Path) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// One model call as an agent's own record of a conversation shows it (Issue 2407). A count is
