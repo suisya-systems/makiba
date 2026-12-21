@@ -181,6 +181,41 @@ impl Host {
     fn only(&self, what: &str, fix: &str) {
         assert_eq!(self.problems(), [(what.to_string(), fix.to_string())]);
     }
+
+    /// As `only`, for a problem that an install line mends: on a Mac the Homebrew problem of the
+    /// machine's own folders comes first (Issue 2573), and nowhere else.
+    #[track_caller]
+    fn only_with_brew(&self, what: &str, fix: &str) {
+        let mut want = brew_problem();
+        want.push((what.to_string(), fix.to_string()));
+        assert_eq!(self.problems(), want);
+    }
+}
+
+/// What `makiba doctor` says of Homebrew where `PATH` has no `brew`, as the machine's own
+/// `/opt/homebrew` and `/usr/local` decide: nothing off macOS. In the order of Homebrew's
+/// prefixes, the first with an executable `bin/brew` is where it is installed.
+fn brew_problem() -> Vec<(String, String)> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    let found = ["/opt/homebrew", "/usr/local"].into_iter().find(|p| {
+        fs::metadata(format!("{p}/bin/brew"))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    });
+    vec![match found {
+        Some(p) => (
+            format!("Homebrew is installed at {p} but is not on your PATH."),
+            format!(
+                "Add this line to ~/.zprofile, open a new terminal, then run makiba up: eval \"$({p}/bin/brew shellenv)\""
+            ),
+        ),
+        None => (
+            "Homebrew (the command brew) was not found, and the install lines of makiba up need it."
+                .to_string(),
+            "Install it as https://brew.sh says (it installs to /opt/homebrew on Apple silicon and to /usr/local on Intel), open a new terminal, then run: makiba up".to_string(),
+        ),
+    }]
 }
 
 /// The words in `lang`, read from the file itself, so that a missing row is no silent English.
@@ -303,7 +338,7 @@ fn each_requirement_of_the_start_page_is_said() {
 
     let (h, _w) = Host::running();
     h.program("git", "echo 'git version 2.37.9'");
-    h.only(
+    h.only_with_brew(
         "git 2.38 or newer is needed. Found: git version 2.37.9",
         "Install a newer git.",
     );
@@ -317,7 +352,7 @@ fn each_requirement_of_the_start_page_is_said() {
 
     let (h, _w) = Host::running();
     h.without("ssh-keygen");
-    h.only("Programs not found: ssh-keygen", "Install them.");
+    h.only_with_brew("Programs not found: ssh-keygen", "Install them.");
 
     // `shasum` stands for `sha256sum`.
     let (h, _w) = Host::running();

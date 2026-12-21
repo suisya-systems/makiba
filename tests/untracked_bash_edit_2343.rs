@@ -234,7 +234,12 @@ impl Run {
     }
 }
 
-const SED: &str = "sed -i 's/one/two/' ";
+/// An in-place `sed`: GNU's `-i` takes no suffix word, macOS's `-i` takes one (here empty).
+const SED: &str = if cfg!(target_os = "macos") {
+    "sed -i '' 's/one/two/' "
+} else {
+    "sed -i 's/one/two/' "
+};
 
 fn python_upper(rel: &str) -> String {
     format!("python3 -c \"p='{rel}'; t=open(p).read(); open(p,'w').write(t.upper())\"")

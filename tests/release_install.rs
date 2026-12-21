@@ -720,6 +720,17 @@ fn tree_crates() -> BTreeSet<(String, String)> {
         "aarch64-apple-darwin",
         "x86_64-apple-darwin",
     ] {
+        if cfg!(target_os = "macos") {
+            // A build there fetches only the crates of its own targets, and `--offline` below
+            // would miss those of the Linux ones (`linux-raw-sys`). Fetch the ones of this
+            // target first; what is already fetched is not fetched again.
+            let fetched = Command::new(&cargo)
+                .current_dir(root())
+                .args(["fetch", "--locked", "--target", triple])
+                .output()
+                .expect("cargo runs");
+            assert!(fetched.status.success(), "cargo fetch: {}", text(&fetched));
+        }
         let out = Command::new(&cargo)
             .current_dir(root())
             .args([
