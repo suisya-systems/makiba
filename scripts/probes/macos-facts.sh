@@ -81,7 +81,7 @@ LIMIT=20
 
 # apart <command...>: with a home and a temporary folder in the scratch folder and nothing else of
 # this shell's environment, since a program may write files of its own even when asked its version.
-apart() { /usr/bin/env -i PATH="$PATH" LC_ALL=C HOME="$SCRATCH/apart" TMPDIR="$SCRATCH/tmp" "$@"; }
+apart() { /usr/bin/env -i PATH="$PATH" LC_ALL=C HOME="$SCRATCH/apart" TMPDIR="$TMPDIR" "$@"; }
 
 real_path() { "$PERL" -MCwd=abs_path -e 'print abs_path($ARGV[0]) || $ARGV[0]' "$1"; }
 
@@ -384,7 +384,7 @@ processes() {
     path=$(type -P "$p") || continue
     is_stub "$path" && continue
     # As `apart` does, but written out: $! must be the program itself, not a shell that runs a function.
-    set -- /usr/bin/env -i PATH="$PATH" HOME="$SCRATCH/apart" TMPDIR="$SCRATCH/tmp" MAKIBA_PROBE_ENV=envmark-2528 "$path"
+    set -- /usr/bin/env -i PATH="$PATH" HOME="$SCRATCH/apart" TMPDIR="$TMPDIR" MAKIBA_PROBE_ENV=envmark-2528 "$path"
     case "$p" in
       node) set -- "$@" -e 'setTimeout(()=>{},60000)' ;;
       *) set -- "$@" -c 'import time; time.sleep(60)' ;;
@@ -399,7 +399,7 @@ processes() {
 
 part1() {
   environment
-  mkdir "$SCRATCH/given" "$SCRATCH/work" "$SCRATCH/decoy"
+  mkdir "$SCRATCH/given" "$SCRATCH/decoy"
   echo given-2528 > "$SCRATCH/given/text"
   echo decoy-2528 > "$SCRATCH/decoy/text"
   printf '%s\n' '#!/bin/sh' 'cat "$1" > "$2" && cat "$2"' > "$SCRATCH/given/program.sh"
@@ -559,8 +559,11 @@ remove_scratch() { case "$SCRATCH" in */makiba-probe.*) rm -rf "$SCRATCH" ;; esa
 main() {
   local p
   plan
-  mkdir "$SCRATCH/apart" "$SCRATCH/tmp"
+  mkdir "$SCRATCH/apart" "$SCRATCH/tmp" "$SCRATCH/work"
   export TMPDIR="$SCRATCH/tmp"
+  # Not where the person stands: a program may write there. And a folder both profiles let it read,
+  # or a shell inside would say "Operation not permitted" of its own folder.
+  cd "$SCRATCH/work" || exit 2
   if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then CPU="Apple silicon"; else CPU=Intel; fi
   CPU="$CPU, $(sysctl -n machdep.cpu.brand_string 2>/dev/null)"
   [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" != 1 ] || CPU="$CPU, under Rosetta"
