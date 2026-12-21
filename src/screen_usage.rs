@@ -21,6 +21,10 @@ fn sums(rows: &[&Value], prices: &Value, w: &Words) -> Value {
     let mut total = [0i64; 4];
     let mut calls = 0;
     let mut cost = 0.0;
+    let mut priced_cost = 0.0;
+    let mut priced_rows = 0;
+    let mut left = [0i64; 4];
+    let mut left_calls = 0;
     let mut models: Vec<String> = Vec::new();
     let mut kinds: Vec<&str> = Vec::new();
     for r in rows {
@@ -30,20 +34,34 @@ fn sums(rows: &[&Value], prices: &Value, w: &Words) -> Value {
         }
         let model = r["model"].as_str().unwrap_or("unknown");
         let price = &prices[model];
+        let mut row_cost = 0.0;
         if !price.is_object() {
             if !models.iter().any(|m| m == model) {
                 models.push(model.to_string());
             }
         } else {
             for k in KINDS {
-                cost += count(r, k) as f64 * price[k].as_f64().unwrap_or(0.0) / 1e6;
+                row_cost += count(r, k) as f64 * price[k].as_f64().unwrap_or(0.0) / 1e6;
             }
         }
+        cost += row_cost;
+        let mut row_kinds = false;
         for u in r["unknown"].as_array().into_iter().flatten() {
-            if let Some(k) = KINDS.iter().find(|k| u.as_str() == Some(**k))
-                && !kinds.contains(k)
-            {
-                kinds.push(k);
+            if let Some(k) = KINDS.iter().find(|k| u.as_str() == Some(**k)) {
+                row_kinds = true;
+                if !kinds.contains(k) {
+                    kinds.push(k);
+                }
+            }
+        }
+        // Issue 2520: a row with no price or an unknown kind is left out of the priced part whole.
+        if price.is_object() && !row_kinds {
+            priced_cost += row_cost;
+            priced_rows += 1;
+        } else {
+            left_calls += count(r, "calls");
+            for (i, k) in KINDS.iter().enumerate() {
+                left[i] += count(r, k);
             }
         }
     }
@@ -65,9 +83,32 @@ fn sums(rows: &[&Value], prices: &Value, w: &Words) -> Value {
             w.fill("usage.cost_unknown", &[("why", why.join(", "))])
         }
     };
+    // Issue 2520: the cost of the priced calls beside what was left out; null, never zero, where
+    // no call is priced.
+    let cost_priced = (priced_rows > 0).then(|| (priced_cost * 1e6).round() / 1e6);
+    let cost_priced_words = match cost_priced {
+        Some(c) if cost.is_none() => {
+            let mut why: Vec<String> = models.clone();
+            why.extend(kinds.iter().map(|k| k.to_string()));
+            Some(w.fill(
+                "usage.cost_priced",
+                &[
+                    ("cost", format!("{c:.2}")),
+                    ("left", left_calls.to_string()),
+                    ("calls", calls.to_string()),
+                    ("why", why.join(", ")),
+                ],
+            ))
+        }
+        _ => None,
+    };
     json!({
         "input": total[0], "output": total[1], "cache_write": total[2], "cache_read": total[3],
         "calls": calls, "cost": cost, "cost_unknown": {"models": models, "kinds": kinds},
+        "cost_priced": cost_priced, "cost_priced_words": cost_priced_words,
+        "left_out": {"calls": left_calls, "input": left[0], "output": left[1],
+                     "cache_write": left[2], "cache_read": left[3],
+                     "models": models, "kinds": kinds},
         "cache_share": share,
         "cost_words": cost_words,
         "cache_share_words": share.map(|s| w.fill("usage.cache_share",

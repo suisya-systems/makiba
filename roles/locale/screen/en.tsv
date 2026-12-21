@@ -670,7 +670,8 @@ usage.overhead	Overhead
 usage.at_api_prices	at API prices
 usage.cost	{cost} at API prices
 usage.cost_unknown	cost unknown ({why})
-usage.cache_share	{n}% served from cache
+usage.cost_priced	{cost} at API prices for the priced calls; {left} of {calls} calls left out ({why})
+usage.cache_share{n}% served from cache
 usage.clauses_heading	Cost by goal clause
 usage.clause	G{n}
 usage.no_clause	no clause
