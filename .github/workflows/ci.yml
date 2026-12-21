@@ -649,10 +649,17 @@ jobs:
         run: |
           cargo clean --locked -p makiba
           rm -rf target/tmp
-  transfer-macos:
-    # Issue 2291: a transfer's no-replace, no-follow write runs on macOS too (renameatx_np with
-    # RENAME_EXCL, through rustix). The rest of the suite runs on Linux only. Not a required check.
+  macos:
+    # makiba on macOS, on Apple silicon (Issue 2530): clippy, the whole Rust suite on the real base,
+    # the doctests and the Python tests. A test that cannot pass there yet is on
+    # docs/macos-left-out.txt; every other failure turns the job red. Not a required check. Not run at
+    # a test-commit head (its declared test fails there), nor on merge_group (a push to main has the
+    # same tree), since macOS runners are short (#2339, #2383). tests/test_ci_macos.py.
+    needs: scope
+    if: ${{ !cancelled() && (github.event_name == 'push' || (github.event_name == 'pull_request' && needs.scope.outputs.test_commit != 'true')) }}
     runs-on: macos-15
+    # A bound on a hang, not a measure of the suite.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -663,12 +670,151 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-deps-transfer-macos-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-deps-macos-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-deps-transfer-macos-
-      # rustup installs the toolchain of rust-toolchain.toml on the first cargo call. The glob
-      # selects every test target named transfer_noreplace* (cargo's --test takes Unix globs).
-      - run: cargo test --locked --no-fail-fast --test 'transfer_noreplace*'
+            ${{ runner.os }}-cargo-deps-macos-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # pytest is pinned as in tests-py (Issue 605).
+      - run: python3 -m pip install pytest==9.1.1 pyyaml
+      - name: Install the pinned cargo-nextest
+        # Version and SHA-256 are pinned in the script; nothing is installed unless the digest matches.
+        run: bash scripts/install-nextest.sh "$HOME/.cargo"
+      - name: Install the pinned herdr-core
+        run: bash scripts/install-base.sh "$HOME/.makiba-base"
+      # The steps below run after a failed one too, so that one run shows everything that is wrong.
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Suite on the real base
+        # nextest exits 100 when tests failed; the verdict judges those by the list. Any other failure
+        # (a target that does not build, no base) fails here.
+        if: ${{ !cancelled() }}
+        run: |
+          export HC_BIN="$HOME/.makiba-base/bin/hc"
+          "$HC_BIN" --version
+          dir=target/nextest/ci
+          mkdir -p "$dir"
+          rm -f "$dir/list.json" "$dir/junit.xml"
+          status=0
+          MAKIBA_TEST_REAL_BASE=1 cargo nextest run --locked --profile ci --no-fail-fast || status=$?
+          df -h .
+          cargo nextest list --locked --profile ci --message-format json > "$dir/list.json"
+          [ "$status" -eq 100 ] || exit "$status"
+      - name: The real base is what ran (a missing hc must fail the fixture)
+        # As in real-base-shard.
+        if: ${{ !cancelled() }}
+        run: |
+          if MAKIBA_TEST_REAL_BASE=1 HC_BIN=/nonexistent cargo nextest run --locked --test base_fixture > "$RUNNER_TEMP/negative.log" 2>&1; then
+            echo "base_fixture passed with no hc: it did not run on the real base"; exit 1
+          fi
+          grep -q "the real base is the pinned release" "$RUNNER_TEMP/negative.log" || { cat "$RUNNER_TEMP/negative.log"; echo "it failed for another reason"; exit 1; }
+      - name: Doctests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --doc
+      - name: Python tests
+        # pytest exits 1 when tests failed; the verdict judges those by the list.
+        if: ${{ !cancelled() }}
+        run: |
+          dir=target/nextest/ci
+          mkdir -p "$dir"
+          rm -f "$dir/pytest.xml"
+          status=0
+          python3 -m pytest -q tests --junitxml="$dir/pytest.xml" || status=$?
+          [ "$status" -eq 1 ] || exit "$status"
+      - name: Verdict by the list of what cannot pass on macOS yet
+        # Red: a failed test that is not on the list, a line of the list that is not of its form, a
+        # report that is missing, a test that did not run, or a suite that was not on the real base.
+        # A listed test that passes, and an entry that names no test, are reported and stay green.
+        if: ${{ !cancelled() }}
+        run: |
+          dir=target/nextest/ci
+          python3 -I - docs/macos-left-out.txt "$dir/list.json" "$dir/junit.xml" "$dir/pytest.xml" <<'EOF'
+          import collections, json, re, sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          list_file, listed_file, rust_xml, py_xml = sys.argv[1:]
+          bad, entries, issue = [], {}, None
+          for n, line in enumerate(Path(list_file).read_text(encoding="utf-8").splitlines(), 1):
+              if not line.strip() or line.startswith("#"):
+                  continue
+              m = re.fullmatch(r"\[#([0-9]+)\] \S.*", line)
+              if m:
+                  issue = m[1]
+                  continue
+              key = tuple(line.split(" ", 1))
+              if issue is None or len(key) != 2 or not all(k and k == k.strip() for k in key):
+                  bad.append(f"{list_file}:{n}: not `<classname> <name>` under a `[#N] reason` header: {line!r}")
+              elif key in entries:
+                  bad.append(f"{list_file}:{n}: listed twice: {line!r}")
+              else:
+                  entries[key] = issue
+          failed, passed, times = set(), set(), []
+          def read(path):
+              seen = set()
+              try:
+                  for c in ET.parse(path).iter("testcase"):
+                      key = (c.get("classname"), c.get("name"))
+                      if c.find("skipped") is not None:
+                          continue
+                      seen.add(key)
+                      times.append((key, float(c.get("time") or 0)))
+                      wrong = c.find("failure") is not None or c.find("error") is not None
+                      (failed if wrong else passed).add(key)
+                  if not seen:
+                      bad.append(f"{path}: no test ran")
+              except (OSError, ValueError, ET.ParseError) as e:
+                  bad.append(f"{path}: {e!r}")
+              return seen
+          ran = read(rust_xml)
+          read(py_xml)
+          passed -= failed
+          try:
+              suites = json.loads(Path(listed_file).read_text(encoding="utf-8"))["rust-suites"]
+              want = {(b, t) for b, s in suites.items() for t, v in s["testcases"].items() if not v["ignored"]}
+              if want != ran:
+                  bad.append(f"listed but not run {sorted(want - ran)[:5]}; run but not listed {sorted(ran - want)[:5]}")
+          except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+              bad.append(f"{listed_file}: {e!r}")
+          # The real base ran, as in the shards' verdict: this test takes 16 s or more on it and returns
+          # at once on the stand-in. Only its own failure, when that is on the list, takes its place.
+          events = ("makiba::real_base_wire", "events_subscribe_sends_a_snapshot_then_notices_and_heartbeats")
+          if events in failed and events in entries:
+              print(f"::warning title=Real base not proven::{events[1]} fails as listed (#{entries[events]})")
+          elif not any(t >= 10 for k, t in times if k == events):
+              bad.append(f"{' '.join(events)}: no run of 10 s or more: the suite did not run on the real base")
+          new = sorted(failed - set(entries))
+          for n, count in sorted(collections.Counter(entries[k] for k in failed if k in entries).items()):
+              print(f"LEFT OUT: {count} failed as listed under #{n}")
+          for key in sorted(set(entries) & passed):
+              print(f"::notice title=Passes on macOS::{' '.join(key)} passes: take it off {list_file} (#{entries[key]})")
+          for key in sorted(set(entries) - passed - failed):
+              print(f"::notice title=No such test::{' '.join(key)} is on {list_file} (#{entries[key]}) and no report names it")
+          for key in new:
+              print(f"FAILED {' '.join(key)}")
+          for line in bad:
+              print(f"VERDICT: {line}")
+          print(f"VERDICT: {len(passed)} passed, {len(failed) - len(new)} failed as listed,"
+                f" {len(new)} failed that {list_file} does not name")
+          sys.exit(1 if bad or new else 0)
+          EOF
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: |
+            target/nextest/ci/list.json
+            target/nextest/ci/junit.xml
+            target/nextest/ci/pytest.xml
+          if-no-files-found: warn
+          # A rerun of failed jobs uploads the same name again.
+          overwrite: true
+      - name: Keep only the dependencies in the cache
+        run: |
+          cargo clean --locked -p makiba
+          rm -rf target/tmp
   lint:
     runs-on: ubuntu-latest
     steps:

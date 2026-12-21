@@ -1,0 +1,8 @@
+# The tests that cannot pass on macOS yet (Issue 2530). The `macos` job of .github/workflows/ci.yml
+# runs them, and a failure of one of them does not turn the job red; any other failure does. A test
+# here that passes is named in the job's notices: take it off.
+#
+# A header names the Issue that takes the tests under it off, and why they fail:
+#   [#N] <the reason>
+# Each line under it is one test as the JUnit reports name it, exact, with no wildcard:
+#   <classname> <name>          such as  makiba::door a_test  or  tests.test_x test_y[case]
