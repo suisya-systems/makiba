@@ -944,6 +944,20 @@ pub const ENTRIES: &[Entry] = &[
         id: L_K11,
         statement: "A hook that cannot read its input refuses.",
         holders: &[
+            // Issue 2585: one that cannot run at all refuses by the settings, on every
+            // `PreToolUse` hook; the first of each role stands for them here.
+            Holder::Settings {
+                file: "roles/worker/settings.json",
+                entry: "/hooks/PreToolUse/0/hooks/0/onFailure",
+            },
+            Holder::Settings {
+                file: "roles/curator/settings.json",
+                entry: "/hooks/PreToolUse/0/hooks/0/onFailure",
+            },
+            Holder::Settings {
+                file: "roles/secretary/settings.json",
+                entry: "/hooks/PreToolUse/0/hooks/0/onFailure",
+            },
             Holder::Test {
                 file: "tests/role_settings.rs",
                 func: Some("the_cases_of_the_carried_hook_tests_pass"),

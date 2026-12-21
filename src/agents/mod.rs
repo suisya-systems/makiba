@@ -361,23 +361,34 @@ fn fake_from_env() -> Option<fake::Fake> {
 /// `<share>/makiba`, the entry point the role hooks run (spec section 2): a link to this binary.
 /// A link to another file is pointed here; a file that is not a link is the person's and is kept.
 ///
-/// The hooks of agents launched before run it meanwhile, and Claude Code lets a tool call go on
-/// when its hook's program is missing, so a link is never removed first (Issue 2581): the new one
+/// The hooks of agents launched before run it meanwhile, and a tool call whose hook's program is
+/// missing is refused (`onFailure` in the role settings, Issue 2585) or, by an agent launched with
+/// settings from before that, let go on. So a link is never removed first (Issue 2581): the new one
 /// is made beside it and renamed over it. rename(2) replaces the name in one step and acts on the
 /// link, not on the file it leads to (on macOS by its manual page, not measured). A failure leaves
 /// the old link.
 pub fn link_entry_point() -> io::Result<()> {
-    use std::os::unix::fs::symlink;
     let exe = crate::daemon::exe::started_path()
         .ok_or_else(|| io::Error::other("cannot tell the path of its own executable"))?;
-    let share = crate::cli::share_dir();
-    let link = share.join("makiba");
-    match std::fs::symlink_metadata(&link) {
+    link_program(exe, &entry_point())
+}
+
+/// The path of the entry point the role hooks run, `<share>/makiba`.
+pub fn entry_point() -> PathBuf {
+    crate::cli::share_dir().join("makiba")
+}
+
+/// Make `link` lead to `exe`, as `link_entry_point` says. `Ok` does not say that what is there can
+/// run: a file that is not a link is kept, and so is a link that leads to `exe` already.
+pub fn link_program(exe: &Path, link: &Path) -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+    let share = link.parent().unwrap_or(Path::new("."));
+    match std::fs::symlink_metadata(link) {
         Ok(m) if !m.file_type().is_symlink() => return Ok(()),
-        Ok(_) if std::fs::read_link(&link).is_ok_and(|t| t == exe) => return Ok(()),
+        Ok(_) if std::fs::read_link(link).is_ok_and(|t| t == exe) => return Ok(()),
         Ok(_) => {}
         Err(_) => {
-            std::fs::create_dir_all(&share)?;
+            std::fs::create_dir_all(share)?;
             return symlink(exe, link);
         }
     }
@@ -387,7 +398,7 @@ pub fn link_entry_point() -> io::Result<()> {
         .map_or(0, |d| d.as_nanos());
     let fresh = share.join(format!("makiba.{}.{nanos}.new", std::process::id()));
     symlink(exe, &fresh)?;
-    std::fs::rename(&fresh, &link).inspect_err(|_| {
+    std::fs::rename(&fresh, link).inspect_err(|_| {
         let _ = std::fs::remove_file(&fresh);
     })
 }
@@ -813,6 +824,28 @@ pub fn set_env(path: &Path, var: &str, value: &str) -> io::Result<()> {
         settings["env"] = serde_json::json!({});
     }
     settings["env"][var] = value.into();
+    write_settings(path, &settings, written_on(path, &text))
+}
+
+/// Take `onFailure` off every hook of the settings file at `path`, written by
+/// `write_task_settings`: a hook that cannot run there lets the call go on (Issue 2585). Only for
+/// a session whose hooks cannot start and whose calls something else holds.
+pub fn let_failed_hooks_pass(path: &Path) -> io::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let mut settings: serde_json::Value = serde_json::from_str(&text).map_err(io::Error::other)?;
+    for groups in settings["hooks"]
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|events| events.values_mut())
+    {
+        for group in groups.as_array_mut().into_iter().flatten() {
+            for hook in group["hooks"].as_array_mut().into_iter().flatten() {
+                if let Some(h) = hook.as_object_mut() {
+                    h.remove("onFailure");
+                }
+            }
+        }
+    }
     write_settings(path, &settings, written_on(path, &text))
 }
 
