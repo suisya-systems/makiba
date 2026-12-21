@@ -19,6 +19,15 @@ sandbox	見つからないプログラム: {x}。ないと窓口とワーカー�
 sandbox.fix	インストールしてから、次を実行してください: makiba up
 bwrap	bubblewrap がサンドボックスを作れないため、窓口とワーカーが起動できません。
 bwrap.fix	名前空間を作れるようにしてください。次が成功する必要があります: {x}
+brew_missing	Homebrew（コマンド brew）が見つかりません。makiba up のインストール手順に必要です。
+brew_missing.fix	https://brew.sh のとおりにインストールしてください（Apple silicon では /opt/homebrew、Intel では /usr/local に入ります）。新しいターミナルを開いて、次を実行してください: makiba up
+brew_off_path	Homebrew は {x} にありますが、PATH に入っていません。
+brew_off_path.fix	次の行を ~/.zprofile に追加し、新しいターミナルを開いて makiba up を実行してください: eval "$({x}/bin/brew shellenv)"
+command_line_tools	/usr/bin の {x} は、Apple の Command Line Tools を入れるまで、そのインストーラを起動するだけです。
+command_line_tools.fix	次を実行してから、makiba up を実行してください: xcode-select --install
+seatbelt	ここではサンドボックス（Seatbelt、/usr/bin/sandbox-exec）が起動できないため、窓口とワーカーが起動できません。
+seatbelt.fix	次が成功する必要があります: {x}
+reader_boundary_mac	macOS ではまだ使えません: 読み手の境界（レビュー読み手の読み取り制限）は Linux の bubblewrap でのみ起動するため、makiba のレビュー読み手はここでは動きません。
 runtime	XDG_RUNTIME_DIR が設定されていないため、makibad が起動できません。
 runtime_open	XDG_RUNTIME_DIR が、あなただけが読めるフォルダではありません: {x}
 runtime.fix	次のページの 1 のとおりに設定してください: {url}

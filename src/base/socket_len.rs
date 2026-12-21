@@ -38,21 +38,36 @@ pub fn check(path: &Path) -> Result<(), String> {
 /// the door's socket (`None` when it is off), `base` the base's session socket (`None` for the
 /// stand-in base). Used by `makiba up` and `makiba base upgrade`, before anything is started.
 pub fn own_sockets_problem(door: Option<&Path>, base: Option<&Path>) -> Option<String> {
-    let too_long = |what: &str, path: &Path| {
+    own_sockets_problem_from(door, base, false)
+}
+
+/// `own_sockets_problem`, told whether the door's path comes from `MAKIBA_DOOR` (Issue 2531): then
+/// the message names it, as `XDG_RUNTIME_DIR` does not change that path.
+pub fn own_sockets_problem_from(
+    door: Option<&Path>,
+    base: Option<&Path>,
+    door_from_env: bool,
+) -> Option<String> {
+    let too_long = |what: &str, path: &Path, from_env: bool| {
         let len = path.as_os_str().as_bytes().len();
         (len > SUN_PATH_MAX).then(|| {
+            let todo = if from_env {
+                "MAKIBA_DOOR gives this path and overrides XDG_RUNTIME_DIR: set MAKIBA_DOOR to a \
+                 shorter path (or unset it) and run makiba again"
+            } else {
+                "Set XDG_RUNTIME_DIR to a shorter folder only you can read (for example \
+                 $HOME/.makiba-run, made with mkdir -p -m 700), open a new login shell and run \
+                 makiba again from there"
+            };
             format!(
                 "the {what} socket {} would be {len} bytes, over the {SUN_PATH_MAX} bytes a Unix \
-                 socket path may have on this system (sun_path); nothing was started. Set \
-                 XDG_RUNTIME_DIR to a shorter folder only you can read (for example \
-                 $HOME/.makiba-run, made with mkdir -p -m 700), open a new login shell and run \
-                 makiba again from there",
+                 socket path may have on this system (sun_path); nothing was started. {todo}",
                 path.display()
             )
         })
     };
-    door.and_then(|p| too_long("door", p))
-        .or_else(|| base.and_then(|p| too_long("base session", p)))
+    door.and_then(|p| too_long("door", p, door_from_env))
+        .or_else(|| base.and_then(|p| too_long("base session", p, false)))
 }
 
 /// The short root `<tmp>/m/<n>`; nothing is made. Refuses `n` over 9999.
