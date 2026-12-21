@@ -7,8 +7,8 @@
 //! commit with the flag that `git rebase --exec` starts is refused, through a shell and as the
 //! rebase's direct child (the shell's `exec`).
 //!
-//! Linux only, as the flag check is.
-#![cfg(target_os = "linux")]
+//! Linux and macOS, as the flag check is (Issue 2541).
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod common;
 

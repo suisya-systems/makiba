@@ -39,11 +39,16 @@
 //! (`git rebase --continue` after a stop; git 2.43's cherry-pick continues without it, and
 //! revert commits in its own process) is refused too, with no exception (Issue 300, the
 //! person's choice): the refusal names `git merge` as the way to bring a branch up to date.
-//! Linux only; elsewhere it passes and the worker's Bash hook keeps reading the flag in the
-//! command text.
+//! An argv that cannot be read, or that shows no word, refuses the commit.
+//! This holds on Linux and on macOS (Issue 2541), where `base::process` gives the argv; elsewhere
+//! (`process::SHOWS_ARGV` false) it passes and the worker's Bash hook keeps reading the flag in
+//! the command text. The macOS side was not measured on a Mac when it was written. Not known is
+//! whether the agent program's own sandbox shows git's argv to this hook there: where it does
+//! not, every commit of a worker is refused with the system's error, and none passes unread.
 
 use super::Refusal;
 use super::private_strings::{self, Kind, Known, Tally};
+use crate::base::process;
 use regex::bytes::Regex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -613,7 +618,6 @@ pub fn main(name: &str, args: &[String]) -> ExitCode {
 pub const FLAG_HOOK: &str = "prepare-commit-msg";
 
 /// The line the flag check holds.
-#[cfg(target_os = "linux")]
 const FLAG_LINE: crate::lines::Id = crate::lines::L_K3;
 
 /// git commit's short options that take a value (required `m F C c t`, stuck-optional `S u`):
@@ -659,44 +663,49 @@ fn is_skip(arg: &str) -> bool {
     false
 }
 
-/// The argv of process `pid`, as exec received it.
-#[cfg(target_os = "linux")]
+/// The argv of process `pid`, as exec received it; an error when it cannot be read or shows no
+/// word.
 fn argv_of(pid: &str) -> Result<Vec<String>, String> {
-    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!(
-            "{pid:?} is not the id of the git that runs the hook"
-        ));
-    }
-    let raw = std::fs::read(format!("/proc/{pid}/cmdline"))
+    let id: u32 = pid
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| pid.parse().ok())
+        .flatten()
+        .ok_or_else(|| format!("{pid:?} is not the id of the git that runs the hook"))?;
+    let raw = process::cmdline(id)
         .map_err(|e| format!("cannot read the argv of git (process {pid}): {e}"))?;
-    Ok(raw
+    let argv: Vec<String> = raw
         .split(|&b| b == 0)
         .filter(|a| !a.is_empty())
         .map(|a| String::from_utf8_lossy(a).into_owned())
-        .collect())
+        .collect();
+    if argv.is_empty() {
+        return Err(format!(
+            "cannot read the argv of git (process {pid}): the system shows no argument of it"
+        ));
+    }
+    Ok(argv)
 }
 
 fn check_flag(args: &[String]) -> Result<(), Refusal> {
-    #[cfg(target_os = "linux")]
-    {
-        let pid = args.first().map(String::as_str).unwrap_or_default();
-        let argv = argv_of(pid).map_err(|why| Refusal::new(FLAG_LINE, "the argv of git", why))?;
-        if let Some(arg) = skipping_flag(&argv) {
-            return Err(Refusal::new(
-                FLAG_LINE,
-                arg.clone(),
-                format!(
-                    "git commit {arg} skips the repository's hooks (the secret scanner among them); run it without the flag. \
-                     If these letters are part of the message, pass it as -m \"<text>\" or put it in a file and pass -F <file>. \
-                     A rebase continued after a stop makes git commit the step with this flag, so it is refused too: \
-                     abort it (git rebase --abort) and bring the branch up to date with git merge"
-                ),
-            ));
-        }
+    if !process::SHOWS_ARGV {
+        // Here the Bash hook `deny-no-verify-code-run` reads the flag in the text.
+        return Ok(());
     }
-    // Elsewhere the Bash hook `deny-no-verify-code-run` keeps reading the flag in the text.
-    #[cfg(not(target_os = "linux"))]
-    let _ = args;
+    let pid = args.first().map(String::as_str).unwrap_or_default();
+    let argv = argv_of(pid).map_err(|why| Refusal::new(FLAG_LINE, "the argv of git", why))?;
+    if let Some(arg) = skipping_flag(&argv) {
+        return Err(Refusal::new(
+            FLAG_LINE,
+            arg.clone(),
+            format!(
+                "git commit {arg} skips the repository's hooks (the secret scanner among them); run it without the flag. \
+                 If these letters are part of the message, pass it as -m \"<text>\" or put it in a file and pass -F <file>. \
+                 A rebase continued after a stop makes git commit the step with this flag, so it is refused too: \
+                 abort it (git rebase --abort) and bring the branch up to date with git merge"
+            ),
+        ));
+    }
     Ok(())
 }
 
