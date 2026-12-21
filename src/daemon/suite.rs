@@ -7,10 +7,17 @@
 //! - (a) from the ledger: its newest `suite_granted`, until its worker's next `done` or `blocked`
 //!   report, a `suite_released`, or the run turning `completed`, `abandoned` or `failed` (a
 //!   failed run's worker is gone);
-//! - (b) while a suite's process lives in its worktree, read from `/proc` (a `cargo` or
+//! - (b) while a suite's process lives in its worktree, read through `base::process` (a `cargo` or
 //!   `cargo-nextest` process, or by its command line `go test`, an npm, pnpm or yarn test script,
 //!   Vitest, Jest, pytest or tox: `cmdline_is_suite`, Issue 2276), whatever the run's status (a closed run's terminal is torn down after its status changes): a
 //!   suite started under a grant holds it until the suite ends.
+//!
+//! What `base::process` reads comes from `/proc` on Linux and, on macOS, from `proc_listallpids`,
+//! `proc_name`, `KERN_PROCARGS2` and `PROC_PIDVNODEPATHINFO` (Issue 2540). The macOS side rests on
+//! the documentation and the source of those calls, not on a run on a Mac. That the system shows
+//! another process of the same user its working folder and arguments is what it is read to do; a
+//! process it shows none of is no suite there, as a process whose `/proc` entry cannot be read is
+//! none on Linux. Where the system lists no process at all (neither system), no suite is seen.
 //!
 //! The grant of (a) is what the door and makibad's pass write as a marker
 //! (`prepare::suite_markers`), which the worker's hook `full-suite` reads.
@@ -361,23 +368,13 @@ fn runs_in(cwds: &[PathBuf], folder: &Path) -> bool {
 /// a command line of `cmdline_is_suite`), read from `/proc` once. An entry that cannot be read is
 /// skipped; no `/proc` gives none.
 fn suite_cwds() -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .bytes()
-                .all(|b| b.is_ascii_digit())
-        })
-        .filter_map(|e| {
-            let dir = e.path();
-            let comm = std::fs::read_to_string(dir.join("comm")).ok()?;
-            let suite = SUITE_PROGRAMS.contains(&comm.trim())
-                || std::fs::read(dir.join("cmdline")).is_ok_and(|c| cmdline_is_suite(&c));
-            suite.then(|| std::fs::read_link(dir.join("cwd")).ok())?
+    use crate::base::process;
+    process::pids()
+        .into_iter()
+        .filter_map(|pid| {
+            let suite = process::name(pid).is_some_and(|n| SUITE_PROGRAMS.contains(&n.trim()))
+                || process::cmdline(pid).is_some_and(|c| cmdline_is_suite(&c));
+            suite.then(|| process::cwd(pid))?
         })
         .collect()
 }
