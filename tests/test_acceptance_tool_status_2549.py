@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -189,18 +190,33 @@ def with_tools(folder, env, said):
 @on_linux
 @pytest.mark.parametrize("branch", [passing, scope, approved, cargo, cargo_test_commit, go, vitest])
 def test_no_call_of_a_tool_may_fail_unread(tmp_path, branch):
+    """Each run has a repository of its own. git keeps the list of a repository's worktrees in one
+    folder, so of two runs in one repository `git worktree add` fails now and then, and the refusal
+    that follows says nothing of the call this test broke."""
     r, args, said = branch(tmp_path)
-    env, calls = counted(tmp_path / "all", TOOLS)
-    rc, out, err = run(r, *args, env=with_tools(tmp_path / "all", env, said))
-    assert rc == 0, out + err
-    jobs = [(t, n) for t in TOOLS for n in range(1, len(calls(t)) + 1)]
+
+    def run_in_a_copy(name, tools, fail=0):
+        folder = tmp_path / name
+        env, calls = counted(folder, tools, fail)
+        shutil.copytree(r.path, tmp_path / f"{name}.r", symlinks=True)
+        there = SimpleNamespace(path=tmp_path / f"{name}.r")
+        rc, out, err = run(there, *args, env=with_tools(folder, env, said))
+        return rc, out + err, calls
+
+    rc, out, whole = run_in_a_copy("all", TOOLS)
+    assert rc == 0, out
+    jobs = [(t, n) for t in TOOLS for n in range(1, len(whole(t)) + 1)]
     assert len(jobs) > 15, jobs
+
+    def masked(call):  # without the paths, which each run has of its own; the commits are the same
+        return re.sub(r"\S*/\S*", "<path>", call)
 
     def unread(job):
         tool, n = job
-        folder = tmp_path / f"{tool}-{n}"
-        env, calls = counted(folder, [tool], fail=n)
-        rc, _, _ = run(r, *args, env=with_tools(folder, env, said))
+        rc, out, calls = run_in_a_copy(f"{tool}-{n}", [tool], fail=n)
+        made = [masked(c) for c in calls(tool)[:n]]
+        if made != [masked(c) for c in whole(tool)[:n]]:
+            return f"{tool} call {n} was not reached as in the run where none fails: {out}"
         call = f"{tool} {calls(tool)[n - 1]}"
         return None if rc != 0 or HARMLESS.match(call) else call
 
