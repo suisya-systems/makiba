@@ -197,7 +197,7 @@ fn unpushed(gitdir: &Path, path: &Path, repo: &Path, branch: &str) -> Option<Str
         Ok(n) => Some(format!(
             "worktree {shown} has unpushed commits ({n} on no remote branch)"
         )),
-        Err(_) => Some(format!("git cannot read the commits of {shown}")),
+        Err(why) => Some(format!("git cannot read the commits of {shown}: {why}")),
     }
 }
 
