@@ -1918,12 +1918,21 @@ fn patch_recs(
                 ),
             )));
         };
-        // Two calls that may change one path at once: neither could tell its bytes from the
-        // other's. A stale one, whose end was never seen, gives the path up instead.
+        // Every way to the file, read or written: where the name stands, where it leads, and the
+        // inode, which a hard link shares (no relative path starts with `/`).
+        let mut touches = vec![stands, lands];
+        if let Some((dev, ino)) = t.inode {
+            touches.push(format!("/inode/{dev}/{ino}"));
+        }
+        // Two calls on one file at once: neither could tell its bytes, or what it started from,
+        // from the other's. A stale one, whose end was never seen, gives its claims up instead.
         for r in inflight.iter().filter(|r| {
             r.is_file_tool()
                 && r.call() != name
-                && [&stands, &lands].iter().any(|p| r.s("file") == p.as_str())
+                && (touches.iter().any(|t| t == r.s("file"))
+                    || r.v["touches"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|x| touches.iter().any(|t| x == t))))
                 && !refused(&p.dir, r)
         }) {
             if !r.b("stale") {
@@ -1935,10 +1944,11 @@ fn patch_recs(
                     ),
                 )));
             }
-            given_up.push(r);
+            given_up.push(r.call());
         }
         let mut v = base.clone();
         v["call"] = json!(name);
+        v["touches"] = json!(touches);
         v["writes"] = json!(t.writes);
         v["derived"] = json!(t.from.is_some());
         v["bash_seen"] = json!(bash_seen);
@@ -1958,7 +1968,8 @@ fn patch_recs(
             v,
         });
     }
-    for r in given_up {
+    // The whole call: what it wrote elsewhere may start from the file it gave up.
+    for r in inflight.iter().filter(|r| given_up.contains(&r.call())) {
         let mut v = r.v.clone();
         v["given_up"] = json!(true);
         let name = r.name.clone();
@@ -2190,8 +2201,8 @@ fn note_after(
                     // from content the push does not let through.
                     let bash_near = rec.b("bash_seen") || rec.b("bash_open");
                     // Issue 2517: a patch that left a path as it was vouches for nothing there, nor
-                    // for what stands where it removed a file, nor for a path it gave up to a later
-                    // patch.
+                    // for what stands where it removed a file, nor for anything once it gave a file
+                    // up to a later patch.
                     let by_patch = rec.tool() == apply_patch::TOOL;
                     let untouched = by_patch
                         && (!rec.b("writes") || rec.s("before") == raw || rec.b("given_up"));

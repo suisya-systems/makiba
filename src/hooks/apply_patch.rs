@@ -16,6 +16,7 @@
 
 use super::worker_boundary::resolve;
 use serde_json::Value;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// The tool's name in a hook's payload.
@@ -50,6 +51,8 @@ pub struct Target {
     pub stands: PathBuf,
     /// Where it leads, links followed. A write lands here.
     pub lands: PathBuf,
+    /// The device and inode there now, if a file is: names that are hard links share it.
+    pub inode: Option<(u64, u64)>,
     /// Whether the patch writes there, or removes it.
     pub writes: bool,
     /// The file an Update starts from; `None` for an Add and for a removal.
@@ -196,10 +199,12 @@ pub fn targets(payload: &Value) -> Result<Vec<Target>, String> {
             (Some(dir), Some(last)) => resolve(dir).join(last),
             _ => path.clone(),
         };
+        let lands = resolve(&path);
         Target {
             name: name.to_string(),
             stands,
-            lands: resolve(&path),
+            inode: std::fs::metadata(&lands).ok().map(|m| (m.dev(), m.ino())),
+            lands,
             writes,
             from,
         }
@@ -226,6 +231,7 @@ pub fn targets(payload: &Value) -> Result<Vec<Target>, String> {
             if [&a.stands, &a.lands]
                 .iter()
                 .any(|p| **p == b.stands || **p == b.lands)
+                || (a.inode.is_some() && a.inode == b.inode)
             {
                 return Err(format!(
                     "{:?} and {:?} are the same file; send its changes as separate patches",

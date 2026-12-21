@@ -207,6 +207,61 @@ fn only_a_patch_in_flight_on_the_same_path_holds_another_back() {
     r.passes("PreToolUse", &other, "toolu_other");
 }
 
+/// Diff review round 2: a Move from a link reads the file the link leads to, so that file is the
+/// call's too, though the call removes only the link.
+#[test]
+fn a_move_from_a_link_holds_the_file_it_reads() {
+    let r = Run::new();
+    std::os::unix::fs::symlink("a.txt", r.tree.join("ln")).unwrap();
+    let from_link = patch(&["*** Update File: ln", "*** Move to: m.txt", "@@", "+m"]);
+    r.passes("PreToolUse", &from_link, "toolu_move");
+    for lines in [
+        vec!["*** Update File: a.txt", "@@", "+more"],
+        vec!["*** Add File: a.txt", "+added"],
+        vec!["*** Delete File: a.txt"],
+        vec!["*** Delete File: ln"],
+        vec!["*** Add File: m.txt", "+n"],
+    ] {
+        let (code, err) = r.hook("PreToolUse", &patch(&lines), "toolu_other");
+        assert!(
+            code == 2 && err.contains("still"),
+            "{lines:?}: {code} {err}"
+        );
+    }
+    std::fs::write(r.tree.join("m.txt"), "alpha\nm\n").unwrap();
+    std::fs::remove_file(r.tree.join("ln")).unwrap();
+    r.passes("PostToolUse", &from_link, "toolu_move");
+    assert_eq!(r.certs(), [(id_of("alpha\nm\n"), Some(id_of("alpha\n")))]);
+    r.passes("PreToolUse", &update(), "toolu_after");
+}
+
+/// A stale Move that gave its source up vouches for nothing at its target either.
+#[test]
+fn a_stale_move_that_gave_its_source_up_certifies_nothing() {
+    let r = Run::new();
+    let lines = ["*** Update File: a.txt", "*** Move to: m.txt", "@@", "+m"];
+    r.passes("PreToolUse", &patch(&lines), "toolu_move");
+    r.age();
+    r.passes("PreToolUse", &update(), "toolu_next");
+    std::fs::write(r.tree.join("m.txt"), "alpha\nmore\nm\n").unwrap();
+    r.passes("PostToolUse", &patch(&lines), "toolu_move");
+    assert_eq!(r.certs(), []);
+}
+
+/// Two hard links are one file, in one patch and in two.
+#[test]
+fn a_hard_link_is_the_same_file() {
+    let r = Run::new();
+    std::fs::hard_link(r.tree.join("a.txt"), r.tree.join("hard")).unwrap();
+    let hard = ["*** Update File: hard", "@@", "+more"];
+    let both = [&["*** Add File: a.txt", "+added"], &hard[..]].concat();
+    let (code, err) = r.hook("PreToolUse", &patch(&both), "toolu_both");
+    assert!(code == 2 && err.contains("same file"), "{code} {err}");
+    r.passes("PreToolUse", &add(), "toolu_add");
+    let (code, err) = r.hook("PreToolUse", &patch(&hard), "toolu_hard");
+    assert!(code == 2 && err.contains("still"), "{code} {err}");
+}
+
 /// A call another hook refused never ran, so the corrected patch need not wait for it.
 #[test]
 fn a_refused_patch_holds_no_other_back() {
