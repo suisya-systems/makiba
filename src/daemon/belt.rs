@@ -1678,7 +1678,8 @@ fn gate_stop_with(
         // The refusals of the range's pull requests since the last one read merged, and since the
         // person last resumed the range (a resume starts the count again), newest first. A refusal
         // of a head that was not its pull request's recorded head then (as `recorded_head` reads
-        // it at that event) made no stop, and does not count either.
+        // it at that event) made no stop, and does not count either. Nor does one that waits for
+        // a diff round, whether its worker was sent back or is only held (Issue 2511).
         let mut q = w.conn().prepare(&format!(
             "{CHAIN} SELECT e.kind, lower(json_extract(e.payload_json, '$.repo')) || '#'
                             || json_extract(e.payload_json, '$.pr')
@@ -1691,6 +1692,7 @@ fn gate_stop_with(
                     AND NOT coalesce(({WEB_UI_ONLY}), 0)
                     AND NOT coalesce(json_extract(e.payload_json, '$.merge_order.waits'), 0)
                     AND NOT coalesce(json_extract(e.payload_json, '$.review_round_asked'), 0)
+                    AND NOT coalesce(json_extract(e.payload_json, '$.waits_for_round'), 0)
                     AND json_extract(e.payload_json, '$.head') = coalesce(
                       (SELECT json_extract(p.payload_json, '$.head_oid') FROM events p
                        WHERE p.kind IN ('pr_opened', 'fix_pushed') AND p.id < e.id

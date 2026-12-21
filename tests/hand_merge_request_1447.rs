@@ -673,8 +673,20 @@ fn a_protected_path_changed_asks_for_the_merge() {
 #[test]
 fn what_makiba_can_deal_with_stays_a_question_or_lands() {
     let c = Case::new("hand-not");
-    // No diff review: a review round passes it.
+    // Its diff review left the head unread: another review round passes it.
     let h7 = c.pr("t1", 7, Kind::Plain, true, false);
+    let unread = json!({"verdict": "not-established", "kind": "diff", "reader": "codex",
+                        "round": 1, "allowed": 3, "head": h7, "reason": "cut"});
+    c.conn()
+        .execute(
+            "INSERT INTO commands (actor, verb, status, result_json)
+             VALUES (?1, 'review', 'done', ?2)",
+            rusqlite::params![
+                makiba::spec::worker_agent_id("t1"),
+                json!({"result": unread}).to_string()
+            ],
+        )
+        .unwrap();
     c.refused(7, &h7, "review_missing");
     // No declared test and no review: not yet a head to merge.
     let h8 = c.pr("t2", 8, Kind::NoManifest, true, false);

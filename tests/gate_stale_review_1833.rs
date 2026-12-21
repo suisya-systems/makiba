@@ -643,15 +643,21 @@ fn a_stale_review_beside_an_edited_test_is_a_stop_that_lists_both() {
     assert!(c.worker_notices().is_empty(), "{:?}", c.worker_notices());
 }
 
+/// Issue 2511.
 #[test]
-fn a_review_that_never_ran_is_still_a_stop() {
-    if !in_mode("acceptance", "a_review_that_never_ran_is_still_a_stop") {
+fn a_review_that_never_ran_sends_the_worker_back_and_asks_nobody() {
+    if !in_mode(
+        "acceptance",
+        "a_review_that_never_ran_sends_the_worker_back_and_asks_nobody",
+    ) {
         return;
     }
     let (c, head) = tied("stale3");
     c.in_range("acceptance");
     let v = c.gate_at(7, &head);
     assert_eq!(v["review"]["state"], json!("none"), "{v}");
-    assert_eq!(c.stops().len(), 1);
-    assert!(c.worker_notices().is_empty());
+    assert!(c.stops().is_empty(), "{:?}", c.stops());
+    let told = c.worker_notices();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains(&head), "{told:?}");
 }

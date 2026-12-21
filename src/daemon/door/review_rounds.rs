@@ -219,6 +219,25 @@ fn head_read(w: &StateWriter, task: &str, head: &str) -> rusqlite::Result<bool> 
     )
 }
 
+/// Issue 2511: the diff rounds of `task` started on `head`: whether one ended, counted or not (one
+/// of a makibad that did not record ends counts as ended), and whether one has not. A round
+/// makibad's stop cut off has no end until the task's next round.
+pub(super) fn rounds_at(w: &StateWriter, task: &str, head: &str) -> rusqlite::Result<(bool, bool)> {
+    w.conn().query_row(
+        "SELECT coalesce(max(ended), 0), coalesce(max(NOT ended), 0) FROM (
+           SELECT coalesce(json_extract(s.payload_json, '$.ended_recorded'), 0) = 0
+                  OR EXISTS (SELECT 1 FROM events e WHERE e.id > s.id
+                      AND e.kind IN ('codex_round_ended', 'codex_round_unavailable')
+                      AND json_extract(e.payload_json, '$.started') = s.id) AS ended
+             FROM events s WHERE s.kind = 'codex_round_started'
+              AND json_extract(s.payload_json, '$.task') = ?1
+              AND coalesce(json_extract(s.payload_json, '$.mode'), 'diff') = 'diff'
+              AND lower(json_extract(s.payload_json, '$.head')) = lower(?2))",
+        params![task, head],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+}
+
 /// Issue 2414: the most findings an extension round carries, and the most bytes of each.
 const CARRIED_MAX: usize = 20;
 const CARRIED_BYTES: usize = 400;

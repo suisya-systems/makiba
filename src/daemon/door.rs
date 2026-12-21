@@ -5017,11 +5017,27 @@ impl Door {
         // it keeps the stop (the stale review is listed in it). Issue 2503: so does a run that
         // cannot be told, or that went through a turn since it was told, unless its worker is
         // still on the task (`on_task`) and that turn was only a blocked report: then the
-        // refusal stands and nobody is asked (`held`).
-        let stale_only = !allow
+        // refusal stands and nobody is asked (`held`). Issue 2511: a task with no diff review at
+        // all is the same. In both, a round that ended at this head and left it unread is the
+        // person's stop, and while one runs the worker is not told to run another.
+        let state = review.as_ref().and_then(|rv| rv["state"].as_str());
+        let never = state == Some("none");
+        let (mut unread, mut running) = (false, false);
+        if (never || state == Some("stale"))
+            && let Some(t) = now.task.as_deref()
+        {
+            match rounds_at(w, t, &head) {
+                Ok((ended, open)) => (unread, running) = (!ended, open),
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            }
+        }
+        let unread_only = !allow
             && range.is_some()
             && verdict == "review_missing"
-            && review.as_ref().is_some_and(|rv| rv["state"] == "stale")
+            && unread
             && event
                 .as_ref()
                 .is_some_and(|v| v.result == "passed" || v.result == "no_manifest")
@@ -5036,7 +5052,14 @@ impl Door {
                 .is_some_and(|v| v.list_changed.is_some() || v.names_dropped);
         let mut asked_back = false;
         let mut held = false;
-        if stale_only && let Some(t) = now.task.as_deref() {
+        if unread_only && let Some(t) = now.task.as_deref() {
+            let on = match on_task(w, t) {
+                Ok(on) => on,
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            };
             // The id of the newest command when the worker was asked at this head, if it was:
             // a review turn of the worker since then that left the head unread asks the person.
             let before: rusqlite::Result<Option<(i64, i64)>> = w.conn().query_row(
@@ -5070,21 +5093,25 @@ impl Door {
                         params![crate::spec::worker_agent_id(t), asked_at, asked_msg],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     );
-                    match (turns, super::push::worker_open(w, t), on_task(w, t)) {
-                        (Ok((round, blocked)), Ok(open), Ok(on)) => {
+                    match (turns, super::push::worker_open(w, t)) {
+                        (Ok((round, blocked)), Ok(open)) => {
                             let back = open && !round && !blocked;
                             held = !back && on && !round;
                             back
                         }
-                        (Err(e), _, _) | (_, _, Err(e)) => {
+                        (Err(e), _) => {
                             let _ = w.rollback();
                             return Err(internal(e));
                         }
-                        (_, Err(e), _) => {
+                        (_, Err(e)) => {
                             let _ = w.rollback();
                             return Err(internal(e));
                         }
                     }
+                }
+                Ok(None) if running && on => {
+                    held = true;
+                    false
                 }
                 Ok(None) => match super::push::tell_worker(
                     w,
@@ -5099,16 +5126,10 @@ impl Door {
                     Ok(true) => true,
                     // Not told (parked, or held after auto mode refused its step): nothing is
                     // recorded as asked, so a later call tells it once it can be told.
-                    Ok(false) => match on_task(w, t) {
-                        Ok(on) => {
-                            held = on;
-                            false
-                        }
-                        Err(e) => {
-                            let _ = w.rollback();
-                            return Err(internal(e));
-                        }
-                    },
+                    Ok(false) => {
+                        held = on;
+                        false
+                    }
                     Err(e) => {
                         let _ = w.rollback();
                         return Err(internal(e));
@@ -5119,6 +5140,17 @@ impl Door {
                     return Err(internal(e));
                 }
             };
+            // Issue 2511: the refusal's line for a task with no diff review names the person's
+            // merge, which nobody is asked for here.
+            if never
+                && (asked_back || held)
+                && let Some(rv) = &review
+            {
+                reason = format!(
+                    "{}; the head waits for its worker's diff review round, and nobody is asked",
+                    review_warning(rv).line
+                );
+            }
         }
         // Every answer is a record: a refusal decided before the git checks too (no base, no
         // manifest: it is never the PR's pin).
@@ -5135,6 +5167,11 @@ impl Door {
         // The answer's verdict (Issue 512): `unavailable` is no refusal, and the pause of two
         // refusals in a row does not count it; `result` stays the acceptance result.
         payload["verdict"] = json!(verdict);
+        // Issue 2511: makibad asks for the head again once its worker has reported done
+        // (`auto_merge::round_due`).
+        if asked_back || held {
+            payload["waits_for_round"] = json!(true);
+        }
         if asked_back {
             // The newest command's and message's ids when the worker was first asked at this
             // head: a review command or a report of the worker after them is its turn.
@@ -5477,6 +5514,10 @@ impl Door {
         // Issue 2503: refused while the worker is still on the task, and asked of nobody.
         if held {
             answer["held"] = json!(true);
+        }
+        // Issue 2511: refused until a diff round reads the head, which nobody is asked about.
+        if asked_back || held {
+            answer["waits_for_round"] = json!(true);
         }
         Ok(Judged {
             answer,
@@ -7771,9 +7812,18 @@ fn auto_still_waits(
     }
     // Issue 2252: after a `tests_edited` refusal a yes covers, read from that refusal's record.
     let after_tests = args["auto"]["after_tests"].as_i64();
-    let Some(wt) =
-        super::auto_merge::waiting_after(w.conn(), repo, pr, head, after_gate, after_tests)
-            .map_err(internal)?
+    // Issue 2511: after a refusal that waited for a diff round, read from that refusal's record.
+    let after_round = args["auto"]["after_round"].as_i64();
+    let Some(wt) = super::auto_merge::waiting_after(
+        w.conn(),
+        repo,
+        pr,
+        head,
+        after_gate,
+        after_tests,
+        after_round,
+    )
+    .map_err(internal)?
     else {
         return Err(refuse(
             ErrorKind::Conflict,
@@ -7805,6 +7855,19 @@ fn auto_still_waits(
             ErrorKind::Conflict,
             format!(
                 "{repo}#{pr} at {head} no longer waits to be asked again on that yes; nothing was recorded"
+            ),
+            "",
+        ));
+    }
+    // Issue 2511: asked again on the same done report after the same refusal.
+    let round = wt.after_round.as_ref();
+    if after_round != round.map(|r| r.gate)
+        || args["auto"]["round_report"].as_i64() != round.map(|r| r.report)
+    {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "{repo}#{pr} at {head} no longer waits to be asked again on that done report; nothing was recorded"
             ),
             "",
         ));
@@ -8046,6 +8109,9 @@ impl Door {
             if let Some(waits) = j.answer.get("waits") {
                 answer["waits"] = waits.clone();
             }
+            if let Some(round) = j.answer.get("waits_for_round") {
+                answer["waits_for_round"] = round.clone();
+            }
             if let Some(rv) = &j.review {
                 answer["review"] = rv.clone();
             }
@@ -8265,7 +8331,13 @@ impl Door {
             (Some(ended), _) => super::auto_merge::again_idem(repo, pr, head, ended),
             // Issue 2252.
             (None, Some(entry)) => super::auto_merge::tests_idem(repo, pr, head, entry),
-            _ => super::auto_merge::idem(repo, pr, head, args["auto"]["after_gate"].as_i64()),
+            // Issue 2511.
+            _ => match args["auto"]["round_report"].as_i64() {
+                Some(report) => super::auto_merge::round_idem(repo, pr, head, report),
+                None => {
+                    super::auto_merge::idem(repo, pr, head, args["auto"]["after_gate"].as_i64())
+                }
+            },
         };
         let w = self.writer();
         self.merge(w, "makibad", Role::Secretary, &args, Some(&idem), true)

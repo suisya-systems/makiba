@@ -633,8 +633,8 @@ fn a_range_approved_under_acceptance_is_asked_for_when_the_mode_now_is_human() {
     );
 }
 
-/// The range's mode never lets through what the mode read now refuses: a head with no review is
-/// refused under `acceptance` for a range approved under `acceptance` too, and is a stop.
+/// The range's mode never lets through what the mode read now refuses: a head its diff round left
+/// unread (Issue 2511: one that no round read is the worker's first) is refused under `acceptance` for a range approved under `acceptance` too, and is a stop.
 #[test]
 fn a_refusal_stays_a_refusal_whatever_the_ranges_mode_and_is_a_stop_of_line_gate() {
     if !in_mode(
@@ -644,6 +644,7 @@ fn a_refusal_stays_a_refusal_whatever_the_ranges_mode_and_is_a_stop_of_line_gate
         return;
     }
     let (c, head) = tied("bgrefused");
+    c.review("not-established", Some(&head), Value::Null, Some("cut"));
     c.in_range("acceptance");
     let v = c.gate_at(7, &head);
     assert_eq!(
