@@ -28,6 +28,7 @@ jobs:
       rs: ${{ steps.scope.outputs.rs }}
       py: ${{ steps.scope.outputs.py }}
       real_base: ${{ steps.reach.outputs.real_base }}
+      macos: ${{ steps.macos.outputs.macos }}
     steps:
       - uses: actions/checkout@v4
         if: github.event_name == 'pull_request'
@@ -93,6 +94,27 @@ jobs:
           done < "$RUNNER_TEMP/changed"
           echo "real_base=reach" >> "$GITHUB_OUTPUT"
           echo "real base: only the tests that name it; the merge queue runs the whole suite on it"
+      - name: Does the pull request need the macOS job
+        # `skip` unless the pull request changes the list of what cannot pass on macOS yet, or this
+        # file, which holds the job (Issue 2530): macOS runners are short, and main runs the job at
+        # every push. A doubt (no path, a git error) is `run`. tests/test_ci_macos.py.
+        if: github.event_name == 'pull_request'
+        id: macos
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          needed() { echo "macos=run" >> "$GITHUB_OUTPUT"; printf 'macOS: the job runs: %q\n' "$1"; exit 0; }
+          git diff --no-renames --name-only -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-macos" \
+            || needed "git could not list the changed paths"
+          [ -s "$RUNNER_TEMP/changed-macos" ] || needed "no changed path"
+          while IFS= read -r -d '' p; do
+            case "$p" in
+              docs/macos-left-out.txt|.github/workflows/ci.yml) needed "$p" ;;
+            esac
+          done < "$RUNNER_TEMP/changed-macos"
+          echo "macos=skip" >> "$GITHUB_OUTPUT"
+          echo "macOS: the job runs once this is on main"
   tests:
     # The verdict over `tests-shard` and `tests-py` (#1597). At a test-commit head (T) the shards
     # are skipped and the declared tests run here (docs/design/test-commit-scoped-ci.md, 3.2).
@@ -652,11 +674,13 @@ jobs:
   macos:
     # makiba on macOS, on Apple silicon (Issue 2530): clippy, the whole Rust suite on the real base,
     # the doctests and the Python tests. A test that cannot pass there yet is on
-    # docs/macos-left-out.txt; every other failure turns the job red. Not a required check. Not run at
-    # a test-commit head (its declared test fails there), nor on merge_group (a push to main has the
-    # same tree), since macOS runners are short (#2339, #2383). tests/test_ci_macos.py.
+    # docs/macos-left-out.txt; every other failure turns the job red. Not a required check. It runs at
+    # every push to main, and on a pull request only where scope's step `macos` does not say skip,
+    # since a run takes about 40 minutes and macOS runners are short (#2339, #2383). Not run at a
+    # test-commit head (its declared test fails there), nor on merge_group (a push to main has the
+    # same tree). tests/test_ci_macos.py.
     needs: scope
-    if: ${{ !cancelled() && (github.event_name == 'push' || (github.event_name == 'pull_request' && needs.scope.outputs.test_commit != 'true')) }}
+    if: ${{ !cancelled() && (github.event_name == 'push' || (github.event_name == 'pull_request' && needs.scope.outputs.test_commit != 'true' && needs.scope.outputs.macos != 'skip')) }}
     runs-on: macos-15
     # A bound on a hang, not a measure of the suite.
     timeout-minutes: 90
@@ -817,6 +841,12 @@ jobs:
           if-no-files-found: warn
           # A rerun of failed jobs uploads the same name again.
           overwrite: true
+      - name: What makiba needs to know of a Mac
+        # Part 1 of the probe of Issue 2528. It reports and does not judge: a probe that ends early is
+        # a warning. After the verdict and the reports, so that one that hangs hides neither.
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: bash scripts/probes/macos-facts.sh || echo "::warning title=macos-facts ended early::exit $?"
       - name: Keep only the dependencies in the cache
         run: |
           cargo clean --locked -p makiba

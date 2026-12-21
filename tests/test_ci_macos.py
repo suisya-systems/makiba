@@ -30,6 +30,7 @@ FACTS = (
     " || [ $? -eq 100 ]"
 )
 PYTEST ='python3 -m pytest -q tests --junitxml="$dir/pytest.xml" || status=$?'
+PROBE = 'bash scripts/probes/macos-facts.sh || echo "::warning title=macos-facts ended early::exit $?"'
 VERDICT = "Verdict by the list of what cannot pass on macOS yet"
 NEGATIVE = "The real base is what ran (a missing hc must fail the fixture)"
 WIRE = "makiba::real_base_wire"
@@ -47,7 +48,7 @@ def step(name, text=None):
     return found[0]
 
 
-def runs(cond, event, test_commit):
+def runs(cond, event, test_commit, macos):
     """Whether the job's `if:` holds; only the terms it uses are understood, anything else raises."""
     text = str(cond).removeprefix("${{").removesuffix("}}").strip()
     for term, value in (
@@ -55,6 +56,7 @@ def runs(cond, event, test_commit):
         ("github.event_name == 'push'", event == "push"),
         ("github.event_name == 'pull_request'", event == "pull_request"),
         ("needs.scope.outputs.test_commit != 'true'", not test_commit),
+        ("needs.scope.outputs.macos != 'skip'", macos != "skip"),
     ):
         text = text.replace(term, str(value))
     text = text.replace("&&", " and ").replace("||", " or ")
@@ -77,17 +79,22 @@ def problems(text):
         out.append("no timeout-minutes")
     if "continue-on-error" in yaml.safe_dump(job):
         out.append("a failure is hidden by continue-on-error")
-    for event, test_commit, want in (
-        ("push", False, True),
-        ("pull_request", False, True),
-        ("pull_request", True, False),
-        ("merge_group", False, False),
+    # Off pull_request scope says nothing of macOS; on one, nothing said (scope failed) is a run.
+    for event, test_commit, macos, want in (
+        ("push", False, "", True),
+        ("pull_request", False, "run", True),
+        ("pull_request", False, "", True),
+        ("pull_request", False, "skip", False),
+        ("pull_request", True, "run", False),
+        ("merge_group", False, "", False),
     ):
         try:
-            if runs(job.get("if"), event, test_commit) != want:
-                out.append(f"runs on {event} (test commit {test_commit}): not {want}")
+            if runs(job.get("if"), event, test_commit, macos) != want:
+                out.append(f"runs on {event} (test commit {test_commit}, macos {macos!r}): not {want}")
         except ValueError as e:
             out.append(str(e))
+    if jobs["scope"]["outputs"].get("macos") != "${{ steps.macos.outputs.macos }}":
+        out.append("scope does not output macos from its step macos")
 
     steps = job["steps"]
     checkout = steps[0]
@@ -138,6 +145,10 @@ def problems(text):
     uploads = [s for s in steps if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
     if [(s.get("if"), s["with"]["path"].split()) for s in uploads] != [("always()", REPORTS)]:
         out.append("the three reports are not kept whatever happened")
+    # The probe (Issue 2528) reports and does not judge, and may hang: it comes after the reports.
+    probe = at("the probe", PROBE)
+    if probe is None or probe < max(checks) or steps[probe].get("timeout-minutes") != 10:
+        out.append("the probe is not after the verdict, or has no bound of its own")
     if steps[-1].get("run") != "cargo clean --locked -p makiba\nrm -rf target/tmp\n":
         out.append("makiba's own outputs are not removed last, before the cache is saved")
     return out
@@ -156,8 +167,12 @@ def test_the_macos_job_builds_lints_and_tests():
         (PYTEST, "true"),
         ("cargo test --locked --doc", "true"),
         ("github.event_name == 'push' ||", "github.event_name == 'merge_group' ||"),
-        ("(github.event_name == 'pull_request' && needs.scope.outputs.test_commit != 'true')", "false"),
+        (" && needs.scope.outputs.test_commit != 'true'", ""),
+        (" && needs.scope.outputs.macos != 'skip'", ""),
+        ("needs.scope.outputs.macos != 'skip'", "needs.scope.outputs.macos == 'run'"),
         ("timeout-minutes: 90", "continue-on-error: true"),
+        ("        timeout-minutes: 10\n", ""),
+        (PROBE, "bash scripts/probes/macos-facts.sh"),
         ("persist-credentials: false", "persist-credentials: true"),
         ("if: ${{ !cancelled() }}", "if: success()"),
         ("runs-on: macos-15", "runs-on: ubuntu-latest"),
@@ -169,6 +184,88 @@ def test_a_job_that_would_not_show_a_failure_is_refused(old, new):
     body, lint, tail = rest.partition("\n  lint:\n")
     assert old in body, old
     assert problems(head + mark + body.replace(old, new) + lint + tail)
+
+
+def test_scope_must_say_whether_the_job_is_needed():
+    line = "      macos: ${{ steps.macos.outputs.macos }}\n"
+    assert ci_text().count(line) == 1
+    assert problems(ci_text().replace(line, ""))
+
+
+def git(repo, *args):
+    env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+    who = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+    r = subprocess.run(["git", *who, *args], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    return r.stdout.strip()
+
+
+def commit(repo, *paths):
+    for p in paths:
+        (repo / p).parent.mkdir(parents=True, exist_ok=True)
+        (repo / p).write_text(p, encoding="utf-8")
+        git(repo, "add", "--", p)
+    git(repo, "commit", "-q", "--allow-empty", "-m", "c")
+    return git(repo, "rev-parse", "HEAD")
+
+
+def needed(tmp_path, base, head):
+    """What scope's step `macos` writes for the pull request `head` over `base`."""
+    (one,) = [s for s in yaml.safe_load(ci_text())["jobs"]["scope"]["steps"] if s.get("id") == "macos"]
+    assert one["if"] == "github.event_name == 'pull_request'"
+    assert one["env"] == {
+        "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+    }
+    out = tmp_path / "out"
+    out.write_text("", encoding="utf-8")
+    env = {"PATH": "/usr/bin:/bin", "BASE_SHA": base, "HEAD_SHA": head}
+    env |= {"GITHUB_OUTPUT": str(out), "RUNNER_TEMP": str(tmp_path)}
+    r = subprocess.run(
+        ["bash", "-e", "-c", one["run"]], cwd=tmp_path / "r", env=env, capture_output=True, text=True, timeout=60
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+    return out.read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def repo(tmp_path):
+    (tmp_path / "r").mkdir()
+    git(tmp_path / "r", "init", "-q", "-b", "main")
+    return tmp_path / "r"
+
+
+@pytest.mark.parametrize(
+    "paths, want",
+    [
+        ([LEFT_OUT], "run"),
+        ([".github/workflows/ci.yml"], "run"),
+        (["src/a.rs", LEFT_OUT, "tests/z.rs"], "run"),
+        (["src/a.rs", "tests/a.rs", "docs/a.md", "Cargo.lock"], "skip"),
+        ([".github/workflows/release.yml", "x/docs/macos-left-out.txt", "docs/macos-left-out.txt.md"], "skip"),
+        (["x\n" + LEFT_OUT], "skip"),
+    ],
+)
+def test_a_pull_request_gets_the_job_for_the_list_or_the_workflow_alone(tmp_path, repo, paths, want):
+    base = commit(repo)
+    assert needed(tmp_path, base, commit(repo, *paths)) == f"macos={want}\n"
+
+
+def test_a_list_taken_away_gets_the_job_and_one_the_base_changed_does_not(tmp_path, repo):
+    base = commit(repo, LEFT_OUT)
+    git(repo, "checkout", "-q", "-b", "pr")
+    head = commit(repo, "src/a.rs")
+    git(repo, "rm", "-q", LEFT_OUT)
+    assert needed(tmp_path, base, commit(repo)) == "macos=run\n"
+    git(repo, "checkout", "-q", "main")
+    assert needed(tmp_path, commit(repo, ".github/workflows/ci.yml"), head) == "macos=skip\n"
+
+
+def test_in_doubt_the_pull_request_gets_the_job(tmp_path, repo):
+    base = commit(repo)
+    assert needed(tmp_path, base, commit(repo)) == "macos=run\n"
+    assert needed(tmp_path, "0" * 40, base) == "macos=run\n"
+    assert needed(tmp_path, "", base) == "macos=run\n"
 
 
 def run_step(name, cwd, **env):
