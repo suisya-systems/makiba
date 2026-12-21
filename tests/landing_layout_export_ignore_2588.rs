@@ -76,6 +76,38 @@ fn an_odd_name_is_compared_as_it_is_and_a_second_run_fails() {
     assert!(!run(), "a folder that is there already is not reused");
 }
 
+/// A declared folder is laid out and compared file by file; with `export-ignore` on it the line
+/// fails.
+#[test]
+fn a_declared_folder_is_compared_by_its_files() {
+    for (attrs, want) in [("*.rs text\n", true), ("tests export-ignore\n", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let tmp = dir.path().join("tmp");
+        std::fs::create_dir_all(repo.join("tests/sub")).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("tests/a.txt"), "a\n").unwrap();
+        std::fs::write(repo.join("tests/sub/b.txt"), "b\n").unwrap();
+        std::fs::write(repo.join(".gitattributes"), attrs).unwrap();
+        git(
+            &repo,
+            &["add", "tests/a.txt", "tests/sub/b.txt", ".gitattributes"],
+        );
+        git(&repo, &["commit", "-q", "-m", "c"]);
+        let line = layout_command("x", "HEAD", "HEAD", &["tests".to_string()]);
+        let ok = Command::new("bash")
+            .args(["-c", &line])
+            .current_dir(&repo)
+            .env("TMPDIR", &tmp)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert_eq!(ok, want, "{attrs:?}");
+    }
+}
+
 #[test]
 fn an_ordinary_repository_is_laid_out() {
     assert_eq!(lay("*.rs text\n"), (true, true));

@@ -186,10 +186,16 @@ pub fn layout_command(
         word(test_commit),
         files.join(" ")
     );
+    // One loop over the files git lists under each declared path (a file lists itself, a folder
+    // its files), so a folder is compared file by file.
     for d in declared {
-        let blob = word(&format!("{test_commit}:{d}"));
-        let laid = format!("\"$TMPDIR\"/at-{name}/{}", crate::shell::quote(d));
-        line.push_str(&format!(" && git show {blob} | cmp - {laid}"));
+        line.push_str(&format!(
+            " && git ls-tree -r -z --name-only {} -- {} | while IFS= read -r -d '' f; do git show {}:\"$f\" | cmp - \"{}/$f\" || exit 1; done",
+            word(test_commit),
+            word(d),
+            word(test_commit),
+            dir.trim_matches('"')
+        ));
     }
     line
 }
