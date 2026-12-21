@@ -313,15 +313,15 @@ fn gh_config_dir(home: &Path) -> PathBuf {
 /// A symbolic link at the memory folder or at its parent `<state>/memory` is refused before
 /// anything is written there (Issue 1054): it would widen the secretary's write surface to
 /// wherever it points.
-fn secretary_memory(settings: &Path, workplace: &Path) -> Option<PathBuf> {
+fn secretary_memory(agent: &dyn Agent, settings: &Path, workplace: &Path) -> Option<PathBuf> {
     let state = settings.parent().unwrap_or(Path::new("."));
-    let made = agents::claude_code::memory_dir(state, workplace).and_then(|dir| {
+    let made = agent.memory_dir(state, workplace).and_then(|dir| {
         for p in dir.parent().into_iter().chain([dir.as_path()]) {
             if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
                 return Err(std::io::Error::other(format!("{}: is a link", p.display())));
             }
         }
-        let old = agents::claude_code::default_memory_dir(workplace).filter(|o| o.is_dir());
+        let old = agent.default_memory_dir(workplace).filter(|o| o.is_dir());
         if let Some(old) = old.filter(|_| !dir.exists()) {
             copy_memory(&old, &dir)?;
         }
@@ -815,7 +815,7 @@ impl Prepare {
         // nothing under Claude Code's configuration folder is writable. A folder that cannot be
         // made leaves the launch as before.
         let memory = if role == Role::Secretary {
-            secretary_memory(&self.places.settings, &workplace)
+            secretary_memory(&*agent, &self.places.settings, &workplace)
         } else {
             None
         };
@@ -925,7 +925,7 @@ impl Prepare {
         }
         // Issue 1995: a worker or the curator reads only its own places and the build tools.
         if role != Role::Secretary {
-            self.read_scope(w, l, role, &workplace, &tmp, &settings_file)?;
+            self.read_scope(w, l, &*agent, role, &workplace, &tmp, &settings_file)?;
         }
         // Issue 1440: where makibad puts the copies of the files the person attaches for the
         // secretary, which the secretary reads in place of the base's own.
@@ -956,6 +956,7 @@ impl Prepare {
             .map(|v| crate::hooks::secretary_reads::named(&v))
             .unwrap_or_default();
             self.secretary_read_scope(
+                &*agent,
                 &workplace,
                 &tmp,
                 memory.as_deref(),
@@ -1037,10 +1038,12 @@ impl Prepare {
     /// entry that would reopen another deny is left out and printed. No home folder: refused.
     /// Issue 1996: a worker's build tools are its project's (`project_tools`); the curator's are
     /// every `TOOLS` entry present.
+    #[allow(clippy::too_many_arguments)]
     fn read_scope(
         &self,
         w: &StateWriter,
         l: &Launch,
+        agent: &dyn Agent,
         role: Role,
         workplace: &Path,
         tmp: &Path,
@@ -1055,14 +1058,11 @@ impl Prepare {
             tmp.to_path_buf(),
             share.clone(),
             super::curator::knowledge_dir(),
-            home.join(read_scope::SHELL_SNAPSHOTS),
         ];
+        own.extend(agent.shell_snapshots(&home));
         // A launch inherits the base's `CLAUDE_CONFIG_DIR` (not in `launch::unset()`): the shell
         // snapshots of the configuration folder makibad sees too, when that is not the default.
-        if let Some(snapshots) = crate::agents::claude_code::config_dir()
-            .map(|c| c.join("shell-snapshots"))
-            .filter(|s| !own.contains(s))
-        {
+        if let Some(snapshots) = agent.config_shell_snapshots().filter(|s| !own.contains(s)) {
             own.push(snapshots);
         }
         // The program git's scanner scripts run, wherever the entry point's link leads.
@@ -1372,8 +1372,10 @@ impl Prepare {
     /// Issue 2107: the build tools are `reach` (`read_scope::tool_reach`), written by
     /// `read_scope::write` as a worker's are: the targets it closes become `denyRead` entries
     /// before `allowRead` is decided, and one no literal specific deny can close refuses the launch.
+    #[allow(clippy::too_many_arguments)]
     fn secretary_read_scope(
         &self,
+        agent: &dyn Agent,
         workplace: &Path,
         tmp: &Path,
         memory: Option<&Path>,
@@ -1400,16 +1402,10 @@ impl Prepare {
             super::curator::knowledge_dir(),
             self.places.repos.clone(),
             gh_config_dir(&home),
-            home.join(read_scope::SHELL_SNAPSHOTS),
         ]);
-        if let Some(config) = crate::agents::claude_code::config_dir() {
-            own.push(config.join("shell-snapshots"));
-            own.push(
-                config
-                    .join("projects")
-                    .join(crate::agents::claude_code::project_slug(workplace)),
-            );
-        }
+        own.extend(agent.shell_snapshots(&home));
+        own.extend(agent.config_shell_snapshots());
+        own.extend(agent.project_dir(workplace));
         let own: Vec<PathBuf> = own
             .iter()
             .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
