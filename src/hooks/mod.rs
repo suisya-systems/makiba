@@ -22,6 +22,7 @@ use serde_json::Value;
 use std::io::Read;
 use std::process::ExitCode;
 
+pub mod apply_patch;
 pub mod auto_refused;
 pub mod ci_watch;
 pub mod conversation_language;

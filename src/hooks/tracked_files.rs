@@ -36,12 +36,18 @@
 //! the lock, it writes a posted Write record in `done/` of bytes the person approved with transfer
 //! before it puts them at a tracked path (`placed`), so the next batch takes them as a Write's.
 //!
+//! Issue 2517: a call of Codex's `apply_patch` has one record per path its patch changes
+//! (`<call>.<n>`, with the field `call`), registered, posted and replaced together. The bytes it
+//! leaves are not computed: they are certified only when the call succeeded with no Bash call in
+//! its span, it wrote the path, and they differ from the bytes before it; an Update's or a Move's
+//! with the file it started from as the source, as an Edit's.
+//!
 //! Choices of the build, inside the approved design: a forbidden path stops the run when its own
 //! index or HEAD-tree entry changed during the batch (the change may have been staged or
 //! committed), and is only restored otherwise; a post-hook with no record of the current
 //! generation is judged as a call with no grant once no call is in flight, and certifies nothing.
 
-use super::Refusal;
+use super::{Refusal, apply_patch};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
@@ -86,8 +92,15 @@ const WATCHDOG: Duration = Duration::from_secs(19);
 /// How long one git may take.
 const GIT_DEADLINE: Duration = Duration::from_secs(8);
 
-/// The file tools, whose own input determines the bytes they write.
-const FILE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
+/// The file tools, whose own input determines the bytes they write. Issue 2517: Codex's too, whose
+/// bytes are not computed.
+const FILE_TOOLS: &[&str] = &[
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "NotebookEdit",
+    apply_patch::TOOL,
+];
 
 /// git's subcommands a git-only line may run.
 const GIT_ONLY: &[&str] = &[
@@ -214,6 +227,12 @@ fn shown_call(payload: &Value) -> String {
     let what = match tool.as_str() {
         "Bash" => super::command(payload),
         "NotebookEdit" => super::field(payload, "/tool_input/notebook_path"),
+        apply_patch::TOOL => apply_patch::targets(payload)
+            .map(|ts| {
+                let names: Vec<&str> = ts.iter().map(|t| t.name.as_str()).collect();
+                names.join(", ")
+            })
+            .unwrap_or_default(),
         _ => super::field(payload, "/tool_input/file_path"),
     };
     if what.is_empty() {
@@ -1271,6 +1290,14 @@ impl Rec {
     fn tool(&self) -> &str {
         self.s("tool")
     }
+    /// Issue 2517: the call the record is of (`rec_name` of its id): the field `call` where a call
+    /// has several records, else the record's own name.
+    fn call(&self) -> &str {
+        match self.s("call") {
+            "" => &self.name,
+            call => call,
+        }
+    }
     fn is_file_tool(&self) -> bool {
         FILE_TOOLS.contains(&self.tool())
     }
@@ -1755,6 +1782,10 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
         "tool": tool, "id": id, "gen": e.generation, "at_ms": now, "stale": false, "judged": false,
     });
     let inflight = read_recs(&p.dir, INFLIGHT);
+    if tool == apply_patch::TOOL {
+        let recs = patch_recs(p, payload, call, &name, &v, &inflight)?;
+        return register(p, &name, recs);
+    }
     if tool == "Bash" {
         let tree = p.tree.display().to_string();
         let (only, patches, forward) =
@@ -1818,9 +1849,93 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
             v["source"] = json!({"raw": raw, "clean": clean});
         }
     }
-    v["at_seq"] = json!(next_seq(&p.dir));
-    write_rec(&p.dir, INFLIGHT, &Rec { name, v })?;
+    let rec = Rec {
+        name: name.clone(),
+        v,
+    };
+    register(p, &name, vec![rec])
+}
+
+/// Writes the records of the call `call` to `inflight/`, all with the next place in the order.
+/// Issue 2517: they replace every record there of an earlier call of that id, so that none of an
+/// earlier patch's paths is left for the call's post-hook to find.
+fn register(p: &Places, call: &str, recs: Vec<Rec>) -> Result<(), Fail> {
+    let seq = next_seq(&p.dir);
+    for old in read_recs(&p.dir, INFLIGHT) {
+        if old.call() == call && !recs.iter().any(|r| r.name == old.name) {
+            remove_rec(&p.dir, INFLIGHT, &old.name);
+        }
+    }
+    for mut r in recs {
+        r.v["at_seq"] = json!(seq);
+        write_rec(&p.dir, INFLIGHT, &r)?;
+    }
     Ok(())
+}
+
+/// Issue 2517: the records of the `apply_patch` call `name`, one per path its patch changes, from
+/// the fields `base` every record has. A patch that is not in the accepted form, or that names a
+/// path outside the worktree, is refused.
+fn patch_recs(
+    p: &Places,
+    payload: &Value,
+    call: &str,
+    name: &str,
+    base: &Value,
+    inflight: &[Rec],
+) -> Result<Vec<Rec>, Fail> {
+    let targets = apply_patch::targets(payload).map_err(|why| {
+        Fail::Refuse(refusal(
+            call,
+            format!(
+                "the patch is not in the form this check accepts, and nothing of it ran: {why}"
+            ),
+        ))
+    })?;
+    let root = super::worker_boundary::resolve(&p.tree);
+    let rel = |path: &Path| {
+        path.strip_prefix(&root)
+            .ok()
+            .map(|r| r.to_string_lossy().into_owned())
+            .filter(|r| !r.is_empty())
+    };
+    let bash_seen = inflight
+        .iter()
+        .any(|r| r.tool() == "Bash" && !r.b("judged"));
+    let bash_open = inflight.iter().any(|r| r.tool() == "Bash");
+    let mut out = Vec::new();
+    for (n, t) in targets.iter().enumerate() {
+        let (Some(_), Some(_), Some(file)) = (rel(&t.stands), rel(&t.lands), rel(t.file())) else {
+            return Err(Fail::Refuse(refusal(
+                call,
+                format!(
+                    "{} is outside the worktree, and nothing of the patch ran",
+                    t.name
+                ),
+            )));
+        };
+        let mut v = base.clone();
+        v["call"] = json!(name);
+        v["writes"] = json!(t.writes);
+        v["derived"] = json!(t.from.is_some());
+        v["bash_seen"] = json!(bash_seen);
+        v["bash_open"] = json!(bash_open);
+        if let Some((_, bytes)) = regular_bytes(p, &file)? {
+            v["before"] = json!(blob_id(&bytes));
+        }
+        if let Some(from) = t.from.as_deref().and_then(rel)
+            && let Some((_, bytes)) = regular_bytes(p, &from)?
+        {
+            let clean = clean_id(p, &from, &bytes)?;
+            v["source"] = json!({"raw": blob_id(&bytes), "clean": clean});
+        }
+        v["file"] = json!(file);
+        out.push(Rec {
+            name: format!("{name}.{n}"),
+            v,
+        });
+    }
+    Ok(out)
 }
 
 /// Issue 2365: whether the Bash call `payload` describes is one the person declared as a generator:
@@ -1870,9 +1985,9 @@ pub fn mark_refused(id: &str) {
     }
 }
 
-/// Whether the call whose record is `name` was marked refused.
-fn refused(dir: &Path, name: &str) -> bool {
-    dir.join(REFUSED).join(name).exists()
+/// Whether the call the record `r` is of was marked refused.
+fn refused(dir: &Path, r: &Rec) -> bool {
+    dir.join(REFUSED).join(r.call()).exists()
 }
 
 /// Issue 2461: what makibad's `place` puts at a tracked path of the worktree.
@@ -1921,7 +2036,7 @@ pub fn placed(
     }
     let running: Vec<Rec> = read_recs(dir, INFLIGHT)
         .into_iter()
-        .filter(|r| !refused(dir, &r.name))
+        .filter(|r| !refused(dir, r))
         .collect();
     if !running.is_empty() {
         let stale = running.iter().all(|r| r.b("stale"));
@@ -1980,25 +2095,56 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
     let tool = super::field(payload, "/tool_name");
     let id = super::field(payload, "/tool_use_id");
     let name = rec_name(&id);
-    let found = read_recs(&p.dir, INFLIGHT)
+    // Issue 2517: a patch has a record per path; every other call has one.
+    let mut recs: Vec<Rec> = read_recs(&p.dir, INFLIGHT)
         .into_iter()
-        .find(|r| r.name == name && r.s("gen") == e.generation);
-    let mut rec = match found {
-        Some(r) => r,
+        .filter(|r| r.call() == name && r.s("gen") == e.generation)
+        .collect();
+    if recs.is_empty() {
         // [r6-2] No record of this generation: a call with no grant, which certifies nothing.
-        None => Rec {
+        recs.push(Rec {
             name: format!("x{}", random_id()),
             v: json!({"tool": "Bash", "id": id, "gen": e.generation, "at_ms": now_ms(),
                       "git_only": false, "patches": [], "synthetic": true}),
-        },
-    };
+        });
+    }
+    for rec in &mut recs {
+        note_after(p, &e, rec, payload, succeeded, &tool)?;
+    }
+    let posted = next_seq(&p.dir);
+    for rec in &mut recs {
+        if rec.b("synthetic") {
+            rec.v["at_seq"] = json!(posted);
+        }
+        rec.v["posted_seq"] = json!(posted);
+        rec.v["posted_ms"] = json!(now_ms());
+        rec.v["judged"] = json!(false);
+        write_rec(&p.dir, DONE, rec)?;
+        remove_rec(&p.dir, INFLIGHT, &rec.name);
+    }
+    if busy(&p.dir) {
+        return Ok(());
+    }
+    judge(p, &e)
+}
+
+/// Notes in `rec` what its call left: a file tool's bytes at its path, certified when they are its
+/// own, or what a git-only step left at the paths of the batch.
+fn note_after(
+    p: &Places,
+    e: &State,
+    rec: &mut Rec,
+    payload: &Value,
+    succeeded: bool,
+    tool: &str,
+) -> Result<(), Fail> {
     if rec.is_file_tool()
         && !rec.b("synthetic")
         && let Some(rel) = rec.v["file"].as_str().map(str::to_string)
     {
         {
             let now = regular_bytes(p, &rel)?;
-            let expected = expected_bytes(p, &rec, payload);
+            let expected = expected_bytes(p, rec, payload);
             let matches = match (&now, &expected) {
                 (Some((_, b)), Some(x)) => b == x,
                 _ => false,
@@ -2014,9 +2160,15 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
                     // applies, [r6-1]); certified, or every later Edit of the path would start
                     // from content the push does not let through.
                     let bash_near = rec.b("bash_seen") || rec.b("bash_open");
-                    if succeeded && (matches || !bash_near) && tool != "NotebookEdit" {
+                    // Issue 2517: a patch that left a path as it was vouches for nothing there, nor
+                    // for what stands where it removed a file.
+                    let by_patch = rec.tool() == apply_patch::TOOL;
+                    let untouched = by_patch && (!rec.b("writes") || rec.s("before") == raw);
+                    if succeeded && (matches || !bash_near) && tool != "NotebookEdit" && !untouched
+                    {
                         let clean = clean_id(p, &rel, bytes)?;
-                        let source = (tool == "Edit" || tool == "MultiEdit")
+                        let is_edit = tool == "Edit" || tool == "MultiEdit" || rec.b("derived");
+                        let source = is_edit
                             .then(|| {
                                 Some((
                                     rec.v["source"]["raw"].as_str()?.to_string(),
@@ -2024,7 +2176,6 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
                                 ))
                             })
                             .flatten();
-                        let is_edit = tool == "Edit" || tool == "MultiEdit";
                         // An Edit of no recorded source certifies nothing: its start is unknown.
                         if !is_edit || source.is_some() {
                             append_cert(&p.dir, &Cert { raw, clean, source })?;
@@ -2041,19 +2192,7 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
     if rec.b("git_only") && !rec.b("synthetic") {
         rec.v["left"] = Value::Object(pending_files(p, &e.generation)?);
     }
-    let posted = next_seq(&p.dir);
-    if rec.b("synthetic") {
-        rec.v["at_seq"] = json!(posted);
-    }
-    rec.v["posted_seq"] = json!(posted);
-    rec.v["posted_ms"] = json!(now_ms());
-    rec.v["judged"] = json!(false);
-    write_rec(&p.dir, DONE, &rec)?;
-    remove_rec(&p.dir, INFLIGHT, &rec.name);
-    if busy(&p.dir) {
-        return Ok(());
-    }
-    judge(p, &e)
+    Ok(())
 }
 
 /// Issue 2200: what is now at each path a posted file-tool record of `generation`, not judged
@@ -2198,7 +2337,7 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
     let done = read_recs(&p.dir, DONE);
     let stale: Vec<Rec> = read_recs(&p.dir, INFLIGHT)
         .into_iter()
-        .filter(|r| r.b("stale") && !r.b("judged") && !refused(&p.dir, &r.name))
+        .filter(|r| r.b("stale") && !r.b("judged") && !refused(&p.dir, r))
         .collect();
     let batch: Vec<&Rec> = done.iter().chain(stale.iter()).collect();
     // The last file-tool call of the batch per path, by when its post-hook ran.
@@ -2235,7 +2374,7 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
     // earlier batch already judged stale, unless a hook refused the call.
     let running: Vec<Rec> = read_recs(&p.dir, INFLIGHT)
         .into_iter()
-        .filter(|r| r.tool() == "Bash" && !refused(&p.dir, &r.name))
+        .filter(|r| r.tool() == "Bash" && !refused(&p.dir, r))
         .filter(|r| !batch.iter().any(|b| b.name == r.name))
         .collect();
     let bash_recs: Vec<&Rec> = batch

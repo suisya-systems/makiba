@@ -28,6 +28,9 @@
 //! A plan under `~/.claude/plans`, which the file tools may write, is read back beside those
 //! lists, but never one with a credential-named part, as spelled or resolved
 //! (`read_scope::credential_path`, Issue 2110).
+//!
+//! Issue 2517: Codex's file tool, `apply_patch`, is held to the folder and the locked files by
+//! every path its patch names (`apply_patch::targets`); `~/.claude/plans/` is not open to it.
 
 use super::Refusal;
 use crate::agents::read_scope::{self, Lists};
@@ -76,17 +79,12 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         Some(tool @ ("Read" | "Grep" | "Glob")) => return check_read(tool, payload),
         // Issue 2006: a Bash command that writes a tracked file, or makes the keep folder.
         Some("Bash") => return super::tracked_write::check(payload),
+        // Issue 2517: Codex's file tool.
+        Some(super::apply_patch::TOOL) => return check_patch(payload),
         _ => {}
     }
     let path = tool_path(payload)?;
-    let root = std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default();
-    if root.is_empty() {
-        return Err(Refusal::new(
-            crate::lines::L_K4,
-            "CLAUDE_PROJECT_DIR unset",
-            "CLAUDE_PROJECT_DIR is not set, so the agent's folder is not known",
-        ));
-    }
+    let root = agent_root()?;
     if path.is_empty() {
         return Err(Refusal::new(
             super::FAIL_CLOSED,
@@ -100,13 +98,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
     let root = resolve(Path::new(&root));
     // A locked file may be a link to another file in the folder: that file is locked too.
     if locked(&root, &file) {
-        return Err(Refusal::new(
-            crate::lines::L_K5,
-            path.clone(),
-            format!(
-                "{path} configures this agent (its settings carry the guard hooks); ask the secretary instead"
-            ),
-        ));
+        return Err(locked_refusal(&path));
     }
     if file.starts_with(&root) && file != root {
         // Issue 2006: a write under the keep folder where makibad did not make it.
@@ -122,14 +114,80 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
             return Ok(());
         }
     }
-    Err(Refusal::new(
+    Err(outside_refusal(&path, &root))
+}
+
+/// The agent's folder, as `CLAUDE_PROJECT_DIR` spells it; refused when it is not set.
+fn agent_root() -> Result<String, Refusal> {
+    match std::env::var("CLAUDE_PROJECT_DIR") {
+        Ok(root) if !root.is_empty() => Ok(root),
+        _ => Err(Refusal::new(
+            crate::lines::L_K4,
+            "CLAUDE_PROJECT_DIR unset",
+            "CLAUDE_PROJECT_DIR is not set, so the agent's folder is not known",
+        )),
+    }
+}
+
+fn locked_refusal(path: &str) -> Refusal {
+    Refusal::new(
+        crate::lines::L_K5,
+        path,
+        format!(
+            "{path} configures this agent (its settings carry the guard hooks); ask the secretary instead"
+        ),
+    )
+}
+
+fn outside_refusal(path: &str, root: &Path) -> Refusal {
+    Refusal::new(
         crate::lines::L_K4,
-        path.clone(),
+        path,
         format!(
             "{path} is outside this agent's folder {}; write only inside it",
             root.display()
         ),
-    ))
+    )
+}
+
+/// Issue 2517: whether Codex's `apply_patch` may run: every path its patch names, where it stands
+/// and where it leads, lies in the agent's folder and is no locked file. One that does not refuses
+/// the whole patch, and so does a patch that is not in the accepted form.
+fn check_patch(payload: &Value) -> Result<(), Refusal> {
+    let root = agent_root()?;
+    // The check of the curator's notes needs the text a call would leave, which no one computes
+    // for a patch.
+    if std::env::var_os(super::private_writes::VAR).is_some_and(|v| !v.is_empty()) {
+        return Err(Refusal::new(
+            crate::lines::L_K15,
+            super::apply_patch::TOOL,
+            "what a patch would leave is not computed, so it cannot be checked for known private strings",
+        ));
+    }
+    let root = resolve(Path::new(&root));
+    let targets = super::apply_patch::targets(payload).map_err(|why| {
+        Refusal::new(
+            super::FAIL_CLOSED,
+            "the patch",
+            format!("the patch is not in the form this hook accepts, and nothing of it ran: {why}"),
+        )
+    })?;
+    let keep = root.join(super::tracked_write::KEEP);
+    let keep_missing = std::fs::symlink_metadata(&keep).is_err();
+    for t in &targets {
+        for file in [&t.stands, &t.lands] {
+            if locked(&root, file) {
+                return Err(locked_refusal(&t.name));
+            }
+            if !file.starts_with(&root) || *file == root {
+                return Err(outside_refusal(&t.name, &root));
+            }
+            if keep_missing && file.starts_with(&keep) {
+                return Err(super::tracked_write::keep_refusal(&t.name));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Issue 1995: whether the reading tool `tool` may read what `payload` names.
