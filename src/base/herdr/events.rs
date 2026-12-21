@@ -15,10 +15,11 @@ use super::{Herdr, LABEL_ARGV, TAG_ORG, terminal_of};
 use crate::base::{
     BaseError, BaseEvent, Detail, EventStream, Terminal, TerminalEvent, TerminalRef,
 };
-use crate::transport::Stream;
+use crate::transport::{Stream, TimedRead, read_line_by};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, Write};
+#[cfg(test)]
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
@@ -46,31 +47,6 @@ impl Timing {
         self.first
             .saturating_mul(1 << failures.min(16))
             .min(self.max)
-    }
-}
-
-/// A stream the event connection reads with a deadline: the transport's (Issue 944), or a Unix
-/// stream of its own.
-trait TimedRead: Read {
-    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()>;
-    fn set_write_timeout(&self, d: Option<Duration>) -> std::io::Result<()>;
-}
-
-impl TimedRead for UnixStream {
-    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
-        UnixStream::set_read_timeout(self, d)
-    }
-    fn set_write_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
-        UnixStream::set_write_timeout(self, d)
-    }
-}
-
-impl TimedRead for Stream {
-    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
-        Stream::set_read_timeout(self, d)
-    }
-    fn set_write_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
-        Stream::set_write_timeout(self, d)
     }
 }
 
@@ -216,35 +192,9 @@ fn other(message: &str) -> BaseError {
 /// One message, or `None` when the connection is over: closed, bad data, or no heartbeat in time.
 fn read_message<S: TimedRead>(conn: &mut Conn<S>) -> Option<Value> {
     loop {
-        let left = conn.deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return None;
-        }
-        conn.reader.get_ref().set_read_timeout(Some(left)).ok()?;
-        // One read at a time, so the deadline is checked between reads, not only between lines.
-        match conn.reader.fill_buf() {
-            Ok([]) => return None,
-            Ok(chunk) => {
-                let end = chunk
-                    .iter()
-                    .position(|&b| b == b'\n')
-                    .map_or(chunk.len(), |i| i + 1);
-                conn.buf.extend_from_slice(&chunk[..end]);
-                conn.reader.consume(end);
-                if conn.buf.ends_with(b"\n") {
-                    let parsed = serde_json::from_slice(&conn.buf);
-                    let blank = conn.buf.trim_ascii().is_empty();
-                    conn.buf.clear();
-                    match parsed {
-                        Ok(v) => return Some(v),
-                        Err(_) if blank => {}
-                        Err(_) => return None,
-                    }
-                }
-            }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(_) => return None,
+        let line = read_line_by(&mut conn.reader, &mut conn.buf, conn.deadline)?;
+        if !line.trim_ascii().is_empty() {
+            return serde_json::from_slice(&line).ok();
         }
     }
 }

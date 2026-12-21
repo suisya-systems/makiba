@@ -894,9 +894,6 @@ tests.test_shell_lint test_syntax_error_in_any_folder_is_named
 tests.test_shell_lint test_untracked_script_is_not_linted_until_added
 tests.test_shell_lint test_unusual_names_are_linted
 
-[#2554] no event is read of those the other side sent just before it closed the stream
-makiba base::herdr::events::tests::a_subscription_yields_a_snapshot_then_events_in_order
-
 [#2555] the test's PATH is /usr/bin:/bin, and with the git found there makibad cannot count the unpushed commits
 makiba::close_step_slow a_close_held_at_one_step_writes_one_line_naming_it
 makiba::close_step_slow a_close_with_no_hold_writes_no_line_under_the_threshold
