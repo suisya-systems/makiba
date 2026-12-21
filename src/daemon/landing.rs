@@ -163,6 +163,27 @@ pub fn holds_open_tests(paths: &[String]) -> bool {
 }
 
 /// How long a merge recorded but not yet in the fetched tip holds the scan.
+/// Issue 2588: the one line that lays out `base_rev`'s files and then the `declared` files as
+/// `test_commit` has them, in the folder `at-<name>` of the worker's `$TMPDIR`. It reads objects
+/// with `git archive` and writes only with `tar -C` there: no checkout, so neither the worktree's
+/// hook step nor a clone is needed, and nothing can move the task's branch.
+pub fn layout_command(
+    name: &str,
+    base_rev: &str,
+    test_commit: &str,
+    declared: &[String],
+) -> String {
+    use crate::shell::word;
+    let dir = format!("\"$TMPDIR/at-{name}\"");
+    let files: Vec<String> = declared.iter().map(|d| word(d)).collect();
+    format!(
+        "mkdir -p {dir} && git archive {} | tar -x -C {dir} && git archive {} -- {} | tar -x -C {dir}",
+        word(base_rev),
+        word(test_commit),
+        files.join(" ")
+    )
+}
+
 const MERGE_WAIT: Duration = Duration::from_secs(60 * 60);
 /// At most this many changed paths are recorded.
 const MATCHED_KEPT: usize = 50;
@@ -737,11 +758,17 @@ fn write(w: &StateWriter, d: &Due, s: &Scan) -> Result<()> {
         super::door::notice(w, AGENT_SECRETARY, &d.task, &body)?;
         for t in &tasks {
             let body = format!(
-                "{landed}; origin/{base} is now {tip}, and it changed {paths}. Your test commit {m} declares {declared}, which cannot change after it. Before you write or push your fix: git fetch origin, and in your sandbox run, at origin/{base} with your declared files as your test commit has them, the repository's checks that read its tests (the commands of its CI jobs that the changed paths above hold or set up). If one fails on your declared files, report blocked naming the check and the lines; else report done in one line: \"checked at {tip}: the declared tests pass the checks\".",
+                "{landed}; origin/{base} is now {tip}, and it changed {paths}. Your test commit {m} declares {declared}, which cannot change after it. Before you write or push your fix: git fetch origin, then lay out origin/{base} and your declared files as your test commit has them in a folder of your $TMPDIR, with this one line from your worktree (a checkout of another commit is refused there): {layout} -- then in your sandbox run in that folder the repository's checks that read its tests (the commands of its CI jobs that the changed paths above hold or set up); remove the folder by its literal path afterwards. If one fails on your declared files, report blocked naming the check and the lines; else report done in one line: \"checked at {tip}: the declared tests pass the checks\".",
                 base = d.branch,
                 tip = short(&s.tip),
                 m = short(&t.test_commit),
                 declared = t.declared.join(", "),
+                layout = layout_command(
+                    short(&s.tip),
+                    &format!("origin/{}", d.branch),
+                    &t.test_commit,
+                    &t.declared,
+                ),
             );
             super::door::notice(w, &worker_agent_id(&t.run.0), &t.run.0, &body)?;
         }
