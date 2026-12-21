@@ -24,7 +24,7 @@
 
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -113,6 +113,93 @@ impl Read for &Stream {
         match *self {
             Stream::Unix(s) => (&*s).read(buf),
             Stream::Tcp(s) => (&*s).read(buf),
+        }
+    }
+}
+
+/// A stream that is read by a deadline: this transport's, or a Unix stream of its own.
+pub trait TimedRead: Read {
+    fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()>;
+    fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()>;
+    fn set_nonblocking(&self, on: bool) -> io::Result<()>;
+}
+
+impl TimedRead for UnixStream {
+    fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        UnixStream::set_read_timeout(self, d)
+    }
+    fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        UnixStream::set_write_timeout(self, d)
+    }
+    fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        UnixStream::set_nonblocking(self, on)
+    }
+}
+
+impl TimedRead for Stream {
+    fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        Stream::set_read_timeout(self, d)
+    }
+    fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        Stream::set_write_timeout(self, d)
+    }
+    fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        match self {
+            Stream::Unix(s) => s.set_nonblocking(on),
+            Stream::Tcp(s) => s.set_nonblocking(on),
+        }
+    }
+}
+
+/// The next line by `until`, its line end included, or `None` when the stream is over: closed,
+/// failed, or no whole line in time. `buf` holds the part of a line read so far.
+///
+/// What the other end sent before it closed is read to the end. macOS refuses the read timeout once
+/// the other end has closed (from reading; tests/closed_socket_timeout_2554.rs asks the system,
+/// Issue 2554). A stream that refuses it is read without waiting: it gives what is there, and is
+/// over when nothing is, so no read outlasts `until`.
+pub fn read_line_by<S: TimedRead>(
+    reader: &mut BufReader<S>,
+    buf: &mut Vec<u8>,
+    until: Instant,
+) -> Option<Vec<u8>> {
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let waits = reader.get_ref().set_read_timeout(Some(left)).is_ok();
+        // One read at a time, so the deadline is checked between reads, not only between lines.
+        let read = if waits {
+            reader.fill_buf().map(<[u8]>::len)
+        } else {
+            reader.get_ref().set_nonblocking(true).ok()?;
+            let read = reader.fill_buf().map(<[u8]>::len);
+            reader.get_ref().set_nonblocking(false).ok()?;
+            read
+        };
+        match read {
+            Ok(0) => return None,
+            Ok(_) => {
+                let chunk = reader.buffer();
+                let end = chunk
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(chunk.len(), |i| i + 1);
+                buf.extend_from_slice(&chunk[..end]);
+                reader.consume(end);
+                if buf.ends_with(b"\n") {
+                    return Some(std::mem::take(buf));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e)
+                if waits
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+            Err(_) => return None,
         }
     }
 }
