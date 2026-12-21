@@ -119,6 +119,25 @@ Where the person's screen can run: M1 to M4 of `docs/design/screen.md` section 5
 - `m2-answer`: only when a question already waits and the owner answers it from the app after naming it (step 12) and the script's mark. PASS = the entry is `answered` by `person` and a new `answer` request by `person` for it is recorded. Otherwise NOT-RUN.
 - M4 is a paragraph the owner writes into probes.md of the records repository; the script records the owner's one-line summary.
 
+## macOS facts `macos-facts.sh [--part 1|2] [<dir>]` (Issue 2528)
+
+What makiba needs to know of a Mac before it is built for one. It runs on macOS only, stands alone (one file, without `lib.sh`, `hc` or python3) and needs nothing beyond a stock macOS; what it does not find it names. Not yet run on a Mac: it was written on Linux and tried there against stand-ins (`tests/test_macos_facts_probe_2528.py`), so its Seatbelt profiles and its calls for process facts rest on documentation and on reading code until the first run.
+
+- **Part 1** (the default) needs no sign-in and no keychain and makes no model call. Over SSH, from a login shell, so that Homebrew is on `PATH`: copy the file over, then `ssh -t <mac> 'zsh -lc "bash macos-facts.sh"' | tee part1.txt`.
+- **Part 2** needs `codex` and `claude` signed in and makes at most 9 model calls. In the Mac's own terminal: `bash macos-facts.sh --part 2 | tee part2.txt`. One run of each program is outside the boundary, as the control, and first, so that a login that is due is renewed where it can be saved; that program keeps up its own folder as in any run.
+
+Hand back the whole text. With `<dir>` the script also saves it there. Each `RESULT` line ends with the machine's processor: what is measured on one is not said of the other. It exits 0 when it ran to its end, whatever it found.
+
+Two forms of the boundary are measured: `named` refuses everything but what is named, `masked` allows everything but the home, writes and (in part 1) the network. In part 2 `masked` is asked only where `named` failed.
+
+- `HELD`: the act was refused inside with the system's own words, and the same act succeeded outside. `NOT-HELD`: it succeeded inside. `NOT-JUDGED`: the control failed, or the act failed for another reason, which is printed.
+- `YES` and `NO` are observations: whether a second `sandbox-exec` starts, a fact of a process can be read, the keychain shows Claude Code's item, `codex exec` ran its command, `claude -p` answered.
+- `OPENER` and `LAST-USER` (`socket-used-by-a-child`, `socket-handed-over`): whose pid `LOCAL_PEERPID` gives a client when one process opened the listening socket and another accepts on it, its child or a process that got it over a Unix socket (`SCM_RIGHTS`). Each is read at the first connection and at a later one, and counts only when the process that accepts said its own pid to the client.
+- `process/core/*` is a running herdr-core, when one is found: the script connects to its socket and sends nothing. Of an environment only the number of names in capitals is printed, and those of them that begin with `HC_`, `XDG_` or `MAKIBA_` or are `PATH`, `HOME` or `TMPDIR`; never a value.
+- `process/git-from-hook-*`: whether a commit hook reads the arguments of the git that runs it, outside and in the two forms. Claude Code's own sandbox is not measured: the script cannot build its profile, and says so.
+- The place `write-outside` writes to is inside the script's scratch folder but outside what the profile lets the command write, so that nothing else changes even when it is not held.
+- Of the output of `codex` and `claude` only an exit code and words of a fixed list are printed: the rest may name an account.
+
 ## TODO(confirm)
 
 Lines that use an `hc` or Claude Code feature not shown in paddock's measured scripts or `hc --help`, each marked `TODO(confirm)` in the source:
