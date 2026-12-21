@@ -5,12 +5,15 @@ only thing against it is the tool's status. test_acceptance_bash32_2549.py holds
 are refused. The last test fails every call of every tool in turn, so a new call whose status
 nobody reads is found without being listed."""
 
+import os
+import re
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 import test_acceptance_approval_carry as carry
+import test_acceptance_languages_2308 as languages
 from test_acceptance_bash32_2549 import on_linux, run, stand_ins
 from test_acceptance_check import RS_BODY, Repo, last
 
@@ -82,20 +85,21 @@ TOOLS = (
     "git sed grep find sort head tail awk tr wc cut readlink dirname basename cmp cat mkdir mktemp "
     "sha256sum ssh-keygen"
 ).split()
-# What may fail with no harm to the judgment: the worktrees are taken away after it.
-CLEANUP = ("worktree remove ",)
+# What may fail with no harm to the judgment: the worktrees are taken away after it, and go's events
+# are copied for a person to read once they are judged.
+HARMLESS = re.compile(r"git worktree remove |cat \S*/go-events ")
 
 
 def counted(folder, tools, fail=0):
-    """Stand-ins that note each call of `tools`; the call numbered `fail` exits 2 after its work, if
-    it did not fail by itself. What a tool runs in turn (git's own git) is not counted."""
+    """Stand-ins that note each call of `tools`; the call numbered `fail` exits 2 after its work,
+    whatever it would have answered. What a tool runs in turn (git's own git) is not counted."""
     log = folder.parent / f"{folder.name}.log"
     body = (
         'if [ -z "${{IN_A_TOOL:-}}" ]; then export IN_A_TOOL=1\n'
         'echo "$*" | {tr} "\\n" " " >>"{log}.{tool}"; echo >>"{log}.{tool}"\n'
         'n=$({wc} -l <"{log}.{tool}")\n'
         '{real} "$@"; rc=$?\n'
-        '[ "$n" -eq {fail} ] && [ "$rc" -eq 0 ] && exit 2\n'
+        '[ "$n" -ne {fail} ] || exit 2\n'
         "exit $rc; fi"
     )
     fill = {"tr": shutil.which("tr"), "wc": shutil.which("wc"), "log": log, "fail": fail}
@@ -146,22 +150,59 @@ def approved(tmp_path):
     return r, ("--approvals", str(d), r.base, r.rev("HEAD")), said
 
 
+def cargo(tmp_path):
+    """A declared and a kept Cargo test."""
+    r = Repo(tmp_path / "r")
+    r.main_commit("tests/k.rs", "#[test]\nfn k() {}\n")
+    r.g("checkout", "-q", "-B", "feat/x", "main")
+    r.write("tests/k.rs", "#[test]\nfn k() { assert_eq!(1, 1); }\n")
+    r.write("tests/a.rs", RS_BODY)
+    r.g("add", "tests")
+    r.g("commit", "-q", "-m", "test: x\n\nAcceptance-Test: tests/a.rs\nAcceptance-Kept: tests/k.rs")
+    r.fix()
+    return r, (r.base, r.rev("HEAD")), {}
+
+
+def cargo_test_commit(tmp_path):
+    r, (base, _), said = cargo(tmp_path)
+    return r, ("--side", "test-commit", base, r.rev("HEAD^")), said
+
+
+def go(tmp_path):
+    r, _ = languages.go_project(tmp_path)
+    languages.fix(r, "pkg/sum.go", languages.SUM_GO_RIGHT)
+    return r, (r.base, r.rev("HEAD")), languages.Tools(tmp_path).env
+
+
+def vitest(tmp_path):
+    r, _ = languages.node_project(tmp_path, "vitest", "src/sum.test.js", "./sum.js")
+    languages.fix(r, "src/sum.js", languages.SUM_JS_RIGHT)
+    return r, (r.base, r.rev("HEAD")), languages.Tools(tmp_path).env
+
+
+def with_tools(folder, env, said):
+    """`said` over `env`, with the stand-ins of `folder` still first on PATH."""
+    path = f"{folder}{os.pathsep}{said['PATH']}" if "PATH" in said else env["PATH"]
+    return {**env, **said, "PATH": path}
+
+
 @on_linux
-@pytest.mark.parametrize("branch", [passing, scope, approved])
+@pytest.mark.parametrize("branch", [passing, scope, approved, cargo, cargo_test_commit, go, vitest])
 def test_no_call_of_a_tool_may_fail_unread(tmp_path, branch):
     r, args, said = branch(tmp_path)
     env, calls = counted(tmp_path / "all", TOOLS)
-    rc, out, err = run(r, *args, env={**env, **said})
+    rc, out, err = run(r, *args, env=with_tools(tmp_path / "all", env, said))
     assert rc == 0, out + err
     jobs = [(t, n) for t in TOOLS for n in range(1, len(calls(t)) + 1)]
     assert len(jobs) > 15, jobs
 
     def unread(job):
         tool, n = job
-        env, calls = counted(tmp_path / f"{tool}-{n}", [tool], fail=n)
-        rc, _, _ = run(r, *args, env={**env, **said})
-        call = calls(tool)[n - 1]
-        return None if rc != 0 or call.startswith(CLEANUP) else f"{tool} {call}"
+        folder = tmp_path / f"{tool}-{n}"
+        env, calls = counted(folder, [tool], fail=n)
+        rc, _, _ = run(r, *args, env=with_tools(folder, env, said))
+        call = f"{tool} {calls(tool)[n - 1]}"
+        return None if rc != 0 or HARMLESS.match(call) else call
 
     with ThreadPoolExecutor(4) as pool:
         assert [u for u in pool.map(unread, jobs) if u] == []

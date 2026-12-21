@@ -1475,7 +1475,10 @@ while IFS= read -r line; do
   fi
   run_rs "$work/t" "$n" "the test commit"; rc=$?
   read_rs "$t" "the test commit $first" || { at_head "$kind" "$t" "$n"; continue; }
-  if grep -qF "error: could not compile \`makiba\` (test \"$n\")" "$work/out"; then
+  grep -qF "error: could not compile \`makiba\` (test \"$n\")" "$work/out"; found=$?
+  if [ "$found" -gt 1 ]; then
+    envfail "could not read what Cargo printed for $t at the test commit $first:"; tail_out
+  elif [ "$found" -eq 0 ]; then
     echo "acceptance-check: $t does not compile at the test commit (expected: counts as failing)"
   elif [ "$count" = 0 ]; then
     no "$t runs no test at the test commit $first; it must fail before the fix"
