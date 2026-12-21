@@ -29,7 +29,7 @@ The checker is one file for Linux and macOS (Issue 2549). It uses only what bash
 - **A tool that fails refuses.** Where `git`, `sed`, `find`, `sort` or another tool the judgment rests on fails, the answer is a refusal or exit 2, never `none` or `pass` from what the tool did print.
 - **A test's input is empty.** Each program the checker starts for a declared or kept test gets `/dev/null` as its standard input, and after the runs the check fails unless every declared and kept test was judged.
 
-Test: [`tests/test_acceptance_bash32_2549.py`](../tests/test_acceptance_bash32_2549.py). On Linux it reads the script's text (shellcheck, and rules of its own for what shellcheck does not name), and runs the checker with stand-ins for macOS's tools and with tools that fail. That sees no difference nobody listed. On macOS it runs the checker with `/bin/bash`, names the version in the log, and in CI asserts that the `bash` every other test of the checker runs is that one.
+Test: [`tests/test_acceptance_bash32_2549.py`](../tests/test_acceptance_bash32_2549.py). On Linux it reads the script's text (shellcheck, and rules of its own for what shellcheck does not name), and runs the checker with stand-ins for macOS's tools and with tools that fail. That sees no difference nobody listed. [`tests/test_acceptance_tool_status_2549.py`](../tests/test_acceptance_tool_status_2549.py) has a tool print all it should and then fail, on a branch that otherwise passes. On macOS it runs the checker with `/bin/bash`, names the version in the log, and in CI asserts that the `bash` every other test of the checker runs is that one.
 
 ## A failure by construction, approved by the owner
 

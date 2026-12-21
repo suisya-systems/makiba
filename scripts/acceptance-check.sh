@@ -618,7 +618,7 @@ by_place() {
 env_failed() {
   [ -n "$side" ] || return 1
   if [ "$1" = py ]; then [ "$2" -eq 3 ] || [ "$2" -eq 4 ]; return; fi
-  [ "$2" -ne 0 ] && [ -z "$(ran)" ] && ! grep -q '^error: could not compile' "$work/out"
+  [ "$2" -ne 0 ] && [ -z "$count" ] && ! grep -q '^error: could not compile' "$work/out"
 }
 approvable() { # approvable <record> <path> <text>: a failure the owner may approve for this head
   echo "acceptance-check: $3"; bad=1
@@ -969,7 +969,7 @@ PY
 }
 own_config() { # own_config <tree> <config file or empty>: the file lies inside <tree>
   local f=$2
-  [ -n "$f" ] && f=$(cd -P "$(dirname "$f")" 2>/dev/null && pwd -P)/${f##*/} && under "$f" "$1"
+  [ -n "$f" ] && f=$(cd -P "${f%/*}/" 2>/dev/null && pwd -P)/${f##*/} && under "$f" "$1"
 }
 run_py() { # run_py <tree> <test path> <config file or empty>: output in $work/out, pytest's exit status returned
   if own_config "$1" "$3"; then
@@ -1362,7 +1362,20 @@ if [ "$side" != test-commit ]; then
     finish
   fi
 fi
-ran() { LC_ALL=C sed -n 's/^running \([0-9][0-9]*\) tests\{0,1\}$/\1/p' "$work/out" | head -1; }
+# read_rs <path> <where>: sets count and res to the first `running N tests` count and the first
+# `test result:` line of Cargo's output, each empty when there is none. A tool that fails makes the
+# run unreadable, whatever it printed: the check fails and so does this.
+count=
+read_rs() {
+  res=
+  if count=$(LC_ALL=C sed -n 's/^running \([0-9][0-9]*\) tests\{0,1\}$/\1/p' "$work/out") &&
+    { res=$(grep '^test result: ' "$work/out") || [ $? -eq 1 ]; }; then
+    count=${count%%"$NL"*} res=${res%%"$NL"*}
+    return 0
+  fi
+  envfail "could not read what Cargo printed for $1 at $2:"; tail_out
+  return 1
+}
 # at_head <kind> <path> <target name>: a declared or kept test must pass at head.
 at_head() {
   local kind=$1 t=$2 n=$3 rc res
@@ -1388,18 +1401,19 @@ at_head() {
     return 0
   fi
   run_rs "$work/h" "$n" head; rc=$?
-  res=$(grep '^test result: ' "$work/out" | head -1)
+  read_rs "$t" "head $head" || return 0
   if [ "$rc" -ne 0 ] && env_failed rs "$rc"; then
     envfail "could not run $t at head $head:"; tail_out
   elif [ "$rc" -ne 0 ]; then
     no "$t fails at head $head:"; tail_out
-  elif [ "$(ran)" = 0 ] || [ -z "$res" ]; then
+  elif [ "$count" = 0 ] || [ -z "$res" ]; then
     no "$t runs no test at head $head"
-  elif ! printf '%s\n' "$res" | grep -q '; 0 ignored;'; then
+  elif [ "${res#*; 0 ignored;}" = "$res" ]; then
     # Approvable only when at least one test passed: a target whose every test is ignored runs no
     # test at head, which keeps the lift.
     if printf '%s\n' "$res" | grep -qE '^test result: ok\. [1-9][0-9]* passed; 0 failed; [1-9][0-9]* ignored;'; then
-      approvable "ignored $t $(printf '%s\n' "$res" | sed -n 's/.*; \([0-9][0-9]*\) ignored;.*/\1/p')" "$t" "$t ignores a test at head $head: $res"
+      ignored=${res%% ignored;*}
+      approvable "ignored $t ${ignored##* }" "$t" "$t ignores a test at head $head: $res"
     else
       no "$t ignores a test at head $head: $res"
     fi
@@ -1448,13 +1462,14 @@ while IFS= read -r line; do
     continue
   fi
   run_rs "$work/t" "$n" "the test commit"; rc=$?
+  read_rs "$t" "the test commit $first" || { at_head "$kind" "$t" "$n"; continue; }
   if grep -qF "error: could not compile \`makiba\` (test \"$n\")" "$work/out"; then
     echo "acceptance-check: $t does not compile at the test commit (expected: counts as failing)"
-  elif [ "$(ran)" = 0 ]; then
+  elif [ "$count" = 0 ]; then
     no "$t runs no test at the test commit $first; it must fail before the fix"
   elif [ "$rc" -eq 0 ]; then
     no "$t passes at the test commit $first; it must fail before the fix"
-  elif [ -n "$(ran)" ]; then
+  elif [ -n "$count" ]; then
     echo "acceptance-check: $t fails at the test commit (expected)"
   elif env_failed rs "$rc"; then
     envfail "could not run $t at the test commit $first:"; tail_out
@@ -1498,6 +1513,7 @@ while IFS= read -r line; do
   else
     # At least one test passed: `running N tests` counts ignored tests too.
     run_rs "$work/t" "$n" "the test commit"; rc=$?
+    read_rs "$t (kept)" "the test commit $first" || { at_head "$kind" "$t" "$n"; continue; }
     [ "$rc" -eq 0 ] && grep -qE '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$work/out" && passed=1
   fi
   if [ -n "$passed" ]; then
