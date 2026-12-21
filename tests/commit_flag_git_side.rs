@@ -11,9 +11,9 @@
 //!   naming the element of git's argv that matched; HEAD does not move.
 //! - No role's settings deny `Bash(git commit ...)` text, and src/lines.rs names the holder.
 //!
-//! Linux only: the git-side reader reads `/proc/<pid>/cmdline`; elsewhere the Bash hook keeps the
-//! text check.
-#![cfg(target_os = "linux")]
+//! Linux and macOS (Issue 2541): the git-side reader reads git's argv through `base::process`;
+//! elsewhere the Bash hook keeps the text check.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod common;
 

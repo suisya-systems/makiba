@@ -36,6 +36,7 @@ mod keep;
 pub mod landing;
 pub mod language;
 pub mod launch;
+pub mod main_checks;
 pub mod merge;
 mod monitor;
 pub mod notify_gate;
@@ -629,6 +630,8 @@ fn serve_until(
     let mut prwatch = prwatch::PrWatch::from_env();
     let mut belt = belt::Belt::from_env(Places::from_env(dir).repos);
     let mut landing = landing::Landing::from_env(Places::from_env(dir).repos);
+    // Issue 2559: the checks of the default branch's tip after a landing.
+    let mut main_checks = main_checks::MainChecks::from_env(Places::from_env(dir).repos);
     // Issue 2424: a landed lock file's dependencies fetched on the host before the next launch.
     let mut deps = deps_fetch::DepsFetch::new(Places::from_env(dir).repos, dir.join("deps-fetch"));
     // Issue 2078: the other open tasks' declared tests on the tree a waiting head would land.
@@ -877,6 +880,12 @@ fn serve_until(
                     eprintln!("makibad: landing: {e}");
                 }
             });
+            // Right after the landing scan, whose tip it reads (Issue 2559).
+            clock.time("main_checks", || {
+                if let Err(e) = main_checks.pass(&w) {
+                    eprintln!("makibad: the default branch's checks: {e}");
+                }
+            });
             clock.time("deps_fetch", || {
                 if let Err(e) = deps.pass(&w) {
                     eprintln!("makibad: deps fetch: {e}");
@@ -1090,6 +1099,7 @@ fn serve_until(
     drop(translate);
     drop(belt);
     drop(landing);
+    drop(main_checks);
     drop(required_checks);
     drop(release);
     drop(projects);

@@ -375,7 +375,7 @@ fn suite_cwds() -> Vec<PathBuf> {
             // A process whose name cannot be read is skipped, as its `/proc` entry was.
             let name = process::name(pid)?;
             let suite = SUITE_PROGRAMS.contains(&name.trim())
-                || process::cmdline(pid).is_some_and(|c| cmdline_is_suite(&c));
+                || process::cmdline(pid).is_ok_and(|c| cmdline_is_suite(&c));
             suite.then(|| process::cwd(pid))?
         })
         .collect()

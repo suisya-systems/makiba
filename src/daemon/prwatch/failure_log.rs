@@ -145,43 +145,9 @@ pub(super) fn never_started(
     entries: &[Value],
     cancel: &AtomicBool,
 ) -> Option<NeverStarted> {
-    let read = |ep: String, jq: &str| {
-        run_gh(
-            gh,
-            &["api", &ep, "--jq", jq, "--hostname", "github.com"],
-            cancel,
-        )
-        .ok()
-    };
     let (mut runs, mut names): (Vec<(i64, i64)>, Vec<String>) = (Vec::new(), Vec::new());
     for e in entries.iter().filter(|e| bucket(e) == "fail") {
-        if e.get("app").and_then(Value::as_str) != Some("github-actions") {
-            return None;
-        }
-        let id = e.get("id").and_then(Value::as_i64)?;
-        // The annotations first: an ordinary failure ends here, with no read of its job added to
-        // the one its notice makes.
-        let annotations = read(
-            format!("repos/{repo}/check-runs/{id}/annotations"),
-            ".[].message",
-        )?;
-        if !annotations.contains(NOT_ACQUIRED) {
-            return None;
-        }
-        let job: Value = serde_json::from_str(
-            read(
-                format!("repos/{repo}/actions/jobs/{id}"),
-                "{run_id, run_attempt, runner_name, steps: [.steps[]? | .name]}",
-            )?
-            .trim(),
-        )
-        .ok()?;
-        let no_runner = job["runner_name"].is_null() || job["runner_name"].as_str() == Some("");
-        if !no_runner || !job["steps"].as_array().is_some_and(Vec::is_empty) {
-            return None;
-        }
-        let run = job["run_id"].as_i64()?;
-        let attempt = job["run_attempt"].as_i64().unwrap_or(1);
+        let (run, attempt) = job_never_started(gh, repo, e, cancel).ok()??;
         if !runs.iter().any(|r| r.0 == run) {
             runs.push((run, attempt));
         }
@@ -194,6 +160,53 @@ pub(super) fn never_started(
         );
     }
     (!runs.is_empty()).then_some(NeverStarted { runs, names })
+}
+
+/// Whether the failed check `e` is a GitHub Actions job that GitHub never started, by the rule of
+/// `never_started`: its workflow run and attempt, or `None` when it is a failure like any other.
+/// A read that fails is the error (Issue 2559): "it started" and "it could not be read" are two
+/// answers, and only the caller knows which way the second one errs.
+pub(in crate::daemon) fn job_never_started(
+    gh: &str,
+    repo: &str,
+    e: &Value,
+    cancel: &AtomicBool,
+) -> std::result::Result<Option<(i64, i64)>, GhError> {
+    if e.get("app").and_then(Value::as_str) != Some("github-actions") {
+        return Ok(None);
+    }
+    let Some(id) = e.get("id").and_then(Value::as_i64) else {
+        return Ok(None);
+    };
+    let read = |ep: String, jq: &str| {
+        run_gh(
+            gh,
+            &["api", &ep, "--jq", jq, "--hostname", "github.com"],
+            cancel,
+        )
+    };
+    // The annotations first: an ordinary failure ends here, with no read of its job added to
+    // the one its notice makes.
+    let annotations = read(
+        format!("repos/{repo}/check-runs/{id}/annotations"),
+        ".[].message",
+    )?;
+    if !annotations.contains(NOT_ACQUIRED) {
+        return Ok(None);
+    }
+    let text = read(
+        format!("repos/{repo}/actions/jobs/{id}"),
+        "{run_id, run_attempt, runner_name, steps: [.steps[]? | .name]}",
+    )?;
+    let job: Value = serde_json::from_str(text.trim())
+        .map_err(|_| GhError::Failed(Failure::new("gh wrote no JSON")))?;
+    let no_runner = job["runner_name"].is_null() || job["runner_name"].as_str() == Some("");
+    if !no_runner || !job["steps"].as_array().is_some_and(Vec::is_empty) {
+        return Ok(None);
+    }
+    Ok(job["run_id"]
+        .as_i64()
+        .map(|run| (run, job["run_attempt"].as_i64().unwrap_or(1))))
 }
 
 /// The name of the check the acceptance checker runs in.

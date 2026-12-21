@@ -117,9 +117,28 @@ pub(crate) fn problems() -> Vec<Problem> {
         }
         Ok(_) => {}
     }
-    let git = run("git", &["--version"]).unwrap_or_else(message);
-    if crate::daemon::run_repo::git_new_enough(&git) != Some(true) {
-        found.push(Problem::Git(git));
+    // macOS (Issue 2531, unmeasured): git and python3 in /usr/bin are stubs until the Command Line
+    // Tools are installed, and running git could open Apple's installer: it is not run then.
+    let tools = if cfg!(target_os = "macos") {
+        let stubs: Vec<(&str, PathBuf)> = ["git", "python3"]
+            .into_iter()
+            .filter_map(|n| Some((n, crate::agents::on_path(n)?)))
+            .collect();
+        let in_usr = stubs.iter().any(|(_, p)| p.starts_with("/usr/bin"));
+        crate::prereq::command_line_tools_problem(
+            &stubs,
+            !in_usr || crate::prereq::tools_installed(),
+        )
+    } else {
+        None
+    };
+    let git_stub =
+        matches!(&tools, Some(Problem::CommandLineTools(n)) if n.iter().any(|n| n == "git"));
+    if !git_stub {
+        let git = run("git", &["--version"]).unwrap_or_else(message);
+        if crate::daemon::run_repo::git_new_enough(&git) != Some(true) {
+            found.push(Problem::Git(git));
+        }
     }
     let auth = run(
         &gh::program(),
@@ -137,16 +156,35 @@ pub(crate) fn problems() -> Vec<Problem> {
         Err(_) => found.push(Problem::GhLogin),
         Ok(_) => {}
     }
-    let mut missing: Vec<String> = ["curl", "tar", "bash", "python3", "ssh-keygen"]
-        .into_iter()
-        .filter(|p| !self::found(p))
-        .map(String::from)
-        .collect();
-    if !self::found("sha256sum") && !self::found("shasum") {
-        missing.push("sha256sum".into());
-    }
+    let missing = crate::prereq::programs_missing(&|p| self::found(p));
     if !missing.is_empty() {
         found.push(Problem::Programs(missing));
+    }
+    found.extend(tools);
+    if cfg!(target_os = "macos") {
+        // Start-only (Issue 2531): the sandbox of Claude Code on macOS is Seatbelt; whether it holds
+        // is not asked. Unmeasured on a Mac.
+        let args = ["-p", "(version 1)(allow default)", "/usr/bin/true"];
+        let program = "/usr/bin/sandbox-exec";
+        if !Path::new(program).is_file() || run(program, &args).is_err() {
+            found.push(Problem::Seatbelt(format!(
+                "{program} -p '{}' {}",
+                args[1], args[2]
+            )));
+        }
+        // Homebrew is asked when a line below mends with `brew install`.
+        let needs_brew = found.iter().any(|p| {
+            matches!(
+                p,
+                Problem::Programs(_) | Problem::GhMissing | Problem::GhOld(_) | Problem::Git(_)
+            )
+        });
+        if needs_brew
+            && let Some(p) =
+                crate::prereq::brew_problem(self::found("brew"), crate::prereq::brew_prefix())
+        {
+            found.insert(0, p);
+        }
     }
     if cfg!(target_os = "linux") {
         let missing: Vec<String> = ["bwrap", "socat"]
@@ -217,6 +255,16 @@ fn requirements(r: &mut Report) {
                 r.wrong("sandbox", "sandbox", &[("x", named.join(", "))]);
             }
             Problem::Bwrap(line) => r.wrong("bwrap", "bwrap", &[("x", line)]),
+            Problem::BrewMissing => r.wrong("brew_missing", "brew_missing", &[]),
+            Problem::BrewOffPath(prefix) => {
+                let vals = [("x", prefix.display().to_string())];
+                r.wrong("brew_off_path", "brew_off_path", &vals);
+            }
+            Problem::CommandLineTools(names) => {
+                let vals = [("x", names.join(" and "))];
+                r.wrong("command_line_tools", "command_line_tools", &vals);
+            }
+            Problem::Seatbelt(line) => r.wrong("seatbelt", "seatbelt", &[("x", line)]),
             Problem::Runtime => r.wrong("runtime", "runtime", std::slice::from_ref(&url)),
             Problem::RuntimeOpen(dir, _) => {
                 let vals = [url.clone(), ("x", dir.display().to_string())];
@@ -225,6 +273,11 @@ fn requirements(r: &mut Report) {
             // `up`'s own items (`prereq::add_identity`): `problems` never holds them.
             Problem::Identity { .. } | Problem::IdentityRefused(_) => {}
         }
+    }
+    // Not a problem to mend and never "ok": the review reader's boundary has no macOS form yet
+    // (`MAKIBA_REVIEW_BOUNDARY` defaults to bubblewrap).
+    if cfg!(target_os = "macos") {
+        r.state("reader_boundary_mac", &[]);
     }
 }
 
