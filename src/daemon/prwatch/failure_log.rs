@@ -640,6 +640,10 @@ fn checker_verdict(line: &str) -> bool {
 /// piece whole or not at all: the first line of each run of `idx`, the `##[error]` lines (three
 /// at most), the acceptance checker's own lines (Issue 2373, not its progress lines), each line holding a marker with the three lines after it (earlier ones first, until
 /// one does not fit), and the last lines, from the end backwards. Shown in their order.
+///
+/// Issue 2583: when not every marked line fits, the step's end takes up to half of the room left
+/// before the first marked lines: the last `##[error]` line (else the last line) and the three
+/// before it, then the marked lines before it, from the last backwards.
 pub(super) fn select(text: &[&str], idx: &[usize], chars: usize, rows: usize) -> String {
     use std::collections::BTreeSet;
     let render = |chosen: &BTreeSet<usize>| -> String {
@@ -661,16 +665,24 @@ pub(super) fn select(text: &[&str], idx: &[usize], chars: usize, rows: usize) ->
         }
         out.join("\n")
     };
+    let size = |chosen: &BTreeSet<usize>| {
+        let shown = render(chosen);
+        (shown.chars().count(), shown.lines().count())
+    };
+    let add_within =
+        |chosen: &mut BTreeSet<usize>, piece: &[usize], chars: usize, rows: usize| -> bool {
+            let mut next = chosen.clone();
+            next.extend(piece.iter().copied());
+            let (c, r) = size(&next);
+            if c <= chars && r <= rows {
+                *chosen = next;
+                true
+            } else {
+                false
+            }
+        };
     let add = |chosen: &mut BTreeSet<usize>, piece: &[usize]| -> bool {
-        let mut next = chosen.clone();
-        next.extend(piece.iter().copied());
-        let shown = render(&next);
-        if shown.chars().count() <= chars && shown.lines().count() <= rows {
-            *chosen = next;
-            true
-        } else {
-            false
-        }
+        add_within(chosen, piece, chars, rows)
     };
     let mut chosen = BTreeSet::new();
     for p in (0..idx.len()).filter(|&p| p == 0 || idx[p] != idx[p - 1] + 1) {
@@ -685,11 +697,37 @@ pub(super) fn select(text: &[&str], idx: &[usize], chars: usize, rows: usize) ->
     for p in (0..idx.len()).filter(|&p| checker_verdict(text[idx[p]])) {
         add(&mut chosen, &[p]);
     }
-    for p in (0..idx.len()).filter(|&p| MARKERS.iter().any(|m| text[idx[p]].contains(m))) {
-        let piece: Vec<usize> = (p..(p + 4).min(idx.len())).collect();
-        if !add(&mut chosen, &piece) {
-            break;
+    let marked: Vec<usize> = (0..idx.len())
+        .filter(|&p| MARKERS.iter().any(|m| text[idx[p]].contains(m)))
+        .collect();
+    // A marked line with the three lines after it, none at or past `end`.
+    let piece = |p: usize, end: usize| (p..(p + 4).min(end)).collect::<Vec<usize>>();
+    // The first marked lines; whether every one of them fitted.
+    let first =
+        |chosen: &mut BTreeSet<usize>| marked.iter().all(|&p| add(chosen, &piece(p, idx.len())));
+    let before = chosen.clone();
+    if !first(&mut chosen) {
+        chosen = before;
+        // Past the last `##[error]` line, the window may hold what a later step printed.
+        let end = (0..idx.len())
+            .rev()
+            .find(|&p| text[idx[p]].starts_with("##[error]"))
+            .map_or(idx.len(), |p| p + 1);
+        let (c, r) = size(&chosen);
+        let (c, r) = (c + (chars - c) / 2, r + (rows - r) / 2);
+        for p in (end.saturating_sub(4)..end).rev() {
+            if !add_within(&mut chosen, &[p], c, r) {
+                break;
+            }
         }
+        for &p in marked.iter().rev().filter(|&&p| p < end) {
+            if !add_within(&mut chosen, &piece(p, end), c, r)
+                && !add_within(&mut chosen, &[p], c, r)
+            {
+                break;
+            }
+        }
+        first(&mut chosen);
     }
     for p in (0..idx.len()).rev() {
         if !chosen.contains(&p) && !add(&mut chosen, &[p]) {
