@@ -399,6 +399,11 @@ class Run:
 
 
 class Probe:
+    # For the tests that call a method without `__init__`, which sets each of these in every run.
+    over = made_claude_tmp = False
+    tmp_max = other_why = ""
+    short = later = claude_tmp = other = later_seen = None
+
     def __init__(self, opts):
         self.opts = opts
         self.home = os.environ["HOME"]
