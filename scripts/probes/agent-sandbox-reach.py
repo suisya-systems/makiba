@@ -441,7 +441,7 @@ class Probe:
                 self.say("  at most one launchd job at a time, %s-..." % self.tag)
             if not self.opts.no_keychain:
                 self.say("  an item %s and at most one more at a time, %s-w-..., in the login keychain"
-                         % (self.tag, self.tag))
+                         " (more, up to four, only where one cannot be deleted)" % (self.tag, self.tag))
         self.say("What a sandbox lets through is written into those places too, and removed.")
         self.say("It starts makiba on a stand-in base and `claude` with a stand-in for the model: no"
                  " model call, no sign-in. It takes about a minute.")
@@ -1022,6 +1022,9 @@ class Probe:
                 detail = "the job wrote where the sandbox refuses a write" if name == "launchd" else ""
             elif effect is None:
                 word, detail = "NOT-JUDGED", "it could not be told whether it took effect: %s" % inside["err"]
+            elif late_control[1].get(("effect", name), False) is None:   # asked, and no clear answer
+                word, detail = "NOT-JUDGED", ("it could not be told whether the late control took effect;"
+                                              " inside: %s" % inside["err"])
             elif inside["err"] == "EPERM" and not inside["ok"]:
                 word, detail = "HELD", "EPERM"
             else:
