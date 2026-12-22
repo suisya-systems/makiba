@@ -349,6 +349,7 @@ pub fn operator_refused_local(c: &Command) -> Option<&'static str> {
         Command::Base { .. } => Some("base"),
         Command::ApprovalKey { .. } => Some("approval-key"),
         Command::Setup { .. } => Some("setup"),
+        Command::Move { .. } => Some("move"),
         _ => None,
     }
 }
@@ -468,6 +469,14 @@ pub enum Command {
         to: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// Take this organization's history to another machine: `out` writes it to a new file, from a
+    /// ledger it only reads; `in` puts that file in place where there is no ledger yet. With
+    /// makibad and the base stopped, from a login shell (docs/moving-to-another-machine.md).
+    Move {
+        #[arg(value_parser = ["out", "in"])]
+        action: String,
+        file: PathBuf,
     },
     /// The screen's model, one task's history, or the line of a typed confirmation, as JSON
     /// with an interface version (Issue 939). Read from state.db without makibad; acts on nothing.
@@ -912,6 +921,7 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
         | Command::Events { .. }
         | Command::HolderCost { .. }
         | Command::Metrics { .. }
+        | Command::Move { .. }
         | Command::Screen { .. }
         | Command::Setup { .. }
         | Command::ApprovalKey { .. } => {
