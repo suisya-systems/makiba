@@ -25,6 +25,35 @@ pub const DIALOGS: [DialogPolicy; 2] = [
     },
 ];
 
+/// How long `CLAUDE_CODE_TMPDIR` may be for a sandboxed command to work with it (Issue 2663), on
+/// macOS or elsewhere, for the user id `uid`. Claude Code's documentation says only that a command
+/// gets a short fallback "when your override is a long path". Measured 2026-12-22:
+/// - One Intel Mac (macOS 26.7.5, claude 2.1.354), user id 501: a path of 33 bytes gave the
+///   command `<path>/claude-501`, one of 34 the shared `/tmp/claude-501`. That the limit is on the
+///   whole, 44 bytes, is inferred; were it on the path alone, this rule is still not over it for
+///   a user id of three digits or more. Not measured on Apple silicon.
+/// - Linux (x86_64, claude 2.1.355): at 74 bytes commands ran, at 75 none did and claude ended with
+///   exit 0. The socket Claude Code keeps in the folder then has 108 bytes, the size of
+///   `sun_path`: inferred.
+///
+/// A Claude Code upgrade may move both: docs/upgrading-claude-code.md.
+pub fn tmp_limit(macos: bool, uid: u32) -> super::TmpLimit {
+    if macos {
+        super::TmpLimit {
+            max: 44,
+            added: format!("/claude-{uid}").len(),
+        }
+    } else {
+        super::TmpLimit { max: 74, added: 0 }
+    }
+}
+
+/// `tmp_limit` on this system, for this user.
+pub fn own_tmp_limit() -> super::TmpLimit {
+    // SAFETY: geteuid has no preconditions.
+    tmp_limit(cfg!(target_os = "macos"), unsafe { libc::geteuid() })
+}
+
 pub struct ClaudeCode {
     program: PathBuf,
     /// The `makiba` binary, run as `makiba channel` for the channel server.
@@ -44,6 +73,10 @@ impl ClaudeCode {
 }
 
 impl Agent for ClaudeCode {
+    fn tmp_limit(&self) -> Option<super::TmpLimit> {
+        Some(own_tmp_limit())
+    }
+
     fn memory_dir(&self, state: &Path, folder: &Path) -> io::Result<PathBuf> {
         memory_dir(state, folder)
     }
@@ -631,6 +664,18 @@ pub fn last_usage(transcript: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 2663: macOS with user id 501, and Linux.
+    #[test]
+    fn the_longest_temporary_folder_seen_to_work_fits_and_one_byte_more_does_not() {
+        for (macos, longest) in [(true, 33), (false, 74)] {
+            let limit = tmp_limit(macos, 501);
+            let path = |n: usize| PathBuf::from(format!("/{}", "p".repeat(n - 1)));
+            assert!(limit.fits(&path(longest)), "{macos}");
+            assert!(!limit.fits(&path(longest + 1)), "{macos}");
+            assert_eq!(limit.longest(), longest);
+        }
+    }
 
     /// Issue 275: the newest main-chain assistant line counts, as input plus both cache parts.
     #[test]

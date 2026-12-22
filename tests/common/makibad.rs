@@ -17,6 +17,10 @@
 //!   machine that runs `makibad` holds the person's mode (Issue 637): `Makibad` removes it, and a
 //!   test that wants a mode sets it on the command (`env`, `envs`, `with`), which wins.
 //!
+//! - Both keep the launches' short temporary folders (Issue 2663) in a folder of the test process's
+//!   own, `short_tmp_root`, not in the real `mk-<uid>` of the system's shared temporary folder,
+//!   which a worker's sandbox may not make. A test that names a short root itself wins.
+//!
 //! The check lives here, in the tests; `makibad` resolves the folder as before.
 
 use makiba::base::Base;
@@ -55,9 +59,44 @@ pub fn process_knowledge() -> &'static Path {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("make the test process's knowledge folder");
         // SAFETY: once per process, before any daemon of this module runs in it.
-        unsafe { std::env::set_var(KNOWLEDGE_ENV, &dir) };
+        unsafe {
+            std::env::set_var(KNOWLEDGE_ENV, &dir);
+            std::env::set_var(SHORT_TMP_ENV, short_tmp_root());
+        }
         dir
     })
+}
+
+/// The variable `makibad` reads the short root from (Issue 2663).
+const SHORT_TMP_ENV: &str = makiba::agents::read_scope::SHORT_TMP_VAR;
+
+/// This process's short root, once asked for.
+static SHORT_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// This process's short root, `<tmp>/t<pid>`, which `makibad` makes when a launch needs it and this
+/// process removes when it exits (one that is killed leaves it). `<tmp>` is the temporary folder
+/// where a launch's folder there fits Claude Code's limit, and `/tmp` only where it does not, as
+/// under macOS's default `/var/folders`.
+fn short_tmp_root() -> &'static Path {
+    SHORT_ROOT.get_or_init(|| {
+        let name = format!("t{}", std::process::id());
+        let tmp = std::env::temp_dir();
+        let own = tmp.canonicalize().unwrap_or(tmp).join(&name);
+        let limit = makiba::agents::claude_code::own_tmp_limit();
+        // SAFETY: the handler is a plain function, and touches only `SHORT_ROOT` and the disk.
+        unsafe { libc::atexit(remove_short_root) };
+        if limit.fits(&own.join("XXXXXX")) {
+            own
+        } else {
+            Path::new("/tmp").join(name)
+        }
+    })
+}
+
+extern "C" fn remove_short_root() {
+    if let Some(root) = SHORT_ROOT.get() {
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 /// Holds `MAKIBA_KNOWLEDGE_DIR` on a folder of the test's own until dropped, then puts back the
@@ -251,18 +290,25 @@ impl Makibad {
         }
     }
 
-    pub fn spawn(&mut self) -> std::io::Result<Child> {
+    /// `check`, then the process's short root where the test named none: here, so that an
+    /// `env_clear` does not lose it.
+    fn ready(&mut self) -> &mut Command {
         self.check();
-        self.0.spawn()
+        if !self.0.get_envs().any(|(k, _)| k == SHORT_TMP_ENV) {
+            self.0.env(SHORT_TMP_ENV, short_tmp_root());
+        }
+        &mut self.0
+    }
+
+    pub fn spawn(&mut self) -> std::io::Result<Child> {
+        self.ready().spawn()
     }
 
     pub fn output(&mut self) -> std::io::Result<Output> {
-        self.check();
-        self.0.output()
+        self.ready().output()
     }
 
     pub fn status(&mut self) -> std::io::Result<ExitStatus> {
-        self.check();
-        self.0.status()
+        self.ready().status()
     }
 }
