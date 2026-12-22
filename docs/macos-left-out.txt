@@ -42,3 +42,7 @@ makiba::close_step_slow a_close_with_no_hold_writes_no_line_under_the_threshold
 
 [#2557] a tick of makibad took 5.7 s and 7.1 s on this runner, over the 5 s the test allows
 makiba::prwatch_tick_cost followed_pull_requests_on_a_large_ledger_leave_no_slow_tick
+
+[#2598] the case ran 169 s and 239 s on this runner, and was ended at nextest's 300 s in another run
+makiba::approval_mode_pinned_targets r0::c00
+makiba::approval_mode_pinned_targets r4::c15
