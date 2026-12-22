@@ -3527,6 +3527,37 @@ mod merge_holds {
         assert_eq!((s.peers("u"), s.peers("t")), (vec![5], vec![]), "over");
     }
 
+    /// Only the first head recorded after an old hold ends it: the same head recorded once more
+    /// is no end of a hold, and moves nothing.
+    #[test]
+    fn a_head_recorded_after_an_old_hold_ended_moves_nothing() {
+        let old = || json!({"head": head(4), "reason": "wait"});
+        let again = |s: &Scene| register(&s.w, "fix_pushed", "u", "o/r", 4, &head(4)).unwrap();
+        let first = |s: &Scene, case: &str| {
+            s.ready("u");
+            s.ready("t");
+            again(s);
+            assert_eq!((s.peers("u"), s.peers("t")), (vec![], vec![4]), "{case}");
+            assert!(s.candidate("u").ready.is_some(), "{case}");
+        };
+
+        let s = Scene::new();
+        s.event("u", "merge_held", old());
+        again(&s);
+        first(&s, "ended by a head");
+
+        let s = Scene::new();
+        s.event("u", "merge_held", old());
+        s.lift("u");
+        first(&s, "ended by a lift");
+
+        let s = Scene::new();
+        s.event("u", "merge_held", old());
+        s.hold("u");
+        s.lift("u");
+        first(&s, "replaced by a kept hold, then lifted");
+    }
+
     /// A pull request the person is asked to merge by hand can land, so its hold (`merge hand`)
     /// keeps its place.
     #[test]

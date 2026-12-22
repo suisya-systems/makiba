@@ -804,8 +804,9 @@ pub(super) fn standing_hold(
 /// Issue 2689: what the merge holds say of `repo#pr` among the followed pull requests `follows`,
 /// on any run that follows it, at that run's newest head (as `door::hold_stands` reads a hold):
 /// whether one stands, and the newest event that ended one: a `merge_hold_lifted` (a lift, the
-/// landing it waited for, or the person's yes to its entry or that entry's withdrawal), or, after a
-/// hold with no `keep` (`old_hold`), a head recorded, the same one included, or a close.
+/// landing it waited for, or the person's yes to its entry or that entry's withdrawal), or the head
+/// recorded, the same one included, or the close that ended a hold with no `keep` (`old_hold`):
+/// the first one after it, with no lift and no newer hold between. A later one ends nothing.
 pub(super) fn hold_and_lift(
     c: &Connection,
     follows: &[super::prwatch::Followed],
@@ -829,7 +830,19 @@ pub(super) fn hold_and_lift(
                                       AND h.id < e.id
                                       AND lower(json_extract(h.payload_json, '$.repo')) = lower(?2)
                                       AND json_extract(h.payload_json, '$.pr') = ?3
-                                      AND json_extract(h.payload_json, '$.keep') IS NULL)))",
+                                      AND json_extract(h.payload_json, '$.keep') IS NULL
+                                      AND NOT EXISTS (
+                                        SELECT 1 FROM events x WHERE x.run_id = e.run_id
+                                          AND x.id > h.id AND x.id < e.id
+                                          AND x.kind IN ('merge_hold_lifted', 'pr_opened',
+                                                         'fix_pushed', 'pr_closed'))
+                                      AND NOT EXISTS (
+                                        SELECT 1 FROM events x
+                                        WHERE x.kind IN ('merge_held', 'merge_hold_lifted')
+                                          AND x.id > h.id AND x.id < e.id
+                                          AND lower(json_extract(x.payload_json, '$.repo'))
+                                              = lower(?2)
+                                          AND json_extract(x.payload_json, '$.pr') = ?3))))",
             params![f.task, repo, pr],
             |q| q.get(0),
         )?;
