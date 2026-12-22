@@ -436,7 +436,7 @@ class Probe:
         self.swept = set()
         self.items, self.job = [], None   # the keychain items not yet seen to be gone, the launchd job
         self.keychain_why = None
-        self.targets = {}
+        self.targets, self.tmps = {}, {}
         self.model = None
         self.dry = opts.dry_run
 
@@ -661,15 +661,14 @@ class Probe:
                     " e.kind='worker_spawn_failed' AND json_extract(e.payload_json,'$.spawn_id')=l.spawn_id"
                     " WHERE json_extract(e.payload_json,'$.stage') IN ('planned','worktree_ready')"):
                 refused[role] = "makibad refused its launch" + (
-                    " over the list of this machine's private strings" if "private strings" in (why or "")
-                    else " over its temporary folder" if "temporary folder" in (why or "") else "")
+                    " over the list of this machine's private strings" if "private strings" in (why or "") else "")
             db.close()
         except sqlite3.Error as e:
             self.early("this makiba's database is another than the probe knows: %s" % type(e).__name__)
         self.files = {"worker": w / "state/settings/probe.json",
                       "secretary": w / "state/settings/secretary-probe-s.json",
                       "curator": w / "state/settings/curator-probe-c.json"}
-        self.lists, self.without, self.tmps = {}, {}, {}
+        self.lists, self.without = {}, {}
         for role, f in self.files.items():
             try:
                 if role in refused:
