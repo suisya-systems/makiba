@@ -1434,6 +1434,16 @@ impl Prepare {
                 met.display()
             );
         }
+        // Issue 2651: the absolute path, never one built from TMPDIR: a sandboxed command's TMPDIR
+        // can be another folder than the launch's (Issue 2663).
+        match read_scope::rustup_home(&home, tmp, &scope.kept) {
+            Ok(Some(dir)) => agents::set_env(file, "RUSTUP_HOME", &dir.display().to_string())
+                .map_err(|e| e.to_string())?,
+            Ok(None) => {}
+            Err(e) => eprintln!(
+                "makibad: read scope: no rustup home of links was made, so cargo does not run through rustup's shim in this launch: {e}"
+            ),
+        }
         Ok(())
     }
 
