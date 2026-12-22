@@ -11,6 +11,9 @@
 # events_subscribe_sends_a_snapshot_then_notices_and_heartbeats must take 10 s or more, and a shorter
 # pass is red, listed or not. Only while it is listed here and fails is that not asked: the job then
 # warns that the run does not prove the real base.
+#
+# Issue 2594 (the entry point is repointed under a reader, tests/entry_point_one_step_2581.rs) is
+# not listed here: it is meant to pass.
 
 [#2549] scripts/acceptance-check.sh does not run with the bash 3.2 that macOS ships
 makiba daemon::gate::tests::a_clean_declared_test_beside_another_conflict_is_listed
