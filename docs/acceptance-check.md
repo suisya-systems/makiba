@@ -179,6 +179,8 @@ The shard jobs, `tests-py` and `acceptance` take `needs: scope` and `if: ${{ !ca
 
 `acceptance` fails at T, and is not skipped, so a head that ran only its declared tests never reads as passed: a skipped job reads as passing to branch protection and as `skipping` to makiba's PR watch. At M the checker could only fail anyway (head is the test commit). The declared tests are judged by `acceptance` when the fix is pushed, and that head, like every head past the test commit, runs in full. Tests: [`tests/test_ci_test_commit_scope.py`](../tests/test_ci_test_commit_scope.py) (the `scope` step and the shortened `tests` step run in temporary repositories) and [`tests/test_ci_merge_group.py`](../tests/test_ci_merge_group.py).
 
+**Only Linux judges a test commit** (Issue 2609). `tests` at T and `acceptance` at the later heads run on Ubuntu, and the `macos` job is skipped at T. So a declared test of behaviour that changes on macOS only passes at the test commit, and the checker refuses the pull request when the fix is pushed. This is to be found at the design: the design says on which system each declared test fails first, and the design reader is asked whether each would fail without the change where CI judges the test commit ([`tests/design_fails_first_2609.rs`](../tests/design_fails_first_2609.rs)).
+
 ## The real base at a pull request
 
 `real-base` runs the suite `tests` runs, on the real base. Past the test commit, a pull request may run only the part of it that names the real base (Issue 1723); the merge queue and a push to main always run it whole, so nothing reaches main through the queue without the whole suite on both. `tests` is never narrowed this way.

@@ -176,6 +176,11 @@ const CUT: &str = "Also check the design's cut against the signals of a split: (
 /// that holds the test listing them; the check of the door sees only the files a design lists.
 const PENDING_WRITERS: &str = "If this tree holds `tests/entry_words_2138.rs`, also check whether the design adds a place that writes a pending entry (an insert into the `pending` table outside test modules, a new stop line or `makiba up` subject, or a new case of an existing writer's words). If it does, the design must name that test with the place's row and samples of its entries, and the screen words of each new case in both `roles/locale/screen/en.tsv` and `roles/locale/screen/ja.tsv`; a design that does not, or whose note says `Pending writers: none` while it adds such a place, is a [Major] finding.";
 
+/// Issue 2609: the design reader's question on where a declared test fails first: one that passes
+/// without the change where CI judges the test commit proves nothing, and its worker would learn
+/// it only after the design is approved.
+const FAILS_FIRST: &str = "Also check, from the tests the design describes and this tree's CI workflows: would each test the design declares as its acceptance test fail without the change on the system where CI judges the test commit (the system of the job that runs the declared tests at the test commit, and of the job that compares the test commit with the head)? One that would pass there, such as a test of behaviour that changes only on another system, is a [Major] finding that names the test and that system and gives as its fix one of: make the change on every system, move the decision to where that system can run it, or report blocked. This does not apply to a design that declares no test, or to a repository without CI.";
+
 /// Issue 1889: the reader is told what `snapshot` leaves out of its tree, so that a file the head
 /// records there is not taken for a missing one.
 const LEFT_OUT: &str = "This folder leaves out the folders `.claude/` and `.codex/` that the head may record, so that no agent program reads them as its own settings: a path under them that is missing here is no finding. A change to a file there is in MAKIBA_REVIEW.diff, and a design says in its note what it relies on there.";
@@ -1743,7 +1748,7 @@ pub fn design_prompt(rules: bool, held: Option<Vec<String>>) -> String {
         String::new()
     };
     format!(
-        "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {LEFT_OUT}{rules}{same} {CUT} {PENDING_WRITERS} {FORM}"
+        "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {LEFT_OUT}{rules}{same} {CUT} {PENDING_WRITERS} {FAILS_FIRST} {FORM}"
     )
 }
 
