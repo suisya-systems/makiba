@@ -680,7 +680,8 @@ class Probe:
                     " e.kind='worker_spawn_failed' AND json_extract(e.payload_json,'$.spawn_id')=l.spawn_id"
                     " WHERE json_extract(e.payload_json,'$.stage') IN ('planned','worktree_ready')"):
                 refused[SPAWNS[spawn]] = "makibad refused its launch" + (
-                    " over the list of this machine's private strings" if "private strings" in (why or "") else "")
+                    " over the list of this machine's private strings" if "private strings" in (why or "")
+                    else " over its temporary folder" if "temporary folder" in (why or "") else "")
             db.close()
         except sqlite3.Error as e:
             self.early("this makiba's database is another than the probe knows: %s" % type(e).__name__)
