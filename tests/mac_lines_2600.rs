@@ -107,8 +107,8 @@ fn nothing_measured_on_intel_is_said_of_another_processor() {
 #[test]
 fn only_an_answer_that_names_intel_is_the_measured_processor() {
     assert_eq!(MAC_RUN.cpu, "x86_64");
-    // The last run on that Mac, the first with the curator's settings (Issue 2626).
-    assert_eq!(MAC_RUN.makiba, "9f763b60");
+    // The last run on that Mac, the one whose `launchd` control told (Issue 2637).
+    assert_eq!(MAC_RUN.makiba, "7cb94663");
     let intel = "Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz";
     assert_eq!(mac_cpu(Some(intel)), INTEL);
     for other in [
