@@ -555,7 +555,7 @@ impl Launch {
         // XDG_CONFIG_HOME, as makibad has it, only when the settings prepared for the launch deny
         // every credential file under it; otherwise the base's, as inherited.
         if role != Role::Secretary {
-            let gh = super::prepare::tmp_dir(&self.settings, row.id).join("gh");
+            let gh = super::prepare::launch_tmp(&self.settings, row.id).join("gh");
             env.insert("GH_CONFIG_DIR".to_string(), gh.display().to_string());
             if denies_credentials(&settings) {
                 match person_xdg() {
@@ -605,9 +605,11 @@ impl Launch {
             }
         }
         // The launch's own temporary folder (Issue 243), when its preparation made one: a launch
-        // prepared before it keeps the shared one its settings name.
-        let tmp = super::prepare::tmp_dir(&self.settings, row.id);
-        if tmp.is_dir() {
+        // prepared before it keeps the shared one its settings name. A short one (Issue 2663) is
+        // named also when the system cleaned it away since: never the shared one instead.
+        let own = super::prepare::tmp_dir(&self.settings, row.id);
+        if own.is_dir() || own.is_symlink() {
+            let tmp = super::prepare::launch_tmp(&self.settings, row.id);
             for var in agents::TMP_VARS {
                 env.insert(var.to_string(), tmp.display().to_string());
             }
