@@ -367,6 +367,11 @@ fn fake_from_env() -> Option<fake::Fake> {
 /// is made beside it and renamed over it. rename(2) replaces the name in one step and acts on the
 /// link, not on the file it leads to (on macOS by its manual page, not measured). A failure leaves
 /// the old link.
+///
+/// On macOS a lookup through a link while it is renamed over may fail with `EINVAL` (Issue 2594; a
+/// third party's report, not measured by us). So the replaced link is first given a second name,
+/// which stays (`keep_replaced`; on every system), and on macOS the repoint also holds a lock
+/// (`hold_for_repoint`), so that no writer replaces a link another did not keep.
 pub fn link_entry_point() -> io::Result<()> {
     let exe = crate::daemon::exe::started_path()
         .ok_or_else(|| io::Error::other("cannot tell the path of its own executable"))?;
@@ -383,6 +388,7 @@ pub fn entry_point() -> PathBuf {
 pub fn link_program(exe: &Path, link: &Path) -> io::Result<()> {
     use std::os::unix::fs::symlink;
     let share = link.parent().unwrap_or(Path::new("."));
+    let _held = hold_for_repoint(share)?;
     match std::fs::symlink_metadata(link) {
         Ok(m) if !m.file_type().is_symlink() => return Ok(()),
         Ok(_) if std::fs::read_link(link).is_ok_and(|t| t == exe) => return Ok(()),
@@ -397,10 +403,54 @@ pub fn link_program(exe: &Path, link: &Path) -> io::Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let fresh = share.join(format!("makiba.{}.{nanos}.new", std::process::id()));
-    symlink(exe, &fresh)?;
+    let spare = share.join(format!("makiba.{}.{nanos}.old", std::process::id()));
+    keep_replaced(link, &spare)?;
+    // Where the link is not replaced, its second name protects nothing and is removed.
+    if let Err(e) = symlink(exe, &fresh) {
+        let _ = std::fs::remove_file(&spare);
+        return Err(e);
+    }
     std::fs::rename(&fresh, link).inspect_err(|_| {
         let _ = std::fs::remove_file(&fresh);
+        let _ = std::fs::remove_file(&spare);
     })
+}
+
+/// Give the link itself (not the file it leads to) the second name `spare`. The spare of a repoint
+/// that succeeded is never removed: a lookup may still hold that link.
+fn keep_replaced(link: &Path, spare: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(link.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(spare.as_os_str().as_bytes())?;
+    // SAFETY: both are strings that end with NUL and live across the call. No flag: not followed.
+    let done = unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            0,
+        )
+    };
+    if done != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// macOS: the lock a repoint holds, on the share folder itself, so that no file is added.
+#[cfg(target_os = "macos")]
+fn hold_for_repoint(share: &Path) -> io::Result<Option<std::fs::File>> {
+    std::fs::create_dir_all(share)?;
+    let folder = std::fs::File::open(share)?;
+    folder.lock()?;
+    Ok(Some(folder))
+}
+
+/// Elsewhere a repoint takes no lock.
+#[cfg(not(target_os = "macos"))]
+fn hold_for_repoint(_share: &Path) -> io::Result<Option<std::fs::File>> {
+    Ok(None)
 }
 
 /// `name` as `PATH` finds it, as `makiba up` runs it, made absolute: the agent starts in its

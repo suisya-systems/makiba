@@ -1,12 +1,16 @@
 //! Issue 2581: `<share>/makiba`, the program every role hook runs, is pointed at another program in
 //! one step: a reader never finds it missing, and a step that fails leaves the old link.
 //!
-//! This binary defines the C library's `symlink`, `rename` and `unlink`, which `std::fs` calls, so
-//! that each test meets the code between its steps: a step on the entry point's folder waits until
-//! the reader has looked again, or is made to fail. Each does the real work through its `*at` call.
+//! This binary defines the C library's `symlink`, `rename`, `unlink` and `linkat`, which the code
+//! calls, so that each test meets the code between its steps: a step on the entry point's folder
+//! waits until the reader has looked again, or is made to fail. Each does the real work through
+//! its `*at` call, `linkat` through the C library's own.
+//!
+//! Issue 2594: a replaced link is kept under a second name, and on macOS the repoint holds a lock
+//! on the folder.
 
 use makiba::agents::link_entry_point;
-use std::ffi::{CStr, OsStr, c_char, c_int};
+use std::ffi::{CStr, CString, OsStr, c_char, c_int};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -67,9 +71,55 @@ extern "C" fn symlink(target: *const c_char, link: *const c_char) -> c_int {
 
 #[unsafe(no_mangle)]
 extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int {
+    note_an_unlocked_repoint(to);
     // SAFETY: the caller's own arguments, passed on.
     step(to, || unsafe {
         libc::renameat(libc::AT_FDCWD, from, libc::AT_FDCWD, to)
+    })
+}
+
+/// Whether a watched rename in the share folder ran while nothing held the folder's lock.
+#[cfg(target_os = "macos")]
+static UNLOCKED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn note_an_unlocked_repoint(to: *const c_char) {
+    // SAFETY: the caller of the C function gave a string that ends with NUL.
+    let to = unsafe { CStr::from_ptr(to) };
+    let to = Path::new(OsStr::from_bytes(to.to_bytes()));
+    if !WATCHED.load(SeqCst) || to.parent() != Some(SHARE.as_path()) {
+        return;
+    }
+    // Only a lock another holds proves it: a folder that does not open, or another error, does not.
+    let held = fs::File::open(&*SHARE)
+        .is_ok_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    if !held {
+        UNLOCKED.store(true, SeqCst);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn note_an_unlocked_repoint(_to: *const c_char) {}
+
+/// The step that keeps the replaced link.
+#[unsafe(no_mangle)]
+extern "C" fn linkat(
+    from_dir: c_int,
+    from: *const c_char,
+    to_dir: c_int,
+    to: *const c_char,
+    flags: c_int,
+) -> c_int {
+    type Linkat = unsafe extern "C" fn(c_int, *const c_char, c_int, *const c_char, c_int) -> c_int;
+    step(to, || {
+        // SAFETY: the next `linkat` after this one is the C library's, of this signature.
+        let real = unsafe {
+            let real = libc::dlsym(libc::RTLD_NEXT, c"linkat".as_ptr());
+            assert!(!real.is_null(), "the C library has no linkat");
+            std::mem::transmute::<*mut libc::c_void, Linkat>(real)
+        };
+        // SAFETY: the caller's own arguments, passed on.
+        unsafe { real(from_dir, from, to_dir, to, flags) }
     })
 }
 
@@ -115,17 +165,70 @@ impl Share {
     fn point_elsewhere(&self) {
         let fresh = SHARE.join("other").join("fresh");
         std_symlink(&self.other, &fresh).unwrap();
+        self.keep();
         fs::rename(&fresh, self.link()).unwrap();
     }
 
-    /// The names in the share folder.
-    fn names(&self) -> Vec<String> {
+    /// Keep the link the test's own step replaces, where there is one, so that the reader meets
+    /// only kept links. The second name is the test's own, outside what `names` reads.
+    fn keep(&self) {
+        static KEPT: AtomicUsize = AtomicUsize::new(0);
+        if fs::symlink_metadata(self.link()).is_err() {
+            return;
+        }
+        let spare = SHARE
+            .join("other")
+            .join(format!("kept.{}", KEPT.fetch_add(1, SeqCst)));
+        let from = CString::new(self.link().as_os_str().as_bytes()).unwrap();
+        let to = CString::new(spare.as_os_str().as_bytes()).unwrap();
+        // SAFETY: both are strings that end with NUL and live across the call. No flag: the link
+        // itself gets the name, not the file it leads to.
+        let done = unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                0,
+            )
+        };
+        assert_eq!(done, 0, "{}", io::Error::last_os_error());
+    }
+
+    /// Every name in the share folder.
+    fn all_names(&self) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(&*SHARE)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
         names
+    }
+
+    /// The second names kept of replaced links, each a link.
+    fn spares(&self) -> Vec<String> {
+        let mut spares = self.all_names();
+        spares.retain(|n| n.starts_with("makiba.") && n.ends_with(".old"));
+        for spare in &spares {
+            assert!(fs::read_link(SHARE.join(spare)).is_ok(), "{spare}");
+        }
+        spares
+    }
+
+    /// The names in the share folder, but for the spares.
+    fn names(&self) -> Vec<String> {
+        let spares = self.spares();
+        let mut names = self.all_names();
+        names.retain(|n| !spares.contains(n));
+        names
+    }
+
+    /// After a repoint from `other` that succeeded: exactly one more link is kept, to it.
+    fn kept_the_replaced_link(&self, before: &[String]) {
+        let mut new = self.spares();
+        new.retain(|n| !before.contains(n));
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert_eq!(fs::read_link(SHARE.join(&new[0])).unwrap(), self.other);
     }
 }
 
@@ -178,10 +281,12 @@ fn a_reader_never_finds_the_entry_point_missing_while_it_is_pointed_again_and_ag
         let ends = EndsReader(&stop);
         for _ in 0..50 {
             share.point_elsewhere();
+            let before = share.spares();
             let (answer, steps) = watched(0);
             answer.unwrap();
             assert!(steps > 0, "the steps were not seen, so no reader met them");
             assert_eq!(fs::read_link(&link).unwrap(), exe);
+            share.kept_the_replaced_link(&before);
         }
         drop(ends);
         reader.join().unwrap()
@@ -197,13 +302,17 @@ fn a_reader_never_finds_the_entry_point_missing_while_it_is_pointed_again_and_ag
         ["makiba", "other"],
         "something was left beside it"
     );
+    #[cfg(target_os = "macos")]
+    assert!(!UNLOCKED.load(SeqCst), "a repoint held no lock");
 }
 
 #[test]
 fn a_step_that_fails_leaves_the_old_link_and_nothing_beside_it() {
     let share = Share::new();
-    for fails in [2, 1] {
+    // The steps: the second name of the old link, the new link, the rename.
+    for fails in [3, 2, 1] {
         share.point_elsewhere();
+        let before = share.spares();
         let (answer, steps) = watched(fails);
         assert!(steps >= fails, "step {fails} was never taken");
         assert!(answer.is_err(), "step {fails} failed and nothing said so");
@@ -213,13 +322,16 @@ fn a_step_that_fails_leaves_the_old_link_and_nothing_beside_it() {
             "step {fails} failed and the old link is not there"
         );
         assert_eq!(share.names(), ["makiba", "other"], "step {fails}");
+        assert_eq!(share.spares(), before, "step {fails} left a spare");
     }
     // The next launch that succeeds points it here.
+    let before = share.spares();
     watched(0).0.unwrap();
     assert_eq!(
         fs::read_link(share.link()).unwrap(),
         std::env::current_exe().unwrap()
     );
+    share.kept_the_replaced_link(&before);
 }
 
 #[test]
