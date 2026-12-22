@@ -1,6 +1,7 @@
 //! `makiba hook <name>`: the Claude Code hooks a role's settings name (spec section 14). Each reads
 //! the hook payload on standard input; exit 0 lets the tool call run, exit 2 refuses it with the
-//! reason on standard error.
+//! reason on standard error. A `PreToolUse` hook that cannot start, crashes or times out refuses it
+//! too, by `"onFailure": "block"` in the role settings (Issue 2585).
 //!
 //! Every hook reads its payload with `read_payload`, which fails closed as claude-org-ja's
 //! `.hooks/lib` does (inventory HK-1): input that cannot be read, is empty or blank, is not one
@@ -244,16 +245,18 @@ pub fn lines_named(name: Option<&str>) -> Vec<crate::lines::Id> {
 }
 
 /// A Bash command longer than this (in bytes) is refused unchecked: the command checks recurse
-/// per character, and a crash would exit with a code other than 2, which Claude Code takes as a
-/// pass. Only the command counts, so a large file written by the file tools is not refused.
+/// per character, and a crash would exit with a code other than 2, which refuses the call only by
+/// `onFailure` in the role settings (Issue 2585) and says nothing of why. Only the command counts,
+/// so a large file written by the file tools is not refused.
 pub const COMMAND_LIMIT: usize = 64 * 1024;
 
 /// The stack of the thread that checks: room for a command at `COMMAND_LIMIT`. It is reserved,
 /// not used, until a deep check needs it.
 const CHECK_STACK: usize = 512 * 1024 * 1024;
 
-/// A check that takes longer is refused: a hook Claude Code times out (60 s by default) does
-/// not block the call. The matcher is not linear on some long commands.
+/// A check that takes longer is refused here, with its reason: Claude Code would wait for its own
+/// timeout (600 s by default, by its documentation) and then refuse only by `onFailure` in the
+/// role settings (Issue 2585). The matcher is not linear on some long commands.
 const CHECK_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
 pub fn main(args: &[String]) -> ExitCode {

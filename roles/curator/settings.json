@@ -41,22 +41,27 @@
         "hooks": [
           {
             "type": "command",
+            "onFailure": "block",
             "command": "\"${MAKIBA_SHARE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/makiba}/makiba\" hook deny-base"
           },
           {
             "type": "command",
+            "onFailure": "block",
             "command": "\"${MAKIBA_SHARE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/makiba}/makiba\" hook deny-push"
           },
           {
             "type": "command",
+            "onFailure": "block",
             "command": "\"${MAKIBA_SHARE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/makiba}/makiba\" hook deny-dangerous-git"
           },
           {
             "type": "command",
+            "onFailure": "block",
             "command": "\"${MAKIBA_SHARE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/makiba}/makiba\" hook deny-no-verify"
           },
           {
             "type": "command",
+            "onFailure": "block",
             "command": "\"${MAKIBA_SHARE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/makiba}/makiba\" hook deny-workers-delete"
           }
         ]
@@ -66,6 +71,7 @@
         "hooks": [
           {
             "type": "command",
+            "onFailure": "block",
             "command": "\"${MAKIBA_SHARE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/makiba}/makiba\" hook worker-boundary"
           }
         ]
@@ -75,6 +81,7 @@
         "hooks": [
           {
             "type": "command",
+            "onFailure": "block",
             "command": "\"${MAKIBA_SHARE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/makiba}/makiba\" hook deny-foreground-subagent"
           }
         ]

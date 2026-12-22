@@ -183,6 +183,11 @@ fn run_kept<S: AsRef<std::ffi::OsStr>>(
     name: &str,
     keep: Option<usize>,
 ) -> Result<(Vec<u8>, bool), GhError> {
+    // A call already stopped starts nothing (Issue 2599): the loop below looks at the flag only
+    // once the program runs, and a quick one ends, with its output, before that look.
+    if cancel.load(Ordering::SeqCst) {
+        return Err(GhError::Cancelled);
+    }
     // A process group of its own, so that what the program started goes with it when it is ended.
     let mut command = Command::new(program);
     command

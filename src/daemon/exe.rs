@@ -294,15 +294,16 @@ fn raise(w: &StateWriter, r: &Replaced) -> Result<()> {
     Ok(())
 }
 
-/// At a start: clear every open `binary_replaced`, with the payload it was raised with. The new
-/// `makibad` runs the file on disk, so what the anomaly said no longer holds.
-pub fn clear_at_start(w: &StateWriter) -> Result<()> {
+/// At a start: clear every open anomaly of `rule`, with the payload it was raised with. For
+/// `binary_replaced` the new `makibad` runs the file on disk, so what the anomaly said no longer
+/// holds; `hooks_program_missing` (Issue 2585) is raised again if it still does.
+pub fn clear_at_start(w: &StateWriter, rule: &str) -> Result<()> {
     let mut q = w.conn().prepare(
         "SELECT kind, payload_json FROM events
          WHERE kind IN ('anomaly_raised', 'anomaly_cleared')
            AND json_extract(payload_json, '$.rule') = ?1 ORDER BY id",
     )?;
-    let rows = q.query_map([RULE], |r| <(String, String)>::try_from(r))?;
+    let rows = q.query_map([rule], |r| <(String, String)>::try_from(r))?;
     let mut open: Vec<Value> = Vec::new();
     for row in rows {
         let (kind, payload) = row?;
