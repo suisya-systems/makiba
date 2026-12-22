@@ -625,6 +625,15 @@ fn the_same_idem_twice_creates_one_message() {
         1
     );
 
+    // Issue 2683: the socket's answers carry `build` only once makibad has hashed its executable.
+    // Wait for that, so that it cannot come between the two requests. `v: 0` is refused before
+    // anything is stored.
+    let until = Instant::now() + Duration::from_secs(60);
+    while org.sock(&json!({"v": 0}))["build"].is_null() {
+        assert!(Instant::now() < until, "no answer carried `build`");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
     let req = json!({"v": 1, "key": org.person_key(), "verb": "send",
         "args": {"to": "secretary", "text": "once by socket"}, "idem": "idem-2"});
     let first = org.sock(&req);
