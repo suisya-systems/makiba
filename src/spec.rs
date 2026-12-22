@@ -190,6 +190,7 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "file_placed",
     "push_gate_waits",
     "push_gate_passed",
+    "ledger_moved",
     "test_commit_judged_locally",
 ];
 
@@ -1474,6 +1475,7 @@ pub enum Verb {
     ApprovalKey,
     HolderCost,
     Metrics,
+    Move,
     Screen,
     Pass,
     Restart,
@@ -1522,6 +1524,7 @@ impl Verb {
         Verb::ApprovalKey,
         Verb::HolderCost,
         Verb::Metrics,
+        Verb::Move,
         Verb::Screen,
         Verb::Pass,
         Verb::Restart,
@@ -1570,6 +1573,7 @@ impl Verb {
             Verb::ApprovalKey => "approval-key",
             Verb::HolderCost => "holder-cost",
             Verb::Metrics => "metrics",
+            Verb::Move => "move",
             Verb::Screen => "screen",
             Verb::Pass => "pass",
             Verb::Restart => "restart",
@@ -1847,6 +1851,13 @@ pub const VERBS: &[VerbSpec] = &[
         roles: &[],
         tool: false,
         meaning: "Count runs, pull requests, CI and stops over a period.",
+    },
+    VerbSpec {
+        verb: Verb::Move,
+        forms: &["out|in <file>"],
+        roles: &[],
+        tool: false,
+        meaning: "Take the organization's history to another machine.",
     },
     VerbSpec {
         verb: Verb::Screen,

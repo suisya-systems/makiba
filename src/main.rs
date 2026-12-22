@@ -76,6 +76,7 @@ fn main() -> ExitCode {
         Command::Metrics { from, to, json } => {
             makiba::metrics::main(from.as_deref(), to.as_deref(), json)
         }
+        Command::Move { action, file } => makiba::move_org::main(&action, &file),
         Command::Screen {
             part,
             task,

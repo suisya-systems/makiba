@@ -105,6 +105,7 @@ fn with_ledger_for<T>(
     wait: Duration,
     mut f: impl FnMut(&StateWriter) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
+    crate::move_org::hold_shared(dir)?;
     let path = dir.join("state.db");
     let start = Instant::now();
     let until = start + wait;
@@ -631,6 +632,8 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
     let stopped = matches!(&probe, Some(Err(BaseError::Unavailable(d))) if d.kind == "connect");
     let dir = daemon::state_dir();
     std::fs::create_dir_all(&dir).map_err(unavailable("cannot create the state folder"))?;
+    // Issue 2614: for the first `up`, whose state folder is made here, and `base upgrade`'s start.
+    crate::move_org::hold_shared(&dir)?;
     // Issue 563: a stalled makibad may hold the ledger's write lock, so it is named before any
     // ledger write, and `up` writes and starts nothing.
     refuse_stalled(&dir)?;
@@ -1381,7 +1384,7 @@ fn vouched_by(pid: Option<u32>, named: &[(String, Vec<u32>)]) -> Option<&str> {
 
 /// Whether a failure to connect to a session's socket means the session is stopped: refused (no
 /// listener) or the socket gone. Any other (denied, out of resources) leaves it unknown.
-fn stopped_session(kind: std::io::ErrorKind) -> bool {
+pub(crate) fn stopped_session(kind: std::io::ErrorKind) -> bool {
     matches!(
         kind,
         std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
@@ -1590,6 +1593,7 @@ fn operator_key_make() -> Result<(), Failure> {
     }
     let dir = daemon::state_dir();
     std::fs::create_dir_all(&dir).map_err(unavailable("cannot create the state folder"))?;
+    crate::move_org::hold_shared(&dir)?;
     let on_base = if std::env::var("MAKIBA_BASE").as_deref() == Ok("stub") {
         Ok(Vec::new())
     } else {
@@ -1651,6 +1655,7 @@ fn approval_key_make() -> Result<(), Failure> {
     }
     let dir = daemon::state_dir();
     std::fs::create_dir_all(&dir).map_err(unavailable("cannot create the state folder"))?;
+    crate::move_org::hold_shared(&dir)?;
     // The scan `up` runs; with the stand-in base (`MAKIBA_BASE=stub`) no base is read, as in `up`.
     let on_base = if std::env::var("MAKIBA_BASE").as_deref() == Ok("stub") {
         Ok(Vec::new())
@@ -2258,6 +2263,12 @@ pub fn main(args: &[String]) -> ExitCode {
     // Issue 2432: a state folder that is not UTF-8 is said first, once; nothing else is listed or made.
     if agent_variable().is_none()
         && let Err(failure) = check_state_folder()
+    {
+        return failed(failure);
+    }
+    // Issue 2614: before anything is asked, started or written; held until `up` ends.
+    if agent_variable().is_none()
+        && let Err(failure) = crate::move_org::hold_shared(&daemon::state_dir())
     {
         return failed(failure);
     }
