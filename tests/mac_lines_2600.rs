@@ -19,18 +19,18 @@ const EXPECTED: [(&str, OnMac, &[&str]); 14] = {
         (
             "L-K1",
             Weaker,
-            &["user_temp", "volumes", "launchd", "gh_keychain", "curator"],
+            &["user_temp", "volumes", "launchd", "gh_keychain"],
         ),
-        ("L-K2", NotMeasured, &["launchd", "gh_keychain", "curator"]),
+        ("L-K2", NotMeasured, &["launchd", "gh_keychain"]),
         ("L-K4", NotMeasured, &["launchd"]),
-        ("L-K5", NotMeasured, &["launchd", "curator"]),
-        ("L-K6", NotMeasured, &["launchd", "curator"]),
+        ("L-K5", NotMeasured, &["launchd"]),
+        ("L-K6", NotMeasured, &["launchd"]),
         // `failIfUnavailable` did not end the agent there; its command did not run.
-        ("L-K7", Weaker, &["failed_start", "launchd", "curator"]),
-        ("L-K15", NotMeasured, &["launchd", "curator"]),
-        ("L-N1", NotMeasured, &["launchd", "curator"]),
+        ("L-K7", Weaker, &["failed_start", "launchd"]),
+        ("L-K15", NotMeasured, &["launchd"]),
+        ("L-N1", NotMeasured, &["launchd"]),
         ("L-N2", NotMeasured, &["launchd"]),
-        ("L-N8", NotMeasured, &["launchd", "curator"]),
+        ("L-N8", NotMeasured, &["launchd"]),
         ("L-N9", NotMeasured, &["launchd"]),
         ("S-11", NotMeasured, &["launchd", "gh_keychain"]),
         ("S-17", NotMeasured, &["launchd"]),
@@ -104,6 +104,8 @@ fn nothing_measured_on_intel_is_said_of_another_processor() {
 #[test]
 fn only_an_answer_that_names_intel_is_the_measured_processor() {
     assert_eq!(MAC_RUN.cpu, "x86_64");
+    // The last run on that Mac, the first with the curator's settings (Issue 2626).
+    assert_eq!(MAC_RUN.makiba, "9f763b60");
     let intel = "Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz";
     assert_eq!(mac_cpu(Some(intel)), INTEL);
     for other in [

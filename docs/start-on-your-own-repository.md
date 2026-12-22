@@ -259,7 +259,7 @@ This page has not yet been followed from its start to a landed change on any Mac
 **Intel**, one Mac with macOS 26.7.5, single parts by hand, with scripts and with code newer than 0.7.0, not with a release:
 
 - the sandbox of the second reader, and one review by the real reader with a token (no landing);
-- what the sandbox of a worker and of the secretary refuses there ([scripts/probes/README.md](../scripts/probes/README.md)).
+- what the sandbox of a worker, of the secretary and of the curator refuses there ([scripts/probes/README.md](../scripts/probes/README.md)).
 
 **Apple silicon**, only GitHub's virtual `macos-15` runner, never a real Mac. makiba's CI job there installs the base for `macos-aarch64` with its installer and runs makiba's tests on it; the tests that cannot pass there yet are in [macos-left-out.txt](macos-left-out.txt). The release workflow builds the `macos-aarch64` archive on the same kind of runner and starts the program once before it is packed. That shows nothing of an install by this page, of a signed-in agent or of a review.
 
