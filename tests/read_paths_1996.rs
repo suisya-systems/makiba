@@ -347,9 +347,10 @@ fn no_route_of_the_draft_crosses_a_line_at_the_proposal_or_the_apply() {
         let crossed = read_scope::crossing(&s, home);
         assert_eq!(crossed.is_some(), *e == ".cache/deno", "{s}: {crossed:?}");
     }
+    let mounted = format!("{}/c/x", read_scope::MOUNT_ROOT);
     for s in [
-        "/mnt",
-        "/mnt/c/x",
+        read_scope::MOUNT_ROOT,
+        mounted.as_str(),
         "~/.ssh",
         "~/.ssh/id_ed25519",
         "~/.aws",
@@ -570,7 +571,10 @@ fn a_launch_reads_its_projects_tools_and_not_another_projects() {
         }
         for (project, value) in [
             ("p", group("node").join(",")),
-            ("s", "~/.ssh,~/.npmrc,/mnt/c,~/.nvm".to_string()),
+            (
+                "s",
+                format!("~/.ssh,~/.npmrc,{}/c,~/.nvm", read_scope::MOUNT_ROOT),
+            ),
         ] {
             w.append_event(&NewEvent {
                 kind: "config_set",
@@ -634,7 +638,7 @@ fn a_launch_reads_its_projects_tools_and_not_another_projects() {
     for not in [
         home.join(".ssh"),
         home.join(".npmrc"),
-        PathBuf::from("/mnt/c"),
+        Path::new(read_scope::MOUNT_ROOT).join("c"),
     ] {
         assert!(!holds(&s, &not), "ts holds {}: {s:?}", not.display());
     }
