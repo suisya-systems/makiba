@@ -1,5 +1,5 @@
 //! What a worker or the curator may read (Issue 1995). Their sandbox denies the home folder and
-//! `/mnt` as a whole (`denyRead`) and reopens (`allowRead`) only the task's own places and the
+//! `MOUNT_ROOT` as a whole (`denyRead`) and reopens (`allowRead`) only the task's own places and the
 //! build tools found under home; the hook `worker-boundary` holds the Read, Grep and Glob tools,
 //! which run outside the sandbox, to the same lists. The secretary's sandbox is narrowed the same
 //! way (Issue 2032, `Prepare::secretary_read_scope`), its file tools held by
@@ -34,15 +34,24 @@ use std::path::{Path, PathBuf};
 /// installed binary, probe P-1995).
 pub const FLOOR: (u64, u64, u64) = (2, 1, 346);
 
-/// The folder of the host's other file systems, denied as a whole (WSL mounts Windows drives
-/// there, and `/mnt/wslg/distro` shows the whole distribution again).
-pub const MOUNT_ROOT: &str = "/mnt";
+/// The folder of the host's other file systems, denied as a whole: `mount_root` of this system.
+pub const MOUNT_ROOT: &str = mount_root(cfg!(target_os = "macos"));
+
+/// Where macOS (`macos`) or Linux mounts other disks. Linux: `/mnt` (WSL mounts Windows drives
+/// there, and `/mnt/wslg/distro` shows the whole distribution again). macOS: `/Volumes` (Issue
+/// 2617), which an agent could list on the one Mac measured before it was denied; whether the deny
+/// holds there was not measured (`lines::MAC_GAPS`, `volumes`).
+pub const fn mount_root(macos: bool) -> &'static str {
+    if macos { "/Volumes" } else { "/mnt" }
+}
 
 /// The folders under which the system shows the whole disk a second time, homes included, so that a
 /// denied place has a second path there (Issue 2556). On macOS `/Users` is a firmlink into the data
 /// volume, mounted at `/System/Volumes/Data`: said from documentation, not measured. The hook's
-/// lists close them (`Lists::of`); the settings' `denyRead`, which Bash is held to, does not name
-/// them, since what that would do in the agents' sandbox on macOS is not known (Issue 2532).
+/// lists close them (`Lists::of`). The settings' `denyRead`, which Bash is held to, does not name
+/// them, as the person decided (Issue 2617): on one Mac (Intel, macOS 26.7.5, Claude Code 2.1.354)
+/// a worker's and the secretary's Bash were refused the home by that path without it. Whether such
+/// a deny would work was not answered there, and no Apple silicon was measured.
 pub const SEEN_AGAIN: &[&str] = if cfg!(target_os = "macos") {
     &["/System/Volumes/Data"]
 } else {
@@ -693,7 +702,7 @@ const CREDENTIAL_NAMES: &[&str] = &[
 const MORE_PRIVATE: &[&str] = &["~/.gnupg", "~/.config/gh"];
 
 /// Why `spelling` crosses a line no read list crosses (Issue 1996), or `None`: the path, with `~`
-/// in `home` and its links resolved, is, lies inside or holds `/mnt`, a home place of
+/// in `home` and its links resolved, is, lies inside or holds `MOUNT_ROOT`, a home place of
 /// `PRIVATE_PLACES`, `~/.gnupg`, `~/.config/gh` or a git credential file; or a part of it (as
 /// spelled or resolved) is a credential name (`CREDENTIAL_NAMES`, or one starting `.yarnrc` or
 /// `credentials`). Home and `/` hold `~/.ssh`. A spelling that is not absolute nor `~/` crosses.

@@ -33,6 +33,8 @@ These steps were written from documentation and from makiba's code; section 10 s
    echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile
    ```
 
+5. Keep your repositories and makiba's folders on the Mac's own disk. The agents are denied `/Volumes`, where macOS mounts other disks, so they cannot work on a repository there (read from the code, not tried).
+
 ## 2. Install makiba and its base
 
 One command installs both (see [installing.md](installing.md) for the options, updates and the checks):

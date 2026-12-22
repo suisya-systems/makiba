@@ -2141,10 +2141,11 @@ pub const MAC_GAPS: &[MacGap] = &[
         state: OnMac::Weaker,
         lines: &[L_K1, S_24],
     },
-    // The Linux counterpart, /mnt, is denied as a whole.
+    // An agent could list it in MAC_RUN. It is denied since (Issue 2617), as /mnt is on Linux, and
+    // no run has tried that deny.
     MacGap {
         key: "volumes",
-        state: OnMac::Weaker,
+        state: OnMac::NotMeasured,
         lines: &[L_K1, S_24],
     },
     // `failIfUnavailable`, a holder of L-K7, ended the agent on Linux and did not there. The agent's
