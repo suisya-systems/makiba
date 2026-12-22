@@ -100,7 +100,7 @@ Choices 2 and 3 ask you less once the repository has the file `.github/trust-pat
 
 ## 5. CI: optional, and the stronger proof
 
-The review of a worker's change by a second reader runs in bubblewrap, so on macOS it cannot start: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI.
+**On macOS the second reader needs a token.** A second reader reviews each worker's change in a sandbox that keeps your files from it. On macOS it is a fresh Claude Code session (codex does not run in that sandbox yet), and the sandbox keeps your keychain, and so your Claude login, from it. Run `claude setup-token`, put the token it prints alone on one line in `~/.config/makiba/reader.token` (beside `person.key`, if you moved that), and run `chmod 600` on the file. Without it no review runs: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI. On Linux the file is not needed.
 
 With CI, `makibad` merges a pull request only when CI passed at its exact head, and its proof is a run apart from the worker.
 

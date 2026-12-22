@@ -192,12 +192,199 @@ const TESTS: &str = "If you can, run the tests this change declares or touches, 
 
 /// The two programs and the boundary they run in, read when makibad starts
 /// (`MAKIBA_REVIEW_OTHER`, default `codex`; `MAKIBA_REVIEW_SAME`, default `claude`;
-/// `MAKIBA_REVIEW_BOUNDARY`, default `bwrap`) so that no request can choose them.
+/// `MAKIBA_REVIEW_BOUNDARY`, default `BOUNDARY`) so that no request can choose them.
 #[derive(Clone, Debug)]
 pub struct Programs {
     pub other: PathBuf,
     pub same: PathBuf,
     pub boundary: PathBuf,
+}
+
+/// The boundary program of this system, when the person names none (Issue 1748).
+#[cfg(target_os = "macos")]
+const BOUNDARY: &str = "/usr/bin/sandbox-exec";
+#[cfg(not(target_os = "macos"))]
+const BOUNDARY: &str = "bwrap";
+
+/// The two forms of boundary (Issue 1748). Every fact that differs between them is a method here
+/// or a function of `seatbelt`'s, so that no caller asks which system it runs on. The form follows
+/// from the program, not from the system: a stand-in that reads bubblewrap's arguments still does
+/// on macOS, and the Seatbelt form is tested on Linux.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    /// bubblewrap: namespaces and mounts.
+    Bubblewrap,
+    /// macOS's `sandbox-exec`: a Seatbelt profile (`seatbelt`).
+    Seatbelt,
+}
+
+impl Form {
+    fn of(boundary: &Path) -> Form {
+        if boundary.file_name().is_some_and(|n| n == "sandbox-exec") {
+            Form::Seatbelt
+        } else {
+            Form::Bubblewrap
+        }
+    }
+
+    /// The arguments with which the boundary runs a program that does nothing.
+    fn trial(self) -> Vec<String> {
+        match self {
+            Form::Bubblewrap => [
+                "--ro-bind",
+                "/",
+                "/",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--unshare-pid",
+                "--die-with-parent",
+                "--",
+                "true",
+            ]
+            .map(String::from)
+            .to_vec(),
+            Form::Seatbelt => vec!["-p".into(), seatbelt::fixed(), "/usr/bin/true".into()],
+        }
+    }
+
+    /// Why the other model's program is not started in this boundary, or `None` when it is.
+    fn other_left_out(self, other: &str) -> Option<String> {
+        match self {
+            Form::Bubblewrap => None,
+            Form::Seatbelt => Some(format!(
+                "{other} does not run inside makiba's boundary on macOS yet (a follow-up of Issue \
+                 1748)"
+            )),
+        }
+    }
+
+    /// Whether the same model's reader has the sign-in it needs. In bubblewrap the person's own
+    /// login file is bound when it is there, and nothing is asked.
+    fn login(self) -> Result<(), String> {
+        match self {
+            Form::Bubblewrap => Ok(()),
+            Form::Seatbelt => person_reader_token().map(|_| ()),
+        }
+    }
+
+    /// The plan of the system folders and of a reader's program.
+    fn program_mounts(
+        self,
+        program: &Path,
+        home: Option<&Path>,
+        deny: &[PathBuf],
+    ) -> Result<Vec<Mount>, String> {
+        let system: Vec<&Path> = match self {
+            Form::Bubblewrap => SYSTEM.iter().map(Path::new).collect(),
+            Form::Seatbelt => seatbelt::SYSTEM.iter().map(Path::new).collect(),
+        };
+        let plan = MountPlan {
+            system: &system,
+            programs: &[program.to_path_buf()],
+            home,
+            deny,
+            writable: None,
+            extra: &[],
+        };
+        mounts(&plan, self == Form::Bubblewrap)
+    }
+
+    /// The login of `reader` in the round's home: the person's own files bound there, or the
+    /// sign-in file made from their token.
+    fn place_logins(
+        self,
+        reader: Reader,
+        home: Option<&Path>,
+        round_home: &Path,
+        plan: &mut Vec<Mount>,
+    ) -> Result<(), String> {
+        match (self, reader) {
+            (Form::Bubblewrap, _) => bind_logins(reader, home, round_home, plan),
+            (Form::Seatbelt, Reader::Other) => {
+                Err("the other model's reader has no login inside this boundary".into())
+            }
+            (Form::Seatbelt, Reader::Same) => {
+                let token = person_reader_token()?;
+                let at = place_new(round_home, ".claude/.credentials.json", 0o600)?;
+                std::fs::write(&at, sign_in_file(&token))
+                    .map_err(|e| format!("{}: {e}", at.display()))
+            }
+        }
+    }
+}
+
+/// `Form::login` of the boundary `p` (`boundary_starts`), for a caller with no `Plan`.
+pub(super) fn login_ready(p: &Path) -> Result<(), String> {
+    Form::of(p).login()
+}
+
+/// The person's token for the Claude reader (`cli::reader_token_path`), or why it is not used.
+pub(crate) fn person_reader_token() -> Result<String, String> {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let me = unsafe { libc::getuid() };
+    let path = crate::cli::reader_token_path();
+    reader_token(&path, me).map_err(|why| {
+        format!(
+            "the Claude reader's sign-in {}: {why}; write a token of `claude setup-token` there, \
+             readable by you alone (mode 0600)",
+            path.display()
+        )
+    })
+}
+
+/// The token in the file `path` (Issue 1748), one line and nothing else. Refused: a missing file,
+/// a link, anything but a file, another user's than `uid`, one open to others, and a text that is
+/// not one word. The file is judged as opened, so it cannot be changed for another in between.
+#[doc(hidden)]
+pub fn reader_token(path: &Path, uid: u32) -> Result<String, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => "it is a link".to_string(),
+            Some(libc::ENOENT) => "there is no such file".to_string(),
+            _ => e.to_string(),
+        })?;
+    let m = f.metadata().map_err(|e| e.to_string())?;
+    if !m.is_file() {
+        return Err("it is not a file".into());
+    }
+    if m.uid() != uid {
+        return Err("it is another user's".into());
+    }
+    if m.mode() & 0o077 != 0 {
+        return Err(format!(
+            "it is open to others (mode {:04o})",
+            m.mode() & 0o7777
+        ));
+    }
+    let mut text = String::new();
+    f.take(64 * 1024)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    let token = text.strip_suffix('\n').unwrap_or(&text);
+    if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("it does not hold one token on one line".into());
+    }
+    Ok(token.to_string())
+}
+
+/// Claude Code's sign-in file `.claude/.credentials.json` for `token` (Issue 1748): the form a real
+/// reader signed in with on macOS (its third host run), not a documented one. The end is a fixed
+/// far date, since makibad does not know the token's own.
+#[doc(hidden)]
+pub fn sign_in_file(token: &str) -> String {
+    json!({"claudeAiOauth": {
+        "accessToken": token,
+        "refreshToken": "",
+        "expiresAt": 4_102_444_800_000_i64,
+        "scopes": ["user:inference"],
+    }})
+    .to_string()
 }
 
 impl Programs {
@@ -211,7 +398,7 @@ impl Programs {
         Programs {
             other: var("MAKIBA_REVIEW_OTHER", "codex"),
             same: var("MAKIBA_REVIEW_SAME", "claude"),
-            boundary: var("MAKIBA_REVIEW_BOUNDARY", "bwrap"),
+            boundary: var("MAKIBA_REVIEW_BOUNDARY", BOUNDARY),
         }
     }
 }
@@ -287,25 +474,17 @@ pub struct Plan {
     pub boundary: Result<PathBuf, String>,
     pub other: Result<PathBuf, String>,
     pub same: Option<PathBuf>,
+    /// Whether the same model's reader has the sign-in this boundary asks for (Issue 1748), or
+    /// why not: then it is not started.
+    pub login: Result<(), String>,
 }
 
-/// Can the boundary make its namespaces here? It is asked to run `true` in one.
+/// Can the boundary start here (bubblewrap: can it make its namespaces)? It is asked to run
+/// `true` in one.
 pub(super) fn boundary_starts(p: &Path) -> Result<PathBuf, String> {
     let path = resolve(p).ok_or_else(|| format!("{} not on PATH", name(p)))?;
     let mut c = Command::new(&path);
-    c.args([
-        "--ro-bind",
-        "/",
-        "/",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--unshare-pid",
-        "--die-with-parent",
-        "--",
-        "true",
-    ]);
+    c.args(Form::of(p).trial());
     match bounded(c, None, Duration::from_secs(30)) {
         Ok(r) if r.ok => Ok(path),
         Ok(r) => Err(first_line(&r.err)
@@ -329,11 +508,14 @@ impl Plan {
                 boundary: Err(why.clone()),
                 other: Err(why.clone()),
                 same: None,
+                login: Ok(()),
             };
         }
-        let other = match resolve(&p.other) {
-            None => Err(format!("{} not on PATH", name(&p.other))),
-            Some(path) => {
+        let form = Form::of(&p.boundary);
+        let other = match (form.other_left_out(&name(&p.other)), resolve(&p.other)) {
+            (Some(why), _) => Err(why),
+            (None, None) => Err(format!("{} not on PATH", name(&p.other))),
+            (None, Some(path)) => {
                 let mut c = Command::new(&path);
                 c.args(["login", "status"]);
                 match bounded(c, None, Duration::from_secs(30)) {
@@ -351,6 +533,7 @@ impl Plan {
             boundary,
             other,
             same: resolve(&p.same),
+            login: form.login(),
         }
     }
 
@@ -358,8 +541,9 @@ impl Plan {
         if let Err(why) = &self.boundary {
             return Some(why.clone());
         }
-        match (&self.other, &self.same) {
-            (Err(why), None) => Some(format!("{why}; the same model's program not on PATH")),
+        match (&self.other, &self.same, &self.login) {
+            (Err(why), None, _) => Some(format!("{why}; the same model's program not on PATH")),
+            (Err(why), Some(_), Err(login)) => Some(format!("{why}; {login}")),
             _ => None,
         }
     }
@@ -1551,10 +1735,17 @@ fn read_same(out: &str, t: &Targets) -> Stream {
                         .push(v["result"].as_str().unwrap_or_default().to_string());
                 }
                 if v["is_error"] == json!(true) {
-                    r.error = Some(format!(
-                        "the session ended in error: {}",
-                        v["subtype"].as_str().unwrap_or("?")
-                    ));
+                    // An error Claude Code names no kind for (a refused sign-in, Issue 1748) has
+                    // the subtype `success`: its text then says what went wrong.
+                    let said = v["result"].as_str().and_then(first_line);
+                    let kind = match v["subtype"].as_str() {
+                        Some("success") => said
+                            // Scrubbed whole: a secret cut in two would pass the answer's scan.
+                            .map(|s| scrub(s.to_string()).chars().take(300).collect())
+                            .unwrap_or_else(|| "it gave no reason".to_string()),
+                        kind => kind.unwrap_or("?").to_string(),
+                    };
+                    r.error = Some(format!("the session ended in error: {kind}"));
                     // Its text, when it has one: the subtype names only the kind of end.
                     r.diagnostics.extend(
                         v["result"]
@@ -1850,6 +2041,7 @@ fn same_settings(places: &Places, snap: &Snapshot) -> Result<PathBuf, String> {
             crate::cli::gate_key_path(),
             crate::cli::approval_key_path(),
             crate::cli::operator_key_path(),
+            crate::cli::reader_token_path(),
             PathBuf::from(&db),
             PathBuf::from(format!("{db}-wal")),
             PathBuf::from(format!("{db}-shm")),
@@ -1929,6 +2121,7 @@ pub(super) fn denied(places: &Places, home: Option<&Path>) -> Vec<PathBuf> {
         crate::cli::approval_key_path(),
         crate::cli::approval_staging_path(),
         crate::cli::operator_key_path(),
+        crate::cli::reader_token_path(),
     ];
     if let Some(state) = places.state_db.parent() {
         out.push(state.to_path_buf());
@@ -2186,6 +2379,12 @@ fn node_root(file: &Path, home: Option<&Path>, deny: &[PathBuf]) -> Option<PathB
 /// made new or is a real folder (never a link), and the file is made new (`O_EXCL`), so nothing
 /// already there (a link, a pipe) is followed or opened.
 fn place_login(round_home: &Path, rel: &str) -> Result<PathBuf, String> {
+    place_new(round_home, rel, 0o666)
+}
+
+/// `place_login` with the file's `mode`, less the umask.
+fn place_new(round_home: &Path, rel: &str, mode: u32) -> Result<PathBuf, String> {
+    use std::os::unix::fs::OpenOptionsExt;
     let dst = round_home.join(rel);
     if let Some(d) = dst.parent()
         && d != round_home
@@ -2201,6 +2400,7 @@ fn place_login(round_home: &Path, rel: &str) -> Result<PathBuf, String> {
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(mode)
         .open(&dst)
         .map_err(|e| format!("{}: {e}", dst.display()))?;
     Ok(dst)
@@ -2281,13 +2481,64 @@ pub struct MountPlan<'a> {
 /// mask covers only places inside a bind's source, so such a bind would show what is covered. It runs
 /// nothing: it reads the files' metadata, the folders given, the programs' first bytes and
 /// makibad's `PATH` (for a script's interpreter).
+///
+/// The answer is bubblewrap's arguments; `mounts` is the plan itself.
 #[doc(hidden)]
 pub fn plan_mounts(p: &MountPlan) -> Result<Vec<String>, String> {
-    let (system, home, deny) = (p.system, p.home, p.deny);
+    Ok(bubblewrap(&mounts(p, true)?))
+}
+
+/// One entry of a mount plan (Issue 1748), in the order that holds: a later one is over an earlier
+/// one. `bubblewrap` and `seatbelt::profile` write it in the two boundaries' own words.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mount {
+    ReadOnly {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    ReadWrite {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    /// A folder hidden with all it holds.
+    HiddenFolder(PathBuf),
+    HiddenFile(PathBuf),
+    /// The link `at`, which leads to `to`.
+    Link {
+        to: PathBuf,
+        at: PathBuf,
+    },
+}
+
+/// bubblewrap's arguments for a mount plan.
+fn bubblewrap(mounts: &[Mount]) -> Vec<String> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let mut a: Vec<String> = vec![];
-    let ro = |a: &mut Vec<String>, from: &Path, to: &Path| {
-        a.extend(["--ro-bind".into(), s(from), s(to)]);
+    for m in mounts {
+        match m {
+            Mount::ReadOnly { from, to } => a.extend(["--ro-bind".into(), s(from), s(to)]),
+            Mount::ReadWrite { from, to } => a.extend(["--bind".into(), s(from), s(to)]),
+            Mount::HiddenFolder(at) => a.extend(["--tmpfs".into(), s(at)]),
+            Mount::HiddenFile(at) => {
+                a.extend(["--ro-bind".into(), "/dev/null".into(), s(at)]);
+            }
+            Mount::Link { to, at } => a.extend(["--symlink".into(), s(to), s(at)]),
+        }
+    }
+    a
+}
+
+/// The plan `plan_mounts` describes. `resolver`: whether `/etc/resolv.conf`'s real file is given
+/// (a Seatbelt reader looks names up through the system's own service).
+fn mounts(p: &MountPlan, resolver: bool) -> Result<Vec<Mount>, String> {
+    let (system, home, deny) = (p.system, p.home, p.deny);
+    let mut a: Vec<Mount> = vec![];
+    let ro = |a: &mut Vec<Mount>, from: &Path, to: &Path| {
+        a.push(Mount::ReadOnly {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+        });
     };
     // The folders given read-only before the masks: what a mask must cover.
     let mut given: Vec<PathBuf> = vec![];
@@ -2296,7 +2547,10 @@ pub fn plan_mounts(p: &MountPlan) -> Result<Vec<String>, String> {
             Err(_) => {}
             Ok(m) if m.file_type().is_symlink() => {
                 let to = std::fs::read_link(d).map_err(|e| format!("{}: {e}", d.display()))?;
-                a.extend(["--symlink".into(), s(&to), s(d)]);
+                a.push(Mount::Link {
+                    to,
+                    at: d.to_path_buf(),
+                });
             }
             Ok(_) => {
                 ro(&mut a, d, d);
@@ -2307,7 +2561,7 @@ pub fn plan_mounts(p: &MountPlan) -> Result<Vec<String>, String> {
     // A home that lies in a system folder is hidden before anything of it is given back.
     let hidden = home_masks(&given, home);
     for h in &hidden {
-        a.extend(["--tmpfs".into(), s(h)]);
+        a.push(Mount::HiddenFolder(h.clone()));
     }
     let under_hidden = |p: &Path| {
         let r = entry(p);
@@ -2429,7 +2683,8 @@ pub fn plan_mounts(p: &MountPlan) -> Result<Vec<String>, String> {
     given.retain(|g| !dropped.contains(g));
     before.retain(|(from, _)| alone_ok(from));
     inside.retain(|(from, _)| alone_ok(from));
-    if !p.programs.is_empty()
+    if resolver
+        && !p.programs.is_empty()
         && let Ok(r) = std::fs::canonicalize("/etc/resolv.conf")
         && !in_system(&r)
         && alone_ok(&r)
@@ -2446,7 +2701,7 @@ pub fn plan_mounts(p: &MountPlan) -> Result<Vec<String>, String> {
     // The masks of the mounts `binds` (source, destination), each written once: what a mask
     // covers in a source is covered at the place the source is bound.
     let mut written: Vec<PathBuf> = vec![];
-    let mut mask = |a: &mut Vec<String>, binds: &[(PathBuf, PathBuf)]| {
+    let mut mask = |a: &mut Vec<Mount>, binds: &[(PathBuf, PathBuf)]| {
         for (from, to) in binds {
             for q in masks(std::slice::from_ref(from), &covered) {
                 let Ok(rel) = q.strip_prefix(from) else {
@@ -2457,8 +2712,8 @@ pub fn plan_mounts(p: &MountPlan) -> Result<Vec<String>, String> {
                     continue;
                 }
                 match q.symlink_metadata() {
-                    Ok(m) if m.is_dir() => a.extend(["--tmpfs".into(), s(&at)]),
-                    Ok(_) => a.extend(["--ro-bind".into(), "/dev/null".into(), s(&at)]),
+                    Ok(m) if m.is_dir() => a.push(Mount::HiddenFolder(at.clone())),
+                    Ok(_) => a.push(Mount::HiddenFile(at.clone())),
                     Err(_) => continue,
                 }
                 written.push(at);
@@ -2472,7 +2727,10 @@ pub fn plan_mounts(p: &MountPlan) -> Result<Vec<String>, String> {
         .collect();
     mask(&mut a, &first);
     if let Some(w) = p.writable {
-        a.extend(["--bind".into(), s(w), s(w)]);
+        a.push(Mount::ReadWrite {
+            from: w.to_path_buf(),
+            to: w.to_path_buf(),
+        });
     }
     for (from, to) in &inside {
         ro(&mut a, from, to);
@@ -2485,7 +2743,10 @@ pub fn plan_mounts(p: &MountPlan) -> Result<Vec<String>, String> {
         if f.symlink_metadata()
             .is_ok_and(|m| m.file_type().is_symlink())
         {
-            a.extend(["--symlink".into(), s(&real(f)), s(f)]);
+            a.push(Mount::Link {
+                to: real(f),
+                at: f.clone(),
+            });
         } else {
             ro(&mut a, f, f);
         }
@@ -2497,7 +2758,8 @@ pub fn plan_mounts(p: &MountPlan) -> Result<Vec<String>, String> {
 /// program whose arguments end with `--` and the program; the caller adds the reader's own.
 /// Nothing is visible but the system folders, the program's own folders, the round's tree
 /// (read-only), its scratch and settings, and a home of the round holding only the reader's
-/// login (and codex's configuration, read-only) from the person's home.
+/// login (and codex's configuration, read-only) from the person's home. In a Seatbelt boundary
+/// (Issue 1748) the login is made from the person's token and the environment is a bare one.
 pub(super) fn bounded_reader(
     boundary: &Path,
     program: &Path,
@@ -2540,41 +2802,78 @@ fn bounded_reader_at(
     let mkdir = |d: &Path| std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()));
     mkdir(&scratch)?;
     std::fs::create_dir(&round_home).map_err(|e| format!("{}: {e}", round_home.display()))?;
-    let s = |p: &Path| p.to_string_lossy().into_owned();
-    let mut a: Vec<String> = [
-        "--unshare-pid",
-        "--unshare-ipc",
-        "--unshare-uts",
-        "--die-with-parent",
-        "--new-session",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--tmpfs",
-        "/tmp",
-    ]
-    .map(String::from)
-    .to_vec();
-    let ro = |a: &mut Vec<String>, src: &Path, dst: &Path| {
-        a.extend(["--ro-bind".into(), s(src), s(dst)]);
-    };
-    a.extend(program_mounts(
-        &SYSTEM.map(Path::new),
-        program,
-        home.as_deref(),
-        &deny,
-    )?);
-    ro(&mut a, &snap.tree, &snap.tree);
-    a.extend(["--bind".into(), s(&scratch), s(&scratch)]);
+    let form = Form::of(boundary);
+    let same_place = |p: &Path| (p.to_path_buf(), p.to_path_buf());
+    let ro = |(from, to): (PathBuf, PathBuf)| Mount::ReadOnly { from, to };
+    let rw = |(from, to): (PathBuf, PathBuf)| Mount::ReadWrite { from, to };
+    let mut plan = form.program_mounts(program, home.as_deref(), &deny)?;
+    plan.push(ro(same_place(&snap.tree)));
+    plan.push(rw(same_place(&scratch)));
     let settings = snap.dir.join("settings.json");
     if reader == Reader::Same && settings.exists() {
-        ro(&mut a, &settings, &settings);
+        plan.push(ro(same_place(&settings)));
     }
-    a.extend(["--bind".into(), s(&round_home), s(&round_home)]);
-    // The reader's login, each a file of the person's, bound into the round's home.
+    plan.push(rw(same_place(&round_home)));
+    form.place_logins(reader, home.as_deref(), &round_home, &mut plan)?;
+    let mut c = Command::new(boundary);
+    c.current_dir(&snap.tree);
+    match form {
+        Form::Bubblewrap => {
+            c.args([
+                "--unshare-pid",
+                "--unshare-ipc",
+                "--unshare-uts",
+                "--die-with-parent",
+                "--new-session",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+            ])
+            .args(bubblewrap(&plan))
+            .arg("--chdir")
+            .arg(&snap.tree)
+            .arg("--")
+            .arg(program)
+            .env("HOME", &round_home)
+            .env("TMPDIR", &scratch);
+            for v in [
+                "CODEX_HOME",
+                "CLAUDE_CONFIG_DIR",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_STATE_HOME",
+                "XDG_CACHE_HOME",
+            ] {
+                c.env_remove(v);
+            }
+        }
+        Form::Seatbelt => {
+            c.arg("-p")
+                .arg(seatbelt::profile(program, home.as_deref(), &plan)?)
+                .arg(program)
+                .env_clear()
+                .envs(seatbelt::environment(
+                    std::env::vars_os(),
+                    &round_home,
+                    &scratch,
+                ));
+        }
+    }
+    Ok(c)
+}
+
+/// The person's own login files of `reader`, bound into the round's home (bubblewrap).
+fn bind_logins(
+    reader: Reader,
+    home: Option<&Path>,
+    round_home: &Path,
+    plan: &mut Vec<Mount>,
+) -> Result<(), String> {
     let logins: Vec<(PathBuf, &str, bool)> = match reader {
-        Reader::Other => config_dir("CODEX_HOME", home.as_deref(), ".codex")
+        Reader::Other => config_dir("CODEX_HOME", home, ".codex")
             .map(|d| {
                 vec![
                     (d.join("auth.json"), ".codex/auth.json", true),
@@ -2582,7 +2881,7 @@ fn bounded_reader_at(
                 ]
             })
             .unwrap_or_default(),
-        Reader::Same => config_dir("CLAUDE_CONFIG_DIR", home.as_deref(), ".claude")
+        Reader::Same => config_dir("CLAUDE_CONFIG_DIR", home, ".claude")
             .map(|d| {
                 vec![(
                     d.join(".credentials.json"),
@@ -2596,27 +2895,232 @@ fn bounded_reader_at(
         if !src.is_file() {
             continue;
         }
-        let dst = place_login(&round_home, rel)?;
-        let opt = if rw { "--bind" } else { "--ro-bind" };
-        a.extend([opt.into(), s(&src), s(&dst)]);
+        let (from, to) = (src, place_login(round_home, rel)?);
+        plan.push(if rw {
+            Mount::ReadWrite { from, to }
+        } else {
+            Mount::ReadOnly { from, to }
+        });
     }
-    a.extend(["--chdir".into(), s(&snap.tree), "--".into(), s(program)]);
-    let mut c = Command::new(boundary);
-    c.current_dir(&snap.tree)
-        .args(a)
-        .env("HOME", &round_home)
-        .env("TMPDIR", &scratch);
-    for v in [
-        "CODEX_HOME",
-        "CLAUDE_CONFIG_DIR",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-        "XDG_CACHE_HOME",
-    ] {
-        c.env_remove(v);
+    Ok(())
+}
+
+/// The boundary on macOS (Issue 1748): a Seatbelt profile that denies by default. What it rests on
+/// was measured on one Mac (Intel, macOS 26.7.5), not on Apple silicon.
+#[doc(hidden)]
+pub mod seatbelt {
+    use super::{Mount, program_files, real};
+    use std::ffi::OsString;
+    use std::path::{Component, Path, PathBuf};
+
+    /// The system folders a reader reads whole. Not `/usr` and `/System`: `/System/Volumes/Data`
+    /// is the home again, and `/usr/local` can be the person's own.
+    pub const SYSTEM: [&str; 16] = [
+        "/usr/bin",
+        "/usr/lib",
+        "/usr/libexec",
+        "/usr/sbin",
+        "/usr/share",
+        "/bin",
+        "/sbin",
+        "/System/Library",
+        "/System/Cryptexes",
+        "/System/Volumes/Preboot/Cryptexes",
+        "/Library/Apple",
+        "/Library/Developer/CommandLineTools",
+        "/private/etc",
+        "/private/var/db/timezone",
+        "/private/var/db/dyld",
+        "/private/var/select",
+    ];
+
+    /// The rules of every round: those of the profile a real Claude reader worked in. The sysctl
+    /// names are there so that a reader is given no more of the machine than it was measured with.
+    /// They do NOT keep the arguments and environment of the person's other processes from it: no
+    /// sysctl rule did (`docs/threat-model.md`).
+    const RULES: &str = r#"(allow process-exec) (allow process-fork)
+(allow signal (target same-sandbox)) (allow process-info* (target same-sandbox))
+(allow file-read* (subpath "/dev/fd") (literal "/") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom"))
+(allow file-write* (literal "/dev/null"))
+(allow file-read-metadata (literal "/etc") (literal "/tmp") (literal "/var") (literal "/private") (literal "/private/var"))
+(allow mach-lookup (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent") (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.notification_center") (global-name "com.apple.system.logger") (global-name "com.apple.logd") (global-name "com.apple.bsd.dirhelper"))
+(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "machdep.") (sysctl-name-prefix "kern.os") (sysctl-name "kern.version") (sysctl-name "kern.hostname") (sysctl-name "kern.argmax") (sysctl-name "kern.maxproc") (sysctl-name "kern.maxfiles") (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.ngroups") (sysctl-name "kern.boottime") (sysctl-name "kern.usrstack64") (sysctl-name "kern.secure_kernel") (sysctl-name "kern.iossupportversion") (sysctl-name "kern.willshutdown") (sysctl-name "vm.loadavg") (sysctl-name "sysctl.proc_cputype"))
+(allow network-outbound (remote tcp "*:443") (literal "/private/var/run/mDNSResponder"))
+(allow system-socket)
+"#;
+
+    /// The profile's fixed part.
+    pub fn fixed() -> String {
+        let folders: String = SYSTEM
+            .iter()
+            .map(|d| format!(" (subpath \"{d}\")"))
+            .collect();
+        format!("(version 1)\n(deny default)\n(allow file-read*{folders})\n{RULES}")
     }
-    Ok(c)
+
+    /// `p` in a profile's quotes. One that would need an escape is refused, not escaped.
+    fn quoted(p: &Path) -> Result<String, String> {
+        let bad = |why: &str| {
+            Err(format!(
+                "{}: {why}, which makiba does not write in a sandbox profile",
+                p.display()
+            ))
+        };
+        match p.to_str() {
+            None => bad("its path is not UTF-8"),
+            Some(s) if !p.is_absolute() => bad(&format!("{s} is not an absolute path")),
+            Some(s) if s.chars().any(|c| c == '"' || c == '\\' || c.is_control()) => {
+                bad("its path has a quote, a backslash or a control character")
+            }
+            Some(s) => Ok(format!("\"{s}\"")),
+        }
+    }
+
+    /// Every link met on the way to `p`, each by its real place, and the place it ends at.
+    /// Seatbelt judges a path by where it really lies, and following a link reads the link.
+    fn way(p: &Path) -> Result<(Vec<PathBuf>, PathBuf), String> {
+        let mut links: Vec<PathBuf> = vec![];
+        let mut at = PathBuf::from("/");
+        // The parts still to walk, the next one last.
+        let parts = |p: &Path| -> Vec<OsString> {
+            p.components()
+                .rev()
+                .filter(|c| matches!(c, Component::Normal(_) | Component::ParentDir))
+                .map(|c| c.as_os_str().to_owned())
+                .collect()
+        };
+        let mut left = parts(p);
+        let mut followed = 0;
+        while let Some(part) = left.pop() {
+            if part == ".." {
+                at.pop();
+                continue;
+            }
+            let next = at.join(&part);
+            let Ok(to) = std::fs::read_link(&next) else {
+                at = next;
+                continue;
+            };
+            followed += 1;
+            if followed > 40 {
+                return Err(format!("{}: too many links", p.display()));
+            }
+            if !links.contains(&next) {
+                links.push(next);
+            }
+            if to.is_absolute() {
+                at = PathBuf::from("/");
+            }
+            left.extend(parts(&to));
+        }
+        Ok((links, at))
+    }
+
+    /// The metadata, not the list, of each folder above `p`.
+    fn above(p: &Path, out: &mut String) -> Result<(), String> {
+        for d in p.ancestors().skip(1).filter(|d| d.parent().is_some()) {
+            let line = format!("(allow file-read-metadata (literal {}))\n", quoted(d)?);
+            if !out.contains(&line) {
+                out.push_str(&line);
+            }
+        }
+        Ok(())
+    }
+
+    /// The links on the way to `p`; answers where it ends.
+    fn follow(p: &Path, out: &mut String) -> Result<PathBuf, String> {
+        quoted(p)?;
+        let (links, end) = way(p)?;
+        for l in &links {
+            above(l, out)?;
+            out.push_str(&format!("(allow file-read* (literal {}))\n", quoted(l)?));
+        }
+        above(&end, out)?;
+        Ok(end)
+    }
+
+    /// The profile of a reader `program` under the plan `mounts`: the fixed rules, then every link
+    /// on the way to the program's files, then the plan in its order (in a profile the last rule
+    /// that matches holds). An error, on which no reader runs: a mount shown at another place than
+    /// its own, which Seatbelt cannot do; a path `quoted` refuses; a home in a system folder.
+    pub fn profile(
+        program: &Path,
+        home: Option<&Path>,
+        mounts: &[Mount],
+    ) -> Result<String, String> {
+        if let Some(h) = home
+            && [h.to_path_buf(), real(h)]
+                .iter()
+                .any(|h| SYSTEM.iter().any(|d| h.starts_with(d)))
+        {
+            return Err(format!(
+                "the home {} lies in a system folder, which the reader reads whole",
+                h.display()
+            ));
+        }
+        let mut out = fixed();
+        for f in program_files(program) {
+            follow(&f, &mut out)?;
+        }
+        for m in mounts {
+            match m {
+                Mount::ReadOnly { from, to } | Mount::ReadWrite { from, to } => {
+                    if from != to {
+                        return Err(format!(
+                            "{} cannot be shown at {}: a sandbox profile shows a file only at its \
+                             own place",
+                            from.display(),
+                            to.display()
+                        ));
+                    }
+                    // The system folders are in the fixed rules.
+                    if SYSTEM.iter().any(|d| Path::new(d) == to) {
+                        continue;
+                    }
+                    let end = follow(to, &mut out)?;
+                    let verbs = if matches!(m, Mount::ReadWrite { .. }) {
+                        "file-read* file-write*"
+                    } else {
+                        "file-read*"
+                    };
+                    let whole = if end.is_dir() { "subpath" } else { "literal" };
+                    out.push_str(&format!("(allow {verbs} ({whole} {}))\n", quoted(&end)?));
+                }
+                Mount::Link { at, .. } => {
+                    follow(at, &mut out)?;
+                }
+                Mount::HiddenFolder(at) | Mount::HiddenFile(at) => {
+                    out.push_str(&format!(
+                        "(deny file-read* file-write* (subpath {}))\n",
+                        quoted(&real(at))?
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The whole environment of a reader, out of makibad's `own`: its `PATH`, which a reader
+    /// installed as a script needs, and the round's own places. Nothing else of the person's shell
+    /// reaches the reader, a sign-in or another secret in it included.
+    pub fn environment(
+        own: impl IntoIterator<Item = (OsString, OsString)>,
+        round_home: &Path,
+        scratch: &Path,
+    ) -> Vec<(OsString, OsString)> {
+        let mut out: Vec<(OsString, OsString)> =
+            own.into_iter().filter(|(k, _)| k == "PATH").collect();
+        for (k, v) in [
+            ("HOME", round_home.as_os_str()),
+            ("TMPDIR", scratch.as_os_str()),
+            ("CLAUDE_CODE_TMPDIR", scratch.as_os_str()),
+            ("DISABLE_AUTOUPDATER", "1".as_ref()),
+            ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1".as_ref()),
+        ] {
+            out.push((k.into(), v.to_owned()));
+        }
+        out
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2960,23 +3464,31 @@ fn reading(
         },
         Err(why) => why.clone(),
     };
-    let Some(same) = &plan.same else {
-        let a = Answer {
-            established: false,
-            reader: "none".into(),
-            fallback_reason: None,
-            reason: Some(fallback_reason),
-            findings: None,
-            text: String::new(),
-            tests: None,
-            same_checks: None,
-            adds_words: None,
-            unavailable: false,
-            attempts: 1,
-            cut: false,
-            usage: Vec::new(),
-        };
-        return withheld(a, &places.state_db);
+    let usable = match (&plan.same, &plan.login) {
+        (Some(same), Ok(())) => Ok(same),
+        (Some(_), Err(why)) => Err(format!("{fallback_reason}; {why}")),
+        (None, _) => Err(fallback_reason.clone()),
+    };
+    let same = match usable {
+        Ok(same) => same,
+        Err(why) => {
+            let a = Answer {
+                established: false,
+                reader: "none".into(),
+                fallback_reason: None,
+                reason: Some(why),
+                findings: None,
+                text: String::new(),
+                tests: None,
+                same_checks: None,
+                adds_words: None,
+                unavailable: false,
+                attempts: 1,
+                cut: false,
+                usage: Vec::new(),
+            };
+            return withheld(a, &places.state_db);
+        }
     };
     // A fresh session that could not review either (it could not start, or failed before it read
     // anything) leaves the pass one whose reader was unavailable when codex's model was: the round
@@ -3036,6 +3548,7 @@ pub fn secret_in(text: &str) -> Option<String> {
         crate::cli::person_key_path(),
         crate::cli::gate_key_path(),
         crate::cli::operator_key_path(),
+        crate::cli::reader_token_path(),
     ]
     .iter()
     .filter_map(|p| std::fs::read_to_string(p).ok())
@@ -3114,6 +3627,34 @@ fn bounded_text(text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 1748: a session that ends in error with the subtype `success` says its text.
+    #[test]
+    fn a_session_error_without_a_kind_says_its_text() {
+        let targets = Targets {
+            tree: PathBuf::from("/nowhere"),
+            files: vec![],
+        };
+        let said = |subtype: &str, text: &str| {
+            let v = json!({"type": "result", "subtype": subtype, "is_error": true, "result": text});
+            read_same(&v.to_string(), &targets).error.unwrap()
+        };
+        let head = "the session ended in error: ";
+        assert_eq!(
+            said("success", "\nsign-in refused\nmore"),
+            format!("{head}sign-in refused")
+        );
+        assert_eq!(said("success", ""), format!("{head}it gave no reason"));
+        assert_eq!(
+            said("error_during_execution", "x"),
+            format!("{head}error_during_execution")
+        );
+        assert_eq!(
+            said("success", &"a".repeat(900)).len(),
+            head.len() + 300,
+            "bounded"
+        );
+    }
 
     /// Issue 2431: a short round on comments of code asks its reader about a line read through
     /// code defined elsewhere; one on word files alone does not.

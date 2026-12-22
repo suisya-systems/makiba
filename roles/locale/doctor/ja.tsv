@@ -27,7 +27,7 @@ command_line_tools	/usr/bin の {x} は、Apple の Command Line Tools を入れ
 command_line_tools.fix	次を実行してから、makiba up を実行してください: xcode-select --install
 seatbelt	ここではサンドボックス（Seatbelt、/usr/bin/sandbox-exec）が起動できないため、窓口とワーカーが起動できません。
 seatbelt.fix	次が成功する必要があります: {x}
-reader_boundary_mac	macOS ではまだ使えません: 読み手の境界（レビュー読み手の読み取り制限）は Linux の bubblewrap でのみ起動するため、makiba のレビュー読み手はここでは動きません。
+reader_boundary_mac	macOS ではまだ使えません: レビュー読み手としての codex。代わりに新しい Claude のセッションがレビューします。これには claude setup-token で作ったトークンが必要です。person.key と同じフォルダの reader.token（既定は ~/.config/makiba/reader.token）に、あなただけが読める形で置いてください。トークンがないと、ここではレビューが動きません。
 runtime	XDG_RUNTIME_DIR が設定されていないため、makibad が起動できません。
 runtime_open	XDG_RUNTIME_DIR が、あなただけが読めるフォルダではありません: {x}
 runtime.fix	次のページの 1 のとおりに設定してください: {url}

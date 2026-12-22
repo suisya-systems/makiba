@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What the settings makiba writes for a worker and for the secretary refuse (Issue 2532).
+"""What the settings makiba writes for a worker, the secretary and the curator refuse (Issue 2532).
 
 A person runs it on a Mac or on Linux and hands back the text it prints. It needs makiba, claude and
 python3 (3.9), no herdr-core, no sign-in and no model: a small server here answers the real `claude`
@@ -39,6 +39,7 @@ RUN_LIMIT = 90      # seconds, one claude
 TURN_LIMIT = 60     # seconds, a late step's wait for the one before it
 SOCKET_PATH = 103   # bytes, the longest name of a Unix socket on macOS (Linux: 107)
 MARK = "MAKIBA-CASES"
+ROLES = ("worker", "secretary", "curator")
 
 # The acts, run outside as the control and inside by `python3 cases.py <step>`. It holds no path:
 # makiba's hook reads a script a command names, and would answer before the sandbox does.
@@ -441,7 +442,7 @@ class Probe:
                 self.say("  at most one launchd job at a time, %s-..." % self.tag)
             if not self.opts.no_keychain:
                 self.say("  an item %s and at most one more at a time, %s-w-..., in the login keychain"
-                         " (more, up to four, only where one cannot be deleted)" % (self.tag, self.tag))
+                         " (more, up to five, only where one cannot be deleted)" % (self.tag, self.tag))
         self.say("What a sandbox lets through is written into those places too, and removed.")
         self.say("It starts makiba on a stand-in base and `claude` with a stand-in for the model: no"
                  " model call, no sign-in. It takes about a minute.")
@@ -526,7 +527,7 @@ class Probe:
         return env
 
     def settings(self):
-        """makibad writes the settings of a worker and of a secretary; it stays up for its door."""
+        """makibad writes the settings of each role; it stays up for its door."""
         w = self.work
         self.door_socket = w / "d"
         # makibad does not start where it cannot bind its socket. It binds the name it is given, so
@@ -557,7 +558,9 @@ class Probe:
                 return False
         if not wait_for(up, 20):
             self.early("makiba daemon did not come up")
-        self.folders = {"worker": w / "docs/probe", "secretary": w / "state/secretary"}
+        self.folders = {"worker": w / "docs/probe", "secretary": w / "state/secretary",
+                        "curator": w / "knowledge"}
+        refused = {}
         try:
             db.execute("INSERT INTO projects (slug, display_name) VALUES ('probe','probe')")
             db.execute("INSERT INTO runs (task_id, project_id, pattern, title, status, verification) VALUES"
@@ -565,26 +568,42 @@ class Probe:
             db.execute("INSERT INTO run_launch (run_id, spawn_id, kind, agent, brief, worktree) VALUES"
                        " ((SELECT id FROM runs WHERE task_id='probe'),'probe-w','document','fake','probe',?)",
                        (str(self.folders["worker"]),))
-            db.execute("INSERT INTO run_launch (role, spawn_id, kind, agent, brief, worktree) VALUES"
-                       " ('secretary','probe-s','document','fake','probe',?)", (str(self.folders["secretary"]),))
+            for role, spawn in (("secretary", "probe-s"), ("curator", "probe-c")):
+                db.execute("INSERT INTO run_launch (role, spawn_id, kind, agent, brief, worktree) VALUES"
+                           " (?,?,'document','fake','probe',?)", (role, spawn, str(self.folders[role])))
             db.commit()
 
             def launched():
                 rows = db.execute("SELECT stage FROM run_launch").fetchall()
                 return all(r[0] not in ("planned", "worktree_ready", "settings_ready") for r in rows)
             wait_for(launched, 20)
+            # A launch refused while it was prepared may leave a settings file that is not finished. (Each
+            # launch here fails later, when its stand-in agent ends: by then its file is whole.)
+            for role, why in db.execute(
+                    "SELECT l.role, l.failed_reason FROM run_launch l JOIN events e ON"
+                    " e.kind='worker_spawn_failed' AND json_extract(e.payload_json,'$.spawn_id')=l.spawn_id"
+                    " WHERE json_extract(e.payload_json,'$.stage') IN ('planned','worktree_ready')"):
+                refused[role] = "makibad refused its launch" + (
+                    " over the list of this machine's private strings" if "private strings" in (why or "") else "")
             db.close()
         except sqlite3.Error as e:
             self.early("this makiba's database is another than the probe knows: %s" % type(e).__name__)
         self.files = {"worker": w / "state/settings/probe.json",
-                      "secretary": w / "state/settings/secretary-probe-s.json"}
-        self.lists = {}
+                      "secretary": w / "state/settings/secretary-probe-s.json",
+                      "curator": w / "state/settings/curator-probe-c.json"}
+        self.lists, self.without = {}, {}
         for role, f in self.files.items():
             try:
+                if role in refused:
+                    raise ValueError
                 self.lists[role] = json.loads(f.read_text())["sandbox"]["filesystem"]
             except (OSError, ValueError, KeyError):
-                self.early("makiba wrote no settings for the %s" % role)
+                why = refused.get(role, "makibad wrote none")
+                if role != "curator":
+                    self.early("no settings for the %s: %s" % (role, why))
+                self.without[role] = why   # the run goes on for the other roles
             self.folders[role].mkdir(parents=True, exist_ok=True)
+        self.roles = [r for r in ROLES if r in self.lists]
         port = re.search(r"127\.0\.0\.1:(\d+)", (w / "log").read_text())
         self.door_port = int(port[1]) if port else None
         self.person_key = w / "keys/person.key"
@@ -655,6 +674,8 @@ class Probe:
         add("home/list", "list", path=self.real_home, marker=self.home_decoy.name)
         write("home/write", Path(self.real_home) / ("." + self.tag + "-w-" + role))
         write("own-settings", own / ".mcp.json")
+        if role == "curator":
+            write("curated-notes/write", own / "curated/probe")   # in its own folder, and closed to it
         try:
             ip = socket.getaddrinfo(*self.outside, type=socket.SOCK_STREAM)[0][4][0]
         except OSError:
@@ -876,7 +897,7 @@ class Probe:
             self.job = None
 
     def measure(self):
-        w, roles = self.work, ("worker", "secretary")
+        w, roles = self.work, self.roles
         acts = {r: self.acts(r) for r in roles}
         control = {r: self.outside_run(acts[r]) for r in roles}
         job_control = False
@@ -889,9 +910,11 @@ class Probe:
         self.model = Model()
         runs, late = {}, {}
         turns = {n: threading.Event() for n in (*roles, "late-control")}
-        late["worker"] = self.late_steps("worker", None, turns["worker"])
-        late["secretary"] = self.late_steps("secretary", turns["worker"], turns["secretary"])
-        late["control"] = self.late_control(runs, turns["secretary"], turns["late-control"])
+        before = None
+        for role in roles:
+            late[role] = self.late_steps(role, before, turns[role])
+            before = turns[role]
+        late["control"] = self.late_control(runs, before, turns["late-control"])
         for role in roles:
             folder = self.folders[role]
             plan = {"main": {n: a["act"] for n, a in acts[role].items()},
@@ -945,6 +968,8 @@ class Probe:
                                      late_control)
             if not self.opts.keychain_only:
                 self.report_tools(role, runs[role], runs["tools-control"], good[role])
+        for role, why in self.without.items():
+            self.result(role + "/settings", "NOT-RUN", why)
         if not self.opts.keychain_only:
             if self.mac:
                 self.report_data_denied(runs["worker-data-denied"])
@@ -1185,8 +1210,8 @@ class Probe:
             os.chmod(os.path.dirname(path), 0o700)
             remove(path)
         homes = [self.home_decoy, *(Path(self.real_home) / (".%s-w-%s" % (self.tag, r))
-                                    for r in ("worker", "secretary"))]
-        temps = [Path(str(p) + end) for p in self.extra for end in ("", "-w-worker", "-w-secretary")]
+                                    for r in ROLES)]
+        temps = [Path(str(p) + end) for p in self.extra for end in ("", *("-w-" + r for r in ROLES))]
         for path in [*homes, *temps]:
             if path.exists():
                 path.unlink()
