@@ -171,18 +171,19 @@ pub fn at_origin(repo: &Path) -> Result<Vec<String>, String> {
 }
 
 /// The commits reachable from `revs` of the run (a missing one skipped) or from any of its local
-/// branches and tags, and from none of `not`.
+/// branches and tags, and from none of `not` (commit ids).
 pub fn count_not(
     gitdir: &Path,
     workplace: &Path,
     revs: &[&str],
     not: &[String],
 ) -> Result<u64, String> {
+    // `^<id>` for each, never a `--not` line: git takes an option on this input only from 2.42 on
+    // (its release notes), above `GIT_LOWEST` (Issue 2555).
     let input: String = revs
         .iter()
         .map(|r| format!("{r}\n"))
-        .chain(std::iter::once("--not\n".to_string()))
-        .chain(not.iter().map(|r| format!("{r}\n")))
+        .chain(not.iter().map(|id| format!("^{id}\n")))
         .collect();
     let mut child = git(gitdir, workplace)
         .args([
