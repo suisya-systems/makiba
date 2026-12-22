@@ -213,6 +213,37 @@ pub(crate) fn check_git() -> Result<(), Failure> {
     }
 }
 
+/// Issue 2616: on macOS an agent whose sandbox cannot start goes on, so nothing is started there
+/// where none starts.
+pub(crate) fn check_sandbox() -> Result<(), Failure> {
+    sandbox_judged(
+        crate::agents::SandboxTrial::here().as_ref(),
+        &daemon::state_dir(),
+    )
+}
+
+/// The refusal when `trial` starts no sandbox, in the conversation language of the organization in
+/// `dir`, else this environment's. `denied`: the person acts on it at once, so no failure is
+/// recorded.
+pub fn sandbox_judged(
+    trial: Option<&crate::agents::SandboxTrial>,
+    dir: &Path,
+) -> Result<(), (ErrorKind, String)> {
+    let Some(trial) = trial.filter(|t| t.refused().is_some()) else {
+        return Ok(());
+    };
+    let lang = read_only(dir)
+        .and_then(|c| daemon::language::conversation_language(&c).ok())
+        .unwrap_or_else(daemon::language::environment_language);
+    let words = crate::words::Words::doctor(lang.as_deref().unwrap_or("en"));
+    let said = [
+        words.get("seatbelt"),
+        words.fill("seatbelt.fix", &[("x", trial.line())]),
+        words.get("seatbelt_up"),
+    ];
+    Err((ErrorKind::Denied, said.join("\n")))
+}
+
 /// Issue 1919: `makibad` needs a place for its door (`$MAKIBA_DOOR`, else under
 /// `$XDG_RUNTIME_DIR`; an empty value counts as unset). Without one, `makiba <verb>` is refused
 /// here, before the base is started or stopped: a start that only `makibad` then refuses leaves
@@ -611,6 +642,7 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
     check_state_folder()?;
     check_claude()?;
     check_git()?;
+    check_sandbox()?;
     check_door_place("up")?;
     // Issue 1459: said, not refused: Claude Code's settings may name the programs' paths.
     if let Some(line) = crate::agents::sandbox_missing() {

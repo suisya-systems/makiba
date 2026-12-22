@@ -549,6 +549,7 @@ fn preflight() -> Result<(), Failure> {
     }
     crate::up::check_claude()?;
     crate::up::check_git()?;
+    crate::up::check_sandbox()?;
     let db = crate::daemon::state_dir().join("state.db");
     let ledger: i64 = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .and_then(|c| {

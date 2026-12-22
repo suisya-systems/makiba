@@ -201,25 +201,48 @@ pub struct Programs {
 }
 
 /// The boundary program of this system, when the person names none (Issue 1748).
+/// Issue 2533: the local judgement of declared tests (push.rs) runs in the same.
 #[cfg(target_os = "macos")]
-const BOUNDARY: &str = "/usr/bin/sandbox-exec";
+pub(super) const BOUNDARY: &str = "/usr/bin/sandbox-exec";
 #[cfg(not(target_os = "macos"))]
-const BOUNDARY: &str = "bwrap";
+pub(super) const BOUNDARY: &str = "bwrap";
 
 /// The two forms of boundary (Issue 1748). Every fact that differs between them is a method here
 /// or a function of `seatbelt`'s, so that no caller asks which system it runs on. The form follows
 /// from the program, not from the system: a stand-in that reads bubblewrap's arguments still does
 /// on macOS, and the Seatbelt form is tested on Linux.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Form {
+pub(super) enum Form {
     /// bubblewrap: namespaces and mounts.
     Bubblewrap,
     /// macOS's `sandbox-exec`: a Seatbelt profile (`seatbelt`).
     Seatbelt,
 }
 
+/// What a local judgement of declared tests (push.rs, Issue 2001) asks of its boundary, in either
+/// form (Issue 2533).
+pub(super) struct Judgement<'a> {
+    pub(super) boundary: &'a Path,
+    /// The run's folder, the one place it may write: `home`, `tmp` and `cargo` are in it, and
+    /// `repo`, where it starts.
+    pub(super) scratch: &'a Path,
+    pub(super) repo: &'a Path,
+    pub(super) home: &'a Path,
+    pub(super) tmp: &'a Path,
+    pub(super) cargo: &'a Path,
+    pub(super) bash: &'a Path,
+    /// The programs whose folders are given, `bash` among them.
+    pub(super) programs: &'a [PathBuf],
+    pub(super) person: Option<&'a Path>,
+    pub(super) deny: &'a [PathBuf],
+    /// More that is given read-only, each (source, destination).
+    pub(super) extra: &'a [(PathBuf, PathBuf)],
+    /// What bash is given.
+    pub(super) args: &'a [String],
+}
+
 impl Form {
-    fn of(boundary: &Path) -> Form {
+    pub(super) fn of(boundary: &Path) -> Form {
         if boundary.file_name().is_some_and(|n| n == "sandbox-exec") {
             Form::Seatbelt
         } else {
@@ -310,6 +333,151 @@ impl Form {
                 let at = place_new(round_home, ".claude/.credentials.json", 0o600)?;
                 std::fs::write(&at, sign_in_file(&token))
                     .map_err(|e| format!("{}: {e}", at.display()))
+            }
+        }
+    }
+
+    /// The command that starts the checker of a local judgement in this boundary, with no network
+    /// and an environment of its own (`PATH`, the run's folders, what a build needs); the caller
+    /// adds the toolchains' variables.
+    pub(super) fn judgement(self, j: &Judgement) -> Result<Command, String> {
+        let mut c = Command::new(j.boundary);
+        c.current_dir(j.repo).env_clear();
+        let path = std::env::var_os("PATH");
+        match self {
+            Form::Bubblewrap => {
+                c.args([
+                    "--unshare-net",
+                    "--unshare-pid",
+                    "--unshare-ipc",
+                    "--unshare-uts",
+                    "--die-with-parent",
+                    "--new-session",
+                    "--proc",
+                    "/proc",
+                    "--dev",
+                    "/dev",
+                    "--tmpfs",
+                    "/tmp",
+                ])
+                .args(plan_mounts(&MountPlan {
+                    system: &SYSTEM.map(Path::new),
+                    programs: j.programs,
+                    home: j.person,
+                    deny: j.deny,
+                    writable: Some(j.scratch),
+                    extra: j.extra,
+                })?)
+                .arg("--chdir")
+                .arg(j.repo)
+                .arg("--")
+                .env("LANG", "C.UTF-8");
+                if let Some(path) = path {
+                    c.env("PATH", path);
+                }
+            }
+            Form::Seatbelt => {
+                let tools = seatbelt::toolchains(j.person, j.deny);
+                let mut system: Vec<&Path> = seatbelt::SYSTEM.iter().map(Path::new).collect();
+                system.extend(tools.system.iter().map(PathBuf::as_path));
+                let deny = [j.deny, &tools.hidden].concat();
+                let mut extra = j.extra.to_vec();
+                extra.extend(tools.given.iter().map(|g| (g.clone(), g.clone())));
+                let plan = mounts(
+                    &MountPlan {
+                        system: &system,
+                        programs: j.programs,
+                        home: j.person,
+                        deny: &deny,
+                        writable: Some(j.scratch),
+                        extra: &extra,
+                    },
+                    false,
+                )?;
+                c.arg("-p")
+                    .arg(seatbelt::judge_profile(
+                        j.programs, &system, j.person, j.scratch, &plan,
+                    )?)
+                    .env("LANG", "en_US.UTF-8")
+                    // A system configuration of git's may lie in a place not given.
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("PATH", tools.path(path.as_deref())?)
+                    .envs(tools.env);
+            }
+        }
+        c.arg(j.bash)
+            .args(j.args)
+            .env("HOME", j.home)
+            .env("TMPDIR", j.tmp)
+            .env("CARGO_HOME", j.cargo)
+            .env("CARGO_NET_OFFLINE", "true");
+        Ok(c)
+    }
+
+    /// The Cargo cache `from` shown to a local judgement as `at`, in its folder: the mount asked
+    /// for. A sandbox profile shows a file only at its own place, so there `at` is a link to it.
+    pub(super) fn cargo_cache(self, from: &Path, at: &Path) -> Result<(PathBuf, PathBuf), String> {
+        let failed = |e: std::io::Error| format!("{}: {e}", at.display());
+        match self {
+            Form::Bubblewrap => {
+                std::fs::create_dir_all(at).map_err(failed)?;
+                Ok((from.to_path_buf(), at.to_path_buf()))
+            }
+            Form::Seatbelt => {
+                std::os::unix::fs::symlink(from, at).map_err(failed)?;
+                Ok((from.to_path_buf(), from.to_path_buf()))
+            }
+        }
+    }
+
+    /// Where Python keeps the person's user packages when no `PYTHONUSERBASE` says so. On macOS
+    /// the folder of a framework build names Python's version (its documentation; not seen on a
+    /// Mac), so `python` is asked, outside the boundary.
+    pub(super) fn python_user_base(
+        self,
+        person: Option<&Path>,
+        python: Option<&Path>,
+    ) -> Option<PathBuf> {
+        match self {
+            Form::Bubblewrap => person.map(|h| h.join(".local")),
+            Form::Seatbelt => {
+                let mut c = Command::new(python?);
+                c.args(["-I", "-m", "site", "--user-base"]).current_dir("/");
+                // Its exit status says whether the folder is in use, which `-I` turns off.
+                let ran = bounded(c, None, Duration::from_secs(30)).ok()?;
+                let base = PathBuf::from(first_line(&ran.out)?);
+                base.is_absolute().then_some(base)
+            }
+        }
+    }
+
+    /// Whether what a judged run printed is kept from every agent. It is where a declared test may
+    /// read the person's other processes: the rule that refuses it was seen to on one Mac only
+    /// (`docs/threat-model.md`), and what the test printed could carry their secrets out.
+    pub(super) fn withholds_output(self) -> bool {
+        self == Form::Seatbelt
+    }
+
+    /// Whether a declared test that fails at its test commit may have failed for the boundary
+    /// alone, so that the failure proves nothing: a Seatbelt boundary has no loopback, `/tmp` or
+    /// semaphore of its own to give, as bubblewrap's has.
+    pub(super) fn may_fail_a_test(self) -> bool {
+        self == Form::Seatbelt
+    }
+
+    /// The name of a judgement's folder, and the start of the names earlier runs of the same
+    /// `name` may have left. bubblewrap ends every process with the run. In a Seatbelt boundary one
+    /// can outlive it, so no two runs get one folder.
+    pub(super) fn scratch_name(self, name: &str) -> (String, Option<String>) {
+        static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        match self {
+            Form::Bubblewrap => (name.to_string(), None),
+            Form::Seatbelt => {
+                let at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let run = RUNS.fetch_add(1, Ordering::Relaxed);
+                (format!("{name}.{at}.{run}"), Some(format!("{name}.")))
             }
         }
     }
@@ -2909,8 +3077,8 @@ fn bind_logins(
 /// was measured on one Mac (Intel, macOS 26.7.5), not on Apple silicon.
 #[doc(hidden)]
 pub mod seatbelt {
-    use super::{Mount, program_files, real};
-    use std::ffi::OsString;
+    use super::{Mount, program_files, real, too_wide};
+    use std::ffi::{OsStr, OsString};
     use std::path::{Component, Path, PathBuf};
 
     /// The system folders a reader reads whole. Not `/usr` and `/System`: `/System/Volumes/Data`
@@ -2934,28 +3102,56 @@ pub mod seatbelt {
         "/private/var/select",
     ];
 
-    /// The rules of every round: those of the profile a real Claude reader worked in. The sysctl
-    /// names are there so that a reader is given no more of the machine than it was measured with.
-    /// They do NOT keep the arguments and environment of the person's other processes from it: no
-    /// sysctl rule did (`docs/threat-model.md`).
-    const RULES: &str = r#"(allow process-exec) (allow process-fork)
-(allow signal (target same-sandbox)) (allow process-info* (target same-sandbox))
+    /// The rules of every round, in parts: those of the profile a real Claude reader worked in. A
+    /// local judgement (`judge_profile`) has `PROCESS`, `DEVICES` and `SYSCTL` of them.
+    const PROCESS: &str = r#"(allow process-exec) (allow process-fork)
+(allow signal (target same-sandbox)) (allow process-info* (target same-sandbox))"#;
+
+    /// Keeps the arguments and environment of the person's other processes from a reader (Issue
+    /// 2634), on the line of the allow before it. Seen on one Mac (Intel i9-9880H, macOS 26.7.5),
+    /// not on Apple silicon: a program in the profile was refused them and still shown the
+    /// sandbox's own processes. Not `(target others)`: there that showed it every process of its
+    /// own process group.
+    const READER_OTHERS: &str = " (deny process-info*)";
+
+    const DEVICES: &str = r#"
 (allow file-read* (subpath "/dev/fd") (literal "/") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom"))
 (allow file-write* (literal "/dev/null"))
 (allow file-read-metadata (literal "/etc") (literal "/tmp") (literal "/var") (literal "/private") (literal "/private/var"))
-(allow mach-lookup (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent") (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.notification_center") (global-name "com.apple.system.logger") (global-name "com.apple.logd") (global-name "com.apple.bsd.dirhelper"))
-(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "machdep.") (sysctl-name-prefix "kern.os") (sysctl-name "kern.version") (sysctl-name "kern.hostname") (sysctl-name "kern.argmax") (sysctl-name "kern.maxproc") (sysctl-name "kern.maxfiles") (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.ngroups") (sysctl-name "kern.boottime") (sysctl-name "kern.usrstack64") (sysctl-name "kern.secure_kernel") (sysctl-name "kern.iossupportversion") (sysctl-name "kern.willshutdown") (sysctl-name "vm.loadavg") (sysctl-name "sysctl.proc_cputype"))
-(allow network-outbound (remote tcp "*:443") (literal "/private/var/run/mDNSResponder"))
+"#;
+
+    /// The system's services a reader may ask.
+    const READER_SERVICES: &str = r#"(allow mach-lookup (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent") (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.notification_center") (global-name "com.apple.system.logger") (global-name "com.apple.logd") (global-name "com.apple.bsd.dirhelper"))
+"#;
+
+    /// Those a local judgement may ask (Issue 2533): not `trustd`, which can fetch an address that
+    /// a certificate names (read in its documentation, not measured), so that nothing goes out.
+    const JUDGE_SERVICES: &str = r#"(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.notification_center") (global-name "com.apple.system.logger") (global-name "com.apple.logd") (global-name "com.apple.bsd.dirhelper"))
+"#;
+
+    /// The sysctl names are there so that a reader is given no more of the machine than it was
+    /// measured with. They do NOT keep the arguments and environment of the person's other
+    /// processes from it: no sysctl rule did (`docs/threat-model.md`); `READER_OTHERS` does.
+    const SYSCTL: &str = r#"(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "machdep.") (sysctl-name-prefix "kern.os") (sysctl-name "kern.version") (sysctl-name "kern.hostname") (sysctl-name "kern.argmax") (sysctl-name "kern.maxproc") (sysctl-name "kern.maxfiles") (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.ngroups") (sysctl-name "kern.boottime") (sysctl-name "kern.usrstack64") (sysctl-name "kern.secure_kernel") (sysctl-name "kern.iossupportversion") (sysctl-name "kern.willshutdown") (sysctl-name "vm.loadavg") (sysctl-name "sysctl.proc_cputype"))
+"#;
+
+    /// The network a reader has: its provider, over port 443, and name lookup.
+    const READER_NETWORK: &str = r#"(allow network-outbound (remote tcp "*:443") (literal "/private/var/run/mDNSResponder"))
 (allow system-socket)
 "#;
 
-    /// The profile's fixed part.
-    pub fn fixed() -> String {
+    /// The start of every profile: nothing but the system's folders, read-only.
+    fn start() -> String {
         let folders: String = SYSTEM
             .iter()
             .map(|d| format!(" (subpath \"{d}\")"))
             .collect();
-        format!("(version 1)\n(deny default)\n(allow file-read*{folders})\n{RULES}")
+        format!("(version 1)\n(deny default)\n(allow file-read*{folders})\n")
+    }
+
+    /// The fixed part of a reader's profile.
+    pub fn fixed() -> String {
+        start() + PROCESS + READER_OTHERS + DEVICES + READER_SERVICES + SYSCTL + READER_NETWORK
     }
 
     /// `p` in a profile's quotes. One that would need an escape is refused, not escaped.
@@ -3048,19 +3244,55 @@ pub mod seatbelt {
         home: Option<&Path>,
         mounts: &[Mount],
     ) -> Result<String, String> {
+        let system: Vec<&Path> = SYSTEM.iter().map(Path::new).collect();
+        written(fixed(), &[program.to_path_buf()], &system, home, mounts)
+    }
+
+    /// The profile of a local judgement of declared tests (Issue 2533): `profile`'s rules less every
+    /// way to the network, for several `programs`, with the `system` folders of `toolchains` beside
+    /// `SYSTEM`. A Unix socket is the run's own only in `scratch`: that rule rests on documentation,
+    /// not on a run on a Mac. The last rule keeps the arguments and environment of the person's
+    /// other processes from a declared test: added to the reader's rules it did so on one Mac (Intel,
+    /// macOS 26.7.5), not seen on Apple silicon.
+    pub fn judge_profile(
+        programs: &[PathBuf],
+        system: &[&Path],
+        home: Option<&Path>,
+        scratch: &Path,
+        mounts: &[Mount],
+    ) -> Result<String, String> {
+        let fixed = start() + PROCESS + DEVICES + JUDGE_SERVICES + SYSCTL;
+        let mut out = written(fixed, programs, system, home, mounts)?;
+        out.push_str(&format!(
+            "(allow network-bind network-inbound network-outbound (subpath {}))\n\
+             (deny process-info* (target others))\n",
+            quoted(&real(scratch))?
+        ));
+        Ok(out)
+    }
+
+    /// What `profile` and `judge_profile` share: `out`, their fixed rules, with the rest after it.
+    fn written(
+        mut out: String,
+        programs: &[PathBuf],
+        system: &[&Path],
+        home: Option<&Path>,
+        mounts: &[Mount],
+    ) -> Result<String, String> {
         if let Some(h) = home
             && [h.to_path_buf(), real(h)]
                 .iter()
-                .any(|h| SYSTEM.iter().any(|d| h.starts_with(d)))
+                .any(|h| system.iter().any(|d| h.starts_with(d)))
         {
             return Err(format!(
-                "the home {} lies in a system folder, which the reader reads whole",
+                "the home {} lies in a system folder, which the sandbox shows whole",
                 h.display()
             ));
         }
-        let mut out = fixed();
-        for f in program_files(program) {
-            follow(&f, &mut out)?;
+        for program in programs {
+            for f in program_files(program) {
+                follow(&f, &mut out)?;
+            }
         }
         for m in mounts {
             match m {
@@ -3098,6 +3330,97 @@ pub mod seatbelt {
             }
         }
         Ok(out)
+    }
+
+    /// The toolchains of a Mac that lie elsewhere than on Linux (Issue 2533). Their places are from
+    /// documentation, not from a run on a Mac.
+    #[derive(Default)]
+    pub(super) struct Toolchains {
+        /// Given whole, as a system folder.
+        pub(super) system: Vec<PathBuf>,
+        /// Given read-only, less what is credential-named in them and `hidden`.
+        pub(super) given: Vec<PathBuf>,
+        pub(super) hidden: Vec<PathBuf>,
+        pub(super) env: Vec<(OsString, PathBuf)>,
+        /// The folders of Apple's own tools, which go before `/usr/bin` in `PATH`.
+        tools: Vec<PathBuf>,
+    }
+
+    /// Homebrew's folders and Apple's developer tools. A folder that holds the home or a denied
+    /// place is not given.
+    pub(super) fn toolchains(home: Option<&Path>, deny: &[PathBuf]) -> Toolchains {
+        let var = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        };
+        let mut out = Toolchains::default();
+        let prefixes = ["/opt/homebrew", "/usr/local"].map(PathBuf::from);
+        for prefix in var("HOMEBREW_PREFIX").into_iter().chain(prefixes) {
+            if prefix.join("bin/brew").exists()
+                && prefix.join("Cellar").is_dir()
+                && !out.given.contains(&prefix)
+                && !too_wide(&prefix, home, deny)
+            {
+                // Where its services keep their data (a database's files).
+                out.hidden.push(prefix.join("var"));
+                out.given.push(prefix);
+            }
+        }
+        let selected = [
+            "/var/db/xcode_select_link",
+            "/Library/Developer/CommandLineTools",
+            "/Applications/Xcode.app/Contents/Developer",
+        ]
+        .map(PathBuf::from);
+        let developer = var("DEVELOPER_DIR")
+            .into_iter()
+            .chain(selected)
+            .map(|d| real(&d))
+            .find(|d| d.join("usr/bin").is_dir());
+        if let Some(d) = developer {
+            // An Xcode's tools read its whole `Contents`.
+            let whole = match d.parent() {
+                Some(c) if d.ends_with("Contents/Developer") => c.to_path_buf(),
+                _ => d.clone(),
+            };
+            let shown = SYSTEM.iter().any(|s| whole.starts_with(s));
+            if shown || !too_wide(&whole, home, deny) {
+                if !shown {
+                    out.system.push(whole);
+                }
+                // `/usr/bin/git`, `python3` and `cc` only look these up, and keep a cache of it
+                // where a judgement may not write. So the tools are found before them.
+                out.tools = ["Toolchains/XcodeDefault.xctoolchain/usr/bin", "usr/bin"]
+                    .map(|b| d.join(b))
+                    .into_iter()
+                    .filter(|b| b.is_dir())
+                    .collect();
+                let sdk = [
+                    "SDKs/MacOSX.sdk",
+                    "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+                ]
+                .map(|s| d.join(s))
+                .into_iter()
+                .find(|s| s.is_dir());
+                out.env.extend(sdk.map(|s| ("SDKROOT".into(), s)));
+                out.env.push(("DEVELOPER_DIR".into(), d));
+            }
+        }
+        out
+    }
+
+    impl Toolchains {
+        /// `own`, makibad's `PATH`, with Apple's tools just before `/usr/bin` (at the end where it
+        /// is not named): what the person put before it is still found first.
+        pub(super) fn path(&self, own: Option<&OsStr>) -> Result<OsString, String> {
+            let mut dirs: Vec<PathBuf> = own.map_or(vec![], |p| std::env::split_paths(p).collect());
+            let at = dirs.iter().position(|d| d == Path::new("/usr/bin"));
+            let at = at.unwrap_or(dirs.len());
+            dirs.splice(at..at, self.tools.iter().cloned());
+            std::env::join_paths(dirs).map_err(|e| format!("PATH: {e}"))
+        }
     }
 
     /// The whole environment of a reader, out of makibad's `own`: its `PATH`, which a reader

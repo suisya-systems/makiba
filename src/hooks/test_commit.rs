@@ -33,6 +33,12 @@
 //! otherwise goes to rule 5, where the checker judges each value (a build manifest by file name
 //! that the commit adds or modifies, beside an `Acceptance-Test`).
 //!
+//! Issue 2635: a commit that passes is also read for ignored tests (`#[ignore]`) in the Rust files
+//! it declares or keeps, and a note on standard error names each and says what follows at the
+//! head (`ignored_note`). It refuses nothing. As rules 1 to 5, it is held only where git runs
+//! `commit-msg` (`git commit`): a test commit made by `git am`, a cherry-pick, a revert or a
+//! rebase's pick gets no note.
+//!
 //! Lines below git's own scissors block (its scissors line followed by its comment "Do not modify
 //! or remove the line above.", written when git opens the editor itself) are not counted, since
 //! git drops them; a scissors line written by hand cuts nothing, since git keeps it and what is
@@ -483,7 +489,120 @@ pub fn check(file: &str, message: &[u8]) -> Result<(), Refusal> {
             ),
         ));
     }
+
+    // Issue 2635: said, never refused.
+    let mut protected = declared;
+    protected.extend(
+        values_of(&parsed, crate::daemon::gate::KEPT_TRAILER)
+            .iter()
+            .map(|v| normalized(v)),
+    );
+    if let Some(note) = ignored_note(&index, &protected) {
+        eprintln!("{note}");
+    }
     Ok(())
+}
+
+/// Issue 2635: what the worker is told when a Rust file under one of `protected` (the paths the
+/// commit declares or keeps), as the index holds it, has an ignored test; `None` when none has.
+/// The acceptance check fails at a head whose declared or kept Cargo target ignores a test, and by
+/// then the file may not change. Some tests are ignored on purpose, so this is a note and the
+/// commit goes on; a file that cannot be read is named in it, never a refusal.
+fn ignored_note(index: &str, protected: &[String]) -> Option<String> {
+    let mut tests = Vec::new();
+    let mut unread = Vec::new();
+    for path in index
+        .split('\0')
+        .filter(|p| p.ends_with(".rs") && protected.iter().any(|d| under(p, d)))
+    {
+        let source = git(&["cat-file", "blob", &format!(":{path}")]).ok();
+        match source.and_then(|s| ignored_tests(&text(s))) {
+            Some(found) => tests.extend(found.into_iter().map(|(line, name)| match name {
+                Some(name) => format!("{path}:{line} ({name})"),
+                None => format!("{path}:{line}"),
+            })),
+            None => unread.push(path),
+        }
+    }
+    let mut said = Vec::new();
+    if !tests.is_empty() {
+        said.push(format!(
+            "this test commit declares or keeps a file that holds an ignored test: {}. Where Cargo builds such a test into a declared or kept target and reports it ignored, the acceptance check fails at the head, and the file cannot change once this commit is pushed. The pull request then needs the person's signed approval, which is possible only when another test of that target passes and none fails: a target whose every test is ignored cannot be approved (docs/acceptance-check.md in makiba). To avoid that, before you report the commit: git reset --soft HEAD~1, take the ignored test out into a test file this commit neither holds nor declares (it is committed later, with the change), and commit again. When the test belongs here, change nothing and say so in your report",
+            tests.join(", ")
+        ));
+    }
+    if !unread.is_empty() {
+        said.push(format!(
+            "whether {} holds an ignored test could not be read",
+            unread.join(", ")
+        ));
+    }
+    (!said.is_empty()).then(|| {
+        format!(
+            "makiba: note of hook commit-msg (nothing is refused): {}",
+            said.join("; ")
+        )
+    })
+}
+
+/// Every `#[ignore]` of the Rust source `source`, also one a `cfg_attr` gives, with its 1-based
+/// line and the name of the function it stands on when one follows. Read as tokens, so a comment
+/// or a string holding the words is none, and one inside a macro call is found. `None` when the
+/// source does not lex. Known limit: an attribute a macro makes itself is not seen.
+fn ignored_tests(source: &str) -> Option<Vec<(usize, Option<String>)>> {
+    use proc_macro2::{Delimiter, TokenStream, TokenTree};
+
+    /// Whether the attribute with these tokens inside its brackets ignores a test.
+    fn ignores(attribute: &[TokenTree]) -> bool {
+        match attribute {
+            [TokenTree::Ident(i), ..] if i == "ignore" => true,
+            [TokenTree::Ident(i), TokenTree::Group(g)] if i == "cfg_attr" => {
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                // The condition, then the attributes it gives.
+                inner
+                    .split(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ','))
+                    .skip(1)
+                    .any(ignores)
+            }
+            _ => false,
+        }
+    }
+
+    fn walk(stream: TokenStream, out: &mut Vec<(usize, Option<String>)>) {
+        let tokens: Vec<TokenTree> = stream.into_iter().collect();
+        for (i, token) in tokens.iter().enumerate() {
+            let TokenTree::Group(group) = token else {
+                continue;
+            };
+            let attribute = group.delimiter() == Delimiter::Bracket
+                && i > 0
+                && matches!(&tokens[i - 1], TokenTree::Punct(p) if p.as_char() == '#');
+            if !attribute {
+                walk(group.stream(), out);
+                continue;
+            }
+            let inner: Vec<TokenTree> = group.stream().into_iter().collect();
+            if ignores(&inner) {
+                // The item's own `fn`, before its body or the end of another item.
+                let mut rest = tokens[i + 1..].iter().take_while(|t| {
+                    !matches!(t, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace)
+                        && !matches!(t, TokenTree::Punct(p) if p.as_char() == ';')
+                });
+                let name = rest
+                    .find(|t| matches!(t, TokenTree::Ident(i) if i == "fn"))
+                    .and_then(|_| rest.next())
+                    .and_then(|t| match t {
+                        TokenTree::Ident(name) => Some(name.to_string()),
+                        _ => None,
+                    });
+                out.push((group.span_open().start().line, name));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(source.parse().ok()?, &mut out);
+    Some(out)
 }
 
 /// A commit object of the commit about to be made, referenced by no ref: the index's tree, HEAD as

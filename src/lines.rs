@@ -2098,8 +2098,8 @@ pub const SANDBOXED: &[Id] = &[
     L_K1, L_K2, L_K4, L_K5, L_K6, L_K7, L_K15, L_N1, L_N2, L_N8, L_N9, S_11, S_17, S_24,
 ];
 
-/// The Mac on which `scripts/probes/agent-sandbox-reach.py` ran, for a worker and for the
-/// secretary: [`MAC_GAPS`] rests on it. It says nothing of another processor.
+/// The Mac on which `scripts/probes/agent-sandbox-reach.py` ran, last for a worker, the secretary
+/// and the curator: [`MAC_GAPS`] rests on it. It says nothing of another processor.
 pub struct MacRun {
     pub cpu: &'static str,
     pub macos: &'static str,
@@ -2112,7 +2112,7 @@ pub const MAC_RUN: MacRun = MacRun {
     cpu: "x86_64",
     macos: "26.7.5",
     claude: "2.1.354",
-    makiba: "6ec968b",
+    makiba: "9f763b60",
 };
 
 /// Whether a line that the sandbox holds on Linux holds on macOS.
@@ -2149,7 +2149,8 @@ pub const MAC_GAPS: &[MacGap] = &[
         lines: &[L_K1, S_24],
     },
     // `failIfUnavailable`, a holder of L-K7, ended the agent on Linux and did not there. The agent's
-    // command did not run, so no other line lost its holder by it.
+    // command did not run, so no other line lost its holder by it. makiba starts no agent where no
+    // sandbox starts (`agents::SandboxTrial`, Issue 2616); one that stops starting later stays open.
     MacGap {
         key: "failed_start",
         state: OnMac::Weaker,
@@ -2164,14 +2165,6 @@ pub const MAC_GAPS: &[MacGap] = &[
         key: "gh_keychain",
         state: OnMac::NotMeasured,
         lines: &[L_K1, L_K2, S_11],
-    },
-    // Every line whose statement is not limited to a worker or to the secretary. S-17 is a step of a
-    // worker's task, and its named holder reads a worker's settings; the curator's host list is
-    // L-K7's.
-    MacGap {
-        key: "curator",
-        state: OnMac::NotMeasured,
-        lines: &[L_K1, L_K2, L_K5, L_K6, L_K7, L_K15, L_N1, L_N8],
     },
 ];
 
