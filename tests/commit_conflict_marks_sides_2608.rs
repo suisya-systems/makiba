@@ -203,6 +203,17 @@ fn a_moved_file_is_known_where_one_side_only_removed_lines() {
     assert!(said(&out).contains("moved.txt, line 2"), "{}", said(&out));
 }
 
+/// Both sides hold the same lines in another order, so neither has a line of its own.
+#[test]
+fn a_moved_file_is_known_where_the_sides_differ_in_order_alone() {
+    let r = Repo::in_conflict("", "b\n", "x\ny\n", "y\nx\n");
+    r.git(&["add", "doc.txt"]);
+    r.git(&["mv", "doc.txt", "moved.txt"]);
+    let out = r.commit();
+    assert!(!out.status.success(), "the moved file was not refused");
+    assert!(said(&out).contains("moved.txt, line 1"), "{}", said(&out));
+}
+
 /// `HEAD` holds a submodule where the other side changed a file: its commit is no text to compare
 /// with, and the resolution commits.
 #[test]

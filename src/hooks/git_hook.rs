@@ -678,9 +678,12 @@ impl Conflict {
             [merged] if self.nested => !merged.is_empty() && merged.is_subset(&new),
             [ours, theirs] => {
                 let own = [ours - theirs, theirs - ours];
+                if ours == theirs {
+                    // They differ in order alone: git wrote every line, and so must `new` hold.
+                    return !ours.is_empty() && ours.is_subset(&new);
+                }
                 mostly(ours)
                     && mostly(theirs)
-                    && own.iter().any(|side| !side.is_empty())
                     && own.iter().all(|side| side.is_empty() || mostly(side))
             }
             _ => false,
