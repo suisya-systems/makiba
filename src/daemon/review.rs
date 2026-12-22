@@ -3288,8 +3288,8 @@ pub mod seatbelt {
 
     /// The network a reader has: its provider, over port 443, and name lookup.
     const READER_NETWORK: &str = r#"(allow network-outbound (remote tcp "*:443") (literal "/private/var/run/mDNSResponder"))
+(allow system-socket)
 "#;
-    const SOCKETS: &str = "(allow system-socket)\n";
 
     /// The start of every profile: nothing but the system's folders, read-only.
     fn start() -> String {
@@ -3302,12 +3302,7 @@ pub mod seatbelt {
 
     /// The fixed part of a reader's profile.
     pub fn fixed() -> String {
-        without_network() + READER_NETWORK + SOCKETS
-    }
-
-    /// `fixed` with no way out: `other` opens the network to one program alone.
-    fn without_network() -> String {
-        start() + PROCESS + READER_OTHERS + DEVICES + READER_SERVICES + SYSCTL
+        start() + PROCESS + READER_OTHERS + DEVICES + READER_SERVICES + SYSCTL + READER_NETWORK
     }
 
     /// `p` in a profile's quotes. One that would need an escape is refused, not escaped.
@@ -3454,8 +3449,13 @@ pub mod seatbelt {
         mounts: &[Mount],
     ) -> Result<String, String> {
         let system: Vec<&Path> = SYSTEM.iter().map(Path::new).collect();
-        let fixed = without_network() + SOCKETS;
-        let mut out = written(fixed, &[program.to_path_buf()], &system, home, mounts)?;
+        // The reader's rules with no way out: the network is opened below, to the program alone.
+        let fixed = fixed();
+        let closed = fixed
+            .strip_suffix(READER_NETWORK)
+            .ok_or("the reader's rules do not end with its network")?;
+        let fixed = format!("{closed}(allow system-socket)\n");
+        let mut out = written(fixed,&[program.to_path_buf()], &system, home, mounts)?;
         let program = quoted(&real(program))?;
         let it = format!("(process-path {program})");
         for (i, (file, link)) in links.iter().enumerate() {
