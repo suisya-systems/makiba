@@ -7,6 +7,7 @@
 mod common;
 
 use common::makibad;
+use makiba::agents::{Role, rules_for};
 use makiba::base::stub::Stub;
 use makiba::base::{
     Base, BaseDenies, BaseError, BaseInfo, EventStream, LaunchSpec, Terminal, TerminalRef,
@@ -207,10 +208,14 @@ fn a_claude_code_run_is_launched_with_the_role_rules_and_both_sets_of_denies() {
     // The worker's rules file: outside the workplace, holding the role's rules.
     let rules = PathBuf::from(value(a, "--append-system-prompt-file").expect("no rules file"));
     assert!(!rules.starts_with(&workplace), "{}", rules.display());
-    assert_eq!(
-        std::fs::read_to_string(&rules).unwrap(),
+    // On macOS a worker is given one more line than the repository's file holds (Issue 2652);
+    // tests/worker_rules_new_repository_2652.rs holds that it is that line and nothing else.
+    let given = if cfg!(target_os = "macos") {
+        rules_for(Role::Worker, true).unwrap().into_owned()
+    } else {
         repo_file("roles/worker/rules.md")
-    );
+    };
+    assert_eq!(std::fs::read_to_string(&rules).unwrap(), given);
 
     // One settings file holding the role's denies, hooks and sandbox paths and the task's own.
     let settings = PathBuf::from(value(a, "--settings").expect("no settings file"));
