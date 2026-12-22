@@ -254,7 +254,7 @@ fn place_of(
 /// request that waits for `x` is no peer, and one `x` waits for is a peer once told ready,
 /// whenever that was. Then the merge holds (Issue 2689, `place_of`): one under a hold is no peer.
 /// `mine`: the place of `x` when it was told ready. With the peers comes the newest place of one
-/// that goes before `x` by its place (not by the queue or an order alone).
+/// that goes before `x` by its place (not by an order alone), one in the queue included.
 fn peers_of(
     c: &Connection,
     all: &[Followed],
@@ -282,7 +282,16 @@ fn peers_of(
         let Some(head) = newest_head(c, &o.task)? else {
             continue;
         };
-        if !o.act {
+        if o.act {
+            // It goes first by the queue, whatever holds it. Its `ready` record alone says whether
+            // `x` could be read against it: `x` was not when a hold put it behind that record.
+            if let Some(r) = newest_readiness(c, &o.repo, o.pr, &head)? {
+                let theirs = Place::At(r.id);
+                if r.verdict == "ready" && mine.is_none_or(|mine| mine > theirs) {
+                    newest = newest.max(Some(theirs));
+                }
+            }
+        } else {
             let Some(r) = newest_readiness(c, &o.repo, o.pr, &head)? else {
                 continue;
             };

@@ -3475,6 +3475,12 @@ mod merge_holds {
             self.event(task, "merge_hold_lifted", json!({}));
         }
 
+        /// A merge request of the pull request goes on: it is taken as in the merge queue.
+        fn queue(&self, task: &str) {
+            let at = head(if task == "u" { 4 } else { 5 });
+            self.event(task, "merge_attempted", json!({"head": at}));
+        }
+
         fn candidate(&self, task: &str) -> ReadyCand {
             ready_candidates(self.w.conn(), &self.repos, Some(task))
                 .unwrap()
@@ -3601,6 +3607,32 @@ mod merge_holds {
         assert_eq!(s.counts(), (true, false), "held again, judged since");
         s.lift("u");
         assert_eq!(s.counts(), (true, true), "nothing told during that hold");
+    }
+
+    /// One told ready during the hold overtakes the held one's record in the queue too, and one
+    /// told ready with no hold does not.
+    #[test]
+    fn a_queued_one_told_ready_during_the_hold_overtakes_too() {
+        let s = Scene::new();
+        s.ready("u");
+        s.hold("u");
+        s.ready("t");
+        s.queue("t");
+        assert_eq!(s.peers("u"), [5]);
+        assert_eq!(s.counts(), (false, false), "held");
+        s.lift("u");
+        assert_eq!(s.counts(), (false, false), "lifted, not judged again yet");
+        s.ready("u");
+        assert_eq!(s.counts(), (true, true), "judged again");
+
+        let s = Scene::new();
+        s.ready("u");
+        s.ready("t");
+        s.queue("t");
+        assert_eq!(s.peers("u"), [5]);
+        assert_eq!(s.counts(), (true, true), "no hold: 5 was read against 4");
+        s.hold("t");
+        assert_eq!(s.counts(), (true, true), "a hold of the queued one");
     }
 
     /// Two that were both held go in the order their holds ended, and the later one is judged

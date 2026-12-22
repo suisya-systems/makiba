@@ -6371,7 +6371,8 @@ fn merge_check(w: &StateWriter, repo: &str, pr: i64) -> Result<String, DoorError
 /// `merge_check`'s readiness rule for `repo#pr` followed by `task`: the run's newest head, when its
 /// newest `queue_readiness` is `update` or `hold`, with that record and the refusal it makes; or it
 /// is a `ready` that a merge hold put behind a pull request told ready since (Issue 2689,
-/// `prwatch::overtaken`), until the head is judged again. Issue 2042: `refuse_request` reads it again to record such a refusal as `refuse_unready` does.
+/// `prwatch::overtaken`), until the head is judged again. Issue 2042: `refuse_request` reads it
+/// again to record such a refusal as `refuse_unready` does.
 fn readiness_refusal(
     c: &Connection,
     repo: &str,
