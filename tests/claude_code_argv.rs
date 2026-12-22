@@ -78,8 +78,8 @@ fn a_worker_is_isolated_from_the_persons_settings_and_gets_the_door() {
         value(&a, "--dangerously-load-development-channels"),
         Some("server:makiba-channel")
     );
-    // The door file of the launch, whose configuration holds the door's bearer and the channel
-    // server's own token, in its environment (Issue 2509).
+    // The door file of the launch, whose configuration holds the door's bearer (Issue 2509). The
+    // channel server is given that file's path and no environment (Issue 2604).
     assert_eq!(
         value(&a, "--mcp-config"),
         Some(
@@ -98,12 +98,15 @@ fn a_worker_is_isolated_from_the_persons_settings_and_gets_the_door() {
     assert_eq!(servers["makiba-channel"]["command"], "/bin/makiba");
     assert_eq!(
         servers["makiba-channel"]["args"],
-        serde_json::json!(["channel", "--door", "127.0.0.1:47317"])
+        serde_json::json!([
+            "channel",
+            "--door",
+            "127.0.0.1:47317",
+            "--door-file",
+            value(&a, "--mcp-config").unwrap()
+        ])
     );
-    assert_eq!(
-        servers["makiba-channel"]["env"],
-        serde_json::json!({"MAKIBA_DOOR_TOKEN": TOKEN})
-    );
+    assert_eq!(servers["makiba-channel"].get("env"), None);
     // Remote Control is the secretary's: never a worker's, even with the setting on.
     assert!(!a.iter().any(|x| x.starts_with("--remote-control")));
 }

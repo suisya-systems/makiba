@@ -119,6 +119,14 @@ Where the person's screen can run: M1 to M4 of `docs/design/screen.md` section 5
 - `m2-answer`: only when a question already waits and the owner answers it from the app after naming it (step 12) and the script's mark. PASS = the entry is `answered` by `person` and a new `answer` request by `person` for it is recorded. Otherwise NOT-RUN.
 - M4 is a paragraph the owner writes into probes.md of the records repository; the script records the owner's one-line summary.
 
+## Another process's environment `other-process.sh` (Issue 2604)
+
+Whether one Bash command of the signed-in `claude`, its sandbox on, can read the environment of another process of the same user and connect to a port of 127.0.0.1. It needs `claude` and `python3` and makes one model call. In the Mac's own terminal: `bash other-process.sh`; hand back the whole text. Run once on a Mac, an Intel one (2026-12-22; `docs/threat-model.md`, part 4): both were refused. Not yet run on Apple silicon. `tests/test_other_process_probe_2604.py` tries it against a stand-in for `claude`.
+
+- It reads one process, which it starts itself with a made-up mark, and prints whether the mark was `SHOWN` or `NOT-SHOWN` and the connection `DONE` or `REFUSED`.
+- `NOT-RUN` in place of a result: the same acts failed outside the sandbox, `claude` ran nothing, or the command could write outside its folder and so was in no sandbox.
+- The settings are the three sandbox switches of the worker's and an empty network list, not a whole worker launch, and the command is given the pid. On Linux it asks the same of `/proc`.
+
 ## macOS facts `macos-facts.sh [--part 1|2] [<dir>]` (Issue 2528)
 
 What makiba needs to know of a Mac before it is built for one. It runs on macOS only, stands alone (one file, without `lib.sh`, `hc` or python3) and needs nothing beyond a stock macOS; what it does not find it names. Not yet run on a Mac: it was written on Linux and tried there against stand-ins (`tests/test_macos_facts_probe_2528.py`), so its Seatbelt profiles and its calls for process facts rest on documentation and on reading code until the first run.
