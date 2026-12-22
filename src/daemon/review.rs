@@ -176,6 +176,11 @@ const CUT: &str = "Also check the design's cut against the signals of a split: (
 /// that holds the test listing them; the check of the door sees only the files a design lists.
 const PENDING_WRITERS: &str = "If this tree holds `tests/entry_words_2138.rs`, also check whether the design adds a place that writes a pending entry (an insert into the `pending` table outside test modules, a new stop line or `makiba up` subject, or a new case of an existing writer's words). If it does, the design must name that test with the place's row and samples of its entries, and the screen words of each new case in both `roles/locale/screen/en.tsv` and `roles/locale/screen/ja.tsv`; a design that does not, or whose note says `Pending writers: none` while it adds such a place, is a [Major] finding.";
 
+/// Issue 2609: the design reader's question on where a declared test fails first: one that passes
+/// without the change where CI judges the test commit proves nothing, and its worker would learn
+/// it only after the design is approved.
+const FAILS_FIRST: &str = "Also check, from the tests the design describes and this tree's CI workflows: would each test the design declares as its acceptance test fail without the change on the system where CI judges the test commit (the system of the job that runs the declared tests at the test commit, and of the job that compares the test commit with the head)? One that would pass there, such as a test of behaviour that changes only on another system, is a [Major] finding that names the test and that system and gives as its fix one of: make the change on every system, move the decision to where that system can run it, or report blocked. This does not apply to a design that declares no test, or to a repository without CI.";
+
 /// Issue 1889: the reader is told what `snapshot` leaves out of its tree, so that a file the head
 /// records there is not taken for a missing one.
 const LEFT_OUT: &str = "This folder leaves out the folders `.claude/` and `.codex/` that the head may record, so that no agent program reads them as its own settings: a path under them that is missing here is no finding. A change to a file there is in MAKIBA_REVIEW.diff, and a design says in its note what it relies on there.";
@@ -1743,7 +1748,7 @@ pub fn design_prompt(rules: bool, held: Option<Vec<String>>) -> String {
         String::new()
     };
     format!(
-        "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {LEFT_OUT}{rules}{same} {CUT} {PENDING_WRITERS} {FORM}"
+        "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {LEFT_OUT}{rules}{same} {CUT} {PENDING_WRITERS} {FAILS_FIRST} {FORM}"
     )
 }
 
@@ -2903,7 +2908,7 @@ fn reading(
     let boundary = match &plan.boundary {
         Ok(b) => b.clone(),
         Err(why) => {
-            return withheld(Answer {
+            let a = Answer {
                 established: false,
                 reader: "none".into(),
                 fallback_reason: None,
@@ -2917,7 +2922,8 @@ fn reading(
                 attempts: 1,
                 cut: false,
                 usage: Vec::new(),
-            });
+            };
+            return withheld(a, &places.state_db);
         }
     };
     // Issue 2214: whether the other model's program fell back because its model was unavailable.
@@ -2940,7 +2946,7 @@ fn reading(
                 // A failure before anything was read is the program not usable, and so is its
                 // model being unavailable (Issue 2214): fall back once.
                 if plan.same.is_none() || !(before_reading || a.unavailable) {
-                    return withheld(asked_only(a, asks, design));
+                    return withheld(asked_only(a, asks, design), &places.state_db);
                 }
                 other_unavailable = a.unavailable;
                 other_cut = a.cut;
@@ -2955,7 +2961,7 @@ fn reading(
         Err(why) => why.clone(),
     };
     let Some(same) = &plan.same else {
-        return withheld(Answer {
+        let a = Answer {
             established: false,
             reader: "none".into(),
             fallback_reason: None,
@@ -2969,7 +2975,8 @@ fn reading(
             attempts: 1,
             cut: false,
             usage: Vec::new(),
-        });
+        };
+        return withheld(a, &places.state_db);
     };
     // A fresh session that could not review either (it could not start, or failed before it read
     // anything) leaves the pass one whose reader was unavailable when codex's model was: the round
@@ -3020,7 +3027,7 @@ fn reading(
         },
     };
     a.fallback_reason = Some(fallback_reason);
-    withheld(asked_only(a, asks, design))
+    withheld(asked_only(a, asks, design), &places.state_db)
 }
 
 /// What in `text` must not leave makibad: a token shape of the secret scanner or a key's content.
@@ -3047,17 +3054,34 @@ pub fn secret_in(text: &str) -> Option<String> {
 
 /// A diagnostic string as it may be returned: replaced when it carries a secret.
 pub fn scrub(text: String) -> String {
-    match secret_in(&text) {
+    scrubbed(secret_in(&text), text)
+}
+
+fn scrubbed(shape: Option<String>, text: String) -> String {
+    match shape {
         Some(shape) => format!("(withheld: it carried {shape})"),
         None => text,
     }
 }
 
-/// An answer with a secret in it comes back empty, not established; its diagnostics are scrubbed.
-fn withheld(mut a: Answer) -> Answer {
+/// As `secret_in`, and a door token some agent may still use, by the keys of `state_db` (Issue
+/// 2604). When they cannot be read, a text that may hold one counts as holding it.
+fn secret_or_token_in(text: &str, state_db: &Path) -> Option<String> {
+    secret_in(text).or_else(|| match super::door::holds_live_token(state_db, text) {
+        Ok(held) => held.then(|| "a door token".to_string()),
+        Err(e) => Some(format!(
+            "what may be a door token (the keys could not be read: {e})"
+        )),
+    })
+}
+
+/// An answer with a secret or a live door token in it comes back empty, not established; its
+/// diagnostics are scrubbed.
+fn withheld(mut a: Answer, state_db: &Path) -> Answer {
+    let scrub = |text: String| scrubbed(secret_or_token_in(&text, state_db), text);
     a.fallback_reason = a.fallback_reason.map(scrub);
     a.reason = a.reason.map(scrub);
-    if let Some(shape) = secret_in(&a.text) {
+    if let Some(shape) = secret_or_token_in(&a.text, state_db) {
         a.established = false;
         a.unavailable = false;
         a.cut = false;

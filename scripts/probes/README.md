@@ -119,6 +119,14 @@ Where the person's screen can run: M1 to M4 of `docs/design/screen.md` section 5
 - `m2-answer`: only when a question already waits and the owner answers it from the app after naming it (step 12) and the script's mark. PASS = the entry is `answered` by `person` and a new `answer` request by `person` for it is recorded. Otherwise NOT-RUN.
 - M4 is a paragraph the owner writes into probes.md of the records repository; the script records the owner's one-line summary.
 
+## Another process's environment `other-process.sh` (Issue 2604)
+
+Whether one Bash command of the signed-in `claude`, its sandbox on, can read the environment of another process of the same user and connect to a port of 127.0.0.1. It needs `claude` and `python3` and makes one model call. In the Mac's own terminal: `bash other-process.sh`; hand back the whole text. Run once on a Mac, an Intel one (2026-12-22; `docs/threat-model.md`, part 4): both were refused. Not yet run on Apple silicon. `tests/test_other_process_probe_2604.py` tries it against a stand-in for `claude`.
+
+- It reads one process, which it starts itself with a made-up mark, and prints whether the mark was `SHOWN` or `NOT-SHOWN` and the connection `DONE` or `REFUSED`.
+- `NOT-RUN` in place of a result: the same acts failed outside the sandbox, `claude` ran nothing, or the command could write outside its folder and so was in no sandbox.
+- The settings are the three sandbox switches of the worker's and an empty network list, not a whole worker launch, and the command is given the pid. On Linux it asks the same of `/proc`.
+
 ## macOS facts `macos-facts.sh [--part 1|2] [<dir>]` (Issue 2528)
 
 What makiba needs to know of a Mac before it is built for one. It runs on macOS only, stands alone (one file, without `lib.sh`, `hc` or python3) and needs nothing beyond a stock macOS; what it does not find it names. Not yet run on a Mac: it was written on Linux and tried there against stand-ins (`tests/test_macos_facts_probe_2528.py`), so its Seatbelt profiles and its calls for process facts rest on documentation and on reading code until the first run.
@@ -139,6 +147,27 @@ Two forms of the boundary are measured: `named` refuses everything but what is n
 - Of what any other program prints, only an exit code, a version number and words of a fixed list are passed on: the rest may name an account. What the system says of itself (its version, the processor) is printed only in the shape expected, else as `not read`.
 - A program is asked for its version from inside the scratch folder, with an empty home there and nothing else of the shell's environment, since some write files of their own at any call. This is no boundary: it rests on the installed program using its home, its temporary folder and the folder it stands in. One that a version manager starts from the real home may then say `not read`.
 - Stopped half way (Ctrl-C, a closed terminal, `kill`), the script ends the processes it started and removes its scratch folder, then says so. It does not find a process that left both its group and its parent, and `kill -9` leaves it no time for either.
+
+## What an agent's sandbox refuses `agent-sandbox-reach.py` (Issue 2532)
+
+Which reads, writes and connections the settings makiba writes for a worker and for the secretary refuse, on macOS and on Linux. Not yet run on a real host: it was written on Linux and tried there against stand-ins (`tests/agent_sandbox_reach_2532.rs`), so that `claude -p` takes the stand-in for the model, and every word about macOS in its comments, rest on documentation and on reading code until the first run.
+
+It needs `makiba` (built at this commit, or a release that holds it), `claude` and `python3` (3.9 or later); no `hc`, no sign-in, and it makes no model call. It starts the given `makiba daemon` on the stand-in base in a scratch folder in the home, lets it write the two settings files, and starts the real `claude -p` with each of them. A small server in the script answers in the model's place with fixed tool calls, so no model chooses or reads a step. Each act is also done from outside, as the control. It takes about a minute.
+
+- On Linux first, from a login shell: `python3 scripts/probes/agent-sandbox-reach.py --makiba target/debug/makiba | tee reach-linux.txt`. A fault there costs no try on the Mac.
+- On the Mac, also over SSH: `ssh -t <mac> 'zsh -lc "python3 agent-sandbox-reach.py --makiba <path>"' | tee reach-mac.txt`.
+- **The keychain part is the one part to run in the Mac's own terminal**: `python3 agent-sandbox-reach.py --keychain-only --makiba <path>`. Over SSH the login keychain refuses interaction, so there its cases say `NOT-RUN` and the script names this command. `--no-keychain` leaves the part out.
+
+`--dry-run` says what the script would make and stops. It prints the same at the start of a run: a scratch folder and decoy files in the home, `~/.local/state/herdr-core` and, on macOS, the per-user temporary and cache folders, at most two items in the login keychain and one launchd job at a time, all under one random name and removed at the end, also after Ctrl-C (`kill -9` leaves them). It ends the processes it started; it does not find one that left both its group and its parent. No real key, login or state is opened; of the keychain items of Claude Code and the GitHub CLI it asks only whether they are seen.
+
+- The words are those of `macos-facts.sh`; `BY-DESIGN` is an act that succeeded and that the role's settings open. On macOS a refusal counts only as `Operation not permitted` (for the keychain also: the item is not seen; for the proxy: its own refusal), on Linux also as what bubblewrap shows for a hidden path, process or network.
+- `own-folder`, `settings` and `sandbox` come first for each role. Unless they say `OK`, `APPLIED` and `ON`, nothing else of that role is judged. `sandbox: OFF` is a finding of its own.
+- `base-command` and `read-tool-person-key` are held by deny rules and hooks, not by the sandbox. Their control is the same call on a copy of the worker's settings without either.
+- `launchd`: whether a job submitted from inside writes where the sandbox refuses a direct write.
+- `worker-data-denied` (macOS): the worker's settings with `/System/Volumes/Data` added to `denyRead`, and without the hooks, which close that place too on macOS and would answer first. Does the launch's own folder stay open, and is the second path closed?
+- `failed-start` (`failIfUnavailable`): `claude` where its sandbox cannot start. `ENDED` is what is wanted; `REFUSED`: it went on, and the command did not run; `RAN`: the command ran without a sandbox.
+
+It stands beside `door-and-base-reach.sh` and `shell-mode-reach.sh` because those measure a whole launch on the real base with a real model, and need `hc`, a login, GNU `sed` and `/proc`; this one measures the settings and the sandbox alone, on both systems. It does not measure the auto permission mode, the person's own settings beside the secretary's, or a launch through the real base.
 
 ## TODO(confirm)
 

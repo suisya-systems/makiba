@@ -550,6 +550,20 @@ pub fn mcp_config(door: &DoorAccess) -> String {
     .to_string()
 }
 
+/// The token in the door file at `path` (Issue 2604): the bearer `mcp_config` wrote. An error says
+/// nothing of the file's content.
+pub fn door_token(path: &Path) -> io::Result<String> {
+    let text = std::fs::read_to_string(path)?;
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| {
+            let bearer = v["mcpServers"]["makiba"]["headers"]["Authorization"].as_str()?;
+            bearer.strip_prefix("Bearer ").map(String::from)
+        })
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "it holds no door token"))
+}
+
 /// The folder of the launches' MCP configurations (Issue 2509): `doors` beside the settings
 /// folder that holds `settings_file`.
 pub fn doors_dir(settings_file: &Path) -> PathBuf {

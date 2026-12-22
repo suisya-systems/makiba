@@ -105,8 +105,8 @@ pub fn random_key() -> std::io::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Make a key for an agent and store only its hash. The key goes into the agent's launch
-/// arguments (M3-4), never into its environment.
+/// Make a key for an agent and store only its hash. The key goes into the launch's door file
+/// (`agents::door_config_path`), never into an argument or the environment.
 pub fn issue_key(
     w: &StateWriter,
     role: Role,
@@ -956,6 +956,31 @@ pub fn agent_of(db: &Path, token: &str) -> Option<String> {
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     conn.busy_timeout(IO_LIMIT).ok()?;
     caller(&conn, token).ok().flatten().map(|(id, _)| id)
+}
+
+/// Whether `text` holds a key of `random_key` that is not revoked (Issue 2604). Only hashes are
+/// stored, so every stretch of a key's length in a run of hex digits is hashed and looked for.
+/// `db` is opened only when there is such a run.
+pub(super) fn holds_live_token(db: &Path, text: &str) -> rusqlite::Result<bool> {
+    const LEN: usize = 64;
+    let runs: Vec<&[u8]> = text
+        .as_bytes()
+        .split(|b| !matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        .filter(|run| run.len() >= LEN)
+        .collect();
+    if runs.is_empty() {
+        return Ok(false);
+    }
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(IO_LIMIT)?;
+    let live = conn
+        .prepare("SELECT key_sha256 FROM agents WHERE revoked_at IS NULL")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
+    Ok(runs
+        .iter()
+        .flat_map(|run| run.windows(LEN))
+        .any(|w| live.contains(&hex_sha256(w))))
 }
 
 pub(super) fn refuse(
