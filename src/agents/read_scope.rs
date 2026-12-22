@@ -50,8 +50,8 @@ pub const fn mount_root(macos: bool) -> &'static str {
 /// volume, mounted at `/System/Volumes/Data`: said from documentation, not measured. The hook's
 /// lists close them (`Lists::of`). The settings' `denyRead`, which Bash is held to, does not name
 /// them, as the person decided (Issue 2617): on one Mac (Intel, macOS 26.7.5, Claude Code 2.1.354)
-/// a worker's and the secretary's Bash were refused the home by that path without it. Whether such
-/// a deny would work was not answered there, and no Apple silicon was measured.
+/// the Bash of a worker, the secretary and the curator was refused the home by that path without
+/// it. Whether such a deny would work was not answered there, and no Apple silicon was measured.
 pub const SEEN_AGAIN: &[&str] = if cfg!(target_os = "macos") {
     &["/System/Volumes/Data"]
 } else {
