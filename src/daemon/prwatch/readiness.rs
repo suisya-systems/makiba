@@ -204,6 +204,47 @@ fn order_waits(c: &Connection, all: &[Followed], from: &Followed, to: &Followed)
     Ok(false)
 }
 
+/// The place of a pull request told ready among those out of the queue (Issue 2689); the earlier
+/// goes first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Place {
+    /// Since this event: its `ready` record, or the end of a merge hold that came after it. What
+    /// was told ready during the hold goes before it, so it is judged against that.
+    At(i64),
+    /// Under a merge hold: it cannot land, so it goes after every one that can.
+    Held,
+}
+
+/// What `auto_merge::hold_and_lift` read of each pull request (repository lowercased, number), so
+/// that one judging of the candidates reads each once.
+type HoldsRead = HashMap<(String, i64), (bool, Option<i64>)>;
+
+/// The place of `f`, told ready at `head` by the event `ready`. A hold with a hand-merge request
+/// for the head (`merge hand`) is not counted: that pull request can land, by the person's hand,
+/// and no reader judges it again meanwhile (Issue 1589).
+fn place_of(
+    c: &Connection,
+    all: &[Followed],
+    holds: &mut HoldsRead,
+    f: &Followed,
+    head: &str,
+    ready: i64,
+) -> Result<Place> {
+    let key = (f.repo.to_lowercase(), f.pr);
+    let (stands, lifted) = match holds.get(&key) {
+        Some(read) => *read,
+        None => {
+            let read = super::auto_merge::hold_and_lift(c, all, &f.repo, f.pr)?;
+            holds.insert(key, read);
+            read
+        }
+    };
+    if stands && !super::door::hand_requested(c, &f.repo, f.pr, head)? {
+        return Ok(Place::Held);
+    }
+    Ok(Place::At(lifted.map_or(ready, |l| l.max(ready))))
+}
+
 /// The peers of `x` among the followed pull requests `all` (queue-overlap.md section 3.2): of the
 /// same repository, not read closed, at their newest recorded head, and in the merge queue, or
 /// told ready (their head's newest `queue_readiness`) before `x` was and not being updated (no
@@ -211,14 +252,18 @@ fn order_waits(c: &Connection, all: &[Followed], from: &Followed, to: &Followed)
 /// `x` is a candidate of `ready_candidates`, so it is not in the queue itself. Out of the queue,
 /// the person's merge orders (Issue 1195) come before the order of the ready verdicts: a pull
 /// request that waits for `x` is no peer, and one `x` waits for is a peer once told ready,
-/// whenever that was.
+/// whenever that was. Then the merge holds (Issue 2689, `place_of`): one under a hold is no peer.
+/// `mine`: the place of `x` when it was told ready. With the peers comes the newest place of one
+/// that goes before `x` by its place (not by the queue or an order alone).
 fn peers_of(
     c: &Connection,
     all: &[Followed],
+    holds: &mut HoldsRead,
     x: &Followed,
-    ready_id: Option<i64>,
-) -> Result<Vec<super::ready::Peer>> {
+    mine: Option<Place>,
+) -> Result<(Vec<super::ready::Peer>, Option<Place>)> {
     let mut out = Vec::new();
+    let mut newest = None;
     for (i, o) in all.iter().enumerate() {
         if o.task == x.task || o.pr == x.pr || o.closed || !o.repo.eq_ignore_ascii_case(&x.repo) {
             continue;
@@ -252,7 +297,11 @@ fn peers_of(
             if order_waits(c, all, o, x)? {
                 continue;
             }
-            if ready_id.is_some_and(|mine| mine < r.id) && !order_waits(c, all, x, o)? {
+            let theirs = place_of(c, all, holds, o, &head, r.id)?;
+            let behind = theirs == Place::Held || mine.is_some_and(|mine| mine < theirs);
+            if !behind {
+                newest = newest.max(Some(theirs));
+            } else if !order_waits(c, all, x, o)? {
                 continue;
             }
         }
@@ -270,7 +319,29 @@ fn peers_of(
         });
     }
     out.sort_by_key(|p| p.pr);
-    Ok(out)
+    Ok((out, newest))
+}
+
+/// Whether the event `ready`, which told `f` ready at `head`, is overtaken (Issue 2689): a merge
+/// hold after it put `f` behind a pull request whose place is newer than that event, so `f` was
+/// never read against it as one that goes first. Such a record says nothing any more: the PR watch
+/// judges the head again as a first judgement, whose record is newer than that place, and no merge
+/// request goes on until then. Never of a head kept for the person's merge by hand, which no reader
+/// judges again. Ledger only.
+pub(in crate::daemon) fn overtaken(
+    c: &Connection,
+    all: &[Followed],
+    f: &Followed,
+    head: &str,
+    ready: i64,
+) -> Result<bool> {
+    let mut holds = HoldsRead::new();
+    let place = place_of(c, all, &mut holds, f, head, ready)?;
+    if place == Place::At(ready) || super::door::hand_requested(c, &f.repo, f.pr, head)? {
+        return Ok(false);
+    }
+    let (_, newest) = peers_of(c, all, &mut holds, f, Some(place))?;
+    Ok(newest > Some(Place::At(ready)))
 }
 
 /// The first pull request a hold named whose landing (`pr_merged`) was recorded after the hold:
@@ -311,6 +382,7 @@ pub(super) fn ready_candidates(
 ) -> Result<Vec<ReadyCand>> {
     let mut out = Vec::new();
     let all = followed(c, None)?;
+    let mut holds = HoldsRead::new();
     // With no task, the pull requests judged are all of them: the same read (Issue 1203).
     let judged = match task {
         None => all.clone(),
@@ -398,14 +470,20 @@ pub(super) fn ready_candidates(
             // again, as a first judgement.
             Some(r)
                 if r.verdict == "unknown"
-                    && unknown_released(c, r.id, &peers_of(c, &all, &f, None)?)? =>
+                    && unknown_released(c, r.id, &peers_of(c, &all, &mut holds, &f, None)?.0)? =>
             {
                 (None, None, None)
             }
             Some(_) => continue,
         };
-        let peers = peers_of(c, &all, &f, ready_id)?;
+        let place = match ready_id {
+            Some(id) => Some(place_of(c, &all, &mut holds, &f, &head, id)?),
+            None => None,
+        };
+        let (peers, newest) = peers_of(c, &all, &mut holds, &f, place)?;
         let hand = super::door::hand_requested(c, &f.repo, f.pr, &head)?;
+        // Issue 2689 (`overtaken`): judged again, as a first judgement.
+        let ready = ready.filter(|_| hand || newest <= ready_id.map(Place::At));
         out.push(ReadyCand {
             hand,
             f,

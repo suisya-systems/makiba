@@ -623,7 +623,13 @@ fn ci_due_in(
         .unwrap_or(false);
     let readiness = if passed {
         match super::prwatch::newest_readiness(c, &f.repo, pr, head)? {
-            Some(r) if r.verdict == "ready" => Some(r.id),
+            // Issue 2689: not one a merge hold put behind a later one, as in `judge_in`.
+            Some(r)
+                if r.verdict == "ready"
+                    && !super::prwatch::overtaken(c, follows, f, head, r.id)? =>
+            {
+                Some(r.id)
+            }
             _ => return Ok(None),
         }
     } else {
@@ -793,6 +799,43 @@ pub(super) fn standing_hold(
         Some(id) => Ok(Some(id)),
         None => old_hold(c, task, repo, pr, head),
     }
+}
+
+/// Issue 2689: what the merge holds say of `repo#pr` among the followed pull requests `follows`,
+/// on any run that follows it, at that run's newest head (as `door::hold_stands` reads a hold):
+/// whether one stands, and the newest event that ended one: a `merge_hold_lifted` (a lift, the
+/// landing it waited for, or the person's yes to its entry or that entry's withdrawal), or, after a
+/// hold with no `keep` (`old_hold`), a head recorded, the same one included, or a close.
+pub(super) fn hold_and_lift(
+    c: &Connection,
+    follows: &[super::prwatch::Followed],
+    repo: &str,
+    pr: i64,
+) -> Result<(bool, Option<i64>)> {
+    let (mut stands, mut lifted) = (false, None);
+    for f in follows {
+        if f.pr != pr || !f.repo.eq_ignore_ascii_case(repo) {
+            continue;
+        }
+        if let Some(head) = super::prwatch::newest_head(c, &f.task)? {
+            stands |= standing_hold(c, &f.task, repo, pr, &head)?.is_some();
+        }
+        let newest: Option<i64> = c.query_row(
+            "SELECT max(e.id) FROM events e
+             WHERE e.run_id = (SELECT id FROM runs WHERE task_id = ?1)
+               AND (e.kind = 'merge_hold_lifted'
+                    OR (e.kind IN ('pr_opened', 'fix_pushed', 'pr_closed')
+                        AND EXISTS (SELECT 1 FROM events h WHERE h.kind = 'merge_held'
+                                      AND h.id < e.id
+                                      AND lower(json_extract(h.payload_json, '$.repo')) = lower(?2)
+                                      AND json_extract(h.payload_json, '$.pr') = ?3
+                                      AND json_extract(h.payload_json, '$.keep') IS NULL)))",
+            params![f.task, repo, pr],
+            |q| q.get(0),
+        )?;
+        lifted = lifted.max(newest);
+    }
+    Ok((stands, lifted))
 }
 
 /// Issue 2476 (step S-29): a question of a task to the person that keeps its pull request from
@@ -1148,6 +1191,8 @@ fn judge_in(
         // Issue 893: a head under a running update is not ready for the queue (the door's
         // `merge_check`), so it does not wait: the pass starts no request the door would refuse.
         || super::prwatch::update_running(c, &f.task)?.is_some()
+        // Issue 2689: nor on a `ready` that a merge hold put behind a later one (`merge_check`).
+        || super::prwatch::overtaken(c, follows, &f, head, r.id)?
     {
         return Ok(Judged::No);
     }

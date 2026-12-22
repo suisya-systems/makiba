@@ -6369,8 +6369,9 @@ fn merge_check(w: &StateWriter, repo: &str, pr: i64) -> Result<String, DoorError
 }
 
 /// `merge_check`'s readiness rule for `repo#pr` followed by `task`: the run's newest head, when its
-/// newest `queue_readiness` is `update` or `hold`, with that record and the refusal it makes.
-/// Issue 2042: `refuse_request` reads it again to record such a refusal as `refuse_unready` does.
+/// newest `queue_readiness` is `update` or `hold`, with that record and the refusal it makes; or it
+/// is a `ready` that a merge hold put behind a pull request told ready since (Issue 2689,
+/// `prwatch::overtaken`), until the head is judged again. Issue 2042: `refuse_request` reads it again to record such a refusal as `refuse_unready` does.
 fn readiness_refusal(
     c: &Connection,
     repo: &str,
@@ -6383,19 +6384,36 @@ fn readiness_refusal(
     let Some(r) = super::prwatch::newest_readiness(c, repo, pr, &head)? else {
         return Ok(None);
     };
-    if !matches!(r.verdict.as_str(), "update" | "hold") {
-        return Ok(None);
-    }
-    let refusal = refuse(
-        ErrorKind::Conflict,
-        format!(
-            "{repo}#{pr} at {} is not ready for the queue (makibad's queue_readiness {}: {}); nothing was judged or sent",
-            &head[..head.len().min(7)],
-            r.id,
-            r.reason.as_deref().unwrap_or("update")
+    let short = &head[..head.len().min(7)];
+    let refusal = match r.verdict.as_str() {
+        "update" | "hold" => refuse(
+            ErrorKind::Conflict,
+            format!(
+                "{repo}#{pr} at {short} is not ready for the queue (makibad's queue_readiness {}: {}); nothing was judged or sent",
+                r.id,
+                r.reason.as_deref().unwrap_or("update")
+            ),
+            "wait for its update and the new head's notices; a conflict the update could not resolve goes to the worker",
         ),
-        "wait for its update and the new head's notices; a conflict the update could not resolve goes to the worker",
-    );
+        "ready" => {
+            let all = super::prwatch::followed(c, None)?;
+            let Some(f) = all.iter().find(|f| f.task == task) else {
+                return Ok(None);
+            };
+            if !super::prwatch::overtaken(c, &all, f, &head, r.id)? {
+                return Ok(None);
+            }
+            refuse(
+                ErrorKind::Conflict,
+                format!(
+                    "{repo}#{pr} at {short} is judged again for the queue: another pull request was told ready while it was under a merge hold (its queue_readiness {} is from before that); nothing was judged or sent",
+                    r.id
+                ),
+                "wait for the head's next queue-readiness notice; makibad asks for a ready head itself",
+            )
+        }
+        _ => return Ok(None),
+    };
     let u = Unready {
         readiness: Some(r.id),
         verdict: Some(r.verdict),
