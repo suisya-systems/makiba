@@ -138,7 +138,7 @@ fn the_agents_and_the_base_keep_xdg_runtime_dir() {
 }
 
 #[test]
-fn the_mac_words_are_there_in_both_languages_and_the_reader_line_says_not_available() {
+fn the_mac_words_are_there_in_both_languages_and_the_reader_line_names_both_readers_needs() {
     for lang in ["en", "ja"] {
         let words = Words::doctor(lang);
         for key in [
@@ -155,7 +155,10 @@ fn the_mac_words_are_there_in_both_languages_and_the_reader_line_says_not_availa
             // A missing row would answer the key itself.
             assert_ne!(words.get(key), key, "{lang}: {key}");
         }
+        // Issue 2605: codex reads there, and the Claude reader when codex cannot.
+        let reader = words.get("reader_boundary_mac");
+        for named in ["macOS", "codex", "auth.json", "Intel", "reader.token"] {
+            assert!(reader.contains(named), "{lang}: no {named}: {reader}");
+        }
     }
-    let en = Words::doctor("en").get("reader_boundary_mac");
-    assert!(en.starts_with("Not available on macOS"), "{en}");
 }

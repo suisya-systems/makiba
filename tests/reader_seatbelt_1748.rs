@@ -1,6 +1,8 @@
 //! Issue 1748: the second reader on macOS. makibad starts it inside a Seatbelt profile it writes
 //! itself (`sandbox-exec`), out of the one plan that also gives bubblewrap its mounts on Linux; the
-//! Claude reader signs in with a token the person put in `reader.token`; codex is not started there.
+//! Claude reader signs in with a token the person put in `reader.token`. The codex of these tests is
+//! a script, which is not started there; one that is a program file is
+//! (`tests/codex_seatbelt_2605.rs`).
 //!
 //! Most of it runs on every system. A stand-in named `sandbox-exec` records its arguments and its
 //! environment and runs the program, bounding nothing: what the reader could reach is then judged
