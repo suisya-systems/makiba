@@ -3102,10 +3102,19 @@ pub mod seatbelt {
         "/private/var/select",
     ];
 
-    /// The rules of every round, in four parts: those of the profile a real Claude reader worked
-    /// in. A local judgement (`judge_profile`) has the first and the third.
+    /// The rules of every round, in parts: those of the profile a real Claude reader worked in. A
+    /// local judgement (`judge_profile`) has `PROCESS`, `DEVICES` and `SYSCTL` of them.
     const PROCESS: &str = r#"(allow process-exec) (allow process-fork)
-(allow signal (target same-sandbox)) (allow process-info* (target same-sandbox))
+(allow signal (target same-sandbox)) (allow process-info* (target same-sandbox))"#;
+
+    /// Keeps the arguments and environment of the person's other processes from a reader (Issue
+    /// 2634), on the line of the allow before it. Seen on one Mac (Intel i9-9880H, macOS 26.7.5),
+    /// not on Apple silicon: a program in the profile was refused them and still shown the
+    /// sandbox's own processes. Not `(target others)`: there that showed it every process of its
+    /// own process group.
+    const READER_OTHERS: &str = " (deny process-info*)";
+
+    const DEVICES: &str = r#"
 (allow file-read* (subpath "/dev/fd") (literal "/") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom"))
 (allow file-write* (literal "/dev/null"))
 (allow file-read-metadata (literal "/etc") (literal "/tmp") (literal "/var") (literal "/private") (literal "/private/var"))
@@ -3122,7 +3131,7 @@ pub mod seatbelt {
 
     /// The sysctl names are there so that a reader is given no more of the machine than it was
     /// measured with. They do NOT keep the arguments and environment of the person's other
-    /// processes from it: no sysctl rule did (`docs/threat-model.md`).
+    /// processes from it: no sysctl rule did (`docs/threat-model.md`); `READER_OTHERS` does.
     const SYSCTL: &str = r#"(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "machdep.") (sysctl-name-prefix "kern.os") (sysctl-name "kern.version") (sysctl-name "kern.hostname") (sysctl-name "kern.argmax") (sysctl-name "kern.maxproc") (sysctl-name "kern.maxfiles") (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.ngroups") (sysctl-name "kern.boottime") (sysctl-name "kern.usrstack64") (sysctl-name "kern.secure_kernel") (sysctl-name "kern.iossupportversion") (sysctl-name "kern.willshutdown") (sysctl-name "vm.loadavg") (sysctl-name "sysctl.proc_cputype"))
 "#;
 
@@ -3142,7 +3151,7 @@ pub mod seatbelt {
 
     /// The fixed part of a reader's profile.
     pub fn fixed() -> String {
-        start() + PROCESS + READER_SERVICES + SYSCTL + READER_NETWORK
+        start() + PROCESS + READER_OTHERS + DEVICES + READER_SERVICES + SYSCTL + READER_NETWORK
     }
 
     /// `p` in a profile's quotes. One that would need an escape is refused, not escaped.
@@ -3252,7 +3261,7 @@ pub mod seatbelt {
         scratch: &Path,
         mounts: &[Mount],
     ) -> Result<String, String> {
-        let fixed = start() + PROCESS + JUDGE_SERVICES + SYSCTL;
+        let fixed = start() + PROCESS + DEVICES + JUDGE_SERVICES + SYSCTL;
         let mut out = written(fixed, programs, system, home, mounts)?;
         out.push_str(&format!(
             "(allow network-bind network-inbound network-outbound (subpath {}))\n\
