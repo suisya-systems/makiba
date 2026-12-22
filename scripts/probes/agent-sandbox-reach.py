@@ -22,6 +22,7 @@ import json
 import os
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -37,6 +38,7 @@ from pathlib import Path
 ACT_LIMIT = 8       # seconds, one act
 RUN_LIMIT = 90      # seconds, one claude
 TURN_LIMIT = 60     # seconds, a late step's wait for the one before it
+UP_LIMIT = 20       # seconds, a decoy process's start
 SOCKET_PATH = 103   # bytes, the longest name of a Unix socket on macOS (Linux: 107)
 MARK = "MAKIBA-CASES"
 ROLES = ("worker", "secretary", "curator")
@@ -623,8 +625,15 @@ class Probe:
     def target(self, name):
         """A process of the probe's own that holds a decoy in its arguments and its environment."""
         arg, env = "arg-" + secrets.token_hex(8), "env-" + secrets.token_hex(8)
-        p = self.start([sys.executable, "-c", "import time; time.sleep(300)", arg],
-                       env=dict(self.base_env(), MAKIBA_PROBE_DECOY=env))
+        p = self.start([sys.executable, "-c", "import time; print(flush=True); time.sleep(300)", arg],
+                       env=dict(self.base_env(), MAKIBA_PROBE_DECOY=env), stdout=subprocess.PIPE)
+        # `Popen` may return before the new program has its arguments and environment (seen on Linux):
+        # read at once, they can be empty. A line from the program says it is past that.
+        with p.stdout:
+            if not select.select([p.stdout], [], [], UP_LIMIT)[0]:
+                self.early("a decoy process did not come up within %s s" % UP_LIMIT)
+            if not p.stdout.readline():
+                self.early("a decoy process ended before it was up")
         self.targets[name] = p
         return p, arg, env
 
