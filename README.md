@@ -9,7 +9,7 @@ To run it on your own repository, follow [Start on your own repository](docs/sta
 
 ## What makiba is for
 
-- One person, on their own Linux or macOS machine, working on their own GitHub repositories. Under Windows, the Linux build runs in WSL.
+- One person, on their own Linux or macOS machine, working on their own GitHub repositories. Under Windows, the Linux build runs in WSL. On macOS only parts have been tried: [the start page](docs/start-on-your-own-repository.md#10-what-was-tried-on-a-mac) says which, and on which processor.
 - You talk to the secretary in plain words. It writes the Issues, proposes a range of them to work on, and asks you what only you can decide.
 - `makibad` starts one worker per task, each a Claude Code session in a git worktree of its own. In a repository with CI, a code task is test-first: its first commit is a test that fails, and the fix comes after.
 - No agent pushes or merges by itself. `makibad` pushes a worker's branch, never forced, and lands a pull request only through its gate. In a repository with CI, the gate needs passed CI at the exact head and the test-first proof ([docs/start-on-your-own-repository.md](docs/start-on-your-own-repository.md), section 5; [docs/acceptance-check.md](docs/acceptance-check.md) describes the acceptance check makiba's own CI runs). In a repository without CI, or whose workflows only publish, there is no test commit and a pull request lands only when you approve it ([docs/start-on-your-own-repository.md](docs/start-on-your-own-repository.md), section 5).
