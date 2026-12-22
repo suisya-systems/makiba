@@ -24,7 +24,9 @@
 //! the stand-in base (`MAKIBA_TEST_REAL_BASE` removed): the mode a target reads does not depend on
 //! the base.
 
-use serde_json::Value;
+#[path = "common/nested_cargo.rs"]
+mod nested_cargo;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -92,37 +94,10 @@ fn share(found: &[String], slot: usize) -> impl Iterator<Item = &String> {
     found.iter().skip(slot).step_by(SLOTS)
 }
 
-/// The executable of test target `target`, built by a nested `cargo test --no-run`.
+/// The executable of test target `target`, built by a nested `cargo test --no-run` that leaves the
+/// programs under the suite's `target/debug/` to the tests beside it (Issue 2582).
 fn executable(target: &str) -> PathBuf {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let out = Command::new(cargo)
-        .args([
-            "test",
-            "--locked",
-            "--no-run",
-            "--message-format=json",
-            "--test",
-            target,
-        ])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "building {target} failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .find(|m| {
-            m["reason"] == "compiler-artifact"
-                && m["target"]["name"] == target
-                && m["target"]["kind"] == serde_json::json!(["test"])
-        })
-        .and_then(|m| m["executable"].as_str().map(PathBuf::from))
-        .unwrap_or_else(|| panic!("cargo named no executable for {target}"))
+    nested_cargo::test_executable(Path::new(env!("CARGO_MANIFEST_DIR")), target, None)
 }
 
 /// The last `TAIL` lines of `text`.
