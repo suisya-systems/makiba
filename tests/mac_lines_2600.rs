@@ -1,4 +1,4 @@
-//! Issue 2600: every line and step the agents' sandbox holds says whether it holds on macOS, from
+//! Issue 2600: every line and step of `lines::SANDBOXED` says whether it holds on macOS, from
 //! one table in src/lines.rs. `makiba doctor` names each gap with its lines, in both languages, and
 //! docs/threat-model.md gives the same states. What an Intel Mac showed is said of no other
 //! processor.
@@ -13,7 +13,7 @@ const INTEL: Option<&str> = Some("x86_64");
 const HEADING: &str = "### The sandbox on macOS";
 
 /// Each line, its state on the Mac that was measured, and the gaps that name it.
-const EXPECTED: [(&str, OnMac, &[&str]); 14] = {
+const EXPECTED: [(&str, OnMac, &[&str]); 17] = {
     use OnMac::{NotMeasured, Weaker};
     [
         (
@@ -22,11 +22,14 @@ const EXPECTED: [(&str, OnMac, &[&str]); 14] = {
             &["user_temp", "volumes", "launchd", "gh_keychain"],
         ),
         ("L-K2", NotMeasured, &["launchd", "gh_keychain"]),
+        ("L-K3", NotMeasured, &["launchd", "check_inputs"]),
         ("L-K4", NotMeasured, &["launchd"]),
         ("L-K5", NotMeasured, &["launchd"]),
         ("L-K6", NotMeasured, &["launchd"]),
         // `failIfUnavailable` did not end the agent there; its command did not run.
         ("L-K7", Weaker, &["failed_start", "launchd"]),
+        ("L-K12", NotMeasured, &["launchd", "check_inputs"]),
+        ("L-K14", NotMeasured, &["launchd", "check_inputs"]),
         ("L-K15", NotMeasured, &["launchd"]),
         ("L-N1", NotMeasured, &["launchd"]),
         ("L-N2", NotMeasured, &["launchd"]),
@@ -51,7 +54,7 @@ fn naming(id: lines::Id, gaps: &[MacGap]) -> Vec<&'static str> {
 }
 
 #[test]
-fn each_line_the_sandbox_holds_has_a_state_and_no_other_has_one() {
+fn each_listed_line_has_a_state_and_no_other_has_one() {
     let ids: Vec<String> = SANDBOXED.iter().map(|id| id.to_string()).collect();
     assert_eq!(ids, EXPECTED.map(|(id, _, _)| id.to_string()));
     for &id in lines::ALL {
