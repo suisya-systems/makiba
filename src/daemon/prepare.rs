@@ -238,8 +238,8 @@ fn named_left_out(
 
 /// The `left_out` of `named` at the secretary's next launch (Issue 2096), by the deny list that
 /// launch writes: its role's, `runtime_denies` of `state_db` and the base's `denies`, the private
-/// places, the doors folder (Issue 2509) and the targets it closes. `None` when the list cannot be
-/// built.
+/// places, the doors folder (Issue 2509), the targets it closes and the account's own folders
+/// (`read_scope::user_folders`, Issue 2618). `None` when the list cannot be built.
 pub(crate) fn secretary_left_out(
     named: &[PathBuf],
     state_db: &Path,
@@ -258,7 +258,8 @@ pub(crate) fn secretary_left_out(
             .display()
             .to_string(),
     );
-    let closed = read_scope::tool_reach(&home).closed;
+    let mut closed = read_scope::tool_reach(&home).closed;
+    closed.extend(read_scope::user_folders().ok()?);
     deny.extend(closed.iter().map(|c| c.display().to_string()));
     let mount = Path::new(read_scope::MOUNT_ROOT);
     Some(named_left_out(named, &deny, &home, mount).1)
@@ -1726,7 +1727,8 @@ impl Prepare {
             .flatten()
             .filter_map(|v| v.as_str().map(String::from))
             .collect();
-        deny.extend(reach.closed.iter().map(|c| c.display().to_string()));
+        let users = read_scope::user_folders()?;
+        deny.extend((reach.closed.iter().chain(&users)).map(|closed| closed.display().to_string()));
         let (named, refused) = named_left_out(named, &deny, &home, mount);
         for left in &refused {
             eprintln!(

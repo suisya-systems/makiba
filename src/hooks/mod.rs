@@ -21,6 +21,7 @@
 
 use serde_json::Value;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 pub mod apply_patch;
@@ -52,6 +53,30 @@ pub mod tracked_files;
 pub mod tracked_write;
 pub mod words;
 pub mod worker_boundary;
+
+/// The folders the `$TMPDIR` of a Bash command may be (`command_tmp`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandTmp {
+    /// `<own>/claude-<uid>`, then `<own>`: both lie in the launch's own temporary folder.
+    pub own: Vec<PathBuf>,
+    /// `/tmp/claude-<uid>`, which every launch of the user shares.
+    pub shared: PathBuf,
+}
+
+/// The folders the `$TMPDIR` of a Bash command may be, where the hook that judges it sees `own`
+/// as its `TMPDIR` (Issue 2672). A hook sees the folder the launch names; Claude Code gives a
+/// sandboxed command another. Measured 2026-12-22 with settings makibad wrote: `<own>/claude-<uid>`
+/// on Linux (x86_64, claude 2.1.355) and on one Intel Mac (macOS 26.7.5, claude 2.1.354); on that
+/// Mac the shared `/tmp/claude-<uid>` where `<own>` was over 33 characters. Not measured on Apple
+/// silicon.
+pub fn command_tmp(own: &Path) -> CommandTmp {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    CommandTmp {
+        own: vec![own.join(format!("claude-{uid}")), own.to_path_buf()],
+        shared: PathBuf::from(format!("{}-{uid}", crate::agents::CLAUDE_SHARED_TMP[0])),
+    }
+}
 
 /// Why a hook refuses: the line of `crate::lines` it holds, the part of the input that
 /// matched, and the reason with what to do instead.
