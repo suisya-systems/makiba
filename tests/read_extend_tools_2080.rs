@@ -21,7 +21,7 @@ mod common;
 
 use common::local::Local;
 use common::makibad;
-use makiba::agents::read_scope::Lists;
+use makiba::agents::read_scope::{Lists, MOUNT_ROOT};
 use makiba::base::Base;
 use makiba::base::stub::Stub;
 use makiba::daemon::door::{Door, issue_key};
@@ -90,7 +90,7 @@ fn world() -> &'static World {
         }
         for (link, to) in [
             (".cache/uv", home.clone()),
-            (".cache/deno", PathBuf::from("/mnt")),
+            (".cache/deno", PathBuf::from(MOUNT_ROOT)),
             (".cache/pre-commit", home.join(".ssh")),
             (".cache/puppeteer", home.join(".aws")),
             (".cache/ms-playwright", home.join(".docker")),
@@ -321,7 +321,7 @@ impl DoorOrg {
                 )
                 .unwrap();
             let s = json!({"sandbox": {"filesystem": {
-                "denyRead": [home.to_string_lossy(), "/mnt"],
+                "denyRead": [home.to_string_lossy(), MOUNT_ROOT],
                 "allowRead": [workplace.to_string_lossy()],
             }}});
             std::fs::write(

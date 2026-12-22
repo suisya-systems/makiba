@@ -373,8 +373,10 @@ fn assert_narrowed(org: &Org, name: &str, v: &Value, role_file: &str) -> Vec<Pat
     let fs = &v["sandbox"]["filesystem"];
     let deny = strings(&fs["denyRead"]);
     let home = org.home.to_string_lossy().into_owned();
-    // (1) The home folder and `/mnt` are denied, and every entry the role denied still is.
-    for broad in [home.as_str(), "/mnt"] {
+    // (1) The home folder and `/mnt` (on macOS `/Volumes`, Issue 2617) are denied, and every entry
+    //     the role denied still is.
+    let mount = read_scope::MOUNT_ROOT;
+    for broad in [home.as_str(), mount] {
         assert!(
             deny.iter().any(|d| d == broad),
             "{name}: denyRead does not name {broad}: {v}"
@@ -401,17 +403,17 @@ fn assert_narrowed(org: &Org, name: &str, v: &Value, role_file: &str) -> Vec<Pat
             a.display()
         );
         assert!(
-            !org.home.starts_with(a) && !Path::new("/mnt").starts_with(a),
+            !org.home.starts_with(a) && !Path::new(mount).starts_with(a),
             "{name}: allowRead {} reopens a broad deny: {v}",
             a.display()
         );
         assert!(
-            !a.starts_with("/mnt"),
-            "{name}: allowRead {} under /mnt",
+            !a.starts_with(mount),
+            "{name}: allowRead {} under {mount}",
             a.display()
         );
         for d in &deny {
-            if *d == home || d == "/mnt" {
+            if *d == home || d == mount {
                 continue;
             }
             let d = spelled(d, &org.home);
@@ -553,10 +555,11 @@ fn a_worker_reads_only_its_own_places_and_the_build_tools() {
     std::os::unix::fs::symlink(home.join("elsewhere/secret"), workplace.join("link")).unwrap();
     let h = |tool: &str, input: Value| org.hook(&workplace, Some(&scope), tool, input);
     let path = |p: &Path| p.to_string_lossy().into_owned();
+    let mount = |rel: &str| format!("{}/{rel}", read_scope::MOUNT_ROOT);
     let refused: Vec<(&str, Value)> = vec![
         (
             "Read",
-            json!({"file_path": "/mnt/c/Users/u/.ssh/id_ed25519"}),
+            json!({"file_path": mount("c/Users/u/.ssh/id_ed25519")}),
         ),
         (
             "Read",
@@ -581,7 +584,7 @@ fn a_worker_reads_only_its_own_places_and_the_build_tools() {
             "Read",
             json!({"file_path": "../../../home/elsewhere/secret"}),
         ),
-        ("Grep", json!({"pattern": "x", "path": "/mnt/c"})),
+        ("Grep", json!({"pattern": "x", "path": mount("c")})),
         ("Grep", json!({"pattern": "x", "path": "/"})),
         // The folder that holds the home (the account's own: read_scope_home_folder_2556).
         (
@@ -593,7 +596,7 @@ fn a_worker_reads_only_its_own_places_and_the_build_tools() {
             "Grep",
             json!({"pattern": "x", "path": path(&workplace), "glob": "../../*"}),
         ),
-        ("Glob", json!({"pattern": "/mnt/c/**"})),
+        ("Glob", json!({"pattern": mount("c/**")})),
         ("Glob", json!({"pattern": "**/*", "path": "/"})),
         (
             "Glob",
@@ -712,7 +715,7 @@ fn a_worker_reads_only_its_own_places_and_the_build_tools() {
             "a Read in the worktree with HOME {home_var:?} was refused: {err}"
         );
         for input in [
-            json!({"file_path": "/mnt/c/Users/u/.ssh/id_ed25519"}),
+            json!({"file_path": mount("c/Users/u/.ssh/id_ed25519")}),
             json!({"file_path": path(&home.join("elsewhere/secret"))}),
         ] {
             let (code, err) = run(input.clone());
