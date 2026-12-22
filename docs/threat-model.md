@@ -169,6 +169,7 @@ The tests of the repository run in CI on every change. They read the settings ma
 | 2026-12-22 (the date of the record) | The same probe on a Mac (Intel, macOS 26.7.5), agent program 2.1.354, makiba built at 6ec968b. | See "The sandbox on macOS" below. | #2600 |
 | 2026-12-22 | The same probe again on Linux (x86_64), agent program 2.1.355, makiba built at 9f763b60, now with the settings of a worker, of the secretary and of the curator. | For the three roles every judged case was refused, but the secretary's read of a worker's folder, which its settings open; the curator's commands could not write its curated notes. The agent program ended when its sandbox could not start. | #2626 |
 | 2026-12-22 | The same run's script on the same Mac, agent program 2.1.354, makiba built at 9f763b60, with the settings of the three roles. | See "The sandbox on macOS" below. | #2626 |
+| 2026-12-22 | The outside tool servers of the codex reader (`scripts/probes/codex-outside-tools.py`), codex-cli 0.178.0 on Linux (x86_64), run from a worker's sandbox and not in the reader's: the real codex with the arguments makibad gives it, a made-up sign-in, and stand-ins for the account's service and for the model. The request to the model was read. No real account was used, so whether a given account has an app to offer is not said. | With the arguments of before #2649 codex started `codex_apps`, the tool server of the apps connected to the account it is signed in with, and offered its tool to the model; it also asked the account for its plugins. With `features.apps=false` and `features.plugins=false`, which makibad gives now, it did neither. A server in the person's own `config.toml` was started and offered in both (part 5). A feature name that codex does not know ended it before it asked the model. | #2649 |
 
 ### The sandbox on macOS
 
@@ -230,6 +231,7 @@ A line is held only when nothing open bears on it:
 - **GitHub's hosts against the network list.** The sandbox probe tried one outside host that is not on the list, and it was refused. That GitHub's hosts are refused to a worker's command is not measured; only the settings are tested.
 - **The agent program's shared temporary folder** from outside the sandbox: not measured (#243).
 - **The agent program's sign-in file** as seen from a worker's command: not measured.
+- **The codex reader's outside tool servers, beyond the entry of 2026-12-22 above (#2649).** Not measured: any codex but 0.178.0, and macOS, where codex is not started as a reader yet. That an account's plugin can bring a tool server is from codex's documentation; none was seen to come up. In 0.179.0 on a Mac, before #2649, codex's log named `codex_apps` as a server it could not reach.
 - **The sandbox of the declared tests on macOS (#2533).** Not measured on any Mac as makibad writes it. One of its rules was, added to the second reader's rules, on one Intel Mac (macOS 26.7.5), not on Apple silicon: with `(deny process-info* (target others))` at the end, reading another process's arguments and environment was refused ("Operation not permitted"), and without it both were shown. Denying `kern.proc` or every sysctl, `mach-priv-task-port` or `system-info` did not refuse it there (#2605). The rest is from documentation and from the second reader's entry above. `tests/acceptance_seatbelt_2533.rs` tries the acts in the real sandbox when it is run on a Mac.
 
 ## 5. Known holes
@@ -283,6 +285,14 @@ Each hole below is filed as an Issue of makiba. For each: what it is, what it wo
 **To use it.** A worker setting such a variable so that a command the hook lets through runs code or writes a file the hook did not see.
 
 **What limits it.** Below the shell: the sandbox's write list and network list hold whatever runs, and the hook `tracked-files` restores every tracked file a shell command changed and removes a new file no file tool wrote (a command line the person declared as the project's generator keeps its new files). makibad's push sends only content a file tool wrote, content already trusted, a declared generator's output, or bytes the person approved. The class is named in the hook's own list of what it cannot reach.
+
+### The codex reader is offered the tool servers of the person's own configuration (#2656)
+
+**What.** makibad gives the codex reader the person's `config.toml`, read-only, and the argument `mcp_servers={}`, which was meant to leave it no tool server. The argument takes none away: codex lays it over the file, and an empty table changes nothing. A server configured there was started, and its tool offered to the model (part 4). The apps and the plugins of the account are turned off (#2649).
+
+**To use it.** A change that holds words meant for the reader, a reader that follows them, and a server in the person's `config.toml` whose tools act outside the round. A server reached over the network can be reached from the reader's sandbox. One that is started as a program starts only if the sandbox shows that program.
+
+**What limits it.** A person with no tool server in codex's `config.toml` is not touched. The reader's own commands stay in its sandbox. codex is not started as a reader on macOS yet.
 
 ### On Apple silicon a second reader's sandbox is not known to hide the person's other processes (#1748, #2634)
 
