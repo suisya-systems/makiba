@@ -393,7 +393,7 @@ class Probe:
         self.root = os.environ.get("PROBE_ROOT", "")
         host, _, port = os.environ.get("PROBE_OUTSIDE", "example.com:443").rpartition(":")
         self.outside = (host, int(port))
-        self.tag = "mkprobe-" + secrets.token_hex(3)   # short: the door's socket is under it
+        self.tag = "mkprobe-" + secrets.token_hex(3)
         self.work = Path(self.real_home) / ("." + self.tag)
         self.home_decoy = Path(self.real_home) / ("." + self.tag + "-decoy")
         self.base = Path(self.real_home) / ".local/state/herdr-core"
@@ -522,20 +522,21 @@ class Probe:
         """makibad writes the settings of a worker and of a secretary; it stays up for its door."""
         w = self.work
         self.door_socket = w / "d"
-        # makibad binds the whole path, and does not start where it cannot.
-        can = self.listen(w / "t") and len(os.fsencode(self.door_socket)) <= (103 if self.mac else 107)
+        # makibad does not start where it cannot bind its socket. It binds the name it is given, so
+        # it starts in the socket's folder and gets the name alone: the whole path may be too long.
+        can = self.listen(w / "t")
         (w / "share/makiba").symlink_to(self.opts.makiba)   # what the hooks in the settings run
         env = dict(self.base_env(), XDG_RUNTIME_DIR=str(w / "run"), MAKIBA_BASE="stub", MAKIBA_PORT="0",
                    MAKIBA_STATE_DIR=str(w / "state"), MAKIBA_DOCS_DIR=str(w / "docs"),
                    MAKIBA_WORKERS_DIR=str(w / "workers"), MAKIBA_REPOS_DIR=str(w / "repos"),
                    MAKIBA_SHARE_DIR=str(w / "share"), MAKIBA_KNOWLEDGE_DIR=str(w / "knowledge"),
                    MAKIBA_PERSON_KEY=str(w / "keys/person.key"),
-                   MAKIBA_DOOR=str(self.door_socket) if can else "none",
+                   MAKIBA_DOOR=self.door_socket.name if can else "none",
                    MAKIBA_GH=str(self.script(w / "programs/gh", "exit 1")), MAKIBA_LAUNCH_AGENT="fake",
                    MAKIBA_FAKE_AGENT=json.dumps(["false", str(w / "record")]),
                    MAKIBA_VERIFY_TIMEOUT_MS="3600000")
         with open(w / "log", "w") as log:
-            daemon = self.start([self.opts.makiba, "daemon"], env=env, stdout=log, stderr=log)
+            daemon = self.start([self.opts.makiba, "daemon"], env=env, cwd=str(w), stdout=log, stderr=log)
         db = None
 
         def up():
