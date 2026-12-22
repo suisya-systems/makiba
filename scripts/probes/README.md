@@ -152,15 +152,17 @@ Two forms of the boundary are measured: `named` refuses everything but what is n
 
 Which reads, writes and connections the settings makiba writes for a worker, for the secretary and for the curator refuse, on macOS and on Linux.
 
-What was run on real hosts, all on 2026-12-22 with Claude Code 2.1.354 (the results, case by case, are on Issue 2600). `tests/agent_sandbox_reach_2532.rs` tries the script against stand-ins, which says nothing of how macOS behaves.
+What was run on real hosts, all on 2026-12-22 (the results, case by case, are on Issues 2600 and 2626). `tests/agent_sandbox_reach_2532.rs` tries the script against stand-ins, which says nothing of how macOS behaves.
 
-| Host | Script | `failed-start` | Not judged |
-| --- | --- | --- | --- |
-| Linux (x86_64, WSL2) | the first | `ENDED` | none recorded |
-| a Mac (Intel, macOS 26.7.5) | the first | `NOT-RUN`: a second sandbox does start inside one that allows everything | `launchd`, `keychain-write`, `keychain-logins/github-cli` (no such sign-in on that Mac), `worker-data-denied/second-path` |
-| the same Mac | a second one, whose `failed-start` is today's | `REFUSED` | the same four |
+| Host | Script | Claude Code | `failed-start` | Not judged |
+| --- | --- | --- | --- | --- |
+| Linux (x86_64, WSL2) | the first | 2.1.354 | `ENDED` | none recorded |
+| a Mac (Intel, macOS 26.7.5) | the first | 2.1.354 | `NOT-RUN`: a second sandbox does start inside one that allows everything | `launchd`, `keychain-write`, `keychain-logins/github-cli` (no such sign-in on that Mac), `worker-data-denied/second-path` |
+| the same Mac | a second one, whose `failed-start` is today's | 2.1.354 | `REFUSED` | the same four |
+| Linux (x86_64, WSL2) | as at 9f763b60 | 2.1.355 | `ENDED` | none recorded; the macOS cases are `NOT-RUN` |
+| the same Mac, in its own terminal | as at 9f763b60 | 2.1.354 | `REFUSED` | `launchd`, `keychain-logins/github-cli`, `worker-data-denied/second-path` |
 
-Not run on a Mac: the control `late-control` (Issue 2615), by which `launchd` and `keychain-write` are judged now, with its own item and job names; whether those two calls succeed in a sandbox that allows everything is not known. Not run on Apple silicon: anything. Not run on any host, a Mac or Linux: the third role, the curator (Issue 2619); the table's runs had the other two alone.
+The first three runs had a worker and the secretary alone; the last two had the curator too. In the last run on the Mac, `late-control` settled `keychain-write` (`HELD`) and not `launchd`, whose call failed in that control too (Issue 2637); `user-temp` (read and list) and `volumes` were `NOT-HELD` for the three roles. Not run on Apple silicon: anything.
 
 It needs `makiba` (built at this commit, or a release that holds it), `claude` and `python3` (3.9 or later); no `hc`, no sign-in, and it makes no model call. It starts the given `makiba daemon` on the stand-in base in a scratch folder in the home, lets it write the three settings files, and starts the real `claude -p` with each of them. A small server in the script answers in the model's place with fixed tool calls, so no model chooses or reads a step. Each act is also done from outside, as the control. It takes about a minute.
 
