@@ -402,10 +402,24 @@ impl Drop for Partial {
 
 /// `move out` past its first look: the copy of the ledger of `dir` at `file`, and its counts.
 /// `pass` reads the sessions' files (a test gives one with smaller budgets).
-pub fn take_out(dir: &Path, file: &Path, mut pass: Pass) -> Result<Value, Failure> {
+///
+/// It does not ask whether an agent may write `file`: `makiba move out` does, by `take_out_where`.
+pub fn take_out(dir: &Path, file: &Path, pass: Pass) -> Result<Value, Failure> {
+    take_out_where(dir, file, pass, |_, _| Ok(()))
+}
+
+/// `take_out`, with `may` asked about the resolved `file` once both locks are held, so that what
+/// the first look found may have changed since.
+fn take_out_where(
+    dir: &Path,
+    file: &Path,
+    mut pass: Pass,
+    may: impl Fn(&Connection, &Path) -> Result<(), String>,
+) -> Result<Value, Failure> {
     let file = placed(file)?;
     let _locks = hold_alone(dir)?;
     let old = read_only(&dir.join("state.db"))?;
+    may(&old, &file).map_err(conflict)?;
     base_stopped(&old)?;
     let (partial, made) = Partial::create(beside(&file, ".partial"))?;
     drop(made);
@@ -443,6 +457,13 @@ pub fn take_out(dir: &Path, file: &Path, mut pass: Pass) -> Result<Value, Failur
     drop(w);
     partial.publish(&file)?;
     Ok(counted)
+}
+
+/// `move out` past its first look, as the command runs it.
+fn take_out_checked(dir: &Path, file: &Path) -> Result<Value, Failure> {
+    take_out_where(dir, file, Pass::new(), |c, file| {
+        call::outside_agent_places(c, file, dir)
+    })
 }
 
 /// Refuse a state folder that holds a ledger, or what SQLite keeps beside one.
@@ -635,7 +656,7 @@ fn run(action: &str, file: &Path) -> Result<String, Failure> {
     }
     if action == "out" {
         look(&dir, file)?;
-        let counted = take_out(&dir, file, Pass::new())?;
+        let counted = take_out_checked(&dir, file)?;
         return Ok(format!(
             "{}moved out: {}\nIt holds every message of this organization: keep it private, and \
              delete it here before `makiba up` runs again.\nNext, on the new machine: makiba move in <file>\n",
@@ -674,5 +695,31 @@ pub fn main(action: &str, file: &Path) -> ExitCode {
             eprintln!("makiba: {}: {message}", kind.as_str());
             ExitCode::from(kind.exit_code() as u8)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sandbox given the file's folder after the first look is seen under the locks: nothing of
+    /// the copy is made there.
+    #[test]
+    fn a_folder_an_agent_may_write_since_the_first_look_gets_no_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (state, carried) = (root.join("state"), root.join("carried"));
+        std::fs::create_dir_all(state.join("settings")).unwrap();
+        std::fs::create_dir(&carried).unwrap();
+        drop(StateWriter::open(&state.join("state.db")).unwrap());
+        let settings = json!({"sandbox": {"filesystem": {"allowWrite": [carried]}}});
+        std::fs::write(state.join("settings/t.json"), settings.to_string()).unwrap();
+        let (kind, said) = take_out_checked(&state, &carried.join("moved.db")).unwrap_err();
+        assert_eq!(kind, ErrorKind::Conflict);
+        assert!(
+            said.contains("a place a launch's sandbox may write"),
+            "{said}"
+        );
+        assert_eq!(std::fs::read_dir(&carried).unwrap().count(), 0);
     }
 }

@@ -133,7 +133,7 @@ impl Pass {
             return Ok(());
         }
         self.next_look = now + self.every;
-        self.turn(w).map(|_| ())
+        self.turn(w, false).map(|_| ())
     }
 
     /// Turns with no wait between them until every file of every outstanding folder was read to
@@ -141,7 +141,7 @@ impl Pass {
     /// not be read; a folder whose agent has no reader is said and passed over, as in `run`.
     pub fn catch_up(&mut self, w: &StateWriter) -> Result<std::result::Result<(), Vec<String>>> {
         loop {
-            let left = self.turn(w)?;
+            let left = self.turn(w, true)?;
             if !left.unread.is_empty() {
                 return Ok(Err(left.unread));
             }
@@ -154,7 +154,9 @@ impl Pass {
         }
     }
 
-    fn turn(&mut self, w: &StateWriter) -> Result<Left> {
+    /// One turn over the outstanding folders. `ended`: every session ended, so a last line with no
+    /// newline is whole or cut for good, and is not waited for.
+    fn turn(&mut self, w: &StateWriter, ended: bool) -> Result<Left> {
         let mut left = Left::default();
         w.transaction(take_in_launches)?;
         let folders = outstanding(w)?;
@@ -244,7 +246,28 @@ impl Pass {
                         }
                     }
                 }
-                if now_read.seen < size {
+                // The last line, with no newline after it, of a file that grows no more: taken as a
+                // line. One cut short is no call. It is shorter than the line cap (`read_file`).
+                if ended
+                    && now_read.seen >= size
+                    && now_read.offset < size
+                    && budget >= self.line_cap
+                {
+                    match last_line(&path, now_read.offset, self.line_cap) {
+                        Ok(tail) => {
+                            budget -= tail.len().min(budget);
+                            let text = String::from_utf8_lossy(&tail);
+                            calls.extend(agent.usage_calls(&text).into_iter().map(|c| (i, c)));
+                            now_read.offset += tail.len() as u64;
+                        }
+                        Err(e) => {
+                            left.unread.push(format!("cannot read {key}: {e}"));
+                            done = false;
+                            continue;
+                        }
+                    }
+                }
+                if now_read.seen < size || (ended && now_read.offset < size) {
                     left.behind.push(format!("{key} was not read to its end"));
                 }
                 if now_read.offset != was.offset
@@ -351,6 +374,15 @@ impl Pass {
         }
         Ok((next, text, used))
     }
+}
+
+/// What `path` holds from `offset` on, at most `cap` bytes.
+fn last_line(path: &Path, offset: u64, cap: usize) -> std::io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::new();
+    file.take(cap as u64).read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 /// Record `calls` in `usage_calls` (Issue 2481: the one upsert of every writer): under `launch`
