@@ -489,6 +489,57 @@ pub fn sandbox_missing() -> Option<String> {
     })
 }
 
+/// Whether a sandbox starts on this machine, asked by starting one that allows everything and runs
+/// nothing (Issue 2616). macOS only: there an agent whose sandbox cannot start goes on
+/// (`failed_start` of `lines::MAC_GAPS`), so makiba itself starts none. On Linux Claude Code ends
+/// such an agent. It does not ask whether Claude Code's own profile starts, or holds.
+#[derive(Clone, Debug)]
+pub struct SandboxTrial {
+    program: PathBuf,
+}
+
+impl SandboxTrial {
+    const ARGS: [&str; 3] = ["-p", "(version 1)(allow default)", "/usr/bin/true"];
+    /// It takes milliseconds; the bound is for a program that hangs.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// This system's; `None` where makiba does not ask.
+    pub fn here() -> Option<SandboxTrial> {
+        cfg!(target_os = "macos").then(|| SandboxTrial::of(Path::new("/usr/bin/sandbox-exec")))
+    }
+
+    /// The one that `program` starts.
+    pub fn of(program: &Path) -> SandboxTrial {
+        SandboxTrial {
+            program: program.to_path_buf(),
+        }
+    }
+
+    /// The shell line that does the same.
+    pub fn line(&self) -> String {
+        let [flag, profile, inside] = SandboxTrial::ARGS;
+        format!("{} {flag} '{profile}' {inside}", self.program.display())
+    }
+
+    /// Why no sandbox starts; `None` when one did.
+    pub fn refused(&self) -> Option<String> {
+        use crate::daemon::gh::{GhError, error_text, run_bounded};
+        let program = self.program.to_string_lossy();
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let args = &SandboxTrial::ARGS;
+        let why = match run_bounded(&program, args, None, &never, SandboxTrial::WAIT, &program) {
+            Ok(_) => return None,
+            Err(GhError::Missing) => format!("{program} is not there"),
+            Err(e) => error_text(e),
+        };
+        Some(format!(
+            "no sandbox starts on this machine, and an agent would go on without one ({why}). \
+             This must succeed: {}",
+            self.line()
+        ))
+    }
+}
+
 /// The conversation id makiba names for the launch `spawn` (Issue 41): a version 4 UUID made from
 /// the SHA-256 of the spawn id, so it needs no store until the launch is verified.
 pub fn session_id(spawn: &str) -> String {

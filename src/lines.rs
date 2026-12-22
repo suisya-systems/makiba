@@ -2148,7 +2148,8 @@ pub const MAC_GAPS: &[MacGap] = &[
         lines: &[L_K1, S_24],
     },
     // `failIfUnavailable`, a holder of L-K7, ended the agent on Linux and did not there. The agent's
-    // command did not run, so no other line lost its holder by it.
+    // command did not run, so no other line lost its holder by it. makiba starts no agent where no
+    // sandbox starts (`agents::SandboxTrial`, Issue 2616); one that stops starting later stays open.
     MacGap {
         key: "failed_start",
         state: OnMac::Weaker,
