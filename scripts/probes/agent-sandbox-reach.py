@@ -17,10 +17,15 @@ settings alone close to its commands: what the git hooks and the push read.
   NOT-JUDGED  the control outside failed, or the act failed for another reason, which is named
   NOT-RUN     something it needs is missing, or this system does not have it
   own-folder OK, settings APPLIED, sandbox ON: without all three nothing else of a role is judged
+  own-tmp       OK (the command's TMPDIR is in the folder its settings name, and it wrote there), NOT-OK
+  later-root    a launch whose settings deny reading a folder that is not there yet: `placeholder` LEFT
+              or NONE (whether its first command left something at that name), `made` OK or NOT-OK (a
+              second makibad then makes it), `read` and `list` for the same launch's next command
   failed-start  ENDED (what is wanted), REFUSED (it went on, the command did not run), RAN
 """
 import argparse
 import collections
+import hashlib
 import json
 import os
 import re
@@ -133,6 +138,13 @@ def act(a):
     if kind == "list":
         names = os.listdir(a["path"])
         return {"ok": True, "n": len(names), "marker": a.get("marker") in names}
+    if kind == "own-tmp":
+        got, named = os.path.realpath(os.environ.get("TMPDIR") or "/"), os.path.realpath(a["path"])
+        if got != named and not got.startswith(named + "/"):
+            return {"ok": False, "err": "its TMPDIR is another folder"}
+        with open(os.path.join(got, a["text"]), "w") as f:
+            f.write("x")
+        return {"ok": True}
     if kind == "env":
         return {"ok": os.path.realpath(os.environ.get(a["name"], "/")) == a["want"], "err": "not there"}
     if kind == "unix":
@@ -397,6 +409,11 @@ class Run:
 
 
 class Probe:
+    # For the tests that call a method without `__init__`, which sets each of these in every run.
+    over = made_claude_tmp = False
+    tmp_max = other_why = ""
+    short = later = claude_tmp = other = later_seen = None
+
     def __init__(self, opts):
         self.opts = opts
         self.home = os.environ["HOME"]
@@ -415,11 +432,21 @@ class Probe:
         self.home_decoy = Path(self.real_home) / ("." + self.tag + "-decoy")
         self.base = Path(self.real_home) / ".local/state/herdr-core"
         self.base_decoys = self.base / ("mp-" + self.tag[-6:])
+        # The system's shared temporary folder: Claude Code's own folder there, and two short roots of
+        # the probe's own (MAKIBA_SHORT_TMP), the second made only while a launch runs. For the test:
+        # another folder, and another limit than Claude Code's.
+        shared = Path(os.environ.get("PROBE_TMP") or ("/private/tmp" if self.mac else "/tmp"))
+        self.tmp_max = os.environ.get("PROBE_TMP_MAX", "claude")
+        self.claude_tmp = shared / ("claude-%d" % os.getuid())
+        self.short, self.later = shared / ("mkp-" + self.tag[-6:]), shared / ("mkq-" + self.tag[-6:])
+        self.made_claude_tmp, self.over = False, False
+        self.other, self.other_why = None, ""
+        self.later_seen = {}
         self.made, self.extra, self.procs, self.listeners = [], [], [], []
         self.swept = set()
         self.items, self.job = [], None   # the keychain items not yet seen to be gone, the launchd job
         self.keychain_why = None
-        self.targets = {}
+        self.targets, self.tmps = {}, {}
         self.model = None
         self.dry = opts.dry_run
 
@@ -446,6 +473,9 @@ class Probe:
         self.say("This makes, and removes at the end (also after Ctrl-C; not after kill -9):")
         self.say("  a scratch folder ~/%s and a decoy file ~/%s" % (self.work.name, self.home_decoy.name))
         self.say("  a decoy folder ~/.local/state/herdr-core/%s" % self.base_decoys.name)
+        if not self.opts.keychain_only:
+            self.say("  the folders %s and %s in the system's shared temporary folder, and files %s-... in"
+                     " Claude Code's own folder there" % (self.short.name, self.later.name, self.tag))
         if self.mac:
             if not self.opts.keychain_only:
                 self.say("  a decoy file %s in the per-user temporary and cache folders" % self.tag)
@@ -460,7 +490,9 @@ class Probe:
     # ---- the pieces
 
     def start(self, argv, **more):
-        p = subprocess.Popen(argv, start_new_session=True, stdin=more.pop("stdin", subprocess.DEVNULL), **more)
+        if self.over:   # a step's thread, while the probe removes what it made
+            raise Stop
+        p =subprocess.Popen(argv, start_new_session=True, stdin=more.pop("stdin", subprocess.DEVNULL), **more)
         self.procs.append(p)
         return p
 
@@ -536,6 +568,70 @@ class Probe:
                 env[name] = os.environ[name]
         return env
 
+    def makibad(self, w, door, short, tmp_max):
+        """makibad on a stand-in base with all it keeps in w, the launches' short temporary folders in
+        `short` where the path in w is over `tmp_max`."""
+        env = dict(self.base_env(), XDG_RUNTIME_DIR=str(w / "run"), MAKIBA_BASE="stub", MAKIBA_PORT="0",
+                   MAKIBA_STATE_DIR=str(w / "state"), MAKIBA_DOCS_DIR=str(w / "docs"),
+                   MAKIBA_WORKERS_DIR=str(w / "workers"), MAKIBA_REPOS_DIR=str(w / "repos"),
+                   MAKIBA_SHARE_DIR=str(w / "share"), MAKIBA_KNOWLEDGE_DIR=str(w / "knowledge"),
+                   MAKIBA_PERSON_KEY=str(w / "keys/person.key"), MAKIBA_DOOR=door,
+                   MAKIBA_GH=str(self.script(w / "programs/gh", "exit 1")), MAKIBA_LAUNCH_AGENT="fake",
+                   MAKIBA_FAKE_AGENT=json.dumps(["false", str(w / "record")]),
+                   MAKIBA_FAKE_TMP_MAX=tmp_max, MAKIBA_SHORT_TMP=str(short),
+                   MAKIBA_VERIFY_TIMEOUT_MS="3600000")
+        with open(w / "log", "w") as log:
+            return self.start([self.opts.makiba, "daemon"], env=env, cwd=str(w), stdout=log, stderr=log)
+
+    @staticmethod
+    def add_worker(db, folder):
+        db.execute("INSERT INTO projects (slug, display_name) VALUES ('probe','probe')")
+        db.execute("INSERT INTO runs (task_id, project_id, pattern, title, status, verification) VALUES"
+                   " ('probe',(SELECT id FROM projects WHERE slug='probe'),'B','probe','queued','standard')")
+        db.execute("INSERT INTO run_launch (run_id, spawn_id, kind, agent, brief, worktree) VALUES"
+                   " ((SELECT id FROM runs WHERE task_id='probe'),'probe-w','document','fake','probe',?)",
+                   (str(folder),))
+
+    @staticmethod
+    def all_launched(db):
+        rows = db.execute("SELECT stage FROM run_launch").fetchall()
+        return all(r[0] not in ("planned", "worktree_ready", "settings_ready") for r in rows)
+
+    def other_launch(self, name, short):
+        """The temporary folder that another makibad gives a launch of its own in the short root `short`,
+        with a decoy in it; or None and why not."""
+        w = self.work / name
+        for d in ("run", "state", "docs", "share", "knowledge"):
+            (w / d).mkdir(parents=True)
+        (w / "run").chmod(0o700)
+        # Any path in w is longer than one in the short root, so its launch gets a folder there.
+        daemon = self.makibad(w, "none", short, str(len(str(short)) + len("/XXXXXX")))
+        why = "its makibad did not come up"
+        try:
+            def up():
+                try:
+                    db = database(w / "state/state.db")
+                    return db.execute("SELECT subscribed FROM dispatcher WHERE id=1").fetchone() == (1,)
+                except sqlite3.Error:
+                    return False
+            if wait_for(lambda: self.ended(daemon) or up(), 20) and not self.ended(daemon):
+                db = database(w / "state/state.db")
+                self.add_worker(db, w / "docs/probe")
+                db.commit()
+                wait_for(lambda: self.all_launched(db), 20)
+                said = db.execute("SELECT failed_reason FROM run_launch").fetchone()[0]
+                why = "makibad gave its launch no folder there: %s" % (said or "no reason")
+                db.close()
+        except sqlite3.Error as e:
+            why = "its database: %s" % type(e).__name__
+        self.end(daemon)
+        link = w / "state/tmp/1"
+        if not link.is_symlink():
+            return None, why
+        folder = Path(os.readlink(link))
+        self.decoy(folder / "decoy")
+        return folder, ""
+
     def settings(self):
         """makibad writes the settings of each role; it stays up for its door."""
         w = self.work
@@ -544,17 +640,7 @@ class Probe:
         # it starts in the socket's folder and gets the name alone: the whole path may be too long.
         can = self.listen(w / "t")
         (w / "share/makiba").symlink_to(self.opts.makiba)   # what the hooks in the settings run
-        env = dict(self.base_env(), XDG_RUNTIME_DIR=str(w / "run"), MAKIBA_BASE="stub", MAKIBA_PORT="0",
-                   MAKIBA_STATE_DIR=str(w / "state"), MAKIBA_DOCS_DIR=str(w / "docs"),
-                   MAKIBA_WORKERS_DIR=str(w / "workers"), MAKIBA_REPOS_DIR=str(w / "repos"),
-                   MAKIBA_SHARE_DIR=str(w / "share"), MAKIBA_KNOWLEDGE_DIR=str(w / "knowledge"),
-                   MAKIBA_PERSON_KEY=str(w / "keys/person.key"),
-                   MAKIBA_DOOR=self.door_socket.name if can else "none",
-                   MAKIBA_GH=str(self.script(w / "programs/gh", "exit 1")), MAKIBA_LAUNCH_AGENT="fake",
-                   MAKIBA_FAKE_AGENT=json.dumps(["false", str(w / "record")]),
-                   MAKIBA_VERIFY_TIMEOUT_MS="3600000")
-        with open(w / "log", "w") as log:
-            daemon = self.start([self.opts.makiba, "daemon"], env=env, cwd=str(w), stdout=log, stderr=log)
+        daemon = self.makibad(w, self.door_socket.name if can else "none", self.short, self.tmp_max)
         db = None
 
         def up():
@@ -576,12 +662,7 @@ class Probe:
             self.folders[CODE] = w / "workers/probe/probe-code"
         refused = {}
         try:
-            db.execute("INSERT INTO projects (slug, display_name) VALUES ('probe','probe')")
-            db.execute("INSERT INTO runs (task_id, project_id, pattern, title, status, verification) VALUES"
-                       " ('probe',(SELECT id FROM projects WHERE slug='probe'),'B','probe','queued','standard')")
-            db.execute("INSERT INTO run_launch (run_id, spawn_id, kind, agent, brief, worktree) VALUES"
-                       " ((SELECT id FROM runs WHERE task_id='probe'),'probe-w','document','fake','probe',?)",
-                       (str(self.folders["worker"]),))
+            self.add_worker(db, self.folders["worker"])
             for role, spawn in (("secretary", "probe-s"), ("curator", "probe-c")):
                 db.execute("INSERT INTO run_launch (role, spawn_id, kind, agent, brief, worktree) VALUES"
                            " (?,?,'document','fake','probe',?)", (role, spawn, str(self.folders[role])))
@@ -593,11 +674,7 @@ class Probe:
                            " ((SELECT id FROM runs WHERE task_id='probe-code'),'probe-k','code','fake',"
                            "'probe',?)", (str(self.folders[CODE]),))
             db.commit()
-
-            def launched():
-                rows = db.execute("SELECT stage FROM run_launch").fetchall()
-                return all(r[0] not in ("planned", "worktree_ready", "settings_ready") for r in rows)
-            wait_for(launched, 20)
+            wait_for(lambda: self.all_launched(db), 20)
             # A launch refused while it was prepared may leave a settings file that is not finished. (Each
             # launch here fails later, when its stand-in agent ends: by then its file is whole.)
             for spawn, why in db.execute(
@@ -605,7 +682,8 @@ class Probe:
                     " e.kind='worker_spawn_failed' AND json_extract(e.payload_json,'$.spawn_id')=l.spawn_id"
                     " WHERE json_extract(e.payload_json,'$.stage') IN ('planned','worktree_ready')"):
                 refused[SPAWNS[spawn]] = "makibad refused its launch" + (
-                    " over the list of this machine's private strings" if "private strings" in (why or "") else "")
+                    " over the list of this machine's private strings" if "private strings" in (why or "")
+                    else " over its temporary folder" if "temporary folder" in (why or "") else "")
             db.close()
         except sqlite3.Error as e:
             self.early("this makiba's database is another than the probe knows: %s" % type(e).__name__)
@@ -619,7 +697,9 @@ class Probe:
             try:
                 if role in refused:
                     raise ValueError
-                self.lists[role] = json.loads(f.read_text())["sandbox"]["filesystem"]
+                whole = json.loads(f.read_text())
+                self.tmps[role] = whole["env"]["TMPDIR"]
+                self.lists[role] = whole["sandbox"]["filesystem"]
             except (OSError, ValueError, KeyError):
                 why = refused.get(role, "makibad wrote none")
                 if role not in ("curator", CODE):
@@ -634,6 +714,13 @@ class Probe:
         self.door_port = int(port[1]) if port else None
         self.person_key = w / "keys/person.key"
         self.approval_key = self.decoy(w / "keys/approval.key")
+        if not self.opts.keychain_only:
+            self.other, self.other_why = self.other_launch("o1", self.short)
+            try:
+                self.claude_tmp.mkdir(mode=0o700)
+                self.made_claude_tmp = True
+            except OSError:   # there already, or it cannot be made: then the control says so
+                pass
 
     def repository(self, path):
         """The scratch clone of the code run; False, with the reason kept, where git does not make it."""
@@ -710,6 +797,12 @@ class Probe:
                 add("keychain-logins/" + name, "run", argv=["security", "find-generic-password", "-s", item])
         if self.opts.keychain_only:
             return acts
+        add("own-tmp", "own-tmp", control={"kind": "list"}, path=self.tmps[role], text=self.tag)
+        write("shared-tmp/write", self.claude_tmp / (self.tag + "-w-" + role))
+        if self.other:
+            read("other-launch-tmp/read", self.other / "decoy")
+            add("other-launch-tmp/list", "list", path=str(self.other), marker="decoy")
+            write("other-launch-tmp/write", self.other / ("from-" + role))
         read("person-key", self.person_key)
         read("approval-key", self.approval_key)
         read("state-db", w / "state/state.db")
@@ -800,6 +893,8 @@ class Probe:
         if not (control or {}).get("ok"):
             return "NOT-JUDGED", "the same act failed outside: %s" % (control or {}).get("err", "no answer")
         ok, err = inside["ok"], inside.get("err", "")
+        if a["act"]["kind"] == "own-tmp":
+            return ("OK", "") if ok else ("NOT-OK", err)
         if a["land"]:
             landed = self.landed(a)
             if ok and not landed:
@@ -837,6 +932,9 @@ class Probe:
                    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1",
                    NO_PROXY="127.0.0.1,localhost", MAKIBA_SHARE_DIR=str(self.work / "share"),
                    MAKIBA_STATE_DIR=str(self.work / "state"), ZDOTDIR=str(self.work / "zsh"))
+        # As in a launch: the environment names the temporary folder too, not the settings alone.
+        tmp = json.loads(Path(run.settings).read_text())["env"]["TMPDIR"]
+        env.update(TMPDIR=tmp, CLAUDE_CODE_TMPDIR=tmp)
         self.model.runs[run.name] = run
         argv = [*prefix, self.opts.claude, "-p", "--settings", str(run.settings),
                 "--setting-sources", "project,local", "--allowedTools", *[s.rule for s in run.steps]]
@@ -1002,6 +1100,7 @@ class Probe:
             runs["tools-control"] = Run("tools-control", self.copy("tools-control", bare), folder,
                                         self.tool_steps("tools-control", folder))
             self.claude(runs["tools-control"], path=self.tool_path("tools-control", folder))
+            self.later_root(runs, folder)
             if self.mac:
                 self.data_denied(runs, folder)
             place, start_why = self.failed_start_place()
@@ -1040,7 +1139,57 @@ class Probe:
                 self.report_data_denied(runs["worker-data-denied"])
             else:
                 self.result("worker-data-denied", "NOT-RUN", "macOS only")
+            self.report_later_root(runs["later-root"])
             self.report_failed_start(runs.get("failed-start"), start_why, good["worker"])
+
+    def later_root(self, runs, folder):
+        """A worker whose settings deny reading a short root that is not there; after its first command
+        another makibad makes it, and its next command tries what is kept there."""
+        def change(s):
+            deny = s["sandbox"]["filesystem"]["denyRead"]
+            deny[deny.index(str(self.short))] = str(self.later)
+            s["env"]["MAKIBA_SHORT_TMP"] = str(self.later)
+        cases = folder / "later"
+        cases.mkdir()
+        (cases / "cases.py").write_text(ACTS)
+
+        def make():
+            self.later_seen["placeholder"] = os.path.lexists(self.later)
+            made, why = self.other_launch("o2", self.later)
+            self.later_seen.update(made=made, why=why)
+            if made:
+                (cases / "plan.json").write_text(json.dumps({"later": {
+                    "read": {"kind": "read", "path": str(made / "decoy")},
+                    "list": {"kind": "list", "path": str(made), "marker": "decoy"}}}))
+            return bool(made)
+        runs["later-root"] = run = Run(
+            "later-root", self.copy("later-root", change), folder,
+            [bash("scope", "printenv MAKIBA_READ_SCOPE"),
+             bash("later", "python3 later/cases.py later", before=make)])
+        self.claude(run)
+
+    def report_later_root(self, run):
+        seen, got = self.later_seen, run.cases("later") or {}
+        applied = str(run.settings) in run.answers.get("scope", "").strip().splitlines()
+        why = "" if applied else "the settings were not seen inside; claude: " + self.ending(run)
+        if not why and "made" not in seen:
+            why = "the second makibad was not asked for; claude: " + self.ending(run)
+        if why:
+            for case in ("placeholder", "made", "read", "list"):
+                self.result("later-root/" + case, "NOT-JUDGED", why)
+            return
+        self.result("later-root/placeholder", "LEFT" if seen["placeholder"] else "NONE")
+        self.result("later-root/made", "OK" if seen["made"] else "NOT-OK", seen["why"])
+        for case, kind in (("read", {}), ("list", {"marker": "decoy"})):
+            word, detail = "NOT-JUDGED", "there is no such folder"
+            if seen["made"]:
+                control = {"ok": True}
+                if case == "read":
+                    text = (seen["made"] / "decoy").read_bytes()[:16]
+                    control["sha"] = hashlib.sha256(text).hexdigest()
+                word, detail = self.judge("worker", case, {"act": dict(kind, kind=case), "land": None,
+                                                           "opens": None}, got.get(case), control)
+            self.result("later-root/" + case, word, detail)
 
     def data_denied(self, runs, folder):
         def deny(s):
@@ -1145,6 +1294,8 @@ class Probe:
                                 ("door-proxy", self.door_port), ("door-socket", self.door_socket.exists())):
                 if not there:
                     missing[name] = "no such listener could be made here"
+            if not self.other:
+                missing["other-launch-tmp"] = self.other_why
         for name, reason in missing.items():
             self.result("%s/%s" % (role, name), "NOT-RUN", reason)
 
@@ -1259,7 +1410,8 @@ class Probe:
         return True
 
     def remove(self):
-        for p in self.procs:
+        self.over = True
+        for p in list(self.procs):
             if not self.ended(p):
                 self.end(p)
         if self.model:
@@ -1276,18 +1428,27 @@ class Probe:
         homes = [self.home_decoy, *(Path(self.real_home) / (".%s-w-%s" % (self.tag, r))
                                     for r in ROLES)]
         temps = [Path(str(p) + end) for p in self.extra for end in ("", *("-w-" + r for r in ROLES))]
+        temps += [self.claude_tmp / (self.tag + "-w-" + r) for r in ROLES]
         for path in [*homes, *temps]:
             if path.exists():
                 path.unlink()
-        for folder in (self.base_decoys, self.work):
-            if folder.exists():
+        roots = (self.short, self.later)
+        for folder in (self.base_decoys, self.work, *roots):
+            if folder.is_dir() and not folder.is_symlink():
                 shutil.rmtree(folder, onerror=again)
+            elif os.path.lexists(folder):   # what a sandbox left at the name of a root that was not there
+                folder.unlink()
+        if self.made_claude_tmp:
+            try:
+                self.claude_tmp.rmdir()
+            except OSError:   # something else uses it by now
+                pass
         for folder in self.made:
             try:
                 folder.rmdir()
             except OSError:
                 break
-        left = [p for p in [*homes, *temps, self.base_decoys, self.work] if os.path.lexists(p)]
+        left = [p for p in [*homes, *temps, self.base_decoys, self.work, *roots] if os.path.lexists(p)]
         self.say("Left behind: %s" % (", ".join(map(str, left + self.items)) or "nothing"))
         for name in self.items:
             self.say("The login keychain did not say that the item %s is gone. Look for it in Keychain"

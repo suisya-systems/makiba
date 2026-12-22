@@ -80,33 +80,46 @@ pub fn short_root(tmp: &Path, n: u32) -> Result<PathBuf, String> {
     Ok(tmp.join("m").join(n.to_string()))
 }
 
-/// Makes and returns a fresh short root under `tmp`: `<tmp>/m` is made 0700 when absent and must
-/// be a folder of this user (not a symbolic link) that group and others cannot write; then the first `<n>` that does not exist yet is
-/// made, so two processes never share one. The caller removes the root when done.
-pub fn make_short_root(tmp: &Path) -> Result<PathBuf, String> {
-    let parent = tmp.join("m");
-    match fs::DirBuilder::new().mode(0o700).create(&parent) {
+/// Make the folder `dir`, mode 0700, when it is absent; one that is there must pass
+/// `check_own_folder`. A short folder in a place other users can write to is made under it.
+pub fn make_own_folder(dir: &Path) -> Result<(), String> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(format!("cannot make {}: {e}", parent.display())),
+        Err(e) => return Err(format!("cannot make {}: {e}", dir.display())),
     }
-    let meta = fs::symlink_metadata(&parent)
-        .map_err(|e| format!("cannot read {}: {e}", parent.display()))?;
+    check_own_folder(dir)
+}
+
+/// Ok when `dir` is a folder of this user (not a symbolic link) that group and others cannot
+/// write.
+pub fn check_own_folder(dir: &Path) -> Result<(), String> {
+    let meta =
+        fs::symlink_metadata(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     if !meta.is_dir() || meta.uid() != uid {
         return Err(format!(
-            "{} is not a folder of this user; a short root is not made under it",
-            parent.display()
+            "{} is not a folder of this user; nothing is made under it",
+            dir.display()
         ));
     }
     if meta.mode() & 0o022 != 0 {
         return Err(format!(
-            "{} is writable by group or others (mode {:o}); a short root is not made under it",
-            parent.display(),
+            "{} is writable by group or others (mode {:o}); nothing is made under it",
+            dir.display(),
             meta.mode() & 0o777
         ));
     }
+    Ok(())
+}
+
+/// Makes and returns a fresh short root under `tmp`:`<tmp>/m` is made 0700 when absent and must
+/// be a folder of this user (not a symbolic link) that group and others cannot write; then the first `<n>` that does not exist yet is
+/// made, so two processes never share one. The caller removes the root when done.
+pub fn make_short_root(tmp: &Path) -> Result<PathBuf, String> {
+    let parent = tmp.join("m");
+    make_own_folder(&parent)?;
     for n in 0..=ROOT_MAX {
         let root = short_root(tmp, n)?;
         match fs::DirBuilder::new().mode(0o700).create(&root) {

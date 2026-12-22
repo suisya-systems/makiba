@@ -183,14 +183,27 @@ pub fn unsupported(what: &str) -> BaseError {
 /// run, Issue 2530, fit it). `/tmp` is shared, so the folder is `/tmp/mk<uid>`, made 0700, and
 /// `make_short_root` makes its `m` under it: two users of one machine do not meet. Elsewhere the
 /// temporary folder is the parent, and the folder is `mk<uid>` under it as well, so that a shared
-/// `/tmp` on Linux does not make two users meet either.
+/// `/tmp` on Linux does not make two users meet either. Where a launch's folder in a state folder
+/// there is over Claude Code's limit (Issue 2663), as in makibad's local acceptance check, `/tmp`
+/// is the parent on Linux too, unless the folder cannot be made there (a worker's sandbox).
 pub fn short_tmp() -> PathBuf {
+    let shared = Path::new("/tmp");
+    if cfg!(target_os = "macos") {
+        return own_short_folder(shared).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let own = own_short_folder(&std::env::temp_dir()).unwrap_or_else(|e| panic!("{e}"));
+    let real = own.canonicalize().expect("resolve the short folder");
+    // The root `make_short_root` makes, its number of up to two digits, as the state folder.
+    if makiba::agents::claude_code::own_tmp_limit().fits(&real.join("m/00/tmp/1")) {
+        return own;
+    }
+    own_short_folder(shared).unwrap_or(own)
+}
+
+/// `<parent>/mk<uid>`, made where it is missing: a folder of this user, not a link, that others
+/// cannot write, or why there is none.
+fn own_short_folder(parent: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    let parent = if cfg!(target_os = "macos") {
-        PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let own = parent.join(format!("mk{uid}"));
@@ -198,16 +211,18 @@ pub fn short_tmp() -> PathBuf {
     match fs::DirBuilder::new().mode(0o700).create(&own) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => panic!("cannot make {}: {e}", own.display()),
+        Err(e) => return Err(format!("cannot make {}: {e}", own.display())),
     }
-    // Only a folder of this user, not a link, that others cannot write is used.
-    let meta = fs::symlink_metadata(&own).expect("read the short folder");
-    assert!(
-        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0,
-        "{} is not a folder of this user that others cannot write",
-        own.display()
-    );
-    own
+    let meta =
+        fs::symlink_metadata(&own).map_err(|e| format!("cannot read {}: {e}", own.display()))?;
+    if meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0 {
+        Ok(own)
+    } else {
+        Err(format!(
+            "{} is not a folder of this user that others cannot write",
+            own.display()
+        ))
+    }
 }
 
 /// The number of the next real base this test process starts: each `Real::start` gets a session
