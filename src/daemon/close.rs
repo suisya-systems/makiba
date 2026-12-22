@@ -335,13 +335,9 @@ impl Close {
             }
         }
         // Each launch's own temporary folder (Issue 243).
-        let tmp_root = super::prepare::tmp_root(&self.places.settings);
         for (.., id) in &launches {
             timed(&j.task, &format!("take-out of tmp {id}"), || {
-                run_repo::take_out(
-                    &tmp_root,
-                    &super::prepare::tmp_dir(&self.places.settings, *id),
-                )
+                super::prepare::take_out_tmp(&self.places.settings, *id)
             })?;
         }
         super::crash::point("close_removed");

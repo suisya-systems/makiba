@@ -588,16 +588,15 @@ fn serve_until(
     // a crash left; the guard stops the emptier on any return or unwind.
     let _emptier = {
         let places = Places::from_env(dir);
-        run_repo::empty_holding(
-            dir,
-            vec![
-                run_repo::holding(&places.workers),
-                run_repo::holding(&places.docs),
-                run_repo::holding(&run_repo::root(&places.settings)),
-                run_repo::holding(&prepare::tmp_root(&places.settings)),
-            ],
-            failing,
-        )
+        let mut folders = vec![
+            run_repo::holding(&places.workers),
+            run_repo::holding(&places.docs),
+            run_repo::holding(&run_repo::root(&places.settings)),
+            run_repo::holding(&prepare::tmp_root(&places.settings)),
+        ];
+        // Issue 2663: where the launches' short temporary folders are taken out to.
+        folders.extend(prepare::short_holdings());
+        run_repo::empty_holding(dir, folders, failing)
     };
     // Issue 1100: the snapshot of each open code run's worktree, off the tick; stopped and joined
     // at the stop, before the lock is released.
