@@ -195,10 +195,9 @@ What is open. The words in code are the keys of the table in `src/lines.rs`, whi
 - `failed_start` (weaker): when its sandbox cannot start, the agent program goes on, although the settings ask it to end (`failIfUnavailable`); on Linux it ended. Its shell command was refused for want of a sandbox and did not run. This was asked on that one Mac, with a worker's settings and in one way: the system was made to refuse the start of `/usr/bin/sandbox-exec`. It bears on L-K7, which `failIfUnavailable` holds; since no command ran, no other line lost its holder by it. So makiba asks itself, on every Mac: `makiba up` and the two upgrades before they start or stop anything, and makibad before each launch, start a sandbox that allows everything and runs nothing (`/usr/bin/sandbox-exec`), and refuse when it does not start (#2616). This does not ask whether the agent program's own sandbox profile starts, and makibad asks from its own process, not from the base's terminal. A sandbox that fails only there, or only after the launch, is not seen, and then the agent goes on as measured above. The refusal rests on tests with a stand-in program; it was not measured on a person's Mac.
 - `launchd` (not measured): whether a process started through `launchctl` leaves the sandbox. No such process came to run: `launchctl` ended with exit 1 inside, while the same job ran when submitted from outside any sandbox. It ended with exit 1 also in the control, a sandbox that allows everything, so the run does not tell whether the settings refuse it; why it fails there is not known (#2637).
 - `gh_keychain` (not measured): whether the GitHub CLI's sign-in in the keychain can be read. That Mac held none.
+- `check_inputs` (not measured): whether the shell commands of a code run can write what the git hooks and makibad's push read: the clone's git configuration and that of the run's own repository (L-K3), the hook folder (L-K12) and the list of private strings (L-K14). The settings of a code run deny these writes, and the probe tries them (#2631); no run on a Mac has.
 
 Bearing on no line of the table either: it is not known whether a deny of its own on `/System/Volumes/Data` would work; makiba sets none, since the home was refused by that path without one.
-
-The sandbox also has a part in three lines that the table does not give. L-K3, L-K12 and L-K14 rest on git hooks and makibad's push, and the sandbox denies a worker's commands writing what those read: the clone's git configuration, the hook folder and the list of private strings. None of these writes was tried on macOS, so whether that part holds there is not measured, and a process that left the sandbox (`launchd`) would not be held by it either.
 
 A line is held only when nothing open bears on it:
 
@@ -206,10 +205,13 @@ A line is held only when nothing open bears on it:
 | --- | --- | --- |
 | L-K1 | weaker | `user_temp`, `volumes`, `launchd`, `gh_keychain` |
 | L-K2 | not measured | `launchd`, `gh_keychain` |
+| L-K3 | not measured | `launchd`, `check_inputs` |
 | L-K4 | not measured | `launchd` |
 | L-K5 | not measured | `launchd` |
 | L-K6 | not measured | `launchd` |
 | L-K7 | weaker | `failed_start`, `launchd` |
+| L-K12 | not measured | `launchd`, `check_inputs` |
+| L-K14 | not measured | `launchd`, `check_inputs` |
 | L-K15 | not measured | `launchd` |
 | L-N1 | not measured | `launchd` |
 | L-N2 | not measured | `launchd` |
