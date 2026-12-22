@@ -726,10 +726,11 @@ pub fn deny_door_files(path: &Path, doors: &Path) -> io::Result<()> {
 /// worker writes to GitHub only through `makibad` (Issue 244, line L-K2).
 pub const GITHUB_HOSTS: [&str; 2] = ["github.com", "*.github.com"];
 
-/// The folders every agent is denied, read and write (Issue 1999): `/mnt` (on WSL, the Windows
-/// drives, a Windows home with its own keys among them) and the home's ssh keys, cloud and
-/// registry logins. A launch whose write surface lies under one of them is not supported.
-pub const PRIVATE_PLACES: [&str; 4] = ["/mnt", "~/.ssh", "~/.aws", "~/.docker"];
+/// The folders every agent is denied, read and write (Issue 1999): the root of the other disks
+/// (`/mnt`: on WSL, the Windows drives, a Windows home with its own keys among them; on macOS
+/// `/Volumes`) and the home's ssh keys, cloud and registry logins. A launch whose write surface
+/// lies under one of them is not supported.
+pub const PRIVATE_PLACES: [&str; 4] = [read_scope::MOUNT_ROOT, "~/.ssh", "~/.aws", "~/.docker"];
 
 /// Deny `PRIVATE_PLACES` in the settings file at `path` (Issue 1999): each in the sandbox's
 /// `denyRead` and `denyWrite`, and by `Read` and `Edit` rules for the tools that run outside it.

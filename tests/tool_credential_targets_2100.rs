@@ -174,7 +174,7 @@ fn assert_closed(who: &str, f: &Fixture, reach: &Reach) {
         assert!(
             denies
                 .iter()
-                .any(|d| target.starts_with(d) && *d != f.home && d != Path::new("/mnt")),
+                .any(|d| target.starts_with(d) && *d != f.home && d != mount),
             "{who}: no specific denyRead entry holds {}: {shown}",
             target.display()
         );
@@ -235,10 +235,14 @@ fn a_target_no_deny_can_close_refuses_the_launch() {
             }),
         ),
         (
-            "a bin entry linked to /mnt",
+            "a bin entry linked to the mount root",
             Box::new(|h: &Path| {
-                link(h, Path::new("/mnt"), ".cargo/bin/credentials");
-                PathBuf::from("/mnt")
+                link(
+                    h,
+                    Path::new(read_scope::MOUNT_ROOT),
+                    ".cargo/bin/credentials",
+                );
+                PathBuf::from(read_scope::MOUNT_ROOT)
             }),
         ),
         (

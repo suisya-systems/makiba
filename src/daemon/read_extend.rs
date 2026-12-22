@@ -398,7 +398,8 @@ fn ask(w: &StateWriter, task: &str, message: i64, path: &str) -> Result<i64> {
         "Should the workers of project {project} read {path}? Task {task}'s worker stopped because its sandbox refused to read it."
     );
     let background = format!(
-        "The path is outside every read list of the project. makibad refuses paths no read list reaches (/mnt, ~/.ssh, ~/.aws, ~/.docker, credential files); {path} is none of them."
+        "The path is outside every read list of the project. makibad refuses paths no read list reaches ({}, ~/.ssh, ~/.aws, ~/.docker, credential files); {path} is none of them.",
+        read_scope::MOUNT_ROOT
     );
     let if_yes = format!(
         "makibad adds {path} to project {project}'s read_paths and relaunches the worker with it; every later worker of the project reads it too."

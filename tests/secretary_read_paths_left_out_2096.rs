@@ -230,7 +230,7 @@ fn config_set_names_each_path_the_next_launch_leaves_out() {
     let base_place = at("base-place");
     let expected: Vec<Left> = vec![
         left(at("pat[1]"), "pattern", None),
-        left("/mnt/data".to_string(), "mount", None),
+        left(format!("{}/data", read_scope::MOUNT_ROOT), "mount", None),
         left(shown(&home), "home", None),
         // The role's own deny, as the role's settings spell it.
         deny(at("home/.config/makiba/base"), "~/.config/makiba/base"),
@@ -310,7 +310,7 @@ fn config_set_names_each_path_the_next_launch_leaves_out() {
     let every: Vec<String> = denied
         .iter()
         .map(|d| shown(&read_scope::unresolved(d, &home, Path::new("/"))))
-        .filter(|d| *d != shown(&home) && d != "/mnt")
+        .filter(|d| *d != shown(&home) && d != read_scope::MOUNT_ROOT)
         .collect();
     assert!(every.len() > 10, "few denyRead entries: {denied:?}");
     let answered = set(&door, &person, &every);

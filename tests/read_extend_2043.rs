@@ -90,7 +90,7 @@ fn world() -> &'static World {
             (".npm/l-ssh", home.join(".ssh")),
             ("l-aws", home.join(".aws")),
             ("l-docker", home.join(".docker")),
-            ("l-mnt", PathBuf::from("/mnt")),
+            ("l-mnt", PathBuf::from(read_scope::MOUNT_ROOT)),
         ] {
             std::os::unix::fs::symlink(to, home.join(link)).unwrap();
         }
@@ -349,7 +349,7 @@ impl DoorOrg {
                 )
                 .unwrap();
             let s = json!({"sandbox": {"filesystem": {
-                "denyRead": [home.to_string_lossy(), "/mnt"],
+                "denyRead": [home.to_string_lossy(), read_scope::MOUNT_ROOT],
                 "allowRead": [workplace.to_string_lossy()],
             }}});
             std::fs::write(
@@ -384,8 +384,9 @@ fn no_crossing_path_is_opened_at_the_report_or_on_the_persons_yes() {
     let org = DoorOrg::new(&["c1", "c2"], false);
 
     // At the report.
+    let mounted = format!("{}/c/x", read_scope::MOUNT_ROOT);
     for path in [
-        "/mnt/c/x",
+        mounted.as_str(),
         "~/.ssh/id_ed25519",
         "~/.aws/config",
         "~/.docker/config.json",
@@ -422,7 +423,7 @@ fn no_crossing_path_is_opened_at_the_report_or_on_the_persons_yes() {
 
     // On the yes: each link points at a harmless folder at the report, and elsewhere after.
     let made: Vec<(&str, PathBuf)> = vec![
-        ("y-mnt", PathBuf::from("/mnt")),
+        ("y-mnt", PathBuf::from(read_scope::MOUNT_ROOT)),
         ("y-ssh", home.join(".ssh")),
         ("y-aws", home.join(".aws")),
         ("y-docker", home.join(".docker")),

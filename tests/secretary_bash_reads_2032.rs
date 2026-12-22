@@ -18,6 +18,7 @@
 mod common;
 
 use common::makibad;
+use makiba::agents::read_scope::MOUNT_ROOT;
 use makiba::base::stub::Stub;
 use makiba::base::{
     Base, BaseDenies, BaseError, BaseInfo, EventStream, LaunchSpec, Terminal, TerminalRef,
@@ -129,6 +130,13 @@ fn slug(p: &Path) -> String {
         .collect()
 }
 
+/// Two paths under this system's mount root (macOS: Issue 2617), the second by a pattern.
+const MOUNTED: [&str; 2] = if cfg!(target_os = "macos") {
+    ["/Volumes/x", "/Volume*/x"]
+} else {
+    ["/mnt/x", "/mn*/x"]
+};
+
 /// The paths the person names, each relative to `home` unless absolute.
 const NAMED: [&str; 9] = [
     "notes",
@@ -136,10 +144,10 @@ const NAMED: [&str; 9] = [
     ".ssh/k",
     ".aws/c",
     ".docker/d",
-    "/mnt/x",
+    MOUNTED[0],
     ".ss[h]/k",
     ".a?s",
-    "/mn*/x",
+    MOUNTED[1],
 ];
 
 impl Org {
@@ -394,7 +402,7 @@ fn the_secretarys_sandbox_denies_home_mnt_and_the_private_places() {
     let org = org();
     let deny = org.deny();
     let home = org.home.display().to_string();
-    for broad in [home.as_str(), "/mnt", "~/.ssh", "~/.aws", "~/.docker"] {
+    for broad in [home.as_str(), MOUNT_ROOT, "~/.ssh", "~/.aws", "~/.docker"] {
         assert!(
             deny.iter().any(|d| d == broad),
             "denyRead does not name {broad}: {}",
@@ -465,14 +473,14 @@ fn no_entry_reopens_a_deny_or_the_persons_other_folders() {
     for a in &allow {
         assert!(a.is_absolute(), "allowRead {} is not absolute", a.display());
         assert!(
-            !org.home.starts_with(a) && !Path::new("/mnt").starts_with(a),
+            !org.home.starts_with(a) && !Path::new(MOUNT_ROOT).starts_with(a),
             "allowRead {} reopens a broad deny: {}",
             a.display(),
             org.text
         );
         assert!(
-            !a.starts_with("/mnt"),
-            "allowRead {} lies under /mnt",
+            !a.starts_with(MOUNT_ROOT),
+            "allowRead {} lies under {MOUNT_ROOT}",
             a.display()
         );
         assert!(
@@ -481,7 +489,7 @@ fn no_entry_reopens_a_deny_or_the_persons_other_folders() {
             a.display(),
             org.text
         );
-        for d in deny.iter().filter(|d| **d != home && *d != "/mnt") {
+        for d in deny.iter().filter(|d| **d != home && *d != MOUNT_ROOT) {
             let d = org.spelled(d);
             assert!(
                 !a.starts_with(&d) && !d.starts_with(a),
@@ -534,7 +542,7 @@ fn the_file_tools_still_read_the_secretarys_places() {
         org.text
     );
     for d in [
-        PathBuf::from("/mnt"),
+        PathBuf::from(MOUNT_ROOT),
         org.home.join(".ssh"),
         org.home.join(".aws"),
         org.home.join(".docker"),

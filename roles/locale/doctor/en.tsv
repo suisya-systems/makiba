@@ -33,7 +33,7 @@ mac_sandbox	The agents' sandbox was measured on one Mac only (Intel, macOS {maco
 mac_weaker	Weaker than on Linux: {what} ({lines})
 mac_not_measured	Not measured: {what} ({lines})
 mac_gap_user_temp	an agent's commands can read your per-user temporary and cache folders.
-mac_gap_volumes	an agent's commands can list /Volumes, where other disks are, and no setting denies reading them.
+mac_gap_volumes	whether /Volumes, where other disks are, is closed to an agent's commands. They could list it on that Mac; makiba has denied it since.
 mac_gap_failed_start	an agent whose sandbox cannot start goes on, where on Linux it ends. Its command did not run, in the one way this was tried. makiba starts no agent while no sandbox starts here; one that is already running is not checked again.
 mac_gap_launchd	whether a program an agent starts through launchctl stays in the sandbox.
 mac_gap_gh_keychain	whether an agent can read the GitHub CLI's login in the keychain.

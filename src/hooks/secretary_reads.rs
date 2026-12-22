@@ -21,7 +21,8 @@
 //! The hook only refuses or passes: every deny rule of the settings still applies.
 //!
 //! The secretary's Bash reads are not judged here: its sandbox holds them (Issue 2032,
-//! `Prepare::secretary_read_scope`), denying the home folder and `/mnt` and reopening its places.
+//! `Prepare::secretary_read_scope`), denying the home folder and `/mnt` (on macOS `/Volumes`) and
+//! reopening its places.
 //! The home folder is therefore not among the scope's `deny`.
 
 use super::Refusal;
