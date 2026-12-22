@@ -274,8 +274,8 @@ fn requirements(r: &mut Report) {
             Problem::Identity { .. } | Problem::IdentityRefused(_) => {}
         }
     }
-    // Not a problem to mend and never "ok": the review reader's boundary has no macOS form yet
-    // (`MAKIBA_REVIEW_BOUNDARY` defaults to bubblewrap).
+    // Not a problem to mend and never "ok": codex does not run in the reader's boundary on macOS
+    // yet, and the Claude reader there needs its token file (Issue 1748).
     if cfg!(target_os = "macos") {
         r.state("reader_boundary_mac", &[]);
     }

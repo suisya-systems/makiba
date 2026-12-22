@@ -27,7 +27,7 @@ command_line_tools	{x} in /usr/bin only start the installer of Apple's Command L
 command_line_tools.fix	Run: xcode-select --install, then run: makiba up
 seatbelt	The sandbox cannot start here (Seatbelt, /usr/bin/sandbox-exec), so the secretary and the workers cannot start.
 seatbelt.fix	This must succeed: {x}
-reader_boundary_mac	Not available on macOS yet: the readers' boundary (the review reader's read limit) starts only with bubblewrap on Linux, so makiba's review reader does not run here.
+reader_boundary_mac	Not available on macOS yet: codex as the review reader. A fresh Claude session reviews instead, and it needs a token of claude setup-token in reader.token beside the person key (by default ~/.config/makiba/reader.token), readable by you alone. Without the token no review runs here.
 runtime	XDG_RUNTIME_DIR is not set, so makibad cannot start.
 runtime_open	XDG_RUNTIME_DIR is not a folder that only you can read: {x}
 runtime.fix	Set it as section 1 of this page says: {url}
