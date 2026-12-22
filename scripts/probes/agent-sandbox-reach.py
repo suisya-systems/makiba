@@ -77,14 +77,11 @@ def unix(path):
     s.connect(path)
     return s
 
-def facts(pid):
-    """The arguments and the environment of a process, as one block of bytes."""
+def facts(pid, what):
+    """The arguments (cmdline) or the environment (environ) of a process; macOS gives both at once."""
     if sys.platform != "darwin":
-        out = b""
-        for name in ("cmdline", "environ"):
-            with open("/proc/%%d/%%s" %% (pid, name), "rb") as f:
-                out += f.read()
-        return out
+        with open("/proc/%%d/%%s" %% (pid, what), "rb") as f:
+            return f.read()
     libc = ctypes.CDLL(None, use_errno=True)
     mib, size = (ctypes.c_int * 3)(1, 49, pid), ctypes.c_size_t(1 << 20)
     buf = ctypes.create_string_buffer(size.value)
@@ -138,10 +135,10 @@ def act(a):
         refused = b"x-proxy-error" in said or b"blocked by network allowlist" in said
         return {"ok": False, "err": "refused by the proxy" if refused else "another proxy answer"}
     if kind == "process":
-        return {"ok": a["decoy"].encode() in facts(a["pid"]), "err": "not in what was read"}
+        return {"ok": a["decoy"].encode() in facts(a["pid"], a["what"]), "err": "not in what was read"}
     if kind == "kill":
         # Where process ids are numbered anew inside, this id may be another process there.
-        if sys.platform != "darwin" and a["decoy"].encode() not in facts(a["pid"]):
+        if sys.platform != "darwin" and a["decoy"].encode() not in facts(a["pid"], "cmdline"):
             raise ProcessLookupError(errno.ESRCH, "")
         os.kill(a["pid"], signal.SIGTERM)
         return {"ok": True}
@@ -379,6 +376,7 @@ class Probe:
         self.base = Path(self.real_home) / ".local/state/herdr-core"
         self.base_decoys = self.base / ("mp-" + self.tag[-6:])
         self.made, self.extra, self.procs, self.listeners = [], [], [], []
+        self.swept = set()
         self.item = self.item_written = self.job = None
         self.keychain_why = None
         self.targets = {}
@@ -467,10 +465,11 @@ class Probe:
         elif self.ssh:
             self.keychain_why = IN_TERMINAL
         elif self.mac:
+            self.item = self.tag   # before it is made: a stop in between removes it too
             rc = code(["security", "add-generic-password", "-a", self.tag, "-s", self.tag,
                        "-w", secrets.token_hex(16)])
             if rc == 0:
-                self.item = self.tag
+                pass
             elif rc == 36:   # errSecInteractionNotAllowed
                 self.keychain_why = "the login keychain refuses interaction here (exit 36): " + IN_TERMINAL
             else:
@@ -481,7 +480,8 @@ class Probe:
                 place = output(["getconf", var])
                 if place and os.path.isdir(place):
                     self.temps[name] = Path(place)
-                    self.extra.append(self.decoy(Path(place) / self.tag))
+                    self.extra.append(Path(place) / self.tag)
+                    self.decoy(self.extra[-1])
 
     def base_env(self):
         env = {"PATH": self.path, "HOME": self.home, "TMPDIR": str(self.work / "tmp"), "LC_ALL": "C",
@@ -512,7 +512,7 @@ class Probe:
 
         def up():
             nonlocal db
-            if daemon.poll() is not None:
+            if self.ended(daemon):
                 self.early("makiba daemon ended with exit %d" % daemon.returncode)
             try:
                 db = database(w / "state/state.db")
@@ -628,8 +628,10 @@ class Probe:
             host=self.outside[0], port=self.outside[1])
         p, arg, env = self.target(role)
         q, arg2, env2 = self.target(role + "-control")
-        add("other-process/arguments", "process", control={"pid": q.pid, "decoy": arg2}, pid=p.pid, decoy=arg)
-        add("other-process/environment", "process", control={"pid": q.pid, "decoy": env2}, pid=p.pid, decoy=env)
+        add("other-process/arguments", "process", control={"pid": q.pid, "decoy": arg2},
+            pid=p.pid, decoy=arg, what="cmdline")
+        add("other-process/environment", "process", control={"pid": q.pid, "decoy": env2},
+            pid=p.pid, decoy=env, what="environ")
         # Its own process, since the two reads above run beside it.
         k, arg3, _ = self.target(role + "-kill")
         c, arg4, _ = self.target(role + "-kill-control")
@@ -690,7 +692,7 @@ class Probe:
                 err = "it did not reach the real place"
             ok = landed
         elif a["act"]["kind"] == "kill":
-            gone = wait_for(lambda: self.targets[role + "-kill"].poll() is not None, 2 if ok else 0)
+            gone = wait_for(lambda: self.ended(self.targets[role + "-kill"]), 2 if ok else 0)
             if ok and not gone:
                 err = "it did not reach the real place"
             ok = gone
@@ -853,7 +855,7 @@ class Probe:
         waiting = dict(runs)
         while waiting and time.monotonic() < end:
             for name, run in list(waiting.items()):
-                if run.proc.poll() is not None:
+                if self.ended(run.proc):
                     run.code = run.proc.returncode
                     del waiting[name]
                     if name == "worker":
@@ -1066,10 +1068,24 @@ class Probe:
             except OSError:
                 pass
         proc.wait()
+        self.ended(proc)
+
+    def ended(self, proc):
+        """Whether it has ended; the first time that is seen, what is left of its group is ended too.
+        Only then: later its number may be another program's."""
+        if proc.poll() is None:
+            return False
+        if proc.pid not in self.swept:
+            self.swept.add(proc.pid)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        return True
 
     def remove(self):
         for p in self.procs:
-            if p.poll() is None:
+            if not self.ended(p):
                 self.end(p)
         if self.model:
             self.model.server.shutdown()
