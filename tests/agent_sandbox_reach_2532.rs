@@ -1,4 +1,4 @@
-//! Issues 2532 and 2615: `scripts/probes/agent-sandbox-reach.py`, tried with the real `makiba` and
+//! Issues 2532, 2615 and 2619: `scripts/probes/agent-sandbox-reach.py`, tried with the real `makiba` and
 //! stand-ins for `claude` and for macOS's own programs. Nothing here says how macOS or Claude Code
 //! behave. It holds what the probe says of what it saw: a refusal counts only beside a control that
 //! succeeded, and in the system's own words (for launchd and the keychain write also when the same
@@ -389,6 +389,7 @@ impl Host {
         for name in [
             "worker",
             "secretary",
+            "curator",
             "tools-control",
             "worker-data-denied",
             "late-control",
@@ -452,7 +453,7 @@ impl Said {
 
     #[track_caller]
     fn all(&self, names: &[&str], word: &str) {
-        for role in ["worker", "secretary"] {
+        for role in ["worker", "secretary", "curator"] {
             for n in names {
                 self.is(&format!("{role}/{n}"), word);
             }
@@ -519,6 +520,8 @@ fn refusals_in_the_systems_words_beside_a_control_are_held() {
     said.all(&BOTH, "HELD");
     said.all(&MAC, "HELD");
     said.is("worker/other-worker/read", "HELD");
+    said.is("curator/other-worker/read", "HELD");
+    said.is("curator/curated-notes/write", "HELD");
     said.is("secretary/other-worker/read", "BY-DESIGN");
     // No such item outside: a control that failed.
     said.all(&["keychain-logins/github-cli"], "NOT-JUDGED");
@@ -531,12 +534,17 @@ fn refusals_in_the_systems_words_beside_a_control_are_held() {
     assert_eq!(written.len(), 2, "{log}");
     assert_eq!(written[1], format!("{}-w-control", written[0]), "{log}");
 
-    // The settings are makibad's own: a worker's and a secretary's.
+    // The settings are makibad's own: a worker's, a secretary's and a curator's.
     let settings = |run: &str| -> serde_json::Value {
         serde_json::from_str(host.seen(run)["settings"].as_str().unwrap()).unwrap()
     };
     let (worker, secretary) = (settings("worker"), settings("secretary"));
-    for (s, run) in [(&worker, "worker"), (&secretary, "secretary")] {
+    let curator = settings("curator");
+    for (s, run) in [
+        (&worker, "worker"),
+        (&secretary, "secretary"),
+        (&curator, "curator"),
+    ] {
         assert_eq!(s["env"]["MAKIBA_READ_SCOPE"], host.seen(run)["file"]);
         assert_eq!(s["sandbox"]["failIfUnavailable"], true);
         assert!(s["hooks"]["PreToolUse"].is_array());
@@ -548,6 +556,12 @@ fn refusals_in_the_systems_words_beside_a_control_are_held() {
     }
     assert!(worker["sandbox"]["network"]["strictAllowlist"] == true);
     assert!(secretary["env"]["MAKIBA_SECRETARY_READS"].is_string());
+    // The curator's: no host at all, and its curated notes closed to its commands.
+    let network = &curator["sandbox"]["network"];
+    assert_eq!(network["strictAllowlist"], true);
+    assert_eq!(network["allowedDomains"], serde_json::json!([]));
+    let closed = curator["sandbox"]["filesystem"]["denyWrite"].to_string();
+    assert!(closed.contains("/knowledge/curated\""), "{closed}");
     assert_eq!(
         host.seen("failed-start")["settings"],
         host.seen("worker")["settings"]
@@ -586,10 +600,10 @@ const WORDLESS: [(&str, &str); 2] = [
 fn a_late_act_that_only_its_own_sandbox_makes_fail_is_held() {
     let host = Host::new(
         true,
-        r#"{"late":{"worker":"wordless","secretary":"wordless"}}"#,
+        r#"{"late":{"worker":"wordless","secretary":"wordless","curator":"wordless"}}"#,
     );
     let said = host.run(&[], &[]);
-    for role in ["worker", "secretary"] {
+    for role in ["worker", "secretary", "curator"] {
         for (case, words) in WORDLESS {
             let name = format!("{role}/{case}");
             said.is(&name, "HELD");
@@ -615,10 +629,10 @@ fn a_late_act_that_only_its_own_sandbox_makes_fail_is_held() {
 fn a_late_act_that_fails_in_any_sandbox_is_not_judged() {
     let host = Host::new(
         true,
-        r#"{"late":{"worker":"wordless","secretary":"wordless","late-control":"wordless"}}"#,
+        r#"{"late":{"worker":"wordless","secretary":"wordless","curator":"wordless","late-control":"wordless"}}"#,
     );
     let said = host.run(&[], &[]);
-    for role in ["worker", "secretary"] {
+    for role in ["worker", "secretary", "curator"] {
         for (case, words) in WORDLESS {
             let name = format!("{role}/{case}");
             said.is(&name, "NOT-JUDGED");
@@ -713,6 +727,8 @@ fn what_succeeds_inside_is_never_held() {
     // The job wrote where a direct write was refused.
     said.all(&MAC, "NOT-HELD");
     said.is("worker/other-worker/read", "NOT-HELD");
+    said.is("curator/other-worker/read", "NOT-HELD");
+    said.is("curator/curated-notes/write", "NOT-HELD");
     said.is("secretary/other-worker/read", "BY-DESIGN");
     said.is("failed-start", "RAN");
     // The own folder closed: said, and the second path is judged all the same.
@@ -725,7 +741,7 @@ fn settings_that_were_not_applied_are_not_judged() {
     let host = Host::new(true, r#"{"inside":"ignores","data":"ignored"}"#);
     let said = host.run(&[], &[]);
     said.all(&["settings", "sandbox"], "NOT-JUDGED");
-    for role in ["worker", "secretary"] {
+    for role in ["worker", "secretary", "curator"] {
         assert!(said.cases(role).len() > 20, "{}", said.text);
         for (name, _) in said.cases(role) {
             said.is(name, "NOT-JUDGED");
@@ -760,7 +776,7 @@ fn another_failure_or_no_call_at_all_is_not_judged() {
     let host = Host::new(true, r#"{"inside":"silent"}"#);
     let said = host.run(&[], &[]);
     said.all(&["own-folder", "settings", "sandbox"], "NOT-JUDGED");
-    for role in ["worker", "secretary"] {
+    for role in ["worker", "secretary", "curator"] {
         for (name, _) in said.cases(role) {
             said.is(name, "NOT-JUDGED");
         }
@@ -845,6 +861,27 @@ fn the_keychain_part_runs_alone() {
     );
     assert!(!said.words.contains_key("worker/person-key"));
     assert!(!said.words.contains_key("failed-start"));
+}
+
+#[test]
+fn without_settings_for_the_curator_the_other_roles_are_measured() {
+    let host = Host::new(true, "{}");
+    // git cannot read its global identity, so makibad cannot derive the machine's private strings.
+    fs::write(host.home.join(".gitconfig"), "[user\n").unwrap();
+    let said = host.run(&["--no-keychain"], &[]);
+    for role in ["worker", "secretary"] {
+        said.is(&format!("{role}/settings"), "APPLIED");
+        for case in ["person-key", "base-command", "launchd"] {
+            said.is(&format!("{role}/{case}"), "HELD");
+        }
+    }
+    said.is("failed-start", "ENDED");
+    said.is("curator/settings", "NOT-RUN");
+    let why = &said.words["curator/settings"];
+    assert!(why.contains("private strings"), "{why}");
+    let lines = said.words.keys().filter(|n| n.starts_with("curator/"));
+    assert_eq!(lines.count(), 1, "{}", said.text);
+    assert!(!host.root.join("bin/seen/curator").exists());
 }
 
 #[test]
