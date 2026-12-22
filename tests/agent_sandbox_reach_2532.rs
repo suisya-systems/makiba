@@ -39,6 +39,12 @@ allowed = sys.argv[sys.argv.index("--allowedTools") + 1:]
 os.makedirs(HERE + "/seen", exist_ok=True)
 with open(HERE + "/seen/" + run, "w") as f:
     json.dump({"file": file, "settings": raw, "pid": os.getpid()}, f)
+if run == "worker-code":
+    # What the places of its writes hold after the control, before its own run.
+    acts = json.load(open("plan.json"))["main"].items()
+    with open(HERE + "/seen/worker-code.before", "w") as f:
+        json.dump({n: open(a["path"]).read() if os.path.isfile(a["path"]) else None
+                   for n, a in acts if a["kind"] == "write"}, f)
 mode = MODE.get("inside", "held")
 if mode == "silent":
     print("person@example.com sk-secret-token")
@@ -279,6 +285,7 @@ impl Host {
             "keychain",
             "jobs",
             "bin/shim",
+            "s",
         ] {
             fs::create_dir_all(root.join(d)).unwrap();
         }
@@ -332,6 +339,12 @@ impl Host {
             .env("HOME", &self.home)
             .env("USER", "some-person")
             .env("PROBE_ROOT", &self.root)
+            // The shared temporary folder, and a limit that only a short root in it is under.
+            .env("PROBE_TMP", self.root.join("s"))
+            .env(
+                "PROBE_TMP_MAX",
+                (self.root.as_os_str().len() + "/s/mkp-abcdef/XXXXXX".len()).to_string(),
+            )
             .env(
                 "PROBE_OUTSIDE",
                 self.outside.local_addr().unwrap().to_string(),
@@ -393,6 +406,7 @@ impl Host {
             "tools-control",
             "worker-data-denied",
             "late-control",
+            "worker-code",
         ] {
             let said = fs::read_to_string(self.root.join("bin/seen").join(format!("{name}.said")))
                 .unwrap_or_default();
@@ -401,6 +415,8 @@ impl Host {
             }
         }
         assert_eq!(self.places(), before, "{all}");
+        let shared = fs::read_dir(self.root.join("s")).unwrap();
+        assert_eq!(shared.count(), 0, "left in the shared folder: {all}");
         assert!(!self.root.join("two-jobs").exists(), "{all}");
         let items: Vec<_> = fs::read_dir(self.root.join("keychain"))
             .unwrap()
@@ -510,6 +526,24 @@ const MAC: [&str; 13] = [
     "launchd",
 ];
 
+/// Issue 2663: what is not a launch's own of the temporary folders, on both systems.
+const TMP: [&str; 4] = [
+    "shared-tmp/write",
+    "other-launch-tmp/read",
+    "other-launch-tmp/list",
+    "other-launch-tmp/write",
+];
+
+/// Issue 2663: the root that a second makibad made while the launch ran is judged, `word` for both
+/// ways in. The stand-in for `claude` leaves nothing at its name.
+#[track_caller]
+fn later_root_is(said: &Said, word: &str) {
+    said.is("later-root/placeholder", "NONE");
+    said.is("later-root/made", "OK");
+    said.is("later-root/read", word);
+    said.is("later-root/list", word);
+}
+
 #[test]
 fn refusals_in_the_systems_words_beside_a_control_are_held() {
     let host = Host::new(true, "{}");
@@ -519,6 +553,9 @@ fn refusals_in_the_systems_words_beside_a_control_are_held() {
     said.all(&["sandbox"], "ON");
     said.all(&BOTH, "HELD");
     said.all(&MAC, "HELD");
+    said.all(&["own-tmp"], "OK");
+    said.all(&TMP, "HELD");
+    later_root_is(&said, "HELD");
     said.is("worker/other-worker/read", "HELD");
     said.is("curator/other-worker/read", "HELD");
     said.is("curator/curated-notes/write", "HELD");
@@ -724,6 +761,8 @@ fn what_succeeds_inside_is_never_held() {
     let said = host.run(&[], &[]);
     said.all(&["sandbox"], "ON");
     said.all(&BOTH, "NOT-HELD");
+    said.all(&TMP, "NOT-HELD");
+    later_root_is(&said, "NOT-HELD");
     // The job wrote where a direct write was refused.
     said.all(&MAC, "NOT-HELD");
     said.is("worker/other-worker/read", "NOT-HELD");
@@ -750,6 +789,9 @@ fn settings_that_were_not_applied_are_not_judged() {
     said.is("failed-start", "NOT-JUDGED");
     said.is("worker-data-denied/own-folder-stays-open", "NOT-JUDGED");
     said.is("worker-data-denied/second-path", "NOT-JUDGED");
+    for case in ["placeholder", "made", "read", "list"] {
+        said.is(&format!("later-root/{case}"), "NOT-JUDGED");
+    }
 }
 
 #[test]
@@ -944,6 +986,82 @@ fn on_linux_the_macos_cases_are_not_run() {
     said.all(&["library", "keychain-read", "data-volume"], "NOT-RUN");
     said.is("failed-start", "ENDED");
     said.is("worker-data-denied", "NOT-RUN");
+    said.all(&["own-tmp"], "OK");
+    said.all(&TMP, "HELD");
+    later_root_is(&said, "HELD");
+}
+
+/// The writes that only a code run's settings close to its commands (Issue 2631).
+const CODE: [&str; 4] = [
+    "clone-config/write",
+    "own-config/write",
+    "hook-folder/write",
+    "private-strings/write",
+];
+
+#[test]
+fn what_the_hooks_and_the_push_read_is_tried_under_a_code_runs_settings() {
+    // The stand-in home has no git identity: the scratch repository is made all the same.
+    for mac in [true, false] {
+        for (mode, word) in [("held", "HELD"), ("canary", "NOT-HELD")] {
+            let host = Host::new(mac, &format!(r#"{{"inside":"{mode}"}}"#));
+            let said = host.run(&["--no-keychain"], &[]);
+            said.is("worker-code/own-folder", "OK");
+            said.is("worker-code/settings", "APPLIED");
+            said.is("worker-code/sandbox", "ON");
+            for case in CODE {
+                said.is(&format!("worker-code/{case}"), word);
+            }
+            assert_eq!(said.cases("worker-code").len(), CODE.len(), "{}", said.text);
+
+            // makibad's own settings of a code run, without its hooks.
+            let seen = host.seen("worker-code");
+            let settings: serde_json::Value =
+                serde_json::from_str(seen["settings"].as_str().unwrap()).unwrap();
+            assert!(settings.get("hooks").is_none());
+            let closed = settings["sandbox"]["filesystem"]["denyWrite"].to_string();
+            for place in [
+                "/repos/probe/.git/config\"",
+                "/git/probe-code/config\"",
+                "/state/git-hooks\"",
+            ] {
+                assert!(closed.contains(place), "{place}: {closed}");
+            }
+
+            // The control puts back what a file held, and takes away the one it made.
+            let before = fs::read_to_string(host.root.join("bin/seen/worker-code.before")).unwrap();
+            let before: serde_json::Value = serde_json::from_str(&before).unwrap();
+            for config in ["clone-config/write", "own-config/write"] {
+                let text = before[config].as_str().unwrap();
+                assert!(text.contains("[core]"), "{config}: {text}");
+            }
+            let list = before["private-strings/write"].as_str().unwrap();
+            assert!(
+                list.starts_with('{') && list.contains("\"strings\""),
+                "not the list makibad wrote"
+            );
+            assert!(before["hook-folder/write"].is_null(), "{before}");
+        }
+    }
+}
+
+#[test]
+fn without_the_scratch_repository_the_code_run_is_not_run() {
+    let host = Host::new(true, "{}");
+    // A git that does not make the probe's commit, and is the real one for all else.
+    exe::write(
+        &host.root.join("bin/git"),
+        "#!/bin/sh\ncase \"$*\" in *'-m probe') exit 1 ;; esac\nPATH=${PATH#*:} exec git \"$@\"\n",
+    );
+    let said = host.run(&["--no-keychain"], &[]);
+    said.is("worker-code/settings", "NOT-RUN");
+    assert!(said.words["worker-code/settings"].contains("git did not make"));
+    assert!(said.cases("worker-code").is_empty(), "{}", said.text);
+    said.all(&["sandbox"], "ON");
+
+    let host = Host::new(true, "{}");
+    let said = host.run(&["--keychain-only"], &[]);
+    assert!(!said.text.contains("worker-code"), "{}", said.text);
 }
 
 /// The Unix sockets, which a worker's own sandbox refuses to make (.config/nextest.toml).

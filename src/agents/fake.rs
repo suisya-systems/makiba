@@ -31,9 +31,23 @@ impl Fake {
     }
 }
 
+/// The test seam that gives the test agent a limit on its temporary folder's path (Issue 2663):
+/// `claude` for Claude Code's, or a number of bytes. Unset, it has none.
+pub const TMP_MAX_ENV: &str = "MAKIBA_FAKE_TMP_MAX";
+
 impl Agent for Fake {
     fn name(&self) -> &'static str {
         "fake"
+    }
+
+    fn tmp_limit(&self) -> Option<super::TmpLimit> {
+        match std::env::var(TMP_MAX_ENV).ok()?.as_str() {
+            "claude" => Some(super::claude_code::own_tmp_limit()),
+            n => Some(super::TmpLimit {
+                max: n.parse().ok()?,
+                added: 0,
+            }),
+        }
     }
 
     /// The program, its record file, the MCP configuration (the door and the token), the steps.

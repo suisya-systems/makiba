@@ -37,6 +37,7 @@ mac_gap_volumes	ほかのディスクのある /Volumes を、エージェント
 mac_gap_failed_start	サンドボックスが起動できなくても、エージェントが終了せずに動き続けます（Linux では終了します）。試した 1 通りの方法では、コマンドは実行されませんでした。ここでサンドボックスを起動できない間、makiba はエージェントを起動しません。すでに動いているエージェントは確認し直しません。
 mac_gap_launchd	エージェントが launchctl で起動したプログラムが、サンドボックスの中にとどまるかどうか。
 mac_gap_gh_keychain	キーチェーンにある GitHub CLI のログイン情報を、エージェントが読めるかどうか。
+mac_gap_check_inputs	コミットのフックと push が読むもの（git の設定、フックのフォルダ、非公開の文字列の一覧）を、エージェントのコマンドが書き換えられるかどうか。
 mac_gap_other_cpu	この Mac のプロセッサでの動作すべて。Intel ではないか、種類を読み取れませんでした。
 runtime	XDG_RUNTIME_DIR が設定されていないため、makibad が起動できません。
 runtime_open	XDG_RUNTIME_DIR が、あなただけが読めるフォルダではありません: {x}
