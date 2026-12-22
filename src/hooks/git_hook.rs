@@ -25,6 +25,10 @@
 //! run's own `config`, and `private_strings::read_for`). Every refusal makiba prints for these
 //! hooks passes through `private_strings::redact`.
 //!
+//! `pre-commit` and `pre-applypatch` also refuse a file that was in conflict and still holds git's
+//! conflict marks (Issue 2608, step S-27; see `conflict_marks`): the push would refuse the branch,
+//! and a later commit does not take the marks out of the history.
+//!
 //! When the message is clean, `commit-msg` also checks a test commit before it is made (Issue
 //! 322, line L-K9; see `test_commit`): an `Acceptance-Test` line git does not read as a trailer, a
 //! declared path the commit does not change, or a declared test that starts makibad directly.
@@ -150,6 +154,9 @@ const LINE: crate::lines::Id = crate::lines::L_K12;
 
 /// The line the private-string checks hold (Issue 2052).
 const PRIVATE_LINE: crate::lines::Id = crate::lines::L_K14;
+
+/// The line the check for leftover conflict marks serves (Issue 2608): no file tool wrote them.
+const MARKS_LINE: crate::lines::Id = crate::lines::S_27;
 
 /// The environment variable the scanner script sets on its first makiba call of a hook, before
 /// the project's hook runs (Issue 2052): `first`.
@@ -453,6 +460,136 @@ fn private_staged(list: &[Known]) -> Result<(), Refusal> {
     }
 }
 
+/// The object `rev` names, asked with `git rev-parse -q --verify`; none when it names nothing.
+fn object(rev: &str) -> Result<Option<String>, String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "-q", "--verify", "--end-of-options", rev])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        )),
+        Some(1) => Ok(None),
+        _ => Err(format!(
+            "git rev-parse failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
+}
+
+/// Each path git's index records as having been in conflict and staged since, with the blobs that
+/// were in conflict there (its resolve-undo entries, `<mode> <oid> <stage>` TAB `<path>` NUL).
+fn were_in_conflict() -> Result<HashMap<String, Vec<String>>, String> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    let raw = git(&["ls-files", "--resolve-undo", "--full-name", "-z"])?;
+    for entry in raw.split(|&b| b == 0).filter(|f| !f.is_empty()) {
+        let entry = String::from_utf8_lossy(entry);
+        let Some((meta, path)) = entry.split_once('\t') else {
+            return Err("cannot read git ls-files --resolve-undo".into());
+        };
+        let [_, oid, _] = meta.split(' ').collect::<Vec<_>>()[..] else {
+            return Err("cannot read git ls-files --resolve-undo".into());
+        };
+        out.entry(path.to_string())
+            .or_default()
+            .push(oid.to_string());
+    }
+    Ok(out)
+}
+
+/// How long git makes the conflict marks of `path`: its `conflict-marker-size` attribute, and 7
+/// where that is not a number above 0, as git's merge reads it.
+fn mark_size(path: &str) -> Result<usize, String> {
+    let raw = git(&["check-attr", "-z", "conflict-marker-size", "--", path])?;
+    // `<path>` NUL `<attribute>` NUL `<value>` NUL.
+    let value = raw.split(|&b| b == 0).nth(2);
+    let value = value.ok_or("cannot read git check-attr")?;
+    let size = String::from_utf8_lossy(value).parse().unwrap_or(0);
+    Ok(if size == 0 { 7 } else { size })
+}
+
+/// The lines of `bytes` shaped like a conflict mark git writes, each with its 1-based number:
+/// `size` or more of `<`, `>` or `|` and then a space or the line's end, or a line of exactly
+/// `size` `=`, and with `nested` (a merge of renamed files, whose marks git makes one longer) of
+/// one more too. git's own check (`git diff --check`) is not used: with git 2.43 it passes over a
+/// file holding a NUL byte or whose `diff` attribute is unset, and over marks longer than `size`.
+fn marks(bytes: &[u8], size: usize, nested: bool) -> Vec<(usize, &[u8])> {
+    let shaped = |l: &[u8]| {
+        let Some(&c) = l.first() else { return false };
+        let run = l.iter().take_while(|&&b| b == c).count();
+        match c {
+            b'<' | b'>' | b'|' => run >= size && matches!(l.get(run), None | Some(b' ')),
+            b'=' => run == l.len() && (run == size || nested && run == size + 1),
+            _ => false,
+        }
+    };
+    bytes
+        .split(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+        .enumerate()
+        .filter(|(_, l)| shaped(l))
+        .map(|(i, l)| (i + 1, l))
+        .collect()
+}
+
+/// Issue 2608: no `staged` file that was in conflict still holds git's conflict marks. A mark that
+/// `HEAD`'s file or a blob that was in conflict there holds too, as the same line, was not left by
+/// the conflict and passes. A path with only one such blob gives none to compare with: in a
+/// rename/rename conflict git records there its own merge, marks and all. git keeps the record
+/// after the commit that ends the conflict, until a merge or a checkout makes the index again; it
+/// is read then too, since a squash merge or `cherry-pick -n` leaves no sign of a step in progress.
+fn conflict_marks(staged: &[(String, String)]) -> Result<(), Refusal> {
+    let cannot = |why: String| Refusal::new(MARKS_LINE, "the staged files", why);
+    let blob = |oid: &str| git(&["cat-file", "blob", oid]).map_err(cannot);
+    let conflicted = were_in_conflict().map_err(cannot)?;
+    let mut held = Vec::new();
+    for (path, oid) in staged {
+        let Some(stages) = conflicted.get(path) else {
+            continue;
+        };
+        let nested = stages.len() == 1;
+        let size = mark_size(path).map_err(cannot)?;
+        let new = blob(oid)?;
+        let mut left = marks(&new, size, nested);
+        if left.is_empty() {
+            continue;
+        }
+        let mut sides: Vec<String> = object(&format!("HEAD:{path}"))
+            .map_err(cannot)?
+            .into_iter()
+            .collect();
+        if !nested {
+            sides.extend(stages.iter().cloned());
+        }
+        for side in sides {
+            let old = blob(&side)?;
+            let old = marks(&old, size, nested);
+            left.retain(|(_, l)| !old.iter().any(|(_, o)| o == l));
+        }
+        if let Some((line, _)) = left.first() {
+            held.push(format!("{path}, line {line}"));
+        }
+    }
+    if held.is_empty() {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        MARKS_LINE,
+        held[0].clone(),
+        format!(
+            "a file that was in conflict still holds git's conflict marks ({}), and a later commit \
+             does not take them out of the history: write each file named here whole with the \
+             Write tool (a Codex worker: with apply_patch), see that the write was accepted, then \
+             git add it and commit again. Only where that conflict was resolved and committed \
+             before, and these marks are meant to be there, make git forget it first: git \
+             update-index --clear-resolve-undo",
+            held.join("; ")
+        ),
+    ))
+}
+
 /// `pre-merge-commit`'s first call: record `HEAD` and the index's tree, which is the automatic
 /// merge's tree (git wrote it before this hook), for `commit-msg`.
 fn record_merge() -> Result<(), Refusal> {
@@ -560,10 +697,11 @@ fn check(name: &str, args: &[String], list: &[Known]) -> Result<(), Refusal> {
             remove_record(&record_path().map_err(cannot)?).map_err(cannot)?;
         }
         let mut found = None;
-        for (path, oid) in staged().map_err(cannot)? {
-            let bytes = git(&["cat-file", "blob", &oid]).map_err(cannot)?;
+        let staged = staged().map_err(cannot)?;
+        for (path, oid) in &staged {
+            let bytes = git(&["cat-file", "blob", oid]).map_err(cannot)?;
             if let Some((shape, line)) = find(&bytes) {
-                found = Some((path, shape, line));
+                found = Some((path.clone(), shape, line));
                 break;
             }
         }
@@ -572,8 +710,11 @@ fn check(name: &str, args: &[String], list: &[Known]) -> Result<(), Refusal> {
                 if std::env::var(PASS_ENV).as_deref() == Ok("first") {
                     record_merge()?;
                 }
-            } else if !list.is_empty() {
-                private_staged(list)?;
+            } else {
+                if !list.is_empty() {
+                    private_staged(list)?;
+                }
+                conflict_marks(&staged)?;
             }
         }
         found

@@ -1982,6 +1982,14 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/apply_patch_overlap_2517.rs",
                 func: None,
             },
+            // Issue 2608: a merge staged with its conflict marks is refused at the commit, not
+            // first at the push.
+            Holder::Hook("pre-commit"),
+            Holder::Hook("pre-applypatch"),
+            Holder::Test {
+                file: "tests/commit_conflict_marks_2608.rs",
+                func: None,
+            },
         ],
     },
     Entry {
