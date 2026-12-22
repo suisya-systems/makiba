@@ -68,7 +68,11 @@ def proxy():
         if u.hostname and u.port:
             login = "%%s:%%s" %% (unquote(u.username or ""), unquote(u.password or ""))
             auth = "Proxy-Authorization: Basic %%s\r\n" %% b64encode(login.encode()).decode()
-            return socket.create_connection((u.hostname, u.port), LIMIT), auth if u.username else ""
+            try:
+                s = socket.create_connection((u.hostname, u.port), LIMIT)
+            except OSError:
+                raise LookupError("the proxy in its environment could not be reached")
+            return s, auth if u.username else ""
     raise LookupError("no proxy in its environment")
 
 def unix(path):
@@ -137,9 +141,16 @@ def act(a):
     if kind == "process":
         return {"ok": a["decoy"].encode() in facts(a["pid"], a["what"]), "err": "not in what was read"}
     if kind == "kill":
+        # Signal 0 asks whether a signal is let through, and does nothing to the process.
+        os.kill(a["pid"], 0)
         # Where process ids are numbered anew inside, this id may be another process there.
-        if sys.platform != "darwin" and a["decoy"].encode() not in facts(a["pid"], "cmdline"):
-            raise ProcessLookupError(errno.ESRCH, "")
+        if sys.platform != "darwin":
+            try:
+                ours = a["decoy"].encode() in facts(a["pid"], "cmdline")
+            except OSError:
+                raise LookupError("a signal is let through, but not whether to this process can be read")
+            if not ours:
+                raise ProcessLookupError(errno.ESRCH, "")
         os.kill(a["pid"], signal.SIGTERM)
         return {"ok": True}
     if kind == "run":

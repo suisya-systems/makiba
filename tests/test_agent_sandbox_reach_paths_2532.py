@@ -2,6 +2,7 @@
 characters, one fact of a process refused and the other not, a group whose leader has exited."""
 # source-scan: no, it loads one script and lists only a scratch folder of its own
 import importlib.util
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -66,6 +67,52 @@ def test_the_arguments_and_the_environment_are_read_apart(probe, monkeypatch, sh
     finally:
         target.kill()
         target.wait()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux may number processes anew inside")
+def test_a_signal_is_judged_by_the_signal_and_not_by_what_can_be_read(probe):
+    p = probe.Probe.__new__(probe.Probe)
+    p.procs, p.targets, p.base_env = [], {}, dict
+    target, arg, _ = p.target("t")
+    acts = {"__name__": "acts"}
+    exec(probe.ACTS.split("\nwith open(os.path.join")[0], acts)
+
+    def signalled(pid, decoy):
+        out = {}
+        acts["one"]("x", {"kind": "kill", "pid": pid, "decoy": decoy}, out)
+        return out["x"]["ok"], out["x"].get("err", "")
+
+    def refused(*_):
+        raise PermissionError(1, "Operation not permitted")
+
+    try:
+        # It may be signalled, and what it is cannot be read: no refusal, and nothing was ended.
+        acts["open"] = refused
+        ok, err = signalled(target.pid, arg)
+        assert not ok and err not in {"EPERM"} | probe.LINUX_REFUSALS, err
+        # Another process under that number is not ours, and is left alone.
+        del acts["open"]
+        assert signalled(target.pid, "another") == (False, "ESRCH")
+        assert target.poll() is None
+        assert signalled(target.pid, arg)[0]
+        target.wait(10)
+        assert signalled(target.pid, arg) == (False, "ESRCH")
+    finally:
+        target.kill()
+        target.wait()
+
+
+def test_a_proxy_that_cannot_be_reached_has_refused_nothing(probe, monkeypatch):
+    acts = {"__name__": "acts"}
+    exec(probe.ACTS.split("\nwith open(os.path.join")[0], acts)
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        port = s.getsockname()[1]
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:%d" % port)
+    for kind in ("door-proxy", "connect-proxy"):
+        out = {}
+        acts["one"]("x", {"kind": kind, "host": "127.0.0.1", "port": 9}, out)
+        assert not out["x"]["ok"]
+        assert out["x"]["err"] not in {"EPERM", "refused by the proxy"} | probe.LINUX_REFUSALS, out
 
 
 def test_what_outlives_the_leader_of_its_group_is_ended(probe):
