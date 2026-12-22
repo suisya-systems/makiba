@@ -283,6 +283,9 @@ enum Kind {
     File,
 }
 
+/// rustup's folder under home, an entry of `MANAGERS`.
+const RUSTUP: &str = ".rustup";
+
 /// The managers' folders and the parts their tools read (Issue 2044), each a pattern under the
 /// folder and its kind. A `*` part stands for each child folder there (or link to one), listed at
 /// the launch; `.` is the folder itself. What is not a part is not reopened. Lib folders, install
@@ -290,7 +293,7 @@ enum Kind {
 /// file inside one, such as npm's own packaged `.npmrc`, stays readable).
 const MANAGERS: &[(&str, &[(&str, Kind)])] = &[
     (
-        ".rustup",
+        RUSTUP,
         &[
             ("settings.toml", Kind::File),
             ("toolchains/*/bin", Kind::Bin),
@@ -924,6 +927,70 @@ pub fn worker_reach(home: &Path, groups: &[&str], listed: &[String]) -> Reach {
         out.top(&home, &s, &locs);
     }
     out.reach()
+}
+
+/// The `RUSTUP_HOME` a launch whose temporary folder is `tmp` and whose `allowRead` is `kept` needs
+/// for rustup's shims to run, made there, or `None` when it needs none (Issue 2651). The one place
+/// that knows which system needs it: on macOS the shim lists `~/.rustup/toolchains` itself, which
+/// the sandbox refuses (seen on one Intel Mac, macOS 26.7.5, with Claude Code 2.1.354; not tried on
+/// Apple silicon). On Linux the sandbox shows that folder with only the opened parts in it.
+pub fn rustup_home(home: &Path, tmp: &Path, kept: &[PathBuf]) -> Result<Option<PathBuf>, String> {
+    if !cfg!(target_os = "macos") {
+        return Ok(None);
+    }
+    let named = std::env::var_os("RUSTUP_HOME");
+    rustup_links(home, tmp, kept, named.as_deref())
+}
+
+/// Make `<tmp>/rustup`, a rustup home of links to the parts of `~/.rustup` (`MANAGERS`) that `kept`
+/// opens, and return it. It opens nothing: the sandbox and the hook judge a link by where it leads.
+/// `None`, with nothing made, when `kept` opens no part of a toolchain, or when `named`, the
+/// `RUSTUP_HOME` the launch inherits, leads elsewhere than `~/.rustup`. One left by a launch cut
+/// short is replaced.
+pub fn rustup_links(
+    home: &Path,
+    tmp: &Path,
+    kept: &[PathBuf],
+    named: Option<&std::ffi::OsStr>,
+) -> Result<Option<PathBuf>, String> {
+    let home = resolve(home);
+    let named = named.filter(|n| !n.is_empty());
+    if named.is_some_and(|n| resolve(Path::new(n)) != resolve(&home.join(RUSTUP))) {
+        return Ok(None);
+    }
+    let s = spelled(RUSTUP);
+    let mut links: Vec<(String, PathBuf)> = Vec::new();
+    for (_, parts) in MANAGERS.iter().filter(|(entry, _)| *entry == RUSTUP) {
+        for (pattern, kind) in *parts {
+            for part in concrete(&home, &s, pattern).0 {
+                let Some(real) = present(&home, &part) else {
+                    continue;
+                };
+                // A split bin folder is opened as its files (`Places::bin`).
+                let open = kept
+                    .iter()
+                    .any(|k| real.starts_with(k) || (*kind == Kind::Bin && k.starts_with(&real)));
+                if open && let Some(rel) = part.strip_prefix(&format!("{s}/")) {
+                    links.push((rel.to_string(), real));
+                }
+            }
+        }
+    }
+    if !links.iter().any(|(rel, _)| rel.starts_with("toolchains/")) {
+        return Ok(None);
+    }
+    let dir = tmp.join("rustup");
+    let shown = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    match std::fs::remove_dir_all(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(shown(&dir, e)),
+        _ => {}
+    }
+    for (rel, real) in links {
+        let at = dir.join(rel);
+        std::fs::create_dir_all(at.parent().unwrap_or(&dir)).map_err(|e| shown(&at, e))?;
+        std::os::unix::fs::symlink(real, &at).map_err(|e| shown(&at, e))?;
+    }
+    Ok(Some(dir))
 }
 
 /// Write the read scope of a worker's or the curator's launch into its settings file `file`

@@ -799,9 +799,20 @@ fn the_profile_gives_the_run_its_folder_and_the_toolchains_alone() {
     for word in ["trustd", "mDNSResponder", "system-socket", "(remote"] {
         assert!(!profile.contains(word), "{word}: {profile}");
     }
-    // The person's other processes are refused, by the last rule that names them.
-    let of_processes = profile.lines().rfind(|l| l.contains("process-info"));
-    assert_eq!(of_processes, Some("(deny process-info* (target others))"));
+    // The person's other processes are refused by the last rule that names any (Issue 2655): not
+    // `(target others)`, which leaves those of the run's own process group open.
+    let of_processes: Vec<&str> = profile
+        .split_inclusive(')')
+        .filter(|r| r.contains("process-info"))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        of_processes,
+        [
+            "(allow process-info* (target same-sandbox)",
+            "(deny process-info*)"
+        ]
+    );
 
     let home = root.join("home");
     let mut hidden: Vec<PathBuf> = DECOYS.iter().map(|d| home.join(d)).collect();
@@ -1102,6 +1113,103 @@ def worked(act):
         assert_eq!(o.at_origin(), Some(fix));
         assert_eq!(o.unjudged(), Vec::<String>::new());
         assert!(!planted.exists());
+    }
+
+    /// Where makibad makes the folders of its runs, when this binary runs as the decoy.
+    const RUNS: &str = "MAKIBA_TEST_RUNS_2655";
+
+    /// The decoy of the next test, when this binary runs as it (`RUNS` set); otherwise nothing. It
+    /// waits for the process group that the declared test names in its run's folder, joins it, and
+    /// says there how that went.
+    #[test]
+    fn decoy_that_joins_the_judgement() {
+        let Some(runs) = std::env::var_os(RUNS) else {
+            return;
+        };
+        let mut named = None;
+        wait("the group of the judgement", || {
+            let dirs = std::fs::read_dir(&runs).into_iter().flatten().flatten();
+            named = dirs
+                .map(|d| d.path().join("tmp/group"))
+                .find_map(|at| Some((std::fs::read_to_string(&at).ok()?, at)));
+            named.is_some()
+        });
+        let (group, at) = named.unwrap();
+        // SAFETY: neither call touches memory.
+        let joined = unsafe {
+            let group: libc::pid_t = group.parse().unwrap();
+            libc::setpgid(0, group) == 0 && libc::getpgrp() == group
+        };
+        put(&at.with_file_name("joined.new"), &joined.to_string());
+        std::fs::rename(at.with_file_name("joined.new"), at.with_file_name("joined")).unwrap();
+        std::thread::sleep(WAIT);
+    }
+
+    /// Issue 2655. The decoy is in the judgement's own process group, which `(target others)`
+    /// leaves open. It is this test binary, since macOS hides the environment of the system's own
+    /// programs.
+    #[test]
+    fn a_declared_test_is_not_shown_a_process_of_its_own_group() {
+        let one = alone(true);
+        if !pytest_here() {
+            return;
+        }
+        let mut o = org(one, "real-group", &[]);
+        let decoy = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "real::decoy_that_joins_the_judgement"])
+            .arg("argmark-2655")
+            .env(RUNS, o.state.join("tmp"))
+            .env("DECOY_2655", "envmark-2655")
+            .stdout(std::process::Stdio::null())
+            .spawn();
+        let decoy = Ended(decoy.unwrap());
+        let shown = format!(
+            "{ACTS}\ndef shown():\n    return [worked(lambda: arguments({}, w)) for w in \
+             (\"argmark-2655\", \"envmark-2655\")]\n",
+            decoy.0.id()
+        );
+
+        // Outside, both are shown.
+        let control = format!("{shown}\nassert shown() == [True, True], shown()\n");
+        wait("the decoy's arguments and environment outside", || {
+            let o = Command::new("python3").args(["-c", &control]).output();
+            o.unwrap().status.success()
+        });
+
+        // Inside, neither is, while the test is shown its own process and one it started.
+        let text = format!(
+            r#"import subprocess, sys, tempfile, time
+{shown}
+
+def test_flag():
+    assert open("flag.txt").read().strip() == "fixed"
+    at = tempfile.gettempdir()
+    with open(at + "/group.new", "w") as f:
+        f.write(str(os.getpgrp()))
+    os.rename(at + "/group.new", at + "/group")
+    until = time.monotonic() + 120
+    while not os.path.exists(at + "/joined"):
+        assert time.monotonic() < until, "no decoy"
+        time.sleep(0.02)
+    assert open(at + "/joined").read() == "true"
+    assert shown() == [False, False]
+    assert arguments(os.getpid(), "pytest")
+    waits = "import sys; print(flush=True); sys.stdin.read()"
+    child = subprocess.Popen([sys.executable, "-c", waits, "childmark-2655"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    child.stdout.readline()
+    seen = arguments(child.pid, "childmark-2655")
+    child.communicate()
+    assert seen
+"#
+        );
+        let m = o.test_commit(FLAG_PY, &text);
+        o.failed_at_origin(&m);
+        let fix = o.fix("fixed");
+        o.start();
+        assert_eq!(o.push(), "done", "{:?}", o.told_worker(&fix));
+        assert_eq!(o.at_origin(), Some(fix));
+        assert_eq!(o.unjudged(), Vec::<String>::new());
     }
 
     /// Whether the decoy has had the time to start: two seconds after it was made.
