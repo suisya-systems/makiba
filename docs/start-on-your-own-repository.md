@@ -13,6 +13,26 @@ Type every command in your own login shell, not inside Claude Code: `makiba up`,
 
 `makiba up` checks the rest of what makiba needs on this machine and prints one list of what is missing, each with the line that installs or mends it here. For `gh` on Debian and Ubuntu, whose own packages are too old to log in, that line adds GitHub's apt repository and its signing key to this machine; `gh` older than 2.87 is listed with the same line.
 
+`makiba up` also needs `XDG_RUNTIME_DIR`, a folder only you can read, for its sockets. macOS sets none, and some Linux logins set none. Where it is not set, `makiba up` asks once whether to make `~/.makiba-run` and add these two lines to your login profile (`~/.zprofile` for zsh); after a yes, open a new terminal and run `makiba up` again. To do it yourself, add them:
+
+```sh
+export XDG_RUNTIME_DIR="$HOME/.makiba-run"
+mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+```
+
+### On a Mac, before section 2
+
+These steps were written from documentation and from makiba's code; section 10 says what has been tried on a Mac. On a Mac this page needs a makiba newer than 0.7.0, which does not hold the work for macOS. Only a newer one has a second reader there (section 5), says in `makiba up` and `makiba doctor` that the Command Line Tools or Homebrew are missing, and has git's own hook refuse a worker's commit that skips the hooks. While 0.7.0 is the latest release, the install line of section 2 gives you 0.7.0.
+
+1. Work in a terminal on the Mac itself, not over SSH: Claude Code keeps its login in your login keychain, which an SSH session may not be able to use.
+2. Install Apple's Command Line Tools, and wait until their installer has finished: `xcode-select --install`. Until then `git` and `python3` in `/usr/bin` only start that installer, and the install line below needs `python3` for the base.
+3. Install [Homebrew](https://brew.sh) as its page says, also the lines it prints at its end, which put `brew` on your `PATH`. The lines `makiba up` prints for a missing program use it (a makiba newer than 0.7.0 also says when Homebrew itself is missing or not on your `PATH`). Then `brew install gh` and `gh auth login`.
+4. Put `~/.local/bin` on your `PATH`, then open a new terminal:
+
+   ```sh
+   echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile
+   ```
+
 ## 2. Install makiba and its base
 
 One command installs both (see [installing.md](installing.md) for the options, updates and the checks):
@@ -100,7 +120,7 @@ Choices 2 and 3 ask you less once the repository has the file `.github/trust-pat
 
 ## 5. CI: optional, and the stronger proof
 
-**On macOS the second reader needs a token.** A second reader reviews each worker's change in a sandbox that keeps your files from it. On macOS it is a fresh Claude Code session (codex does not run in that sandbox yet), and the sandbox keeps your keychain, and so your Claude login, from it. Run `claude setup-token`, put the token it prints alone on one line in `~/.config/makiba/reader.token` (beside `person.key`, if you moved that), and run `chmod 600` on the file. Without it no review runs: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI. On Linux the file is not needed.
+**On macOS the second reader needs a token, and a makiba newer than 0.7.0.** A second reader reviews each worker's change in a sandbox that keeps your files from it. In 0.7.0 it cannot start on macOS, with or without a token. In a newer makiba it is on macOS a fresh Claude Code session (codex does not run in that sandbox yet), and the sandbox keeps your keychain, and so your Claude login, from it. Run `claude setup-token`, put the token it prints alone on one line in `~/.config/makiba/reader.token` (beside `person.key`, if you moved that), and run `chmod 600` on the file. If your terminal broke the token over two lines, join them: a file with a space or a second line in it is not used. Without it no review runs: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI. On Linux the file is not needed.
 
 With CI, `makibad` merges a pull request only when CI passed at its exact head, and its proof is a run apart from the worker.
 
@@ -230,4 +250,27 @@ makiba up
 
 `makiba down` records the state and ends the workers' terminals; `makiba up` brings the work back. `makiba down --secretary` also ends the secretary, and `--stop-base` the base. To update makiba, run `makiba upgrade` ([installing.md](installing.md), "Update"). To go on with your history on another machine, see [moving-to-another-machine.md](moving-to-another-machine.md).
 
-When something seems wrong, run `makiba doctor`. It says, in your language, what is wrong on this machine and how to mend it, also when makibad is not running. It changes nothing.
+When something seems wrong, run `makiba doctor`. It says, in your language, what is wrong on this machine and how to mend it, also when makibad is not running. It changes nothing. What is missing on a Mac in particular (Apple's Command Line Tools, Homebrew, a sandbox that cannot start), and that the second reader needs a token there, is said only by a makiba newer than 0.7.0.
+
+## 10. What was tried on a Mac
+
+This page has not yet been followed from its start to a landed change on any Mac. What was seen on one processor is not said of the other.
+
+**Intel**, one Mac with macOS 26.7.5, single parts by hand, with scripts and with code newer than 0.7.0, not with a release:
+
+- the sandbox of the second reader, and one review by the real reader with a token (no landing);
+- what the sandbox of a worker and of the secretary refuses there ([scripts/probes/README.md](../scripts/probes/README.md)).
+
+**Apple silicon**, only GitHub's virtual `macos-15` runner, never a real Mac. makiba's CI job there installs the base for `macos-aarch64` with its installer and runs makiba's tests on it; the tests that cannot pass there yet are in [macos-left-out.txt](macos-left-out.txt). The release workflow builds the `macos-aarch64` archive on the same kind of runner and starts the program once before it is packed. That shows nothing of an install by this page, of a signed-in agent or of a review.
+
+**Untried on Apple silicon:**
+
+- the install in a native shell, and in a shell under Rosetta (there `uname -m` says `x86_64`, so the installer takes the Intel programs);
+- Homebrew at its prefix there, `/opt/homebrew`;
+- the release archive `macos-aarch64`, downloaded and started;
+- the base for `macos-aarch64` on a real Mac;
+- the second reader in its sandbox;
+- a signed-in agent in its sandbox;
+- the screen in herdr-app.
+
+**Untried on both:** the install line of section 2 on a Mac, `makiba up` and `makiba down`, a task from request to landing, and the screen.
