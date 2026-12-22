@@ -1990,6 +1990,10 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/commit_conflict_marks_2608.rs",
                 func: None,
             },
+            Holder::Test {
+                file: "tests/commit_conflict_marks_sides_2608.rs",
+                func: None,
+            },
         ],
     },
     Entry {

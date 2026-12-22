@@ -480,50 +480,96 @@ fn object(rev: &str) -> Result<Option<String>, String> {
 }
 
 /// Each path git's index records as having been in conflict and staged since, with the blobs that
-/// were in conflict there (its resolve-undo entries, `<mode> <oid> <stage>` TAB `<path>` NUL).
-fn were_in_conflict() -> Result<HashMap<String, Vec<String>>, String> {
-    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+/// were in conflict there by stage (1 the base, 2 ours, 3 theirs): its resolve-undo entries,
+/// `<mode> <oid> <stage>` TAB `<path>` NUL.
+fn were_in_conflict() -> Result<HashMap<String, HashMap<String, String>>, String> {
+    let mut out: HashMap<String, HashMap<String, String>> = HashMap::new();
     let raw = git(&["ls-files", "--resolve-undo", "--full-name", "-z"])?;
     for entry in raw.split(|&b| b == 0).filter(|f| !f.is_empty()) {
         let entry = String::from_utf8_lossy(entry);
         let Some((meta, path)) = entry.split_once('\t') else {
             return Err("cannot read git ls-files --resolve-undo".into());
         };
-        let [_, oid, _] = meta.split(' ').collect::<Vec<_>>()[..] else {
+        let [_, oid, stage] = meta.split(' ').collect::<Vec<_>>()[..] else {
             return Err("cannot read git ls-files --resolve-undo".into());
         };
         out.entry(path.to_string())
             .or_default()
-            .push(oid.to_string());
+            .insert(stage.to_string(), oid.to_string());
     }
     Ok(out)
 }
 
-/// How long git makes the conflict marks of `path`: its `conflict-marker-size` attribute, and 7
-/// where that is not a number above 0, as git's merge reads it.
-fn mark_size(path: &str) -> Result<usize, String> {
-    let raw = git(&["check-attr", "-z", "conflict-marker-size", "--", path])?;
-    // `<path>` NUL `<attribute>` NUL `<value>` NUL.
-    let value = raw.split(|&b| b == 0).nth(2);
-    let value = value.ok_or("cannot read git check-attr")?;
-    let size = String::from_utf8_lossy(value).parse().unwrap_or(0);
-    Ok(if size == 0 { 7 } else { size })
+/// `git` with the arguments `args` and `index` as its index.
+fn git_with_index(index: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("git")
+        .args(args)
+        .env("GIT_INDEX_FILE", index)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.first().unwrap_or(&""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
 }
 
-/// The lines of `bytes` shaped like a conflict mark git writes, each with its 1-based number:
-/// `size` or more of `<`, `>` or `|` and then a space or the line's end, or a line of exactly
-/// `size` `=`, and with `nested` (a merge of renamed files, whose marks git makes one longer) of
-/// one more too. git's own check (`git diff --check`) is not used: with git 2.43 it passes over a
-/// file holding a NUL byte or whose `diff` attribute is unset, and over marks longer than `size`.
-fn marks(bytes: &[u8], size: usize, nested: bool) -> Vec<(usize, &[u8])> {
+/// How long git makes the conflict marks of each of `paths`: its `conflict-marker-size` attribute,
+/// and 7 where that is not a number above 0, as git's merge reads it. Both by the worktree's
+/// `.gitattributes` as they are now and by `HEAD`'s, which are what git read when it met the
+/// conflict: the resolution may have changed them. `HEAD`'s are read through an index of its files
+/// that stands in the run's git folder for the two calls alone.
+fn mark_sizes(paths: &[&str]) -> Result<HashMap<String, Vec<usize>>, String> {
+    let read = |cached: &[&'static str]| -> Vec<&str> {
+        let mut args = vec!["check-attr", "-z"];
+        args.extend(cached);
+        args.extend(["conflict-marker-size", "--"]);
+        args.extend(paths);
+        args
+    };
+    let mut raws = vec![git(&read(&[]))?];
+    if head_commit().is_some() {
+        let name = format!("makiba-head-index-{}", std::process::id());
+        let index = git(&["rev-parse", "--path-format=absolute", "--git-path", &name])?;
+        let index = PathBuf::from(String::from_utf8_lossy(&index).trim_end());
+        let at_head = git_with_index(&index, &["read-tree", "HEAD"])
+            .and_then(|_| git_with_index(&index, &read(&["--cached"])));
+        let _ = std::fs::remove_file(&index);
+        raws.push(at_head?);
+    }
+    let mut out: HashMap<String, Vec<usize>> = HashMap::new();
+    for raw in &raws {
+        // `<path>` NUL `<attribute>` NUL `<value>` NUL, for each path.
+        let fields: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
+        for entry in fields.chunks_exact(3) {
+            let size = String::from_utf8_lossy(entry[2]).parse().unwrap_or(0);
+            out.entry(String::from_utf8_lossy(entry[0]).into_owned())
+                .or_default()
+                .push(if size == 0 { 7 } else { size });
+        }
+    }
+    Ok(out)
+}
+
+/// The lines of `bytes` shaped like a conflict mark git writes, each with its 1-based number. For
+/// a size of `sizes`: that many or more of `<`, `>` or `|` and then a space or the line's end, or
+/// a line of exactly that many `=`, and with `nested` (a merge of renamed files, whose marks git
+/// makes one longer) of one more too. git's own check (`git diff --check`) is not used: with git
+/// 2.43 it passes over a file holding a NUL byte or whose `diff` attribute is unset, and over
+/// marks longer than the size.
+fn marks<'a>(bytes: &'a [u8], sizes: &[usize], nested: bool) -> Vec<(usize, &'a [u8])> {
     let shaped = |l: &[u8]| {
         let Some(&c) = l.first() else { return false };
         let run = l.iter().take_while(|&&b| b == c).count();
-        match c {
+        sizes.iter().any(|&size| match c {
             b'<' | b'>' | b'|' => run >= size && matches!(l.get(run), None | Some(b' ')),
             b'=' => run == l.len() && (run == size || nested && run == size + 1),
             _ => false,
-        }
+        })
     };
     bytes
         .split(|&b| b == b'\n')
@@ -534,41 +580,65 @@ fn marks(bytes: &[u8], size: usize, nested: bool) -> Vec<(usize, &[u8])> {
         .collect()
 }
 
-/// Issue 2608: no `staged` file that was in conflict still holds git's conflict marks. A mark that
-/// `HEAD`'s file or a blob that was in conflict there holds too, as the same line, was not left by
-/// the conflict and passes. A path with only one such blob gives none to compare with: in a
-/// rename/rename conflict git records there its own merge, marks and all. git keeps the record
+/// Issue 2608: no `staged` file that was in conflict still holds git's conflict marks. The same
+/// line as often as `HEAD`'s file or a side of the conflict holds it, or as both sides together
+/// add it to the base, was not left by the conflict and passes; one more is refused. A path with
+/// only one blob that was in conflict gives none to compare with: in a rename/rename conflict git
+/// records there its own merge, marks and all. git keeps the record
 /// after the commit that ends the conflict, until a merge or a checkout makes the index again; it
 /// is read then too, since a squash merge or `cherry-pick -n` leaves no sign of a step in progress.
 fn conflict_marks(staged: &[(String, String)]) -> Result<(), Refusal> {
     let cannot = |why: String| Refusal::new(MARKS_LINE, "the staged files", why);
     let blob = |oid: &str| git(&["cat-file", "blob", oid]).map_err(cannot);
     let conflicted = were_in_conflict().map_err(cannot)?;
+    let paths: Vec<&str> = staged
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .filter(|path| conflicted.contains_key(*path))
+        .collect();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let sizes = mark_sizes(&paths).map_err(cannot)?;
     let mut held = Vec::new();
     for (path, oid) in staged {
         let Some(stages) = conflicted.get(path) else {
             continue;
         };
         let nested = stages.len() == 1;
-        let size = mark_size(path).map_err(cannot)?;
+        let sizes = sizes
+            .get(path)
+            .ok_or_else(|| cannot(format!("git check-attr did not name {path}")))?;
         let new = blob(oid)?;
-        let mut left = marks(&new, size, nested);
+        let left = marks(&new, sizes, nested);
         if left.is_empty() {
             continue;
         }
-        let mut sides: Vec<String> = object(&format!("HEAD:{path}"))
-            .map_err(cannot)?
-            .into_iter()
-            .collect();
-        if !nested {
-            sides.extend(stages.iter().cloned());
+        // How often each mark line stands in `HEAD`'s file, the base, ours and theirs.
+        let in_head = object(&format!("HEAD:{path}")).map_err(cannot)?;
+        let stage = |n: &str| stages.get(n).filter(|_| !nested).cloned();
+        let mut counts: Vec<HashMap<Vec<u8>, usize>> = Vec::new();
+        for side in [in_head, stage("1"), stage("2"), stage("3")] {
+            let mut count = HashMap::new();
+            if let Some(side) = side {
+                for (_, l) in marks(&blob(&side)?, sizes, nested) {
+                    *count.entry(l.to_vec()).or_default() += 1;
+                }
+            }
+            counts.push(count);
         }
-        for side in sides {
-            let old = blob(&side)?;
-            let old = marks(&old, size, nested);
-            left.retain(|(_, l)| !old.iter().any(|(_, o)| o == l));
-        }
-        if let Some((line, _)) = left.first() {
+        let mut seen: HashMap<&[u8], usize> = HashMap::new();
+        let extra = left.iter().find(|(_, l)| {
+            let [head, base, ours, theirs] =
+                [0, 1, 2, 3].map(|i| counts[i].get(*l).copied().unwrap_or(0));
+            let n = seen.entry(l).or_default();
+            *n += 1;
+            *n > head
+                .max(ours)
+                .max(theirs)
+                .max((ours + theirs).saturating_sub(base))
+        });
+        if let Some((line, _)) = extra {
             held.push(format!("{path}, line {line}"));
         }
     }
