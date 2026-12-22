@@ -654,9 +654,11 @@ impl Conflict {
     }
 
     /// Whether `new`, at another path, is this file moved with its marks. git writes both sides of
-    /// a conflict into the file, so `new` holds more than half of the lines of each, and more than
-    /// half of its own lines are theirs (blank lines and marks aside, each line counted once).
-    /// Where git had no two sides to write, as when one deleted the file, it left no marks.
+    /// a conflict into the file, so `new` holds more than half of the lines of each side, and more
+    /// than half of those that side holds and the other does not: lines both hold may stand in any
+    /// file. Of git's own merge (`nested`) it holds every line. Blank lines and marks are left
+    /// out, and each line counts once. Where git had no two sides to write, as when one deleted
+    /// the file, it left no marks.
     fn moved_to(&self, new: &[u8]) -> bool {
         let text = |bytes| -> HashSet<&[u8]> {
             let marks = marks(bytes, &self.sizes, self.nested);
@@ -670,18 +672,19 @@ impl Conflict {
             .flatten()
             .map(|side| text(side))
             .collect();
-        if sides.len() < if self.nested { 1 } else { 2 } {
-            return false;
-        }
         let new = text(new);
-        let known = new
-            .iter()
-            .filter(|l| sides.iter().any(|side| side.contains(*l)))
-            .count();
-        known * 2 > new.len()
-            && sides
-                .iter()
-                .all(|side| side.intersection(&new).count() * 2 > side.len())
+        let mostly = |of: &HashSet<&[u8]>| of.intersection(&new).count() * 2 > of.len();
+        match &sides[..] {
+            [merged] if self.nested => !merged.is_empty() && merged.is_subset(&new),
+            [ours, theirs] => {
+                let own = [ours - theirs, theirs - ours];
+                mostly(ours)
+                    && mostly(theirs)
+                    && own.iter().any(|side| !side.is_empty())
+                    && own.iter().all(|side| side.is_empty() || mostly(side))
+            }
+            _ => false,
+        }
     }
 }
 

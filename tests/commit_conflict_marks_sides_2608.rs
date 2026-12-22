@@ -166,22 +166,41 @@ fn a_file_moved_after_it_was_staged_with_its_marks_is_refused() {
     assert!(out.status.success(), "{}", said(&out));
 }
 
-/// The file in conflict is deleted; another new file shows marks on purpose, and may share a line
-/// with the deleted one, or with one side of it.
+/// The file in conflict is deleted; another new file shows marks on purpose.
 #[test]
 fn marks_on_purpose_commit_beside_a_file_deleted_to_end_the_conflict() {
-    let shown = "<<<<<<< example\n=======\n>>>>>>> example\n";
-    for (base, ours, theirs, guide) in [
-        ("a\nb\nc\n", "a\nours\nc\n", "a\ntheirs\nc\n", "shown:\n"),
-        ("a\nb\nc\n", "a\nours\nc\n", "a\ntheirs\nc\n", "a\n"),
-        ("b\n", "ours\n", "theirs\n", "ours\n"),
-    ] {
-        let r = Repo::in_conflict("", base, ours, theirs);
+    let r = Repo::in_conflict("", "a\nb\nc\n", "a\nours\nc\n", "a\ntheirs\nc\n");
+    r.git(&["rm", "-qf", "doc.txt"]);
+    r.write(
+        "guide.txt",
+        "how a conflict looks:\n<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\n",
+    );
+    let out = r.commit();
+    assert!(out.status.success(), "{}", said(&out));
+}
+
+/// The new file shares lines with the deleted one: those both sides hold, or one side's own.
+#[test]
+fn a_new_file_that_shares_lines_with_a_deleted_one_is_not_taken_for_it() {
+    for shared in ["a\n", "a\nc\n", "ours\n", "a\nours\nc\n", "a\ntheirs\nc\n"] {
+        let r = Repo::in_conflict("", "a\nb\nc\n", "a\nours\nc\n", "a\ntheirs\nc\n");
         r.git(&["rm", "-qf", "doc.txt"]);
-        r.write("guide.txt", &format!("{guide}{shown}"));
+        let shown = "<<<<<<< example\n=======\n>>>>>>> example\n";
+        r.write("guide.txt", &format!("{shared}{shown}"));
         let out = r.commit();
-        assert!(out.status.success(), "{guide:?}: {}", said(&out));
+        assert!(out.status.success(), "{shared:?}: {}", said(&out));
     }
+}
+
+/// One side only took a line out, so the conflict holds lines of the other side alone.
+#[test]
+fn a_moved_file_is_known_where_one_side_only_removed_lines() {
+    let r = Repo::in_conflict("", "a\nb\nc\n", "a\nc\n", "a\ntheirs\nc\n");
+    r.git(&["add", "doc.txt"]);
+    r.git(&["mv", "doc.txt", "moved.txt"]);
+    let out = r.commit();
+    assert!(!out.status.success(), "the moved file was not refused");
+    assert!(said(&out).contains("moved.txt, line 2"), "{}", said(&out));
 }
 
 /// `HEAD` holds a submodule where the other side changed a file: its commit is no text to compare
