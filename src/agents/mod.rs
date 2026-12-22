@@ -2,6 +2,7 @@
 //! lives in one module per program behind the trait `Agent` (spec section 9). `fake` is the test
 //! agent; `claude_code` is the interactive `claude` program.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -100,6 +101,32 @@ fn role_files(role: Role) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// What a worker on macOS reads besides `roles/worker/rules.md` (Issue 2652). Measured on one Intel
+/// Mac (macOS 26.7.5, Claude Code 2.1.354, git 2.50.1): in the worktree `git init` fails; under the
+/// sandbox's `TMPDIR` (`/tmp/claude-501` there) `git init`, `git clone` and commits pass. That
+/// `git clone` fails in the worktree is what the Issue saw with `--template=`.
+const NEW_REPOSITORY_ON_MACOS: &str = "- On macOS: A new repository is made under `$TMPDIR`, \
+    not in your worktree: in the worktree `git init` and `git clone` fail, because the sandbox \
+    keeps a repository's hooks and config read-only, on purpose. `git init` and `git clone` under \
+    `$TMPDIR` work.\n";
+
+/// The rules of `role` as they are placed on macOS (`macos`) or elsewhere.
+pub fn rules_for(role: Role, macos: bool) -> Option<Cow<'static, str>> {
+    const AT: &str = "## Your worktree\n\n";
+    let (rules, _) = role_files(role)?;
+    Some(match role {
+        Role::Worker if macos => rules
+            .replacen(AT, &format!("{AT}{NEW_REPOSITORY_ON_MACOS}"), 1)
+            .into(),
+        _ => rules.into(),
+    })
+}
+
+/// The rules of `role` as this system's agents read them.
+fn rules_here(role: Role) -> Option<Cow<'static, str>> {
+    rules_for(role, cfg!(target_os = "macos"))
+}
+
 /// Where a role's rules file is read by its agent: `<share>/roles/<role>/rules.md` (spec
 /// section 2), outside every workplace.
 pub fn rules_path(role: Role) -> PathBuf {
@@ -117,7 +144,7 @@ pub fn rules_path(role: Role) -> PathBuf {
 
 /// Write the role's rules file from the binary unless it already holds them.
 pub fn write_rules(role: Role) -> io::Result<()> {
-    let Some((rules, _)) = role_files(role) else {
+    let Some(rules) = rules_here(role) else {
         return Ok(());
     };
     let path = rules_path(role);
@@ -125,7 +152,7 @@ pub fn write_rules(role: Role) -> io::Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
-    std::fs::write(path, rules)
+    std::fs::write(path, rules.as_bytes())
 }
 
 // The files of the repository's `skills/`, carried in the binary (Issue 182; `build.rs`).
@@ -277,11 +304,11 @@ pub fn rules_version() -> io::Result<String> {
         ("secretary", Role::Secretary),
         ("worker", Role::Worker),
     ] {
-        let Some((rules, template)) = role_files(role) else {
+        let (Some((_, template)), Some(rules)) = (role_files(role), rules_here(role)) else {
             continue;
         };
         let rules = match std::fs::read(rules_path(role)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => rules.into(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => rules.into_owned().into_bytes(),
             read => read?,
         };
         files.insert(format!("roles/{name}/rules.md"), rules);

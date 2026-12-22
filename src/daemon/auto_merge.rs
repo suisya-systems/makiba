@@ -35,6 +35,12 @@
 //! after that refusal, naming no newer head: once per such report (`round_idem`), under every other
 //! condition above. Where the round passed the gate allows it; where it did not, or never ran, the
 //! gate stops it as it did before, so no such refusal waits for good.
+//!
+//! A head the gate refused because a workflow run or a check there has not finished (Issue 2657:
+//! the `acceptance_gate` record's `waits_for_ci`) is asked for again once all of them have, read
+//! once a `AGAIN`: once per such refusal (`ci_idem`). Nobody is asked meanwhile. When one is still
+//! open `CI_WAIT_MS` after the wait began (`ci_wait_over`), makibad asks the gate all the same,
+//! and that refusal is the person's stop.
 
 use super::door::{self, Door};
 use super::prwatch::ReadyCounted;
@@ -60,9 +66,12 @@ pub const AFTER: Duration = Duration::ZERO;
 /// The idem of makibad's own request starts with this.
 pub const IDEM_PREFIX: &str = "auto-merge:";
 
-/// How long after a request that follows a merge-order wait it is tried again, when it recorded
-/// nothing.
+/// How long after a request that follows a merge-order wait, or a refusal for an unfinished run
+/// (Issue 2657), it is tried again, when it recorded nothing.
 const AGAIN: Duration = Duration::from_secs(60);
+
+/// Issue 2657: how long a refusal for an unfinished run or check asks nobody, in ms.
+pub const CI_WAIT_MS: i64 = 60 * 60 * 1000;
 
 /// Issue 1805: how many times makibad asks again for a head whose request could not be run.
 pub const AGAIN_TRIES: i64 = 3;
@@ -101,6 +110,12 @@ pub(super) fn tests_idem(repo: &str, pr: i64, head: &str, entry: i64) -> String 
 /// reported done (`report`, the `worker_reported` event) after a refusal that waited for a round.
 pub(super) fn round_idem(repo: &str, pr: i64, head: &str, report: i64) -> String {
     format!("{}#round-{report}", idem(repo, pr, head, None))
+}
+
+/// Issue 2657: the idem of makibad's request of `head` of `repo#pr` asked again after the gate's
+/// refusal `gate` (its `acceptance_gate` record) for an unfinished run or check.
+pub(super) fn ci_idem(repo: &str, pr: i64, head: &str, gate: i64) -> String {
+    format!("{}#ci-{gate}", idem(repo, pr, head, None))
 }
 
 /// `MAKIBA_AUTO_MERGE_AFTER_MS`, read once at start.
@@ -470,6 +485,161 @@ fn round_due(
     Ok((!asked).then_some(RoundReported { gate, report }))
 }
 
+/// Issue 2657: whether the wait of `head` of `repo#pr` for its unfinished runs and checks is over;
+/// `None` when the gate's records hold none. It begins at the later of two recorded times: the
+/// first refusal for an unfinished run (`ci_unfinished`) since the newest judgement that was
+/// neither one nor `unavailable`, and the head's newest `ci_completed`. It is over `CI_WAIT_MS`
+/// later. A refusal after that begins no new wait.
+pub(super) fn ci_wait_over(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+    head: &str,
+) -> rusqlite::Result<Option<bool>> {
+    c.query_row(
+        "WITH g AS (
+           SELECT id, occurred_at,
+                  coalesce(json_extract(payload_json, '$.ci_unfinished'), 0) AS unfinished,
+                  coalesce(json_extract(payload_json, '$.verdict'),
+                           json_extract(payload_json, '$.result'), '') AS verdict
+           FROM events WHERE kind = 'acceptance_gate'
+             AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+             AND json_extract(payload_json, '$.pr') = ?2
+             AND lower(json_extract(payload_json, '$.head')) = lower(?3))
+         SELECT (julianday('now') - max(julianday(g.occurred_at), coalesce(
+                  (SELECT julianday(e.occurred_at) FROM events e WHERE e.kind = 'ci_completed'
+                     AND lower(json_extract(e.payload_json, '$.repo')) = lower(?1)
+                     AND json_extract(e.payload_json, '$.pr') = ?2
+                     AND lower(json_extract(e.payload_json, '$.head_oid')) = lower(?3)
+                   ORDER BY e.id DESC LIMIT 1), 0))) * 86400000.0 >= ?4
+         FROM g WHERE g.unfinished
+           AND g.id > coalesce((SELECT max(x.id) FROM g x
+                                WHERE NOT x.unfinished AND x.verdict != 'unavailable'), 0)
+         ORDER BY g.id LIMIT 1",
+        params![repo, pr, head, CI_WAIT_MS],
+        |q| q.get(0),
+    )
+    .optional()
+}
+
+/// Issue 2657: a head the gate refused for an unfinished run or check, which makibad asks for again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CiDue {
+    pub task: String,
+    /// The refusal's `acceptance_gate` record.
+    pub gate: i64,
+    /// The `queue_readiness` `ready` of a head whose CI has passed since.
+    pub readiness: Option<i64>,
+    /// The `acceptance_approvable` that stands for a head whose CI failed (Issue 1784).
+    pub approvable: Option<i64>,
+    /// The wait is over (`ci_wait_over`): asked for though a run or check is still open.
+    pub over: bool,
+    /// A PR watch is at work on the head (a rerun): its result comes next, so the head is asked
+    /// for only when the wait is over with a run or check still open.
+    pub watching: bool,
+    /// When it was refused.
+    pub since: String,
+}
+
+/// Issue 2657: `ci_due_in` for the door's final transaction of makibad's request that follows the
+/// refusal `gate`.
+pub(super) fn ci_due(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+    head: &str,
+    gate: i64,
+) -> Result<Option<CiDue>> {
+    let follows = super::prwatch::followed(c, None)?;
+    ci_due_in(c, &follows, (repo, pr, head), Some(gate))
+}
+
+/// Issue 2657: whether makibad is to ask again for `head` of `repo#pr` after the gate refused it
+/// for an unfinished run or check: the head's newest judgement that is not `unavailable` (`record`,
+/// when given) has `waits_for_ci`, makibad has not asked after it, and nothing keeps makibad from
+/// asking, as `judge_in` and `failed_waiting_in` read it. A head whose CI has passed since must be
+/// told ready.
+fn ci_due_in(
+    c: &Connection,
+    follows: &[super::prwatch::Followed],
+    (repo, pr, head): (&str, i64, &str),
+    record: Option<i64>,
+) -> Result<Option<CiDue>> {
+    let Some(f) = follows
+        .iter()
+        .find(|f| !f.closed && f.pr == pr && f.repo.eq_ignore_ascii_case(repo))
+    else {
+        return Ok(None);
+    };
+    let newest = super::prwatch::newest_head(c, &f.task)?;
+    if !newest.is_some_and(|h| h.eq_ignore_ascii_case(head)) {
+        return Ok(None);
+    }
+    let row: Option<(i64, String, bool)> = c
+        .query_row(
+            "SELECT id, occurred_at, json_type(payload_json, '$.waits_for_ci') IS 'true' FROM events
+             WHERE kind = 'acceptance_gate'
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2
+               AND lower(json_extract(payload_json, '$.head')) = lower(?3)
+               AND coalesce(json_extract(payload_json, '$.verdict'),
+                            json_extract(payload_json, '$.result'), '') != 'unavailable'
+               AND (?4 IS NULL OR id = ?4)
+             ORDER BY id DESC LIMIT 1",
+            params![repo, pr, head, record],
+            |q| q.try_into(),
+        )
+        .optional()?;
+    let Some((gate, since, true)) = row else {
+        return Ok(None);
+    };
+    let asked: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'merge' AND actor = 'makibad'
+           AND idem = ?1)",
+        [ci_idem(repo, pr, head, gate)],
+        |q| q.get(0),
+    )?;
+    if asked
+        || f.act
+        || door::act_awaiting(c, &f.repo, pr)?.is_some()
+        || standing_hold(c, &f.task, &f.repo, pr, head)?.is_some()
+        || answer_waits(c, &f.repo, pr)?.is_some()
+        || super::prwatch::update_running(c, &f.task)?.is_some()
+    {
+        return Ok(None);
+    }
+    let passed: bool = c
+        .query_row(
+            "SELECT json_extract(payload_json, '$.status') = 'passed' FROM events
+             WHERE kind = 'ci_completed'
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2
+               AND lower(json_extract(payload_json, '$.head_oid')) = lower(?3)
+             ORDER BY id DESC LIMIT 1",
+            params![repo, pr, head],
+            |q| q.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    let readiness = if passed {
+        match super::prwatch::newest_readiness(c, &f.repo, pr, head)? {
+            Some(r) if r.verdict == "ready" => Some(r.id),
+            _ => return Ok(None),
+        }
+    } else {
+        None
+    };
+    Ok(Some(CiDue {
+        task: f.task.clone(),
+        gate,
+        readiness,
+        approvable: approvable_record(c, repo, pr, head)?.map(|(id, _)| id),
+        over: ci_wait_over(c, repo, pr, head)?.unwrap_or(false),
+        watching: watch_at_work(c, &f.task)?,
+        since,
+    }))
+}
+
 /// Issue 2406: the newest `tests` stop makibad wrote for `repo#pr` on the run of `task`, when the
 /// person (or the operator) answered it yes, it was asked at `head`, and it names every one of
 /// `paths`: its id. The gate reads the same entry (`gate_rows`' `tests_answer`) and lets those
@@ -835,7 +1005,8 @@ fn requested(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
 
 /// Section 2's rule for `head` of `repo#pr`, the set time aside: `Some` while it waits; never while
 /// an update of its task runs (Issue 893). Run by the pass, and again by the door's final
-/// transaction of makibad's request (`waiting_after`).
+/// transaction of makibad's request (`waiting_after`). A ready head makibad is to ask for again
+/// after a refusal for an unfinished run (`ci_due_in`, Issue 2657) waits too.
 pub(super) fn waiting(
     c: &Connection,
     repo: &str,
@@ -843,7 +1014,56 @@ pub(super) fn waiting(
     head: &str,
     after_gate: Option<i64>,
 ) -> Result<Option<Waiting>> {
-    waiting_after(c, repo, pr, head, after_gate, None, None)
+    if let Some(wt) = waiting_after(c, repo, pr, head, after_gate, None, None)? {
+        return Ok(Some(wt));
+    }
+    let follows = super::prwatch::followed(c, None)?;
+    let due = ci_due_in(c, &follows, (repo, pr, head), None)?;
+    Ok(due.and_then(|d| {
+        Some(Waiting {
+            task: d.task,
+            readiness: d.readiness?,
+            since: d.since,
+            after_gate: None,
+            again: None,
+            after_tests: None,
+            after_round: None,
+        })
+    }))
+}
+
+/// Whether a PR watch of the run of `task` is at work.
+fn watch_at_work(c: &Connection, task: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pr_watches p JOIN runs r ON r.id = p.run_id
+           WHERE r.task_id = ?1 AND p.status = 'watching')",
+        [task],
+        |q| q.get(0),
+    )?)
+}
+
+/// The `acceptance_approvable` of `head` of `repo#pr` that no `ci_completed` of it followed, and
+/// its time (Issue 1784).
+fn approvable_record(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+    head: &str,
+) -> Result<Option<(i64, String)>> {
+    Ok(c.query_row(
+        "SELECT a.id, a.occurred_at FROM events a WHERE a.kind = 'acceptance_approvable'
+           AND lower(json_extract(a.payload_json, '$.repo')) = lower(?1)
+           AND json_extract(a.payload_json, '$.pr') = ?2
+           AND lower(json_extract(a.payload_json, '$.head_oid')) = lower(?3)
+           AND NOT EXISTS (SELECT 1 FROM events n WHERE n.kind = 'ci_completed' AND n.id > a.id
+                             AND lower(json_extract(n.payload_json, '$.repo')) = lower(?1)
+                             AND json_extract(n.payload_json, '$.pr') = ?2
+                             AND lower(json_extract(n.payload_json, '$.head_oid')) = lower(?3))
+         ORDER BY a.id DESC LIMIT 1",
+        params![repo, pr, head],
+        |q| q.try_into(),
+    )
+    .optional()?)
 }
 
 /// `waiting`, with the record a request asked again after a merge-order wait (`after_gate`),
@@ -1024,32 +1244,11 @@ fn failed_waiting_in(
     if !newest.is_some_and(|h| h.eq_ignore_ascii_case(head)) {
         return Ok(None);
     }
-    let record: Option<(i64, String)> = c
-        .query_row(
-            "SELECT a.id, a.occurred_at FROM events a WHERE a.kind = 'acceptance_approvable'
-               AND lower(json_extract(a.payload_json, '$.repo')) = lower(?1)
-               AND json_extract(a.payload_json, '$.pr') = ?2
-               AND lower(json_extract(a.payload_json, '$.head_oid')) = lower(?3)
-               AND NOT EXISTS (SELECT 1 FROM events n WHERE n.kind = 'ci_completed' AND n.id > a.id
-                                 AND lower(json_extract(n.payload_json, '$.repo')) = lower(?1)
-                                 AND json_extract(n.payload_json, '$.pr') = ?2
-                                 AND lower(json_extract(n.payload_json, '$.head_oid')) = lower(?3))
-             ORDER BY a.id DESC LIMIT 1",
-            params![repo, pr, head],
-            |q| q.try_into(),
-        )
-        .optional()?;
-    let Some((readiness, since)) = record else {
+    let Some((readiness, since)) = approvable_record(c, repo, pr, head)? else {
         return Ok(None);
     };
     // A watch at work on the head (a rerun of its CI) makes the record no word on it yet.
-    let watching: bool = c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pr_watches p JOIN runs r ON r.id = p.run_id
-           WHERE r.task_id = ?1 AND p.status = 'watching')",
-        [&f.task],
-        |q| q.get(0),
-    )?;
-    if watching
+    if watch_at_work(c, &f.task)?
         || f.act
         || door::act_awaiting(c, &f.repo, pr)?.is_some()
         || standing_hold(c, &f.task, &f.repo, pr, head)?.is_some()
@@ -1153,7 +1352,9 @@ fn stalled_one(
         return Ok(None);
     }
     // Issue 1805: a head makibad is to ask for again moves by itself.
-    if waiting_in(c, follows, (repo, pr, head), None, None)?.is_some() {
+    if waiting_in(c, follows, (repo, pr, head), None, None)?.is_some()
+        || ci_due_in(c, follows, (repo, pr, head), None)?.is_some()
+    {
         return Ok(None);
     }
     Ok(Some(waits_for(c, follows, &runs, (repo, pr, head), held)?))
@@ -1391,6 +1592,14 @@ impl AutoMerge {
             // Issue 1784: a head whose CI failed in `acceptance` alone, by construction, is asked
             // for at once, with no set time.
             let approvable = waiting.is_none();
+            // Issue 2657: first of these, so that a head whose runs are still open is read before
+            // it is asked for.
+            if waiting.is_none()
+                && let Some(due) = ci_due_in(w.conn(), &follows, of, None)?
+            {
+                self.ask_after_ci(w, key, (&f.repo, f.pr, &head), due)?;
+                continue;
+            }
             let found = match waiting {
                 Some(wt) => Some(wt),
                 None => failed_waiting_in(w.conn(), &follows, &f.repo, f.pr, &head)?,
@@ -1491,6 +1700,51 @@ impl AutoMerge {
             });
             self.running.insert(key, (wt.after_gate, thread));
         }
+        Ok(())
+    }
+
+    /// Issue 2657: read the runs and checks of the head `due`, and ask for it again once all have
+    /// finished, or once its wait is over. Read once a `AGAIN`; while one is open nothing is asked
+    /// or recorded.
+    fn ask_after_ci(
+        &mut self,
+        w: &StateWriter,
+        key: (String, i64, String),
+        (repo, pr, head): (&str, i64, &str),
+        due: CiDue,
+    ) -> Result<()> {
+        if self
+            .again
+            .get(&due.gate)
+            .is_some_and(|at| at.is_none_or(|at| Instant::now() < at))
+            || (due.watching && !due.over)
+            || super::serial::push_held(w.conn(), &due.task)?
+            || super::crosscheck::pending(w.conn(), &due.task, repo, pr, head)?
+            || due
+                .readiness
+                .is_some_and(|r| self.counted.as_ref().is_some_and(|c| !c.holds(r)))
+        {
+            return Ok(());
+        }
+        let mut auto = json!({"task": due.task, "readiness": due.readiness, "since": due.since,
+                              "approvable": due.approvable, "after_ms": 0, "waited_ms": 0,
+                              "after_ci": due.gate});
+        let door = Arc::clone(&self.door);
+        let (repo, head) = (repo.to_string(), head.to_string());
+        let (over, watching) = (due.over, due.watching);
+        let thread = std::thread::spawn(move || {
+            let finished = super::gate::ci_finished(&super::gh::program(), &repo, &head);
+            let ask = match finished {
+                Some(true) => !watching,
+                _ => over,
+            };
+            if ask {
+                auto["ci_finished"] = json!(finished);
+                let _ = door.merge_by_makibad(&repo, pr, &head, auto);
+            }
+            Asked::Tried
+        });
+        self.running.insert(key, (Some(due.gate), thread));
         Ok(())
     }
 }
@@ -1605,6 +1859,8 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
     let waits = status == "refused" && r["waits"] == json!(true) && !auto["approvable"].is_i64();
     // Issue 2511: refused until a diff round of the worker reads the head.
     let round = status == "refused" && r["waits_for_round"] == json!(true);
+    // Issue 2657: refused until the head's runs and checks have finished.
+    let ci = status == "refused" && r["waits_for_ci"] == json!(true);
     let answer = match status.as_str() {
         "accepted" => {
             // Issue 1499: what the gate showed without asking.
@@ -1631,6 +1887,11 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
         ),
         "refused" if round => format!(
             "The gate refused it ({}): {}. It waits for the worker's diff round at that head, and makibad asks again once the worker has reported done: nothing to ask the person.",
+            text(&verdict),
+            text(&reason)
+        ),
+        "refused" if ci => format!(
+            "The gate refused it ({}): {}. makibad reads that head's runs and asks again once they have finished: nothing to do, and nothing to ask the person.",
             text(&verdict),
             text(&reason)
         ),
@@ -1679,6 +1940,18 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
     } else if auto["after_round"].is_i64() {
         "the gate refused that head until a diff round reads it, and its worker has reported done since"
             .to_string()
+    } else if auto["after_ci"].is_i64() {
+        let since = match auto["ci_finished"].as_bool() {
+            Some(true) => "all of them have finished since".to_string(),
+            Some(false) => format!("one is still open after {} min", CI_WAIT_MS / 60_000),
+            None => format!(
+                "GitHub could not be read for them after {} min",
+                CI_WAIT_MS / 60_000
+            ),
+        };
+        format!(
+            "the gate refused that head because a run or check there had not finished, and {since}"
+        )
     } else if auto["approvable"].is_i64() {
         "its CI failed in acceptance alone, and every acceptance-check line of its log is approvable"
             .to_string()
@@ -1699,8 +1972,8 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
         door::notice(w, AGENT_SECRETARY, task, &body)?
     };
     // An allowed request asks nothing of the secretary (Issue 1571), and neither does one that
-    // waits by itself (Issue 1663).
-    if status == "accepted" || waits {
+    // waits by itself (Issues 1663 and 2657).
+    if status == "accepted" || waits || ci {
         super::delivery::hold(w, told)?;
     }
     Ok(())
