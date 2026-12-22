@@ -5177,6 +5177,26 @@ impl Door {
                 );
             }
         }
+        // Issue 2657: a refusal because a run or check at the head has not finished asks nobody:
+        // makibad asks the gate again once they have (`auto_merge::ci_due`). A wait that is over
+        // is the stop of before.
+        let ci_unfinished = !allow
+            && verdict == "rejected"
+            && now.task.is_some()
+            && event.as_ref().is_some_and(|v| v.ci_unfinished);
+        let waits_for_ci = ci_unfinished
+            && match super::auto_merge::ci_wait_over(w.conn(), &repo, pr, &head) {
+                Ok(over) => over != Some(true),
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            };
+        if waits_for_ci {
+            reason = format!(
+                "{reason}; nobody is asked: makibad asks again once CI has finished at that head"
+            );
+        }
         // Every answer is a record: a refusal decided before the git checks too (no base, no
         // manifest: it is never the PR's pin).
         let mut payload = match &event {
@@ -5196,6 +5216,12 @@ impl Door {
         // (`auto_merge::round_due`).
         if asked_back || held {
             payload["waits_for_round"] = json!(true);
+        }
+        if ci_unfinished {
+            payload["ci_unfinished"] = json!(true);
+        }
+        if waits_for_ci {
+            payload["waits_for_ci"] = json!(true);
         }
         if asked_back {
             // The newest command's and message's ids when the worker was first asked at this
@@ -5453,7 +5479,7 @@ impl Door {
         if let Some(t) = now
             .task
             .as_deref()
-            .filter(|_| range.is_some() && !waits && !asked_back && !held)
+            .filter(|_| range.is_some() && !waits && !asked_back && !held && !waits_for_ci)
             && (!allow || !stop_edited.is_empty() || !stop_lists.is_empty())
         {
             let stop = super::belt::GateStop {
@@ -5498,7 +5524,7 @@ impl Door {
         // An allowance of a head refused before: its gate stop is withdrawn with this verdict, and
         // its tests stop too when no edited test is reported any more. Issue 1663: a refusal that
         // waits by itself withdraws the gate stop too, whose reason it no longer gives.
-        if (allow || waits || asked_back || held)
+        if (allow || waits || asked_back || held || waits_for_ci)
             && range.is_some()
             && let Err(e) = super::belt::gate_allowed(
                 w,
@@ -5543,6 +5569,9 @@ impl Door {
         // Issue 2511: refused until a diff round reads the head, which nobody is asked about.
         if asked_back || held {
             answer["waits_for_round"] = json!(true);
+        }
+        if waits_for_ci {
+            answer["waits_for_ci"] = json!(true);
         }
         Ok(Judged {
             answer,
@@ -7818,6 +7847,27 @@ fn auto_still_waits(
             "",
         ));
     }
+    // Issue 2657: after a refusal for an unfinished run or check, read from that refusal's record.
+    // A rerun's watch that began while the gate ran leaves the head to that watch's result.
+    if let Some(gate) = args["auto"]["after_ci"].as_i64() {
+        let due = super::auto_merge::ci_due(w.conn(), repo, pr, head, gate).map_err(internal)?;
+        let finished = args["auto"]["ci_finished"] == json!(true);
+        return match due {
+            Some(d)
+                if d.readiness == args["auto"]["readiness"].as_i64()
+                    && !(d.watching && finished) =>
+            {
+                Ok(())
+            }
+            _ => Err(refuse(
+                ErrorKind::Conflict,
+                format!(
+                    "{repo}#{pr} at {head} no longer waits to be asked again once its CI has finished; nothing was recorded"
+                ),
+                "",
+            )),
+        };
+    }
     // Issue 1663: after a merge-order wait, read from that wait's record, not the one this
     // request's gate has just written.
     let after_gate = args["auto"]["after_gate"].as_i64();
@@ -8127,6 +8177,20 @@ impl Door {
             let _ = w.rollback();
             return Err(refuse(ErrorKind::Conflict, j.reason, ""));
         }
+        // Issue 2657: so does one after a refusal for an unfinished run, until its wait is over.
+        if auto && args["auto"]["after_ci"].is_i64() && j.verdict == "unavailable" {
+            match super::auto_merge::ci_wait_over(w.conn(), &repo, pr, &head) {
+                Ok(Some(false)) => {
+                    let _ = w.rollback();
+                    return Err(refuse(ErrorKind::Conflict, j.reason, ""));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            }
+        }
         if !j.allow {
             let (status, recorded) = merge_refusal(&j.verdict);
             let mut answer = json!({"status": status, "verdict": j.verdict, "allow": false, "reason": j.reason,
@@ -8136,6 +8200,9 @@ impl Door {
             }
             if let Some(round) = j.answer.get("waits_for_round") {
                 answer["waits_for_round"] = round.clone();
+            }
+            if let Some(ci) = j.answer.get("waits_for_ci") {
+                answer["waits_for_ci"] = ci.clone();
             }
             if let Some(rv) = &j.review {
                 answer["review"] = rv.clone();
@@ -8357,9 +8424,14 @@ impl Door {
             // Issue 2252.
             (None, Some(entry)) => super::auto_merge::tests_idem(repo, pr, head, entry),
             // Issue 2511.
-            _ => match args["auto"]["round_report"].as_i64() {
-                Some(report) => super::auto_merge::round_idem(repo, pr, head, report),
-                None => {
+            _ => match (
+                args["auto"]["round_report"].as_i64(),
+                args["auto"]["after_ci"].as_i64(),
+            ) {
+                (Some(report), _) => super::auto_merge::round_idem(repo, pr, head, report),
+                // Issue 2657.
+                (None, Some(gate)) => super::auto_merge::ci_idem(repo, pr, head, gate),
+                (None, None) => {
                     super::auto_merge::idem(repo, pr, head, args["auto"]["after_gate"].as_i64())
                 }
             },
