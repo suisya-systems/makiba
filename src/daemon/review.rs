@@ -3439,8 +3439,9 @@ pub mod seatbelt {
     /// written). Nothing takes a link or its folder away, as nothing replaces a bind on Linux, and
     /// only `boundary` starts the program.
     ///
-    /// A real codex 0.179.0 worked under these rules on one Mac (Intel, macOS 26.7.5), and its
-    /// commands were refused the rest (`docs/threat-model.md`); not measured on Apple silicon.
+    /// A real codex 0.179.0 read a change under these rules on one Mac (Intel, macOS 26.7.5). That
+    /// commands are refused the rest was seen there with a stand-in codex, not with the real one
+    /// (`docs/threat-model.md`). Nothing of it is measured on Apple silicon.
     pub fn other(
         boundary: &Path,
         program: &Path,
