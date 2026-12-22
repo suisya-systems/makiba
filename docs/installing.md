@@ -14,6 +14,8 @@ curl -fsSL -o install.sh https://github.com/suisya-systems/makiba/releases/lates
 
 It installs the latest release as `~/.local/bin/makiba` and prints the version it installed. `--with-base` also installs the herdr-core version which that release pins, as `~/.local/bin/herdr-core` and `~/.local/bin/hc`; you name no version. Each download's sha256 is checked, and neither program is placed if a check fails. Without `--with-base` only makiba is installed. `--prefix DIR` installs in `DIR/bin` instead. If `~/.local/bin` is not in your `PATH`, it says so.
 
+On macOS, makiba needs a version newer than 0.7.0, which does not hold the work for macOS. Install Apple's Command Line Tools first (`xcode-select --install`): the base's installer needs `python3`, and without them the one in `/usr/bin` only starts their installer. The programs are not notarized by Apple. Download them with the line above, not with a browser: a browser marks a download as quarantined, and macOS may then refuse to start it, while `curl` is expected to set no such mark. None of this has been tried on a Mac; [section 10 of the start page](start-on-your-own-repository.md#10-what-was-tried-on-a-mac) lists what has.
+
 Next: [Start on your own repository](start-on-your-own-repository.md) takes you to your first request. If makiba already works for you on another machine, [Moving makiba to another machine](moving-to-another-machine.md) brings its history here: read it before the first `makiba up`.
 
 ### 0.5.0 and older
