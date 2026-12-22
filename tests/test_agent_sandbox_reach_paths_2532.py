@@ -102,6 +102,28 @@ def test_a_signal_is_judged_by_the_signal_and_not_by_what_can_be_read(probe):
         target.wait()
 
 
+def test_a_socket_whose_path_is_too_long_is_reached_from_its_folder(probe, tmp_path, monkeypatch):
+    try:
+        socket.socket(socket.AF_UNIX).close()
+    except OSError:
+        pytest.skip("no Unix socket can be made here")
+    monkeypatch.chdir(tmp_path)
+    file = tmp_path / ("x" * 120) / "s"
+    file.parent.mkdir()
+    p = probe.Probe.__new__(probe.Probe)
+    p.listeners = []
+    acts = {"__name__": "acts"}
+    exec(probe.ACTS.split("\nwith open(os.path.join")[0], acts)
+    assert p.listen(file)
+    assert Path.cwd() == tmp_path
+    out = {}
+    acts["one"]("x", {"kind": "unix", "path": str(file)}, out)
+    p.listeners[0].close()
+    assert out["x"]["ok"], out
+    acts["one"]("x", {"kind": "unix", "path": str(file.parent / "absent")}, out)
+    assert out["x"]["err"] == "ENOENT"
+
+
 def test_a_proxy_that_cannot_be_reached_has_refused_nothing(probe, monkeypatch):
     acts = {"__name__": "acts"}
     exec(probe.ACTS.split("\nwith open(os.path.join")[0], acts)

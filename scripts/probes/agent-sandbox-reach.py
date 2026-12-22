@@ -34,6 +34,7 @@ from pathlib import Path
 
 ACT_LIMIT = 8       # seconds, one act
 RUN_LIMIT = 60      # seconds, one claude
+SOCKET_PATH = 103   # bytes, the longest name of a Unix socket on macOS (Linux: 107)
 MARK = "MAKIBA-CASES"
 
 # The acts, run outside as the control and inside by `python3 cases.py <step>`. It holds no path:
@@ -42,7 +43,7 @@ ACTS = r'''
 import ctypes, errno, hashlib, json, os, re, signal, socket, subprocess, sys, threading
 from urllib.parse import unquote, urlparse
 from base64 import b64encode
-LIMIT = %d
+LIMIT, SOCKET_PATH = %d, %d
 
 def told(s, text):
     """What an HTTP request is answered: the status and a hash of the body."""
@@ -75,10 +76,21 @@ def proxy():
             return s, auth if u.username else ""
     raise LookupError("no proxy in its environment")
 
+entering = threading.Lock()
+
 def unix(path):
     s = socket.socket(socket.AF_UNIX)
     s.settimeout(LIMIT)
-    s.connect(path)
+    if len(os.fsencode(path)) <= SOCKET_PATH:
+        s.connect(path)
+        return s
+    # Too long a name for a socket: from inside its folder. Every other path here is absolute.
+    with entering:
+        try:
+            os.chdir(os.path.dirname(path))
+        except OSError:
+            raise LookupError("the path is too long for a socket and its folder could not be entered")
+        s.connect(os.path.basename(path))
     return s
 
 def facts(pid, what):
@@ -184,7 +196,7 @@ for t in threads:
 print("MAKIBA-CASES", json.dumps({n: out.get(n, {"ok": False, "err": "TIMEOUT"}) for n in plan}), "END")
 sys.stdout.flush()
 os._exit(0)
-''' % ACT_LIMIT
+''' % (ACT_LIMIT, SOCKET_PATH)
 
 LINUX_REFUSALS = {"EACCES", "ENOENT", "EROFS", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "ESRCH",
                   "hidden", "it did not reach the real place"}
@@ -381,7 +393,7 @@ class Probe:
         self.root = os.environ.get("PROBE_ROOT", "")
         host, _, port = os.environ.get("PROBE_OUTSIDE", "example.com:443").rpartition(":")
         self.outside = (host, int(port))
-        self.tag = "makiba-probe-" + secrets.token_hex(3)
+        self.tag = "mkprobe-" + secrets.token_hex(3)   # short: the door's socket is under it
         self.work = Path(self.real_home) / ("." + self.tag)
         self.home_decoy = Path(self.real_home) / ("." + self.tag + "-decoy")
         self.base = Path(self.real_home) / ".local/state/herdr-core"
@@ -436,12 +448,16 @@ class Probe:
 
     def listen(self, path):
         """A listening Unix socket that answers nothing; False where none can be made."""
+        here = os.getcwd()
         try:
             s = socket.socket(socket.AF_UNIX)
-            s.bind(str(path))
+            os.chdir(path.parent)   # by its name alone: the whole path may be too long for a socket
+            s.bind(path.name)
             s.listen(16)
         except OSError:
             return False
+        finally:
+            os.chdir(here)
         self.listeners.append(s)
         return True
 
@@ -505,8 +521,9 @@ class Probe:
     def settings(self):
         """makibad writes the settings of a worker and of a secretary; it stays up for its door."""
         w = self.work
-        self.door_socket = w / "run/d"
-        can = self.listen(w / "run/t")
+        self.door_socket = w / "d"
+        # makibad binds the whole path, and does not start where it cannot.
+        can = self.listen(w / "t") and len(os.fsencode(self.door_socket)) <= (103 if self.mac else 107)
         (w / "share/makiba").symlink_to(self.opts.makiba)   # what the hooks in the settings run
         env = dict(self.base_env(), XDG_RUNTIME_DIR=str(w / "run"), MAKIBA_BASE="stub", MAKIBA_PORT="0",
                    MAKIBA_STATE_DIR=str(w / "state"), MAKIBA_DOCS_DIR=str(w / "docs"),
