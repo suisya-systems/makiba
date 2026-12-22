@@ -94,20 +94,37 @@
 # Issue 2308) or plain; the run cargo (rs_name), pytest (is_py) or no; native yes or no
 # (is_native). It reads no git. tests/fixtures/test_classes.tsv is the table it and the merge gate are both checked against.
 # Exit 0, 2 on usage.
+#
+# The bash and the tools this runs with (Issue 2549, docs/acceptance-check.md, The bash it runs
+# with): bash 3.2, which macOS ships, and the bash of Linux; the sed, sort, find and so on of either.
+# So: no mapfile, no associative array, no case inside $( ) or <( ); "${a[@]}" only as
+# ${a[@]+"${a[@]}"} (3.2 calls an empty array unbound under set -u); only options both sets of tools
+# have; sort under LC_ALL=C; mktemp with its template. A tool that fails refuses: its status is
+# read, and no list it cut short is taken for a whole one. tests/test_acceptance_bash32_2549.py
+# holds this on Linux.
 set -u
+NL=$'\n'
+TAB=$'\t'
+tmp_file() { mktemp "${TMPDIR:-/tmp}/acceptance-check.XXXXXXXXXX"; }
+# after_first: the commits of $commits (one per line) after its first.
+after_first() { case $commits in *"$NL"*) printf '%s\n' "${commits#*$NL}" ;; esac; }
+# with_parents <commit>: sets ids to the commit and its parents; fails when git does.
+with_parents() { local l; ids=(); l=$(git rev-list --parents -n 1 "$1") && read -r -a ids <<<"$l"; }
 # The declared paths, each trimmed and with empty and "." segments dropped, as the merge gate reads
 # them (src/daemon/gate.rs, find_manifest): "./tests/a.rs" and "tests//a.rs" declare tests/a.rs.
 # A declaration that is nothing but such segments ("." or "./") stays declared, as ".", and fails
 # as no test target; it does not vanish into "nothing declared".
 #   declared <sha> [key]: the values of the trailer key (Acceptance-Test when none is given).
+# Fails when git or sed does, so that a declaration that cannot be read is not read as none.
 # Acceptance-Kept (Issue 1794) declares an approved edit of an existing test that still passes at
 # the test commit: protected like a declared test, run at the test commit and at head, never the
 # proof.
-declared() {
+declared() (
+  set -o pipefail
   git log -1 --format="%(trailers:key=${2:-Acceptance-Test},valueonly)" "$1" |
-    sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' -e 's#//*#/#g' -e ':a' -e 's#\(^\|/\)\./#\1#' -e 'ta' \
-      -e 's#/\.$##' -e 's#^$#.#'
-}
+    sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' -e 's#//*#/#g' \
+      -e ':a' -e 's#^\./##' -e 'ta' -e 's#/\./#/#' -e 'ta' -e 's#/\.$##' -e 's#^$#.#'
+)
 under() { # under <file> <path>: the file is the path or inside it
   local p=${2%/}; [ "$1" = "$p" ] || case $1 in "$p"/*) true ;; *) false ;; esac
 }
@@ -225,9 +242,9 @@ is_build_value() { local p; while IFS= read -r p; do [ -n "$p" ] && [ "$1" = "$p
 refused_in_test_commit() { # refused_in_test_commit <sha>; fails when git cannot list the changes
   local paths f list build b proof
   # A kept path (Acceptance-Kept, Issue 1794) is declared too.
-  paths=$(declared "$1"; declared "$1" Acceptance-Kept)
-  build=$(declared "$1" Acceptance-Build)
-  proof=$(declared "$1")
+  paths=$(declared "$1" && declared "$1" Acceptance-Kept) || return 2
+  build=$(declared "$1" Acceptance-Build) || return 2
+  proof=$(declared "$1") || return 2
   if [ -n "$build" ]; then
     while IFS= read -r b; do
       [ -n "$b" ] || continue
@@ -237,7 +254,7 @@ refused_in_test_commit() { # refused_in_test_commit <sha>; fails when git cannot
   # NUL-delimited: git would quote a name with non-ASCII bytes, a tab or a quote, and the quoted
   # form would match no declared path and no helper. Listed into a file first, so that a failed
   # git diff fails this function instead of reading as "nothing changed".
-  list=$(mktemp) || return 2
+  list=$(tmp_file) || return 2
   git diff --no-renames --name-only -z "$1^" "$1" >"$list" || { rm -f "$list"; return 2; }
   while IFS= read -r -d '' f; do
     [ -n "$f" ] || continue
@@ -266,11 +283,34 @@ inside() {
     phys "$d" || return 1; d=$REPLY
     n=$(readlink "$t" && printf x) || return 1; n=${n%x}; n=${n%$'\n'}
     case $n in /*) t=$n ;; *) t=$d/$n ;; esac
+    # On macOS readlink adds no newline to a target that ends in one, so what it prints for the
+    # name with it and for the name without it is the same (Issue 2549). The link leads to a name
+    # that exists: the one of the two that does is followed, and where both do, none is.
+    if [ -e "$t$NL" ] || [ -L "$t$NL" ]; then
+      if [ -e "$t" ] || [ -L "$t" ]; then return 1; fi
+      t=$t$NL
+    fi
   done
   if [ -d "$t" ]; then phys "$t" || return 1; d=$REPLY
   else phys "$d" || return 1; d=$REPLY/${t##*/}
   fi
   under "$d" "$r"
+}
+# folder_tests <root> <declared folder> <its files, one per line>: classify's lines for the test
+# files of a declared folder, the Python tests first, then (Issue 2308) every other test file that
+# rule 3 runs or cannot run (find does not follow links, so each is a regular file inside the tree).
+folder_tests() {
+  local f r
+  while IFS= read -r f; do if is_py "$f"; then echo "py $f"; fi; done <<<"$3"
+  while IFS= read -r f; do
+    if [ -z "$f" ] || rs_name "$f" >/dev/null || is_py "$f"; then continue; fi
+    r=$(run_class "$1" "$f")
+    case $r in
+      '') ;;
+      "cannot "*) echo "cannot $2 $f: ${r#cannot }" ;;
+      *) echo "${r%% *} $f ${r#* }" ;;
+    esac
+  done <<<"$3"
 }
 # Rule 3's classification of the declared paths ($paths) as they are in the tree <root>, one line
 # per result: "rs <path> <target name>", "py <path>", "go <path> <module dir>", "js <path> <package
@@ -279,7 +319,7 @@ inside() {
 # the why names the file), "helper <path>" or "bad <reason>". The main mode (in the test commit's
 # tree) and --scope (in HEAD's) both read it, so they cannot disagree on what a test target is.
 classify() { # classify <root>
-  local p n r found
+  local p n r found files
   while IFS= read -r p; do
     p=${p%/}
     if case /$p/ in */../*) true ;; *) false ;; esac; then
@@ -298,21 +338,13 @@ classify() { # classify <root>
       found=
       if n=$(rs_name "$p/main.rs") && [ -f "$1/$p/main.rs" ]; then
         inside "$1" "$p/main.rs" || { echo "bad declared path $p/main.rs leads outside the tree"; continue; }
-        found+="rs $p $n"$'\n'
+        found="rs $p $n$NL"
       fi
-      found+=$(cd "$1" && find "$p" -type f -name 'test_*.py' | sort | while IFS= read -r f; do is_py "$f" && echo "py $f"; done)
-      # Issue 2308: every other test file under the folder that rule 3 runs or cannot run (find
-      # does not follow links, so each is a regular file inside the tree).
-      found+=$'\n'$(cd "$1" && find "$p" -type f | LC_ALL=C sort | while IFS= read -r f; do
-        { rs_name "$f" >/dev/null || is_py "$f"; } && continue
-        r=$(run_class "$1" "$f")
-        case $r in
-          '') ;;
-          "cannot "*) echo "cannot $p $f: ${r#cannot }" ;;
-          *) echo "${r%% *} $f ${r#* }" ;;
-        esac
-      done)
-      if [ -n "$(printf '%s' "$found" | sed '/^$/d')" ]; then printf '%s\n' "$found" | sed '/^$/d'
+      # Listed whole first: a find or sort that fails refuses, it does not leave a test out.
+      files=$(set -o pipefail; cd "$1" && find "$p" -type f | LC_ALL=C sort) ||
+        { echo "bad cannot list the files of declared path $p"; continue; }
+      found+=$(folder_tests "$1" "$p" "$files")
+      if [ -n "$found" ]; then printf '%s\n' "${found%$NL}"
       elif is_test_file "$p"; then echo "helper $p"
       else echo "bad declared path $p is not a test target"
       fi
@@ -331,15 +363,16 @@ if [ "${1:-}" = --scope ]; then
   commits=$(git rev-list --first-parent "$head" --not "$base") || { echo "acceptance-check: cannot list the commits of $3" >&2; exit 2; }
   [ "$commits" = "$head" ] || full "the head has $(printf '%s\n' "$commits" | sed '/^$/d' | wc -l | tr -d ' ') own commits, not one"
   # 2. not a merge (nor a commit without a parent)
-  [ "$(git rev-list --parents -n 1 "$head" | wc -w)" -eq 2 ] || full "the head $head is a merge or has no parent"
+  with_parents "$head" || { echo "acceptance-check: cannot read the parents of $3" >&2; exit 2; }
+  [ "${#ids[@]}" -eq 2 ] || full "the head $head is a merge or has no parent"
   # 3. it declares
-  paths=$(declared "$head")
+  paths=$(declared "$head") || { echo "acceptance-check: cannot read the declarations of $3" >&2; exit 2; }
   [ -n "$paths" ] || full "the head $head declares no Acceptance-Test path"
   # 4. rule 2: it changes only declared paths and test helpers
   read_refused "$head" || { echo "acceptance-check: cannot list the changes of commit $3" >&2; exit 2; }
-  [ -z "$refused" ] || full "the head $head also changes $(printf '%s' "$refused" | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//'), neither declared nor a test helper"
+  [ -z "$refused" ] || full "the head $head also changes $(printf '%s' "$refused" | LC_ALL=C sort -u | LC_ALL=C tr '\n' ' ' | LC_ALL=C sed 's/ $//'), neither declared nor a test helper"
   # 5. rule 3: every declared path is a target or a helper at HEAD, and at least one is a target
-  work=$(mktemp -d) || exit 2
+  work=$(mktemp -d "${TMPDIR:-/tmp}/acceptance-check.XXXXXXXXXX") || exit 2
   trap 'git worktree remove --force "$work/h" >/dev/null 2>&1; rm -rf "$work"' EXIT
   git worktree add -q --detach "$work/h" "$head" >/dev/null 2>&1 || { echo "acceptance-check: git worktree add failed" >&2; exit 2; }
   out=
@@ -355,8 +388,8 @@ if [ "${1:-}" = --scope ]; then
     esac
   done < <(classify "$work/h")
   [ -n "$out" ] || full "no declared path is a test target"
-  echo "test-commit $head"
-  printf '%s' "$out" | awk '!seen[$0]++'
+  out=$(set -o pipefail; printf '%s' "$out" | awk '!seen[$0]++') || { echo "acceptance-check: cannot list the declared targets" >&2; exit 2; }
+  printf '%s\n' "test-commit $head" "$out"
   exit 0
 fi
 if [ "${1:-}" = --test-commit ]; then
@@ -404,48 +437,64 @@ fi
 # a file set back to either parent); a conflicted path counts unless the commit holds it as p1
 # (the branch's own version kept). Returns 2 when git fails.
 merge_own() {
-  local tree f rc out
-  local -A conf=() own=()
-  out=$(mktemp) || return 2
+  local tree f rc out conf=() own=()
+  out=$(tmp_file) || return 2
   git merge-tree --write-tree --name-only -z "$2" "$3" >"$out"; rc=$?
   [ "$rc" -le 1 ] || { rm -f "$out"; return 2; }
-  { IFS= read -r -d '' tree; while IFS= read -r -d '' f && [ -n "$f" ]; do conf[$f]=1; done; } <"$out"
+  { IFS= read -r -d '' tree; while IFS= read -r -d '' f && [ -n "$f" ]; do conf+=("$f"); done; } <"$out"
   [ -n "$tree" ] && git diff --no-renames --name-only -z "$tree" "$1" >"$out" || { rm -f "$out"; return 2; }
-  while IFS= read -r -d '' f; do [ -z "$f" ] || [ -n "${conf[$f]+x}" ] || own[$f]=1; done <"$out"
+  while IFS= read -r -d '' f; do
+    [ -z "$f" ] || one_of "$f" ${conf[@]+"${conf[@]}"} || own+=("$f")
+  done <"$out"
+  # With no conflict nothing of the second reading can count, so a large merge is not walked.
   git diff --no-renames --name-only -z "$2" "$1" >"$out" || { rm -f "$out"; return 2; }
-  while IFS= read -r -d '' f; do [ -z "$f" ] || [ -z "${conf[$f]+x}" ] || own[$f]=1; done <"$out"
+  [ "${#conf[@]}" -eq 0 ] || while IFS= read -r -d '' f; do
+    [ -z "$f" ] || ! one_of "$f" ${conf[@]+"${conf[@]}"} || own+=("$f")
+  done <"$out"
   rm -f "$out"
-  for f in "${!own[@]}"; do printf '%s\0' "$f"; done
+  # A path is in one of the two readings only, and own_changes drops what two commits both name.
+  for f in ${own[@]+"${own[@]}"}; do printf '%s\0' "$f"; done
+}
+one_of() { # one_of <name> <name>...: the first is one of the others
+  local x=$1 y
+  shift
+  for y in "$@"; do [ "$x" != "$y" ] || return 0; done
+  return 1
+}
+# in_all <n>: of the sorted NUL-delimited names on stdin, each that is there at least n times, once.
+in_all() {
+  local f last= k=0
+  while IFS= read -r -d '' f; do
+    if [ "$f" = "$last" ]; then k=$((k + 1)); else k=1; last=$f; fi
+    [ "$k" -ne "$1" ] || printf '%s\0' "$f"
+  done
 }
 own_changes() ( # the paths $commits after the first changed, NUL-delimited, sorted
   set -o pipefail
-  for c in $(printf '%s\n' "$commits" | tail -n +2); do
+  for c in $(after_first); do
     # The parents, read on their own: a failed git, or a commit with none, fails the function
     # rather than reading as an octopus merge with nothing to list (diff review of Issue 1443).
     pl=$(git rev-list --parents -n 1 "$c") || exit 2
-    read -r -a ps <<<"$pl"
-    ps=("${ps[@]:1}")
+    ps=()
+    for p in $pl; do [ "$p" = "$c" ] || ps+=("$p"); done
     [ "${#ps[@]}" -ge 1 ] || exit 2
     if [ "${#ps[@]}" -eq 1 ]; then
       git diff --no-renames --name-only -z "$c^" "$c" || exit 2
     elif [ "${#ps[@]}" -eq 2 ]; then
       merge_own "$c" "${ps[0]}" "${ps[1]}" || exit 2
     else # an octopus merge: the files it leaves different from every parent
-      for p in "${ps[@]}"; do git diff --no-renames --name-only -z "$p" "$c" || exit 2; done | sort -z | uniq -zc |
-        while IFS= read -r -d '' l; do
-          l=${l#"${l%%[![:space:]]*}"}
-          [ "${l%% *}" -lt "${#ps[@]}" ] || printf '%s\0' "${l#* }"
-        done || exit 2
+      for p in ${ps[@]+"${ps[@]}"}; do git diff --no-renames --name-only -z "$p" "$c" || exit 2; done |
+        LC_ALL=C sort -z | in_all "${#ps[@]}" || exit 2
     fi
-  done | sort -zu
+  done | LC_ALL=C sort -zu
 )
-# read_in_test_commit <sha>: every path the test commit changed, as keys of in_test_commit. Fails,
-# adding nothing, when git cannot list them.
+# read_in_test_commit <sha>: every path the test commit changed, into the array in_test_commit.
+# Fails, adding nothing, when git cannot list them.
 read_in_test_commit() {
   local f l
-  l=$(mktemp) || return 2
+  l=$(tmp_file) || return 2
   git diff --no-renames --name-only -z "$1^" "$1" >"$l" || { rm -f "$l"; return 2; }
-  while IFS= read -r -d '' f; do [ -z "$f" ] || in_test_commit[$f]=1; done <"$l"
+  while IFS= read -r -d '' f; do [ -z "$f" ] || in_test_commit+=("$f"); done <"$l"
   rm -f "$l"
 }
 # Rule 4 (Issue 514): protected are the declared paths ($paths), every path the test commit changed
@@ -465,7 +514,7 @@ rule4_records() {
     [ -n "$f" ] || continue
     if under "$f" .github || is_infra "$f"; then
       printf 'no\0%s\0' "$f"
-    elif is_declared "$f" || is_kept "$f" || [ -n "${in_test_commit[$f]+x}" ] || [ "$f" = scripts/acceptance-check.sh ]; then
+    elif is_declared "$f" || is_kept "$f" || one_of "$f" ${in_test_commit[@]+"${in_test_commit[@]}"} || [ "$f" = scripts/acceptance-check.sh ]; then
       printf 'approvable\0%s\0' "$f"
     elif is_test_file "$f" && is_native "$f"; then
       # Issue 2273: an existing language-native test under tests/ (tests/b.test.ts) is an edited
@@ -485,15 +534,15 @@ if [ "${1:-}" = --after-test-commit ]; then
   base=$(git rev-parse --verify "$2^{commit}" 2>/dev/null) || { echo "acceptance-check: unknown base $2" >&2; exit 2; }
   head=$(git rev-parse --verify "$3^{commit}" 2>/dev/null) || { echo "acceptance-check: unknown head $3" >&2; exit 2; }
   commits=$(git rev-list --reverse --first-parent "$head" --not "$base") || { echo "acceptance-check: cannot list the commits of $3" >&2; exit 2; }
-  first=$(printf '%s\n' "$commits" | head -1)
+  first=${commits%%$NL*}
   [ -n "$first" ] || exit 0
-  # pipefail: a failed git log in declared() is an error here, not "nothing declared".
-  paths=$(set -o pipefail; declared "$first") || { echo "acceptance-check: cannot read the declarations of $first" >&2; exit 2; }
-  kept=$(set -o pipefail; declared "$first" Acceptance-Kept) || { echo "acceptance-check: cannot read the declarations of $first" >&2; exit 2; }
+  # A failed git log in declared() is an error here, not "nothing declared".
+  paths=$(declared "$first") || { echo "acceptance-check: cannot read the declarations of $first" >&2; exit 2; }
+  kept=$(declared "$first" Acceptance-Kept) || { echo "acceptance-check: cannot read the declarations of $first" >&2; exit 2; }
   [ -n "$paths" ] || [ -n "$kept" ] || exit 0
-  declare -A in_test_commit=()
+  in_test_commit=()
   read_in_test_commit "$first" || { echo "acceptance-check: cannot list the changes of the test commit $first" >&2; exit 2; }
-  list=$(mktemp) && recs=$(mktemp) || exit 2
+  list=$(tmp_file) && recs=$(tmp_file) || exit 2
   trap 'rm -f "$list" "$recs"' EXIT
   own_changes >"$list" || { echo "acceptance-check: cannot list the changes of the commits after the test commit" >&2; exit 2; }
   rule4_records <"$list" >"$recs"
@@ -507,7 +556,7 @@ if [ "${1:-}" = --after-test-commit ]; then
     esac
   done <"$recs" >"$list"
   [ -s "$list" ] || exit 0
-  LC_ALL=C sort -zu "$list" | tr '\0' '\n'; exit 1
+  LC_ALL=C sort -zu "$list" | LC_ALL=C tr '\0' '\n'; exit 1
 fi
 approvals=
 # --side (Issue 2001): which side of rule 3 runs; empty in the main mode.
@@ -551,7 +600,7 @@ unclassified=()
 WHERE='a test place this checker knows (Cargo tests/<name>.rs or tests/<name>/main.rs, Python tests/**/test_*.py, Go *_test.go in a module, Vitest or Jest *.test.<ext>, *.spec.<ext> or __tests__/ in a package); CI judges it'
 left_to_ci() { # left_to_ci <what> <path> [why]: under --side only; each path is named once
   local u
-  for u in "${unclassified[@]}"; do [ "$u" != "$2" ] || { unjudged=1; return 0; }; done
+  for u in ${unclassified[@]+"${unclassified[@]}"}; do [ "$u" != "$2" ] || { unjudged=1; return 0; }; done
   unclassified+=("$2"); envfail "$1 $2 is not $WHERE${3:+ ($3)}"
 }
 # cannot_run <declared path> <why> (Issue 2308): a declared test this checker cannot run is
@@ -567,7 +616,8 @@ cannot_run() {
 by_place() {
   local f
   if [ -d "$work/t/$1" ] && [ ! -L "$work/t/$1" ]; then
-    while IFS= read -r -d '' f; do is_helper "$f" || return 1; done < <(cd "$work/t" && find "$1" -type f -print0)
+    (cd "$work/t" && find "$1" -type f -print0) >"$work/place" || return 1
+    while IFS= read -r -d '' f; do is_helper "$f" || return 1; done <"$work/place"
     return 0
   fi
   is_helper "$1"
@@ -578,7 +628,7 @@ by_place() {
 env_failed() {
   [ -n "$side" ] || return 1
   if [ "$1" = py ]; then [ "$2" -eq 3 ] || [ "$2" -eq 4 ]; return; fi
-  [ "$2" -ne 0 ] && [ -z "$(ran)" ] && ! grep -q '^error: could not compile' "$work/out"
+  [ "$2" -ne 0 ] && [ -z "$count" ] && ! grep -q '^error: could not compile' "$work/out"
 }
 approvable() { # approvable <record> <path> <text>: a failure the owner may approve for this head
   echo "acceptance-check: $3"; bad=1
@@ -592,28 +642,30 @@ sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum 
 # object) at <signed> and at the head. The same rule as the merge gate's `acceptance_carries`.
 # Prints why not.
 carries() {
-  local signed=$1 c=$head n=0 ids merged r path
+  local signed=$1 c=$head n=0 ids merged tree r path was is
   git merge-base --is-ancestor "$signed" "$head" 2>/dev/null || { echo "it is not an ancestor of the head"; return 1; }
   while [ "$c" != "$signed" ]; do
     n=$((n + 1))
     [ "$n" -le 64 ] || { echo "more than 64 merges follow it"; return 1; }
-    read -r -a ids < <(git rev-list --parents -n 1 "$c")
+    with_parents "$c" || { echo "the parents of $c cannot be read"; return 1; }
     [ "${#ids[@]}" -eq 3 ] || { echo "$c is not a merge"; return 1; }
     git merge-base --is-ancestor "${ids[2]}" "$base" 2>/dev/null || { echo "$c merges ${ids[2]}, which the base does not hold"; return 1; }
     merged=$(git merge-tree --write-tree "${ids[1]}" "${ids[2]}" 2>/dev/null) || { echo "$c is not a clean merge"; return 1; }
-    [ "${merged%%$'\n'*}" = "$(git rev-parse "$c^{tree}")" ] || { echo "$c is not git's clean merge of its parents"; return 1; }
+    tree=$(git rev-parse "$c^{tree}") || { echo "the tree of $c cannot be read"; return 1; }
+    [ "${merged%%$NL*}" = "$tree" ] || { echo "$c is not git's clean merge of its parents"; return 1; }
     c=${ids[1]}
   done
-  for r in "${records[@]}" "changed scripts/acceptance-check.sh"; do
+  for r in ${records[@]+"${records[@]}"} "changed scripts/acceptance-check.sh"; do
     read -r _ path _ <<<"$r"
-    [ "$(git ls-tree --full-tree "$signed" -- "$path" | cut -f1)" = "$(git ls-tree --full-tree "$head" -- "$path" | cut -f1)" ] \
-      || { echo "$path differs from it"; return 1; }
+    was=$(git ls-tree --full-tree "$signed" -- "$path") && is=$(git ls-tree --full-tree "$head" -- "$path") \
+      || { echo "$path cannot be read"; return 1; }
+    [ "${was%%$TAB*}" = "${is%%$TAB*}" ] || { echo "$path differs from it"; return 1; }
   done
 }
 # approved: 0 when a file of $approvals holds the owner's signed approval of this run's failure set
 # (4.3). The signers come from the base only. Prints why each file is not accepted.
 approved() {
-  local repo=${GITHUB_REPOSITORY:-} ref=${GITHUB_REF:-} pr set digest signers f name text sig p expect at why
+  local repo=${GITHUB_REPOSITORY:-} ref=${GITHUB_REF:-} pr set names r digest signers files f name text sig p expect at why
   if [ "$other" -ne 0 ] || [ "${#records[@]}" -eq 0 ]; then
     echo "acceptance-check: approvals not read: a failure is not approvable"; return 1
   fi
@@ -622,24 +674,31 @@ approved() {
   case $ref in "refs/pull/$pr/merge") ;; *) pr= ;; esac
   case $pr in '' | *[!0-9]*) pr= ;; esac
   [ -n "$pr" ] || { echo "acceptance-check: approvals not read: GITHUB_REF is not refs/pull/<n>/merge"; return 1; }
-  signers=$(mktemp) || return 1
+  signers=$(tmp_file) || return 1
   if ! git show "$base:.github/acceptance-approvers" >"$signers" 2>/dev/null || [ ! -s "$signers" ]; then
     echo "acceptance-check: approvals not read: the base $base holds no .github/acceptance-approvers"; rm -f "$signers"; return 1
   fi
-  set=$(printf '%s\n' "${records[@]}")$'\n'
-  digest=$(printf '%s' "$set" | sha256)
-  text=$(mktemp) && sig=$(mktemp) || { rm -f "$signers"; return 1; }
+  set=
+  names=
+  for r in ${records[@]+"${records[@]}"}; do set+=$r$NL; names+="${names:+;}$r"; done
+  names=${names//;/; }
+  digest=$(set -o pipefail; printf '%s' "$set" | sha256) && files=$(tmp_file) && text=$(tmp_file) && sig=$(tmp_file) &&
+    (set -o pipefail; find "$approvals" -mindepth 1 -maxdepth 1 -print0 | LC_ALL=C sort -z) >"$files" ||
+    { echo "acceptance-check: approvals not read: a tool failed"; rm -f "$signers" "${files:-}" "${text:-}" "${sig:-}"; return 1; }
   while IFS= read -r -d '' f; do
     name=${f##*/}
     [ -f "$f" ] && [ ! -L "$f" ] || continue
     # The approval text: the lines before the first line "---"; the signature: the lines after it.
-    awk -v t="$text" -v s="$sig" 'f { print > s; next } $0 == "---" { f = 1; next } { print > t }' "$f" </dev/null
-    p=$(sed -n '6s/^pending \([0-9][0-9]*\)$/\1/p' "$text")
-    # Issue 1801: a text that names an earlier head is judged as signed there, and accepted only
-    # when the head carries it.
-    at=$(sed -n '4s/^head \([0-9a-f]\{40\}\)$/\1/p' "$text")
+    # Issue 1801: a text that names an earlier head ($at) is judged as signed there, and accepted
+    # only when the head carries it.
+    if ! awk -v t="$text" -v s="$sig" 'f { print > s; next } $0 == "---" { f = 1; next } { print > t }' "$f" </dev/null ||
+      ! p=$(sed -n '6s/^pending \([0-9][0-9]*\)$/\1/p' "$text") ||
+      ! at=$(sed -n '4s/^head \([0-9a-f]\{40\}\)$/\1/p' "$text"); then
+      echo "acceptance-check: approval $name not accepted: it cannot be read"
+      : >"$text"; : >"$sig"; continue
+    fi
     [ -n "$at" ] || at=$head
-    expect="makiba-acceptance-approval v1"$'\n'"repo $repo"$'\n'"pr $pr"$'\n'"head $at"$'\n'"failures $digest"$'\n'"pending $p"$'\n'"$set"
+    expect="makiba-acceptance-approval v1${NL}repo $repo${NL}pr $pr${NL}head $at${NL}failures $digest${NL}pending $p$NL$set"
     if [ -z "$p" ]; then
       echo "acceptance-check: approval $name not accepted: not of the form makiba-acceptance-approval v1"
     elif ! printf '%s' "$expect" | cmp -s - "$text"; then
@@ -649,29 +708,35 @@ approved() {
     elif [ "$at" != "$head" ] && ! why=$(carries "$at"); then
       echo "acceptance-check: approval $name not accepted: signed at $at, which $head does not carry ($why)"
     elif [ "$at" != "$head" ]; then
-      echo "acceptance-check: approved by the owner (pending $p, signed at $at, carried over clean merges of the base): $(printf '%s\n' "${records[@]}" | paste -sd ';' - | sed 's/;/; /g')"
-      rm -f "$signers" "$text" "$sig"; return 0
+      echo "acceptance-check: approved by the owner (pending $p, signed at $at, carried over clean merges of the base): $names"
+      rm -f "$signers" "$files" "$text" "$sig"; return 0
     else
-      echo "acceptance-check: approved by the owner (pending $p): $(printf '%s\n' "${records[@]}" | paste -sd ';' - | sed 's/;/; /g')"
-      rm -f "$signers" "$text" "$sig"; return 0
+      echo "acceptance-check: approved by the owner (pending $p): $names"
+      rm -f "$signers" "$files" "$text" "$sig"; return 0
     fi
     : >"$text"; : >"$sig"
-  done < <(find "$approvals" -mindepth 1 -maxdepth 1 -print0 | LC_ALL=C sort -z)
-  rm -f "$signers" "$text" "$sig"
+  done <"$files"
+  rm -f "$signers" "$files" "$text" "$sig"
   return 1
 }
 # finish: the canonical lines (4.1), the approval when asked (4.3), and the last line.
 finish() {
+  local r sorted left=
   if [ "$bad" -eq 0 ] && [ "$unjudged" -ne 0 ]; then
-    [ "${#unclassified[@]}" -eq 0 ] ||
-      echo "acceptance-check: not a test place this checker knows, left to CI: ${unclassified[*]}"
+    for r in ${unclassified[@]+"${unclassified[@]}"}; do left+=" $r"; done
+    [ -z "$left" ] ||
+      echo "acceptance-check: not a test place this checker knows, left to CI:$left"
     echo "ACCEPTANCE: unjudged"; exit 3
   fi
   [ "$bad" -ne 0 ] || { echo "ACCEPTANCE: pass"; exit 0; }
-  local r
   if [ "${#records[@]}" -gt 0 ]; then
-    mapfile -t records < <(printf '%s\n' "${records[@]}" | LC_ALL=C sort -u)
-    for r in "${records[@]}"; do echo "acceptance-check: approvable $r"; done
+    # Records that cannot be sorted are not approvable: the approval binds to their sorted form.
+    if sorted=$(set -o pipefail; printf '%s\n' ${records[@]+"${records[@]}"} | LC_ALL=C sort -u); then
+      records=()
+      while IFS= read -r r; do records+=("$r"); done <<<"$sorted"
+    else other=1
+    fi
+    for r in ${records[@]+"${records[@]}"}; do echo "acceptance-check: approvable $r"; done
   fi
   [ "$other" -eq 0 ] || echo "acceptance-check: not approvable"
   if [ -n "$approvals" ] && approved; then echo "ACCEPTANCE: pass"; exit 0; fi
@@ -679,16 +744,23 @@ finish() {
 }
 base=$(git rev-parse --verify "$1^{commit}" 2>/dev/null) || { echo "acceptance-check: unknown base $1" >&2; exit 2; }
 
-commits=$(git rev-list --reverse --first-parent "$head" --not "$1")
-first=$(printf '%s\n' "$commits" | head -1)
-[ -n "$first" ] && paths=$(declared "$first") || paths=
-[ -n "$first" ] && kept=$(declared "$first" Acceptance-Kept) || kept=
-# Issue 2401: the build manifests the test commit declares it may change.
-[ -n "$first" ] && builds=$(declared "$first" Acceptance-Build) || builds=
-for c in $(printf '%s\n' "$commits" | tail -n +2); do
-  [ -z "$(declared "$c")" ] || no "commit $c declares Acceptance-Test but is not the first commit of the branch"
-  [ -z "$(declared "$c" Acceptance-Kept)" ] || no "commit $c declares Acceptance-Kept but is not the first commit of the branch"
-  [ -z "$(declared "$c" Acceptance-Build)" ] || no "commit $c declares Acceptance-Build but is not the first commit of the branch"
+commits=$(git rev-list --reverse --first-parent "$head" --not "$1") || { echo "acceptance-check: cannot list the commits of $2" >&2; exit 2; }
+first=${commits%%$NL*}
+# read_declared <sha> [key]: declared's answer in $got. What cannot be read is not "nothing
+# declared", which would end in ACCEPTANCE: none: the check stops with an error instead.
+read_declared() { got=$(declared "$@") || { echo "acceptance-check: cannot read the declarations of $1" >&2; exit 2; }; }
+paths= kept= builds=
+if [ -n "$first" ]; then
+  read_declared "$first"; paths=$got
+  read_declared "$first" Acceptance-Kept; kept=$got
+  # Issue 2401: the build manifests the test commit declares it may change.
+  read_declared "$first" Acceptance-Build; builds=$got
+fi
+for c in $(after_first); do
+  for key in Acceptance-Test Acceptance-Kept Acceptance-Build; do
+    read_declared "$c" "$key"
+    [ -z "$got" ] || no "commit $c declares $key but is not the first commit of the branch"
+  done
 done
 # A kept test is never the proof (Issue 1794): with no Acceptance-Test path, nothing proves the change.
 if [ -z "$paths" ] && [ -n "$kept" ]; then
@@ -708,7 +780,8 @@ fi
 echo "acceptance-check: test commit $first declares: $(echo $paths)"
 [ -z "$kept" ] || echo "acceptance-check: test commit $first declares as kept: $(echo $kept)"
 [ -z "$builds" ] || echo "acceptance-check: test commit $first declares as build: $(echo $builds)"
-[ "$(git rev-list --parents -n 1 "$first" | wc -w)" -eq 2 ] || no "test commit $first is a merge; no join commit may come before or at the test commit"
+with_parents "$first" || no "cannot read the parents of the test commit $first"
+[ "${#ids[@]}" -eq 2 ] || no "test commit $first is a merge; no join commit may come before or at the test commit"
 
 # 1. the test commit changes only declared paths, test helpers and declared build manifests
 if read_refused "$first"; then
@@ -726,8 +799,10 @@ fi
 
 # 2. protected paths unchanged by the branch's own commits after the test commit (own_changes and
 # rule4_records, above). A merge may bring in only the base: a side branch's own commits are off the first-parent line.
-for c in $(printf '%s\n' "$commits" | tail -n +2); do
-  for p in $(git rev-list --parents -n 1 "$c" | cut -d' ' -f3-); do
+for c in $(after_first); do
+  pl=$(git rev-list --parents -n 1 "$c") || no "cannot read the parents of commit $c"
+  read -r _ _ pl <<<"$pl"
+  for p in $pl; do
     git merge-base --is-ancestor "$p" "$1" || no "merge $c brings in $p, which is not in the base"
   done
 done
@@ -736,9 +811,9 @@ done
 # other file under tests/ that is not a test target; a test helper by place that the test commit
 # left alone may change, be added or be deleted, and is named before the last line (the person
 # accepts it at the merge).
-declare -A in_test_commit=()
+in_test_commit=()
 helpers_changed=()
-list=$(mktemp) && recs=$(mktemp) || exit 2
+list=$(tmp_file) && recs=$(tmp_file) || exit 2
 read_in_test_commit "$first" || no "cannot list the changes of the test commit $first"
 own_changes >"$list" || no "cannot list the changes of the commits after the test commit"
 rule4_records <"$list" >"$recs"
@@ -770,7 +845,11 @@ gitdir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && g
   { envfail "cannot make a work folder under the repository's git folder"; finish; }
 trap 'git worktree remove --force "$work/t" >/dev/null 2>&1; git worktree remove --force "$work/h" >/dev/null 2>&1; rm -rf "$work"; rmdir "$gitdir/acceptance-check" 2>/dev/null' EXIT
 if root=$(tmp_root "$work"); then
-  if top=$(git rev-parse --show-toplevel 2>/dev/null) && top=$(cd -P "$top" && pwd -P) && ! tmp_root "$top" >/dev/null; then
+  top= # a bare repository has no checkout to compare with
+  in_tree=$(git rev-parse --is-inside-work-tree 2>/dev/null) &&
+    { [ "$in_tree" != true ] || { top=$(git rev-parse --show-toplevel 2>/dev/null) && top=$(cd -P "$top" && pwd -P); }; } ||
+    { envfail "cannot read the checkout's folder"; finish; }
+  if [ -n "$top" ] && ! tmp_root "$top" >/dev/null; then
     envfail "the git folder $gitdir is under a temporary folder ($root) while the checkout $top is not; declared tests would see a path the tests job does not"
     finish
   fi
@@ -782,7 +861,7 @@ fi
 cargo_home=$(cd -P "${CARGO_HOME:-$HOME/.cargo}" 2>/dev/null && pwd -P) || cargo_home=
 d=$work
 while [ "$d" != / ]; do
-  d=$(dirname "$d")
+  d=${d%/*}; [ -n "$d" ] || d=/
   [ -n "$cargo_home" ] && [ "$d/.cargo" = "$cargo_home" ] && continue
   for f in "$d/.cargo/config" "$d/.cargo/config.toml"; do
     [ -e "$f" ] || continue
@@ -797,7 +876,7 @@ tests=
 while IFS= read -r line; do
   kind=${line%% *} rest=${line#* }
   case $kind in
-    rs | py | go | js) tests+="$line"$'\n' ;;
+    rs | py | go | js) tests+=$line$NL ;;
     cannot) cannot_run "${rest%% *}" "${rest#* }" ;;
     helper)
       # Issue 2272: under --side, a file under tests/ that is no target and not a helper by place
@@ -811,7 +890,7 @@ while IFS= read -r line; do
     bad) no "$rest" ;;
   esac
 done < <(classify "$work/t")
-tests=$(printf '%s' "$tests" | sed '/^$/d')
+tests=${tests%$NL}
 # Under --side a declaration whose paths include one left to CI is unjudged, not refused, for
 # lacking a target; helpers by place alone are still refused.
 [ -n "$tests" ] || [ "${#unclassified[@]}" -gt 0 ] ||
@@ -819,12 +898,15 @@ tests=$(printf '%s' "$tests" | sed '/^$/d')
 # The kept tests (Issue 1794), classified after the guard above, so a kept target never stands in
 # for the proof: each an existing test file (the test commit's parent holds it) that is a test
 # target at the test commit, and not also declared Acceptance-Test. Lines as in $tests.
+one_line() { case $1 in *"$NL"*) false ;; *) true ;; esac; }
 kept_tests=
 proof_paths=$paths
 while IFS= read -r p; do
   [ -n "$p" ] || continue
   p=${p%/}
-  if printf '%s\n' "$proof_paths" | sed 's#/$##' | grep -qxF -- "$p"; then
+  both=
+  while IFS= read -r q; do [ "${q%/}" != "$p" ] || both=1; done <<<"$proof_paths"
+  if [ -n "$both" ]; then
     no "$p is declared both Acceptance-Test and Acceptance-Kept"; continue
   fi
   paths=$p
@@ -837,7 +919,7 @@ while IFS= read -r p; do
     case $line in
       "bad declared path $p is not a test target" | "helper $p") by_place "$p" || other_place=1 ;;
       # Issue 2308: a test this checker cannot run (one line: a file).
-      "cannot $p "*) [ "$(printf '%s\n' "$line" | wc -l)" -ne 1 ] || other_place=1 ;;
+      "cannot $p "*) ! one_line "$line" || other_place=1 ;;
     esac
   fi
   if [ -n "$other_place" ]; then
@@ -850,20 +932,20 @@ while IFS= read -r p; do
     fi
   elif [ "$kind" = bad ]; then
     no "kept $rest"
-  elif [ "$kind" = cannot ] && [ "$(printf '%s\n' "$line" | wc -l)" -eq 1 ]; then
+  elif [ "$kind" = cannot ] && one_line "$line"; then
     no "kept path $p is not a test target this checker can run: ${rest#* }"
   elif { [ "$kind" != rs ] && [ "$kind" != py ] && [ "$kind" != go ] && [ "$kind" != js ]; } ||
-    [ "$(printf '%s\n' "$line" | wc -l)" -ne 1 ] ||
+    ! one_line "$line" ||
     [ ! -f "$work/t/$p" ] || [ -L "$work/t/$p" ]; then
     no "kept path $p is not a test target file at the test commit $first"
   elif ! git cat-file -e "$first^:$p" 2>/dev/null; then
     no "kept path $p is not an existing test: the parent of the test commit $first does not hold it"
   else
-    kept_tests+="$line"$'\n'
+    kept_tests+=$line$NL
   fi
 done <<<"$kept"
 paths=$proof_paths
-kept_tests=$(printf '%s' "$kept_tests" | sed '/^$/d')
+kept_tests=${kept_tests%$NL}
 
 # Each worktree builds into its own target/, whatever the environment or a cargo config file says:
 # one folder shared by the two worktrees (or by two runs) lets cargo reuse a build made from the
@@ -872,7 +954,7 @@ unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
 run_rs() { # run_rs <tree> <name> <where>: output in $work/out, Cargo's exit status returned
   echo "acceptance-check: building $2 at $3 in target folder $1/target"
   (cd "$1" && export CARGO_TERM_COLOR=never CARGO_TARGET_DIR="$1/target" CARGO_BUILD_BUILD_DIR="$1/target" &&
-    cargo fetch --locked && cargo test --locked --test "$2") >"$work/out" 2>&1
+    cargo fetch --locked && cargo test --locked --test "$2") </dev/null >"$work/out" 2>&1
 }
 # pytest looks above the worktree too: for a config file (whose folder then becomes the rootdir,
 # and conftest.py files up to it are loaded) when the worktree has none. Above the worktree is the
@@ -906,17 +988,17 @@ PY
 }
 own_config() { # own_config <tree> <config file or empty>: the file lies inside <tree>
   local f=$2
-  [ -n "$f" ] && f=$(cd -P "$(dirname "$f")" 2>/dev/null && pwd -P)/${f##*/} && under "$f" "$1"
+  [ -n "$f" ] && f=$(cd -P "${f%/*}/" 2>/dev/null && pwd -P)/${f##*/} && under "$f" "$1"
 }
 run_py() { # run_py <tree> <test path> <config file or empty>: output in $work/out, pytest's exit status returned
   if own_config "$1" "$3"; then
-    (cd "$1" && python3 -m pytest -q -p no:cacheprovider --confcutdir="$1" "$2") >"$work/out" 2>&1
+    (cd "$1" && python3 -m pytest -q -p no:cacheprovider --confcutdir="$1" "$2") </dev/null >"$work/out" 2>&1
   else
-    (cd "$1" && python3 -m pytest -q -p no:cacheprovider --confcutdir="$1" -c "$work/empty-pytest.ini" --rootdir="$1" "$2") >"$work/out" 2>&1
+    (cd "$1" && python3 -m pytest -q -p no:cacheprovider --confcutdir="$1" -c "$work/empty-pytest.ini" --rootdir="$1" "$2") </dev/null >"$work/out" 2>&1
   fi
 }
 cannot_ask() { envfail "cannot ask pytest which config file $1 uses at $2: $(tail -1 "$work/py-err")"; }
-tail_out() { sed 's/^/  /' "$work/out" | tail -20; }
+tail_out() { LC_ALL=C sed 's/^/  /' "$work/out" | LC_ALL=C tail -20; }
 # Go and JS/TS tests (Issue 2308). lang_run <tree> <go|js> <path> <dir> runs the declared test
 # <path> of <tree> from its module or package folder <dir> and judges it on the runner's structured
 # result for that file alone, never on its exit status or on another file it ran. It sets res to
@@ -1084,24 +1166,25 @@ func main() {
 	os.Exit(2)
 }
 GO
-  (cd "$work/golist-src" && GOWORK=off go build -o "$work/golist" .) >"$work/golist-build" 2>&1 || return 1
+  (cd "$work/golist-src" && GOWORK=off go build -o "$work/golist" .) </dev/null >"$work/golist-build" 2>&1 || return 1
   golist=$work/golist
 }
 go_run() { # go_run <tree> <path> <module dir>
-  local names st n a p=0 f=0 s=0 nr=0 total=0 first_nr= rel pkg
-  local -a nl
+  local names st n a p=0 f=0 s=0 nr=0 total=0 first_nr= rel pkg nl=() any=
   runner="go test"; rc=0; : >"$work/out"
   command -v go >/dev/null 2>&1 || { res="env go is not on PATH"; return; }
   go_lister || { res="env the checker's Go test lister did not build: $(tail -1 "$work/golist-build" 2>/dev/null)"; return; }
   # A file go/parser cannot read does not build either.
-  names=$("$golist" tests "$1/$2" 2>"$work/out") || { res=broken; return; }
-  mapfile -t nl < <(printf '%s\n' "$names" | sed '/^$/d')
+  names=$("$golist" tests "$1/$2" </dev/null 2>"$work/out") || { res=broken; return; }
+  while IFS= read -r n; do
+    [ -z "$n" ] || { nl+=("$n"); any+="${any:+|}$n"; }
+  done <<<"$names"
   [ "${#nl[@]}" -gt 0 ] || { res="counts 0 0 0"; return; }
   rel=$(dir_of "$2")
   if [ "$rel" = "$3" ]; then pkg=.; elif [ "$3" = . ]; then pkg=./$rel; else pkg=./${rel#"$3"/}; fi
-  (cd "$1/$3" && GOWORK=off go test -json -count=1 -run "^($(IFS='|'; echo "${nl[*]}"))\$" "$pkg") \
+  (cd "$1/$3" && GOWORK=off go test -json -count=1 -run "^($any)\$" "$pkg") </dev/null \
     >"$work/go-events" 2>"$work/out"; rc=$?
-  st=$("$golist" events "${nl[@]}" <"$work/go-events" 2>>"$work/out") || { res="env the checker's Go test lister could not read go test's events"; return; }
+  st=$("$golist" events ${nl[@]+"${nl[@]}"} <"$work/go-events" 2>>"$work/out") || { res="env the checker's Go test lister could not read go test's events"; return; }
   cat "$work/go-events" >>"$work/out"
   [ "$st" != "build failed" ] || { res=broken; return; }
   while read -r n a; do
@@ -1129,7 +1212,7 @@ js_bin() {
     d=$(dir_of "$d")
   done
 }
-declare -A npm_done=()
+npm_done=() # the folders npm ci was run in
 js_run() { # js_run <tree> <path> <package dir>
   local choice bin lock rel v= j= report=$work/js-report.json
   runner=js; rc=0; : >"$work/out"
@@ -1146,7 +1229,7 @@ for k in ("dependencies", "devDependencies"):
         d.update(p[k])
 v, j = "vitest" in d, "jest" in d
 print("both" if v and j else "vitest" if v else "jest" if j else "neither")
-' "$1/$3/package.json" 2>>"$work/out") || { res="cannot its package.json ($3/package.json) cannot be read"; return; }
+' "$1/$3/package.json" </dev/null 2>>"$work/out") || { res="cannot its package.json ($3/package.json) cannot be read"; return; }
   if [ "$choice" = neither ]; then
     compgen -G "$1/$3/vitest.config.*" >/dev/null && v=1
     compgen -G "$1/$3/jest.config.*" >/dev/null && j=1
@@ -1164,18 +1247,18 @@ print("both" if v and j else "vitest" if v else "jest" if j else "neither")
   if ! bin=$(js_bin "$1" "$3" "$runner"); then
     lock=$(nearest "$1" "$3" package-lock.json) ||
       { res="env no node_modules/.bin/$runner and no package-lock.json to install it from"; return; }
-    if [ -z "${npm_done[$1/$lock]+x}" ]; then
-      npm_done[$1/$lock]=1
-      (cd "$1/$lock" && npm ci) >>"$work/out" 2>&1 || { res="env no node_modules/.bin/$runner and npm ci failed in $lock"; return; }
+    if ! one_of "$1/$lock" ${npm_done[@]+"${npm_done[@]}"}; then
+      npm_done+=("$1/$lock")
+      (cd "$1/$lock" && npm ci) </dev/null >>"$work/out" 2>&1 || { res="env no node_modules/.bin/$runner and npm ci failed in $lock"; return; }
     fi
     bin=$(js_bin "$1" "$3" "$runner") || { res="env no node_modules/.bin/$runner after npm ci in $lock"; return; }
   fi
   if [ "$3" = . ]; then rel=$2; else rel=${2#"$3"/}; fi
   rm -f "$report"
   if [ "$runner" = vitest ]; then
-    (cd "$1/$3" && CI=1 NO_COLOR=1 FORCE_COLOR=0 "$bin" run --reporter=json --outputFile="$report" "$rel") >>"$work/out" 2>&1; rc=$?
+    (cd "$1/$3" && CI=1 NO_COLOR=1 FORCE_COLOR=0 "$bin" run --reporter=json --outputFile="$report" "$rel") </dev/null >>"$work/out" 2>&1; rc=$?
   else
-    (cd "$1/$3" && CI=1 NO_COLOR=1 FORCE_COLOR=0 "$bin" --ci --json --outputFile="$report" --runTestsByPath "$rel") >>"$work/out" 2>&1; rc=$?
+    (cd "$1/$3" && CI=1 NO_COLOR=1 FORCE_COLOR=0 "$bin" --ci --json --outputFile="$report" --runTestsByPath "$rel") </dev/null >>"$work/out" 2>&1; rc=$?
   fi
   [ -f "$report" ] || { res=absent; return; }
   # Only the report's entries for the declared file count, every one of them (a runner of several
@@ -1213,7 +1296,7 @@ for e in mine:
     if e.get("status") == "failed" and ef == 0:
         broken = True
 print("broken" if broken else "counts %d %d %d" % (p, f, s))
-' "$report" "$1/$2" 2>>"$work/out") || res=absent
+' "$report" "$1/$2" </dev/null 2>>"$work/out") || res=absent
 }
 # judge_tc <path>: judges $res at the test commit; returns 1 when the path cannot be run here at
 # all (nothing is then run at head).
@@ -1288,7 +1371,7 @@ leaves() {
     for f in "tests/$n.rs" "tests/$n/main.rs"; do
       if [ -e "$1/$f" ] && ! inside "$1" "$f"; then echo "$f leads outside the tree"; fi
     done
-  done <<<"$tests"$'\n'"$kept_tests" # the kept tests too (Issue 1794)
+  done <<<"$tests$NL$kept_tests" # the kept tests too (Issue 1794)
 }
 # Under --side test-commit nothing is run at head, which is the test commit itself (Issue 2001).
 if [ "$side" != test-commit ]; then
@@ -1298,7 +1381,20 @@ if [ "$side" != test-commit ]; then
     finish
   fi
 fi
-ran() { sed -n 's/^running \([0-9][0-9]*\) tests\{0,1\}$/\1/p' "$work/out" | head -1; }
+# read_rs <path> <where>: sets count and res to the first `running N tests` count and the first
+# `test result:` line of Cargo's output, each empty when there is none. A tool that fails makes the
+# run unreadable, whatever it printed: the check fails and so does this.
+count=
+read_rs() {
+  res=
+  if count=$(LC_ALL=C sed -n 's/^running \([0-9][0-9]*\) tests\{0,1\}$/\1/p' "$work/out") &&
+    { res=$(grep '^test result: ' "$work/out") || [ $? -eq 1 ]; }; then
+    count=${count%%"$NL"*} res=${res%%"$NL"*}
+    return 0
+  fi
+  envfail "could not read what Cargo printed for $1 at $2:"; tail_out
+  return 1
+}
 # at_head <kind> <path> <target name>: a declared or kept test must pass at head.
 at_head() {
   local kind=$1 t=$2 n=$3 rc res
@@ -1317,25 +1413,26 @@ at_head() {
     if [ "$rc" -eq 0 ]; then
       echo "acceptance-check: $t passes at head"
     elif env_failed py "$rc"; then
-      envfail "could not run $t at head $head:"; sed 's/^/  /' "$work/out" | tail -20
+      envfail "could not run $t at head $head:"; tail_out
     else
-      no "$t fails at head $head:"; sed 's/^/  /' "$work/out" | tail -20
+      no "$t fails at head $head:"; tail_out
     fi
     return 0
   fi
   run_rs "$work/h" "$n" head; rc=$?
-  res=$(grep '^test result: ' "$work/out" | head -1)
+  read_rs "$t" "head $head" || return 0
   if [ "$rc" -ne 0 ] && env_failed rs "$rc"; then
-    envfail "could not run $t at head $head:"; sed 's/^/  /' "$work/out" | tail -20
+    envfail "could not run $t at head $head:"; tail_out
   elif [ "$rc" -ne 0 ]; then
-    no "$t fails at head $head:"; sed 's/^/  /' "$work/out" | tail -20
-  elif [ "$(ran)" = 0 ] || [ -z "$res" ]; then
+    no "$t fails at head $head:"; tail_out
+  elif [ "$count" = 0 ] || [ -z "$res" ]; then
     no "$t runs no test at head $head"
-  elif ! printf '%s\n' "$res" | grep -q '; 0 ignored;'; then
+  elif [ "${res#*; 0 ignored;}" = "$res" ]; then
     # Approvable only when at least one test passed: a target whose every test is ignored runs no
     # test at head, which keeps the lift.
     if printf '%s\n' "$res" | grep -qE '^test result: ok\. [1-9][0-9]* passed; 0 failed; [1-9][0-9]* ignored;'; then
-      approvable "ignored $t $(printf '%s\n' "$res" | sed -n 's/.*; \([0-9][0-9]*\) ignored;.*/\1/p')" "$t" "$t ignores a test at head $head: $res"
+      ignored=${res%% ignored;*}
+      approvable "ignored $t ${ignored##* }" "$t" "$t ignores a test at head $head: $res"
     else
       no "$t ignores a test at head $head: $res"
     fi
@@ -1345,8 +1442,14 @@ at_head() {
     no "$t does not pass at head $head: $res"
   fi
 }
-while read -r kind t n; do
-  [ -n "$kind" ] || continue
+# The two loops below read the tests from their standard input. Each program they start gets an empty
+# one: a test that reads its input would take the tests after it off the list. $judged holds the
+# lines the loops took, and is held against the list after them.
+judged=
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  judged+=$line$NL
+  read -r kind t n <<<"$line"
   # Under --side head nothing is run at the test commit (Issue 2001).
   if [ "$side" = head ]; then
     at_head "$kind" "$t" "$n"
@@ -1367,7 +1470,7 @@ while read -r kind t n; do
         5) no "$t collects no test at the test commit $first; it must fail before the fix" ;;
         *)
           if env_failed py "$rc"; then
-            envfail "could not run $t at the test commit $first:"; sed 's/^/  /' "$work/out" | tail -20
+            envfail "could not run $t at the test commit $first:"; tail_out
           else
             echo "acceptance-check: $t fails at the test commit (expected)"
           fi
@@ -1378,24 +1481,30 @@ while read -r kind t n; do
     continue
   fi
   run_rs "$work/t" "$n" "the test commit"; rc=$?
-  if grep -qF "error: could not compile \`makiba\` (test \"$n\")" "$work/out"; then
+  read_rs "$t" "the test commit $first" || { at_head "$kind" "$t" "$n"; continue; }
+  grep -qF "error: could not compile \`makiba\` (test \"$n\")" "$work/out"; found=$?
+  if [ "$found" -gt 1 ]; then
+    envfail "could not read what Cargo printed for $t at the test commit $first:"; tail_out
+  elif [ "$found" -eq 0 ]; then
     echo "acceptance-check: $t does not compile at the test commit (expected: counts as failing)"
-  elif [ "$(ran)" = 0 ]; then
+  elif [ "$count" = 0 ]; then
     no "$t runs no test at the test commit $first; it must fail before the fix"
   elif [ "$rc" -eq 0 ]; then
     no "$t passes at the test commit $first; it must fail before the fix"
-  elif [ -n "$(ran)" ]; then
+  elif [ -n "$count" ]; then
     echo "acceptance-check: $t fails at the test commit (expected)"
   elif env_failed rs "$rc"; then
-    envfail "could not run $t at the test commit $first:"; sed 's/^/  /' "$work/out" | tail -20
+    envfail "could not run $t at the test commit $first:"; tail_out
   else
-    no "could not run $t at the test commit $first:"; sed 's/^/  /' "$work/out" | tail -20
+    no "could not run $t at the test commit $first:"; tail_out
   fi
   at_head "$kind" "$t" "$n"
 done <<<"$tests"
 # The kept tests (Issue 1794): each passes at the test commit and is judged at head as above.
-while read -r kind t n; do
-  [ -n "$kind" ] || continue
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  judged+=$line$NL
+  read -r kind t n <<<"$line"
   if [ "$side" = head ]; then
     at_head "$kind" "$t" "$n"
     continue
@@ -1426,20 +1535,23 @@ while read -r kind t n; do
   else
     # At least one test passed: `running N tests` counts ignored tests too.
     run_rs "$work/t" "$n" "the test commit"; rc=$?
+    read_rs "$t (kept)" "the test commit $first" || { at_head "$kind" "$t" "$n"; continue; }
     [ "$rc" -eq 0 ] && grep -qE '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$work/out" && passed=1
   fi
   if [ -n "$passed" ]; then
     echo "acceptance-check: $t (kept) passes at the test commit (expected)"
   elif env_failed "$kind" "$rc"; then
-    envfail "could not run $t (kept) at the test commit $first:"; sed 's/^/  /' "$work/out" | tail -20
+    envfail "could not run $t (kept) at the test commit $first:"; tail_out
   else
     no "$t is declared Acceptance-Kept but fails at the test commit $first; a kept test must pass there (one that proves the change is declared Acceptance-Test):"
-    sed 's/^/  /' "$work/out" | tail -20
+    tail_out
   fi
   at_head "$kind" "$t" "$n"
 done <<<"$kept_tests"
+[ "$judged" = "${tests:+$tests$NL}${kept_tests:+$kept_tests$NL}" ] ||
+  no "not every declared or kept test was judged: the list of them was cut short during the run"
 
-for f in "${helpers_changed[@]}"; do
+for f in ${helpers_changed[@]+"${helpers_changed[@]}"}; do
   echo "acceptance-check: test helper $f changed after the test commit; the person accepts it at the merge"
 done
 finish

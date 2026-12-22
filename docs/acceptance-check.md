@@ -21,6 +21,17 @@ The base may be merged into the branch after the test commit; a merge that bring
 
 No trailer: the job passes and prints `ACCEPTANCE: none`. On a pull request the last line of the log is always `ACCEPTANCE: pass`, `none` or `fail`. Tests: [`tests/test_acceptance_check.py`](../tests/test_acceptance_check.py); test infrastructure outside `tests/`: [`tests/test_acceptance_root_infra.py`](../tests/test_acceptance_root_infra.py).
 
+## The bash it runs with
+
+The checker is one file for Linux and macOS (Issue 2549). It uses only what bash 3.2, the one macOS ships, and the tools of both systems have, and gives the same verdict and the same lines on both. Nobody is asked to install a newer bash. What this section says of bash 3.2 and of macOS's tools rests on their documentation; the `macos` job of `ci.yml` is where it is run.
+
+- **Not used:** `mapfile`, associative arrays, `${x^^}`, `&>>`; an array that may be empty without its guard (`${a[@]+"${a[@]}"}`), since it is an unbound variable there under `set -u`; a `case` inside `$( )`; `uniq -z`, `\|` in a `sed` expression, `mktemp` without a template, `sort` without `LC_ALL=C`.
+- **A tool that fails refuses.** Where `git`, `sed`, `find`, `sort` or another tool the judgment rests on fails, the answer is a refusal or exit 2, never `none` or `pass` from what the tool did print.
+- **A link's target that ends in a newline.** macOS's `readlink` prints such a name and the same name without the newline alike (seen as a failure of the `macos` job). The checker follows the one that exists. Where both exist it takes the link for one that leads outside the tree, on Linux too. Test: [`tests/test_acceptance_readlink_2549.py`](../tests/test_acceptance_readlink_2549.py).
+- **A test's input is empty.** Each program the checker starts for a declared or kept test gets `/dev/null` as its standard input, and after the runs the check fails unless every declared and kept test was judged.
+
+Test: [`tests/test_acceptance_bash32_2549.py`](../tests/test_acceptance_bash32_2549.py). On Linux it reads the script's text (shellcheck, and rules of its own for what shellcheck does not name), and runs the checker with stand-ins for macOS's tools and with tools that fail. That sees no difference nobody listed. [`tests/test_acceptance_tool_status_2549.py`](../tests/test_acceptance_tool_status_2549.py) has a tool print all it should and then fail, on a branch that otherwise passes. On macOS it runs the checker with `/bin/bash`, names the version in the log, and in CI asserts that the `bash` every other test of the checker runs is that one.
+
 ## A failure by construction, approved by the owner
 
 Some pull requests fail `acceptance` by construction: a declared test that had to change after its test commit (#530), a declared Cargo target that ignores a test (#520, #535), a change of this checker (#534). They used to land only by the lift. The owner chose instead a signed approval for exactly that head and failure set ([`docs/design/acceptance-approval.md`](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/acceptance-approval.md), option 1, Issue 574). Its build is in five steps (Issues 589 to 593). This checker's part (Issue 589) is below. makibad's ask and record are Issues 590 to 592. The workflow step that hands the approvals to the checker, and the signers file, are the owner's Issue 593 (below, In CI).
