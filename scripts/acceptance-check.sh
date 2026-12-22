@@ -95,6 +95,11 @@
 # (is_native). It reads no git. tests/fixtures/test_classes.tsv is the table it and the merge gate are both checked against.
 # Exit 0, 2 on usage.
 #
+# Names (Issue 2563, docs/acceptance-check.md, Names on a volume that ignores case): a declared path
+# counts only as the tree spells it (spelled), on every volume; on a volume that ignores case, a
+# tree with two paths equal but for case, or with a file found there under the name of a build file
+# or of test infrastructure, is an environment failure (unlike_tree).
+#
 # The bash and the tools this runs with (Issue 2549, docs/acceptance-check.md, The bash it runs
 # with): bash 3.2, which macOS ships, and the bash of Linux; the sed, sort, find and so on of either.
 # So: no mapfile, no associative array, no case inside $( ) or <( ); "${a[@]}" only as
@@ -296,6 +301,62 @@ inside() {
   fi
   under "$d" "$r"
 }
+# A volume may find a file under a name the tree does not hold, such as one in another case (Issue
+# 2563), while the rules compare names as git holds them. ignores_case <root>: this volume finds the
+# worktree's own folder ($work/t or $work/h) in another case.
+ignores_case() { case $1 in */t) [ -e "${1%t}T" ] ;; */h) [ -e "${1%h}H" ] ;; *) false ;; esac; }
+# spelled <root> <path>: the commit checked out at <root> holds the path, which the volume finds
+# there, under exactly this name: each part of it, and of the target of each link on the way (at most
+# 40), is an entry of the commit's trees, which git finds byte for byte. A link that leaves the tree
+# ends the walk with 0: `inside` judges it. (`git cat-file --follow-symlinks` would not do: it knows
+# no "." in a target, such as ./test_a.py, and no submodule.)
+# Returns 1 when the commit does not hold it so, 2 when git fails.
+spelled() {
+  local rest=$2 at= part entry n=0
+  while [ -n "$rest" ]; do
+    part=${rest%%/*}
+    case $rest in */*) rest=${rest#*/} ;; *) rest= ;; esac
+    case $part in
+      '' | .) continue ;;
+      ..)
+        [ -n "$at" ] || return 0
+        case $at in */*) at=${at%/*} ;; *) at= ;; esac
+        continue ;;
+    esac
+    entry=$(git -C "$1" --literal-pathspecs ls-tree --full-tree HEAD -- "${at:+$at/}$part") || return 2
+    case $entry in
+      '') return 1 ;;
+      "120000 "*)
+        n=$((n + 1)); [ "$n" -le 40 ] || return 1
+        entry=${entry#* blob }
+        entry=$(git -C "$1" cat-file blob "${entry%%$TAB*}" && printf x) || return 2
+        entry=${entry%x}
+        case $entry in /*) return 0 ;; esac
+        rest=$entry${rest:+/$rest} ;;
+      *) at=${at:+$at/}$part ;;
+    esac
+  done
+  return 0
+}
+# unlike_tree <root>: on a volume that ignores case, prints why it cannot show the tree of the
+# commit checked out at <root> as it is, or nothing: two paths equal but for case are one file
+# there, and a tool opens a file by a name of BUILD_NAMES, INFRA_NAMES or INFRA_PREFIXES that is not
+# its own. ASCII letters only. Fails when a tool does. Its lists are in $work.
+unlike_tree() {
+  local f l names
+  git -C "$1" ls-tree --full-tree -r -t -z --name-only HEAD >"$work/names" &&
+    LC_ALL=C tr 'A-Z' 'a-z' <"$work/names" >"$work/lowered" &&
+    LC_ALL=C sort -z "$work/lowered" >"$work/sorted" && in_all 2 <"$work/sorted" >"$work/twice" &&
+    names=$(set -o pipefail; printf '%s' "$BUILD_NAMES" | LC_ALL=C tr 'A-Z' 'a-z') || return 1
+  if IFS= read -r -d '' l <"$work/twice"; then
+    printf 'two of its paths are equal but for case: %s' "$l"; return 0
+  fi
+  while IFS= read -r -d '' f <&3 && IFS= read -r -d '' l <&4; do
+    if is_infra "$f" || is_build "$f"; then continue; fi
+    case " $names " in *" ${l##*/} "*) ;; *) is_infra "$l" || continue ;; esac
+    printf '%s is found there under the name of a build file or of test infrastructure' "$f"; return 0
+  done 3<"$work/names" 4<"$work/lowered"
+}
 # folder_tests <root> <declared folder> <its files, one per line>: classify's lines for the test
 # files of a declared folder, the Python tests first, then (Issue 2308) every other test file that
 # rule 3 runs or cannot run (find does not follow links, so each is a regular file inside the tree).
@@ -319,11 +380,15 @@ folder_tests() {
 # the why names the file), "helper <path>" or "bad <reason>". The main mode (in the test commit's
 # tree) and --scope (in HEAD's) both read it, so they cannot disagree on what a test target is.
 classify() { # classify <root>
-  local p n r found files
+  local p n r found files how
   while IFS= read -r p; do
     p=${p%/}
     if case /$p/ in */../*) true ;; *) false ;; esac; then
       echo "bad declared path $p has a .. segment"
+    elif [ -e "$1/$p" ] && { spelled "$1" "$p"; how=$?; [ "$how" -ne 0 ]; }; then # Issue 2563
+      if [ "$how" -eq 1 ]; then echo "bad declared path $p does not exist at the test commit"
+      else echo "bad cannot read the tree for declared path $p"
+      fi
     elif [ -e "$1/$p" ] && ! inside "$1" "$p"; then
       echo "bad declared path $p leads outside the tree"
     elif [ -f "$1/$p" ]; then
@@ -337,8 +402,12 @@ classify() { # classify <root>
     elif [ -d "$1/$p" ]; then
       found=
       if n=$(rs_name "$p/main.rs") && [ -f "$1/$p/main.rs" ]; then
-        inside "$1" "$p/main.rs" || { echo "bad declared path $p/main.rs leads outside the tree"; continue; }
-        found="rs $p $n$NL"
+        spelled "$1" "$p/main.rs"; how=$?
+        [ "$how" -le 1 ] || { echo "bad cannot read the tree for declared path $p/main.rs"; continue; }
+        if [ "$how" -eq 0 ]; then
+          inside "$1" "$p/main.rs" || { echo "bad declared path $p/main.rs leads outside the tree"; continue; }
+          found="rs $p $n$NL"
+        fi
       fi
       # Listed whole first: a find or sort that fails refuses, it does not leave a test out.
       files=$(set -o pipefail; cd "$1" && find "$p" -type f | LC_ALL=C sort) ||
@@ -381,7 +450,9 @@ if [ "${1:-}" = --scope ]; then
     case $kind in
       rs) out+="rs ${rest##* }"$'\n' ;;
       py) out+="py $rest"$'\n' ;;
-      bad) full "$rest" ;;
+      bad)
+        case $rest in "cannot read the tree "*) echo "acceptance-check: $rest" >&2; exit 2 ;; esac
+        full "$rest" ;;
       # Issue 2308: CI's narrowed run knows only Cargo and pytest.
       go | js) full "declared path ${rest%% *} is a $kind test, which only the full run judges" ;;
       cannot) full "declared path ${rest%% *} is not a test target this checker can run" ;;
@@ -871,6 +942,15 @@ while [ "$d" != / ]; do
 done
 git worktree add -q --detach "$work/t" "$first" && git worktree add -q --detach "$work/h" "$head" \
   || { envfail "git worktree add failed"; finish; }
+# Issue 2563: where this volume ignores case and so cannot show one of the two trees as it is, a
+# test's result there says nothing about it: nothing is classified or run (under --side, CI judges).
+for d in t h; do
+  ignores_case "$work/$d" || continue
+  if [ "$d" = t ]; then f="the test commit $first"; else f="head $head"; fi
+  why=$(unlike_tree "$work/$d") || why="its names cannot be read"
+  [ -z "$why" ] ||
+    { envfail "the tree of $f is not judged on this volume, which ignores case: $why"; finish; }
+done
 # Each test is "py <path>" or "rs <path> <target name>".
 tests=
 while IFS= read -r line; do
@@ -1357,20 +1437,27 @@ kept_passes() {
 # handed to its runner from outside the tree, one line "<path> <reason>": a Python test that leads
 # outside it or is no longer a regular file (pytest would collect a folder through its links), a
 # Cargo target whose source (tests/<name>.rs or tests/<name>/main.rs, whichever exists) leads
-# outside it. Nothing is run in a tree where one does.
+# outside it; and (Issue 2563) either that the volume finds there, but the commit does not hold
+# under that name. Nothing is run in a tree where one does.
 leaves() {
-  local kind t n f
+  local kind t n f found held
   while read -r kind t n; do
     [ -n "$kind" ] || continue
     if [ "$kind" = py ] || [ "$kind" = go ] || [ "$kind" = js ]; then
-      if [ -e "$1/$t" ] && ! inside "$1" "$t"; then echo "$t leads outside the tree"
+      if [ -e "$1/$t" ] && ! spelled "$1" "$t"; then echo "$t is not spelled so in the tree"
+      elif [ -e "$1/$t" ] && ! inside "$1" "$t"; then echo "$t leads outside the tree"
       elif [ -e "$1/$t" ] && [ ! -f "$1/$t" ]; then echo "$t is not a file"
       fi
       continue
     fi
+    found= held=
     for f in "tests/$n.rs" "tests/$n/main.rs"; do
-      if [ -e "$1/$f" ] && ! inside "$1" "$f"; then echo "$f leads outside the tree"; fi
+      [ -e "$1/$f" ] || continue
+      found=1
+      if spelled "$1" "$f"; then held=1; else continue; fi
+      inside "$1" "$f" || echo "$f leads outside the tree"
     done
+    if [ -n "$found" ] && [ -z "$held" ]; then echo "$t is not spelled so in the tree"; fi
   done <<<"$tests$NL$kept_tests" # the kept tests too (Issue 1794)
 }
 # Under --side test-commit nothing is run at head, which is the test commit itself (Issue 2001).

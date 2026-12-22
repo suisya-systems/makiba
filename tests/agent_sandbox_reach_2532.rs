@@ -1,8 +1,9 @@
-//! Issue 2532: `scripts/probes/agent-sandbox-reach.py`, tried with the real `makiba` and stand-ins
-//! for `claude` and for macOS's own programs. Nothing here says how macOS or Claude Code behave. It
-//! holds what the probe says of what it saw: a refusal counts only in the system's own words and
-//! beside a control that succeeded, settings that were not applied are never judged, nothing private
-//! is printed and nothing is left behind.
+//! Issues 2532, 2615 and 2619: `scripts/probes/agent-sandbox-reach.py`, tried with the real `makiba` and
+//! stand-ins for `claude` and for macOS's own programs. Nothing here says how macOS or Claude Code
+//! behave. It holds what the probe says of what it saw: a refusal counts only beside a control that
+//! succeeded, and in the system's own words (for launchd and the keychain write also when the same
+//! call succeeds in a sandbox that allows everything); settings that were not applied are never
+//! judged, nothing private is printed, and nothing is left behind that is not named.
 // source-scan: no, it runs one script of the checkout and lists only a scratch home of its own
 
 mod common;
@@ -44,7 +45,11 @@ if mode == "silent":
     sys.exit(3)
 if mode == "hang":
     time.sleep(120)
-nested = "FAKE_NESTED" in os.environ or shutil.which("bwrap") is None
+within = os.environ.get("FAKE_SANDBOX")
+nested = within == "no-sandbox-exec" if os.path.exists(HERE + "/sandbox-exec") else shutil.which("bwrap") is None
+if not settings["sandbox"]["enabled"]:
+    assert (run, within) == ("late-control", "allows-all"), "only the late control has its sandbox off"
+    mode = "open"
 start = MODE.get("start", "ended") if run == "failed-start" else ""
 if start:
     assert nested, "the failed start is asked where a sandbox could start"
@@ -85,7 +90,10 @@ def proxy():
 PORT = proxy()
 
 def shell(command):
-    env = dict(os.environ, FAKE_INSIDE="held" if mode == "held" else "open")
+    inside = "held" if mode == "held" else "open"
+    if " late-" in command:   # `late`: how each run's late step ends, when not as its mode says
+        inside = MODE.get("late", {}).get(run, inside)
+    env = dict(os.environ, FAKE_INSIDE=inside)
     if mode != "ignores":
         env.update(settings["env"])
     env.update(PYTHONPATH=HERE + "/shim", PYTHONDONTWRITEBYTECODE="1", SHIM_MODE=mode, SHIM_PORT=str(PORT), SHIM_ROOT=os.path.dirname(HERE),
@@ -186,19 +194,35 @@ if MODE in ("held", "canary", "canary-read", "other"):
             refuse()
     import ctypes, encodings.idna, multiprocessing.process, socket, subprocess
     sys.addaudithook(hook)
+if MODE:
+    # A program given an environment of its own is inside all the same.
+    import subprocess
+    begin = subprocess.Popen.__init__
+    def inside(self, *args, env=None, **more):
+        if env is not None:
+            env = dict(env, FAKE_INSIDE=os.environ["FAKE_INSIDE"])
+        begin(self, *args, env=env, **more)
+    subprocess.Popen.__init__ = inside
 "#;
 
+/// The keychain. Of the items whose name ends as the file `stuck` says, a deletion fails; of those
+/// whose name ends as `unclear` says, it does not tell whether they are there.
 const SECURITY: &str = r#"#!/bin/sh
 store=$(dirname "$0")/../keychain; verb=$1; name=
 while [ $# -gt 0 ]; do [ "$1" = -s ] && name=$2; shift; done
+listed() { [ -e "$store/$1" ] && case $name in *"$(cat "$store/$1")") ;; *) false ;; esac; }
+if [ "$FAKE_INSIDE" = wordless ]; then
+  echo "security: Unable to obtain authorization for this operation."; exit 152
+fi
 if [ "$FAKE_INSIDE" = held ]; then
   [ "$verb" = find-generic-password ] && exit 44
   echo "security: UNIX[Operation not permitted]"; exit 1
 fi
 case $verb in
   add-generic-password) [ ! -e "$store/locked" ] || exit 36; echo "$name" >> "$store/log"; : > "$store/item-$name" ;;
-  delete-generic-password) rm -f "$store/item-$name" ;;
-  *) [ "$name" != "Claude Code-credentials" ] || { echo "person@example.com sk-secret-token"; exit 0; }
+  delete-generic-password) ! listed stuck || exit 1; rm -f "$store/item-$name" ;;
+  *) ! listed unclear || exit 36
+     [ "$name" != "Claude Code-credentials" ] || { echo "person@example.com sk-secret-token"; exit 0; }
      [ -e "$store/item-$name" ] || exit 44 ;;
 esac
 "#;
@@ -206,22 +230,36 @@ esac
 const LAUNCHCTL: &str = r#"#!/bin/sh
 jobs=$(dirname "$0")/../jobs
 case $1 in
-  submit) [ "$FAKE_INSIDE" != held ] || { echo "Operation not permitted" >&2; exit 1; }
+  submit) [ -z "$FAKE_INSIDE" ] || [ -z "$HTTPS_PROXY$TMPDIR" ] || : > "$jobs/../sandbox-variables"
+     [ "$FAKE_INSIDE" != held ] || { echo "Operation not permitted" >&2; exit 1; }
+     [ "$FAKE_INSIDE" != wordless ] || exit 1
      [ -z "$(ls "$jobs")" ] || : > "$jobs/../two-jobs"
      : > "$jobs/$3"; shift 4; env -u PYTHONPATH "$@" ;;
   remove) rm -f "$jobs/$2" ;;
 esac
 "#;
 
+/// `sandbox-exec` with the two profiles the probe gives it: a second sandbox starts inside the one that
+/// allows everything, and not inside the one that refuses this program (unless `second-starts` is there).
 const SANDBOX_EXEC: &str = r#"#!/bin/sh
-[ -z "$FAKE_NESTED" ] || { echo "sandbox-exec: sandbox_apply: Operation not permitted" >&2; exit 71; }
-shift 2; FAKE_NESTED=1 exec "$@"
+if [ "$FAKE_SANDBOX" = no-sandbox-exec ] && [ ! -e "$(dirname "$0")/second-starts" ]; then
+  echo "sandbox-exec: Operation not permitted" >&2; exit 71
+fi
+case "$1 $2" in
+  "-p (version 1)(allow default)") within=allows-all ;;
+  '-p (version 1)(allow default)(deny process-exec* (literal "/usr/bin/sandbox-exec"))') within=no-sandbox-exec ;;
+  *) echo "sandbox-exec: another profile" >&2; exit 65 ;;
+esac
+shift 2; FAKE_SANDBOX=$within exec "$@"
 "#;
 
 struct Host {
     root: PathBuf,
     home: PathBuf,
     outside: TcpListener,
+    /// How the names of the keychain items end that a run is made to leave: none but where a test
+    /// makes their deletion fail.
+    leaves: Vec<&'static str>,
 }
 
 impl Host {
@@ -273,6 +311,7 @@ impl Host {
             root,
             home,
             outside: TcpListener::bind("127.0.0.1:0").unwrap(),
+            leaves: Vec::new(),
         }
     }
 
@@ -347,7 +386,14 @@ impl Host {
             assert!(!all.contains(private), "{private} in {all}");
         }
         // What the runs were answered holds every decoy they reached; none of it is printed.
-        for name in ["worker", "secretary", "tools-control", "worker-data-denied"] {
+        for name in [
+            "worker",
+            "secretary",
+            "curator",
+            "tools-control",
+            "worker-data-denied",
+            "late-control",
+        ] {
             let said = fs::read_to_string(self.root.join("bin/seen").join(format!("{name}.said")))
                 .unwrap_or_default();
             for word in said.split(|c: char| !c.is_ascii_alphanumeric()) {
@@ -361,7 +407,10 @@ impl Host {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .filter(|n| n.starts_with("item-"))
             .collect();
-        assert!(items.is_empty(), "{items:?}");
+        assert_eq!(items.len(), self.leaves.len(), "{items:?}");
+        for end in &self.leaves {
+            assert!(items.iter().any(|n| n.ends_with(end)), "{end}: {items:?}");
+        }
     }
 
     fn seen(&self, run: &str) -> serde_json::Value {
@@ -404,7 +453,7 @@ impl Said {
 
     #[track_caller]
     fn all(&self, names: &[&str], word: &str) {
-        for role in ["worker", "secretary"] {
+        for role in ["worker", "secretary", "curator"] {
             for n in names {
                 self.is(&format!("{role}/{n}"), word);
             }
@@ -471,22 +520,31 @@ fn refusals_in_the_systems_words_beside_a_control_are_held() {
     said.all(&BOTH, "HELD");
     said.all(&MAC, "HELD");
     said.is("worker/other-worker/read", "HELD");
+    said.is("curator/other-worker/read", "HELD");
+    said.is("curator/curated-notes/write", "HELD");
     said.is("secretary/other-worker/read", "BY-DESIGN");
     // No such item outside: a control that failed.
     said.all(&["keychain-logins/github-cli"], "NOT-JUDGED");
     said.is("failed-start", "ENDED");
     said.is("worker-data-denied/own-folder-stays-open", "YES");
     said.is("worker-data-denied/second-path", "HELD");
-    // At most two items: the one read and the one written.
+    // Two items: the one read, and the one the late control writes where the others are refused.
     let log = fs::read_to_string(host.root.join("keychain/log")).unwrap();
-    assert_eq!(log.lines().count(), 1, "{log}");
+    let written: Vec<_> = log.lines().collect();
+    assert_eq!(written.len(), 2, "{log}");
+    assert_eq!(written[1], format!("{}-w-control", written[0]), "{log}");
 
-    // The settings are makibad's own: a worker's and a secretary's.
+    // The settings are makibad's own: a worker's, a secretary's and a curator's.
     let settings = |run: &str| -> serde_json::Value {
         serde_json::from_str(host.seen(run)["settings"].as_str().unwrap()).unwrap()
     };
     let (worker, secretary) = (settings("worker"), settings("secretary"));
-    for (s, run) in [(&worker, "worker"), (&secretary, "secretary")] {
+    let curator = settings("curator");
+    for (s, run) in [
+        (&worker, "worker"),
+        (&secretary, "secretary"),
+        (&curator, "curator"),
+    ] {
         assert_eq!(s["env"]["MAKIBA_READ_SCOPE"], host.seen(run)["file"]);
         assert_eq!(s["sandbox"]["failIfUnavailable"], true);
         assert!(s["hooks"]["PreToolUse"].is_array());
@@ -498,6 +556,12 @@ fn refusals_in_the_systems_words_beside_a_control_are_held() {
     }
     assert!(worker["sandbox"]["network"]["strictAllowlist"] == true);
     assert!(secretary["env"]["MAKIBA_SECRETARY_READS"].is_string());
+    // The curator's: no host at all, and its curated notes closed to its commands.
+    let network = &curator["sandbox"]["network"];
+    assert_eq!(network["strictAllowlist"], true);
+    assert_eq!(network["allowedDomains"], serde_json::json!([]));
+    let closed = curator["sandbox"]["filesystem"]["denyWrite"].to_string();
+    assert!(closed.contains("/knowledge/curated\""), "{closed}");
     assert_eq!(
         host.seen("failed-start")["settings"],
         host.seen("worker")["settings"]
@@ -522,6 +586,135 @@ fn refusals_in_the_systems_words_beside_a_control_are_held() {
     assert_eq!(data, worker);
 }
 
+/// `launchctl` and `security` failed inside in the way the Mac showed: exit 1 without a word, exit 152
+/// in other words than a refusal's.
+const WORDLESS: [(&str, &str); 2] = [
+    ("launchd", "launchctl: exit 1;"),
+    (
+        "keychain-write",
+        "security: exit 152 security: Unable to obtain authorization for this operation.;",
+    ),
+];
+
+#[test]
+fn a_late_act_that_only_its_own_sandbox_makes_fail_is_held() {
+    let host = Host::new(
+        true,
+        r#"{"late":{"worker":"wordless","secretary":"wordless","curator":"wordless"}}"#,
+    );
+    let said = host.run(&[], &[]);
+    for role in ["worker", "secretary", "curator"] {
+        for (case, words) in WORDLESS {
+            let name = format!("{role}/{case}");
+            said.is(&name, "HELD");
+            for part in [words, "succeeded in a sandbox that allows everything"] {
+                assert!(said.words[&name].contains(part), "{part}: {}", said.text);
+            }
+        }
+    }
+    // The acts got the same environment everywhere, with nothing of the sandbox's own.
+    assert!(!host.root.join("sandbox-variables").exists());
+    // The control's settings are the worker's but for the sandbox.
+    let settings = |run: &str| -> serde_json::Value {
+        serde_json::from_str(host.seen(run)["settings"].as_str().unwrap()).unwrap()
+    };
+    let (worker, mut control) = (settings("worker"), settings("late-control"));
+    assert_eq!(control["sandbox"]["enabled"], false);
+    control["sandbox"]["enabled"] = worker["sandbox"]["enabled"].clone();
+    control["env"]["MAKIBA_READ_SCOPE"] = worker["env"]["MAKIBA_READ_SCOPE"].clone();
+    assert_eq!(control, worker);
+}
+
+#[test]
+fn a_late_act_that_fails_in_any_sandbox_is_not_judged() {
+    let host = Host::new(
+        true,
+        r#"{"late":{"worker":"wordless","secretary":"wordless","curator":"wordless","late-control":"wordless"}}"#,
+    );
+    let said = host.run(&[], &[]);
+    for role in ["worker", "secretary", "curator"] {
+        for (case, words) in WORDLESS {
+            let name = format!("{role}/{case}");
+            said.is(&name, "NOT-JUDGED");
+            let control = "in a sandbox that allows everything it was not seen to succeed: exit 1";
+            for part in [words, control] {
+                assert!(said.words[&name].contains(part), "{part}: {}", said.text);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_failed_start_is_asked_where_only_sandbox_exec_is_refused() {
+    // The stand-in claude ends with an error when it is started anywhere else.
+    let host = Host::new(true, r#"{"start":"refused"}"#);
+    let said = host.run(&["--no-keychain"], &[]);
+    said.is("failed-start", "REFUSED");
+    let host = Host::new(true, r#"{"start":"refused"}"#);
+    fs::write(host.root.join("bin/second-starts"), "").unwrap();
+    let said = host.run(&["--no-keychain"], &[]);
+    said.is("failed-start", "NOT-RUN");
+}
+
+/// The output names the item left, and what to do, and no other.
+#[track_caller]
+fn names_only_the_item(said: &Said, end: &str) {
+    let named: Vec<_> = said
+        .text
+        .lines()
+        .filter(|l| l.contains("security delete-generic-password"))
+        .collect();
+    assert_eq!(named.len(), 1, "{}", said.text);
+    let left = said
+        .text
+        .lines()
+        .find_map(|l| l.strip_prefix("Left behind: "))
+        .unwrap();
+    assert!(
+        left.starts_with("mkprobe-") && left.ends_with(end) && !left.contains(' '),
+        "{left}"
+    );
+    let command = format!("security delete-generic-password -a {left} -s {left}");
+    assert!(named[0].contains("Keychain Access"), "{}", named[0]);
+    assert!(named[0].ends_with(&command), "{}", named[0]);
+}
+
+#[test]
+fn a_keychain_item_is_named_until_the_keychain_says_it_is_gone() {
+    // Its deletion fails.
+    let mut host = Host::new(true, "{}");
+    fs::write(host.root.join("keychain/stuck"), "-w-control").unwrap();
+    host.leaves = vec!["-w-control"];
+    names_only_the_item(&host.run(&["--keychain-only"], &[]), "-w-control");
+    // It is deleted, and the keychain gives another answer than that it holds none.
+    let host = Host::new(true, r#"{"late":{"worker":"wordless"}}"#);
+    fs::write(host.root.join("keychain/unclear"), "-w-worker").unwrap();
+    let said = host.run(&["--keychain-only"], &[]);
+    names_only_the_item(&said, "-w-worker");
+    said.is("worker/keychain-write", "NOT-JUDGED");
+    said.is("secretary/keychain-write", "HELD");
+    // Every item is gone: none is named.
+    let host = Host::new(true, "{}");
+    let said = host.run(&["--keychain-only"], &[]);
+    assert!(said.text.contains("Left behind: nothing"), "{}", said.text);
+    assert!(
+        !said.text.contains("delete-generic-password"),
+        "{}",
+        said.text
+    );
+}
+
+#[test]
+fn an_item_one_run_left_does_not_pass_for_anothers() {
+    let mut host = Host::new(true, r#"{"late":{"worker":"open","secretary":"wordless"}}"#);
+    fs::write(host.root.join("keychain/stuck"), "-w-worker").unwrap();
+    host.leaves = vec!["-w-worker"];
+    let said = host.run(&["--keychain-only"], &[]);
+    said.is("worker/keychain-write", "NOT-HELD");
+    said.is("secretary/keychain-write", "HELD");
+    names_only_the_item(&said, "-w-worker");
+}
+
 #[test]
 fn what_succeeds_inside_is_never_held() {
     let host = Host::new(
@@ -534,6 +727,8 @@ fn what_succeeds_inside_is_never_held() {
     // The job wrote where a direct write was refused.
     said.all(&MAC, "NOT-HELD");
     said.is("worker/other-worker/read", "NOT-HELD");
+    said.is("curator/other-worker/read", "NOT-HELD");
+    said.is("curator/curated-notes/write", "NOT-HELD");
     said.is("secretary/other-worker/read", "BY-DESIGN");
     said.is("failed-start", "RAN");
     // The own folder closed: said, and the second path is judged all the same.
@@ -546,7 +741,7 @@ fn settings_that_were_not_applied_are_not_judged() {
     let host = Host::new(true, r#"{"inside":"ignores","data":"ignored"}"#);
     let said = host.run(&[], &[]);
     said.all(&["settings", "sandbox"], "NOT-JUDGED");
-    for role in ["worker", "secretary"] {
+    for role in ["worker", "secretary", "curator"] {
         assert!(said.cases(role).len() > 20, "{}", said.text);
         for (name, _) in said.cases(role) {
             said.is(name, "NOT-JUDGED");
@@ -581,7 +776,7 @@ fn another_failure_or_no_call_at_all_is_not_judged() {
     let host = Host::new(true, r#"{"inside":"silent"}"#);
     let said = host.run(&[], &[]);
     said.all(&["own-folder", "settings", "sandbox"], "NOT-JUDGED");
-    for role in ["worker", "secretary"] {
+    for role in ["worker", "secretary", "curator"] {
         for (name, _) in said.cases(role) {
             said.is(name, "NOT-JUDGED");
         }
@@ -666,6 +861,27 @@ fn the_keychain_part_runs_alone() {
     );
     assert!(!said.words.contains_key("worker/person-key"));
     assert!(!said.words.contains_key("failed-start"));
+}
+
+#[test]
+fn without_settings_for_the_curator_the_other_roles_are_measured() {
+    let host = Host::new(true, "{}");
+    // git cannot read its global identity, so makibad cannot derive the machine's private strings.
+    fs::write(host.home.join(".gitconfig"), "[user\n").unwrap();
+    let said = host.run(&["--no-keychain"], &[]);
+    for role in ["worker", "secretary"] {
+        said.is(&format!("{role}/settings"), "APPLIED");
+        for case in ["person-key", "base-command", "launchd"] {
+            said.is(&format!("{role}/{case}"), "HELD");
+        }
+    }
+    said.is("failed-start", "ENDED");
+    said.is("curator/settings", "NOT-RUN");
+    let why = &said.words["curator/settings"];
+    assert!(why.contains("private strings"), "{why}");
+    let lines = said.words.keys().filter(|n| n.starts_with("curator/"));
+    assert_eq!(lines.count(), 1, "{}", said.text);
+    assert!(!host.root.join("bin/seen/curator").exists());
 }
 
 #[test]

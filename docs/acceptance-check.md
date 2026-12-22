@@ -32,6 +32,20 @@ The checker is one file for Linux and macOS (Issue 2549). It uses only what bash
 
 Test: [`tests/test_acceptance_bash32_2549.py`](../tests/test_acceptance_bash32_2549.py). On Linux it reads the script's text (shellcheck, and rules of its own for what shellcheck does not name), and runs the checker with stand-ins for macOS's tools and with tools that fail. That sees no difference nobody listed. [`tests/test_acceptance_tool_status_2549.py`](../tests/test_acceptance_tool_status_2549.py) has a tool print all it should and then fail, on a branch that otherwise passes. On macOS it runs the checker with `/bin/bash`, names the version in the log, and in CI asserts that the `bash` every other test of the checker runs is that one.
 
+## Names on a volume that ignores case
+
+git's trees, by which rules 1, 2 and 4 judge, hold a name byte for byte. A volume may find the same file under another case. That was seen on one Mac (macOS 26.7.5, its APFS startup volume), where a file made as `test_a.py` is found as `test_A.py`; other Macs and volumes may differ, so the checker asks the volume it runs on. On that Mac (Intel, bash 3.2.57) the test below passed on the volume itself. That it fails there without this rule, and that pytest loads a `Conftest.py` there, was not seen; the second is read from pytest's source (Issue 2563).
+
+- **A declared path counts only as the tree spells it, on every volume.** `Acceptance-Test: tests/test_A.py` where the tree holds `tests/test_a.py` fails everywhere with `declared path tests/test_A.py does not exist at the test commit`. The folders on the way, a link's target and a Cargo folder's `main.rs` are read the same way: each part of the name is looked up in the commit's trees, not in the file system. A declared test that a base merge renamed by its case alone is refused at head (`declared path <p> is not spelled so in the tree at head <sha>`).
+- **A tree the volume cannot show as it is, is not judged there.** On a volume that ignores case, two paths equal but for case are one file, and a tool finds a `Conftest.py` as `conftest.py` or a `Go.mod` as `go.mod`. A test commit or head that holds such a pair, or a file whose name is a build manifest or lock file (`BUILD_NAMES`) or test infrastructure (`INFRA_NAMES`, `INFRA_PREFIXES`) but for its case, fails there as `the tree of <commit> is not judged on this volume, which ignores case: ...`. Under `--side` that is `ACCEPTANCE: unjudged`, and CI judges. Where case counts, as on Linux, such a file is an ordinary file and nothing changes.
+
+Known limits, each left to CI's Linux job, which judges every head:
+
+- Only ASCII letters are compared without their case. A volume that also takes a non-ASCII letter for an ASCII one could show a tool a name the checker does not know.
+- Only the names of those lists are looked at. Another file that a tool or a test opens by a name in the wrong case (`Go.work`, an imported module) is not.
+
+Test: [`tests/test_acceptance_case_2563.py`](../tests/test_acceptance_case_2563.py). On Linux a stand-in `git` gives the worktrees the second names such a volume would find; it shows the checker's logic, not what macOS does.
+
 ## A failure by construction, approved by the owner
 
 Some pull requests fail `acceptance` by construction: a declared test that had to change after its test commit (#530), a declared Cargo target that ignores a test (#520, #535), a change of this checker (#534). They used to land only by the lift. The owner chose instead a signed approval for exactly that head and failure set ([`docs/design/acceptance-approval.md`](https://github.com/suisya-systems/makiba-records/blob/moved-2026-12-08/docs/design/acceptance-approval.md), option 1, Issue 574). Its build is in five steps (Issues 589 to 593). This checker's part (Issue 589) is below. makibad's ask and record are Issues 590 to 592. The workflow step that hands the approvals to the checker, and the signers file, are the owner's Issue 593 (below, In CI).
@@ -178,6 +192,8 @@ The shard jobs, `tests-py` and `acceptance` take `needs: scope` and `if: ${{ !ca
 | `acceptance` | one step that prints why, then `ACCEPTANCE: fail`, and exits 1; no checkout, no build | the checker on `pull_request`, the judged-at-head step on `merge_group` |
 
 `acceptance` fails at T, and is not skipped, so a head that ran only its declared tests never reads as passed: a skipped job reads as passing to branch protection and as `skipping` to makiba's PR watch. At M the checker could only fail anyway (head is the test commit). The declared tests are judged by `acceptance` when the fix is pushed, and that head, like every head past the test commit, runs in full. Tests: [`tests/test_ci_test_commit_scope.py`](../tests/test_ci_test_commit_scope.py) (the `scope` step and the shortened `tests` step run in temporary repositories) and [`tests/test_ci_merge_group.py`](../tests/test_ci_merge_group.py).
+
+**Only Linux judges a test commit** (Issue 2609). `tests` at T and `acceptance` at the later heads run on Ubuntu, and the `macos` job is skipped at T. So a declared test of behaviour that changes on macOS only passes at the test commit, and the checker refuses the pull request when the fix is pushed. This is to be found at the design: the design says on which system each declared test fails first, and the design reader is asked whether each would fail without the change where CI judges the test commit ([`tests/design_fails_first_2609.rs`](../tests/design_fails_first_2609.rs)).
 
 ## The real base at a pull request
 

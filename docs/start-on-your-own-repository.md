@@ -100,7 +100,7 @@ Choices 2 and 3 ask you less once the repository has the file `.github/trust-pat
 
 ## 5. CI: optional, and the stronger proof
 
-The review of a worker's change by a second reader runs in bubblewrap, so on macOS it cannot start: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI.
+**On macOS the second reader needs a token.** A second reader reviews each worker's change in a sandbox that keeps your files from it. On macOS it is a fresh Claude Code session (codex does not run in that sandbox yet), and the sandbox keeps your keychain, and so your Claude login, from it. Run `claude setup-token`, put the token it prints alone on one line in `~/.config/makiba/reader.token` (beside `person.key`, if you moved that), and run `chmod 600` on the file. Without it no review runs: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI. On Linux the file is not needed.
 
 With CI, `makibad` merges a pull request only when CI passed at its exact head, and its proof is a run apart from the worker.
 
@@ -228,6 +228,6 @@ makiba down
 makiba up
 ```
 
-`makiba down` records the state and ends the workers' terminals; `makiba up` brings the work back. `makiba down --secretary` also ends the secretary, and `--stop-base` the base. To update makiba, run `makiba upgrade` ([installing.md](installing.md), "Update").
+`makiba down` records the state and ends the workers' terminals; `makiba up` brings the work back. `makiba down --secretary` also ends the secretary, and `--stop-base` the base. To update makiba, run `makiba upgrade` ([installing.md](installing.md), "Update"). To go on with your history on another machine, see [moving-to-another-machine.md](moving-to-another-machine.md).
 
 When something seems wrong, run `makiba doctor`. It says, in your language, what is wrong on this machine and how to mend it, also when makibad is not running. It changes nothing.

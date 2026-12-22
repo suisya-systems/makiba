@@ -14,7 +14,7 @@ curl -fsSL -o install.sh https://github.com/suisya-systems/makiba/releases/lates
 
 It installs the latest release as `~/.local/bin/makiba` and prints the version it installed. `--with-base` also installs the herdr-core version which that release pins, as `~/.local/bin/herdr-core` and `~/.local/bin/hc`; you name no version. Each download's sha256 is checked, and neither program is placed if a check fails. Without `--with-base` only makiba is installed. `--prefix DIR` installs in `DIR/bin` instead. If `~/.local/bin` is not in your `PATH`, it says so.
 
-Next: [Start on your own repository](start-on-your-own-repository.md) takes you to your first request.
+Next: [Start on your own repository](start-on-your-own-repository.md) takes you to your first request. If makiba already works for you on another machine, [Moving makiba to another machine](moving-to-another-machine.md) brings its history here: read it before the first `makiba up`.
 
 ### 0.5.0 and older
 

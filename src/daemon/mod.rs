@@ -14,7 +14,7 @@ pub mod auto_merge;
 pub mod auto_refused;
 pub mod behind;
 pub mod belt;
-mod call;
+pub(crate) mod call;
 mod close;
 pub(crate) mod crash;
 pub mod crosscheck;

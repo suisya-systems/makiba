@@ -2112,8 +2112,8 @@ pub fn events_main(after: i64, limit: Option<u32>, task: Option<&str>, as_json: 
     ExitCode::SUCCESS
 }
 
-/// What no output of the read surface shows: the person key and the merge gate's key, as their
-/// files hold them, the approval key and each of its lines (Issue 590), and every run of 64 hex characters that is a key whose SHA-256 `agents`
+/// What no output of the read surface shows: the person key, the merge gate's key, the operator
+/// key and the Claude reader's token (Issue 1748), as their files hold them, the approval key and each of its lines (Issue 590), and every run of 64 hex characters that is a key whose SHA-256 `agents`
 /// stores. Each becomes `<key>`.
 pub(crate) struct Mask {
     literals: Vec<String>,
@@ -2126,6 +2126,7 @@ impl Mask {
             crate::cli::person_key_path(),
             crate::cli::gate_key_path(),
             crate::cli::operator_key_path(),
+            crate::cli::reader_token_path(),
         ]
         .iter()
         .filter_map(|f| std::fs::read_to_string(f).ok())

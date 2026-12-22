@@ -25,6 +25,10 @@
 //! run's own `config`, and `private_strings::read_for`). Every refusal makiba prints for these
 //! hooks passes through `private_strings::redact`.
 //!
+//! `pre-commit` and `pre-applypatch` also refuse a file that was in conflict and still holds git's
+//! conflict marks (Issue 2608, step S-27; see `conflict_marks`): the push would refuse the branch,
+//! and a later commit does not take the marks out of the history.
+//!
 //! When the message is clean, `commit-msg` also checks a test commit before it is made (Issue
 //! 322, line L-K9; see `test_commit`): an `Acceptance-Test` line git does not read as a trailer, a
 //! declared path the commit does not change, or a declared test that starts makibad directly.
@@ -50,7 +54,7 @@ use super::Refusal;
 use super::private_strings::{self, Kind, Known, Tally};
 use crate::base::process;
 use regex::bytes::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -150,6 +154,9 @@ const LINE: crate::lines::Id = crate::lines::L_K12;
 
 /// The line the private-string checks hold (Issue 2052).
 const PRIVATE_LINE: crate::lines::Id = crate::lines::L_K14;
+
+/// The line the check for leftover conflict marks serves (Issue 2608): no file tool wrote them.
+const MARKS_LINE: crate::lines::Id = crate::lines::S_27;
 
 /// The environment variable the scanner script sets on its first makiba call of a hook, before
 /// the project's hook runs (Issue 2052): `first`.
@@ -453,6 +460,322 @@ fn private_staged(list: &[Known]) -> Result<(), Refusal> {
     }
 }
 
+/// The object `rev` names, asked with `git rev-parse -q --verify`; none when it names nothing.
+fn object(rev: &str) -> Result<Option<String>, String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "-q", "--verify", "--end-of-options", rev])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        )),
+        Some(1) => Ok(None),
+        _ => Err(format!(
+            "git rev-parse failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
+}
+
+/// The blob of `path` in `HEAD`; none before a first commit, or when `HEAD` has no file there.
+fn blob_at_head(path: &str) -> Result<Option<String>, String> {
+    if head_commit().is_none() {
+        return Ok(None);
+    }
+    // `<mode> <type> <oid>` TAB `<path>` NUL.
+    let raw = git(&[
+        "--literal-pathspecs",
+        "ls-tree",
+        "-z",
+        "--full-tree",
+        "HEAD",
+        "--",
+        path,
+    ])?;
+    let raw = String::from_utf8_lossy(&raw);
+    let mut words = raw.split(['\t', ' ']).skip(1);
+    Ok(match (words.next(), words.next()) {
+        (Some("blob"), Some(oid)) => Some(oid.to_string()),
+        _ => None,
+    })
+}
+
+/// Each path git's index records as having been in conflict and staged since, with the blobs that
+/// were in conflict there by stage (1 the base, 2 ours, 3 theirs): its resolve-undo entries,
+/// `<mode> <oid> <stage>` TAB `<path>` NUL.
+fn were_in_conflict() -> Result<HashMap<String, HashMap<String, String>>, String> {
+    let mut out: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let raw = git(&["ls-files", "--resolve-undo", "--full-name", "-z"])?;
+    for entry in raw.split(|&b| b == 0).filter(|f| !f.is_empty()) {
+        let entry = String::from_utf8_lossy(entry);
+        let Some((meta, path)) = entry.split_once('\t') else {
+            return Err("cannot read git ls-files --resolve-undo".into());
+        };
+        let [mode, oid, stage] = meta.split(' ').collect::<Vec<_>>()[..] else {
+            return Err("cannot read git ls-files --resolve-undo".into());
+        };
+        let stages = out.entry(path.to_string()).or_default();
+        // A submodule's commit is no blob.
+        if mode != "160000" {
+            stages.insert(stage.to_string(), oid.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// `git` with the arguments `args` and `index` as its index.
+fn git_with_index(index: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("git")
+        .args(args)
+        .env("GIT_INDEX_FILE", index)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.first().unwrap_or(&""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// How long git makes the conflict marks of each of `paths`: its `conflict-marker-size` attribute,
+/// and 7 where that is not a number above 0, as git's merge reads it. Both by the worktree's
+/// `.gitattributes` as they are now and by `HEAD`'s, which are what git read when it met the
+/// conflict: the resolution may have changed them. `HEAD`'s are read through an index of its files
+/// that stands in the run's git folder for the two calls alone.
+fn mark_sizes(paths: &[&str]) -> Result<HashMap<String, Vec<usize>>, String> {
+    let read = |cached: &[&'static str]| -> Vec<&str> {
+        let mut args = vec!["check-attr", "-z"];
+        args.extend(cached);
+        args.extend(["conflict-marker-size", "--"]);
+        args.extend(paths);
+        args
+    };
+    let mut raws = vec![git(&read(&[]))?];
+    if head_commit().is_some() {
+        let name = format!("makiba-head-index-{}", std::process::id());
+        let index = git(&["rev-parse", "--path-format=absolute", "--git-path", &name])?;
+        let index = PathBuf::from(String::from_utf8_lossy(&index).trim_end());
+        let at_head = git_with_index(&index, &["read-tree", "HEAD"])
+            .and_then(|_| git_with_index(&index, &read(&["--cached"])));
+        let _ = std::fs::remove_file(&index);
+        raws.push(at_head?);
+    }
+    let mut out: HashMap<String, Vec<usize>> = HashMap::new();
+    for raw in &raws {
+        // `<path>` NUL `<attribute>` NUL `<value>` NUL, for each path.
+        let fields: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
+        for entry in fields.chunks_exact(3) {
+            let size = String::from_utf8_lossy(entry[2]).parse().unwrap_or(0);
+            out.entry(String::from_utf8_lossy(entry[0]).into_owned())
+                .or_default()
+                .push(if size == 0 { 7 } else { size });
+        }
+    }
+    Ok(out)
+}
+
+/// The lines of `bytes` shaped like a conflict mark git writes, each with its 1-based number. For
+/// a size of `sizes`: that many or more of `<`, `>` or `|` and then a space or the line's end, or
+/// a line of exactly that many `=`, and with `nested` (a merge of renamed files, whose marks git
+/// makes one longer) of one more too. git's own check (`git diff --check`) is not used: with git
+/// 2.43 it passes over a file holding a NUL byte or whose `diff` attribute is unset, and over
+/// marks longer than the size.
+fn marks<'a>(bytes: &'a [u8], sizes: &[usize], nested: bool) -> Vec<(usize, &'a [u8])> {
+    let shaped = |l: &[u8]| {
+        let Some(&c) = l.first() else { return false };
+        let run = l.iter().take_while(|&&b| b == c).count();
+        sizes.iter().any(|&size| match c {
+            b'<' | b'>' | b'|' => run >= size && matches!(l.get(run), None | Some(b' ')),
+            b'=' => run == l.len() && (run == size || nested && run == size + 1),
+            _ => false,
+        })
+    };
+    lines(bytes)
+        .enumerate()
+        .filter(|(_, l)| shaped(l))
+        .map(|(i, l)| (i + 1, l))
+        .collect()
+}
+
+/// The lines of `bytes`, without their ends.
+fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+}
+
+/// A path that was in conflict, and what a file resolved from it is compared with.
+struct Conflict {
+    path: String,
+    sizes: Vec<usize>,
+    /// Only one blob was in conflict here, as where both sides renamed the file: git recorded its
+    /// own merge, whose marks are one longer.
+    nested: bool,
+    /// `HEAD`'s file, the base, ours and theirs, as far as there are such.
+    sides: [Option<Vec<u8>>; 4],
+}
+
+impl Conflict {
+    /// The first line of `new` that is a mark the sides do not explain. The same line as often as
+    /// `HEAD`'s file or a side holds it, or as both sides together add it to the base, was not
+    /// left by the conflict; one more was. In git's own merge its longer marks explain nothing.
+    fn first_mark_left(&self, new: &[u8]) -> Option<usize> {
+        let mut counts: [HashMap<&[u8], usize>; 4] = Default::default();
+        for (i, side) in self.sides.iter().enumerate() {
+            let side = side.as_deref().unwrap_or_default();
+            for (_, l) in marks(side, &self.sizes, self.nested) {
+                let run = l.iter().take_while(|&&b| b == l[0]).count();
+                if i > 0 && self.nested && self.sizes.iter().any(|s| run == s + 1) {
+                    continue;
+                }
+                *counts[i].entry(l).or_default() += 1;
+            }
+        }
+        let mut seen: HashMap<&[u8], usize> = HashMap::new();
+        marks(new, &self.sizes, self.nested)
+            .into_iter()
+            .find(|(_, l)| {
+                let [head, base, ours, theirs] =
+                    [0, 1, 2, 3].map(|i| counts[i].get(l).copied().unwrap_or(0));
+                let n = seen.entry(l).or_default();
+                *n += 1;
+                *n > head
+                    .max(ours)
+                    .max(theirs)
+                    .max((ours + theirs).saturating_sub(base))
+            })
+            .map(|(line, _)| line)
+    }
+
+    /// Whether `new`, at another path, is this file moved with its marks. git writes both sides of
+    /// a conflict into the file, so `new` holds more than half of the lines of each side, and more
+    /// than half of those that side holds and the other does not: lines both hold may stand in any
+    /// file. Of git's own merge (`nested`) it holds every line. Blank lines and marks are left
+    /// out, and each line counts once. Where git had no two sides to write, as when one deleted
+    /// the file, it left no marks.
+    fn moved_to(&self, new: &[u8]) -> bool {
+        let text = |bytes| -> HashSet<&[u8]> {
+            let marks = marks(bytes, &self.sizes, self.nested);
+            let marks: HashSet<&[u8]> = marks.into_iter().map(|(_, l)| l).collect();
+            lines(bytes)
+                .filter(|l| !l.trim_ascii().is_empty() && !marks.contains(l))
+                .collect()
+        };
+        let sides: Vec<HashSet<&[u8]>> = self.sides[2..]
+            .iter()
+            .flatten()
+            .map(|side| text(side))
+            .collect();
+        let new = text(new);
+        let mostly = |of: &HashSet<&[u8]>| of.intersection(&new).count() * 2 > of.len();
+        match &sides[..] {
+            [merged] if self.nested => !merged.is_empty() && merged.is_subset(&new),
+            [ours, theirs] => {
+                let own = [ours - theirs, theirs - ours];
+                if ours == theirs {
+                    // They differ in order alone: git wrote every line, and so must `new` hold.
+                    return !ours.is_empty() && ours.is_subset(&new);
+                }
+                mostly(ours)
+                    && mostly(theirs)
+                    && own.iter().all(|side| side.is_empty() || mostly(side))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Issue 2608: no `staged` file that was in conflict still holds git's conflict marks (see
+/// `Conflict::first_mark_left`). A path that was in conflict and is no longer in the index may
+/// have been moved, so the other staged files are looked at for it too. git keeps its record of a
+/// conflict after the commit that ends it, until a merge or a checkout makes the index again; it
+/// is read then too, since a squash merge or `cherry-pick -n` leaves no sign of a step in progress.
+fn conflict_marks(staged: &[(String, String)]) -> Result<(), Refusal> {
+    let cannot = |why: String| Refusal::new(MARKS_LINE, "the staged files", why);
+    let blob = |oid: &str| git(&["cat-file", "blob", oid]).map_err(cannot);
+    let recorded = were_in_conflict().map_err(cannot)?;
+    let mut paths: Vec<&str> = Vec::new();
+    let mut gone: HashSet<&str> = HashSet::new();
+    for path in recorded.keys() {
+        if staged.iter().any(|(p, _)| p == path) {
+            paths.push(path);
+        } else if object(&format!(":0:{path}")).map_err(cannot)?.is_none() {
+            paths.push(path);
+            gone.insert(path);
+        }
+    }
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut sizes = mark_sizes(&paths).map_err(cannot)?;
+    let mut conflicts: Vec<Conflict> = Vec::new();
+    for path in paths {
+        let stages = &recorded[path];
+        let in_head = blob_at_head(path).map_err(cannot)?;
+        let mut sides: [Option<Vec<u8>>; 4] = Default::default();
+        for (i, oid) in [
+            in_head.as_ref(),
+            stages.get("1"),
+            stages.get("2"),
+            stages.get("3"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sides[i] = oid.map(|oid| blob(oid)).transpose()?;
+        }
+        conflicts.push(Conflict {
+            path: path.to_string(),
+            sizes: sizes
+                .remove(path)
+                .ok_or_else(|| cannot(format!("git check-attr did not name {path}")))?,
+            nested: stages.len() == 1,
+            sides,
+        });
+    }
+    let mut held = Vec::new();
+    for (path, oid) in staged {
+        let here = conflicts.iter().find(|c| c.path == *path);
+        if here.is_none() && gone.is_empty() {
+            continue;
+        }
+        let new = blob(oid)?;
+        let line = match here {
+            Some(conflict) => conflict.first_mark_left(&new),
+            None => conflicts
+                .iter()
+                .filter(|c| gone.contains(c.path.as_str()))
+                .filter_map(|c| c.first_mark_left(&new).filter(|_| c.moved_to(&new)))
+                .min(),
+        };
+        if let Some(line) = line {
+            held.push(format!("{path}, line {line}"));
+        }
+    }
+    if held.is_empty() {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        MARKS_LINE,
+        held[0].clone(),
+        format!(
+            "a file that was in conflict still holds git's conflict marks ({}), and a later commit \
+             does not take them out of the history: write each file named here whole with the \
+             Write tool (a Codex worker: with apply_patch), see that the write was accepted, then \
+             git add it and commit again. Only where that conflict was resolved and committed \
+             before, and these marks are meant to be there, make git forget it first: git \
+             update-index --clear-resolve-undo",
+            held.join("; ")
+        ),
+    ))
+}
+
 /// `pre-merge-commit`'s first call: record `HEAD` and the index's tree, which is the automatic
 /// merge's tree (git wrote it before this hook), for `commit-msg`.
 fn record_merge() -> Result<(), Refusal> {
@@ -560,10 +883,11 @@ fn check(name: &str, args: &[String], list: &[Known]) -> Result<(), Refusal> {
             remove_record(&record_path().map_err(cannot)?).map_err(cannot)?;
         }
         let mut found = None;
-        for (path, oid) in staged().map_err(cannot)? {
-            let bytes = git(&["cat-file", "blob", &oid]).map_err(cannot)?;
+        let staged = staged().map_err(cannot)?;
+        for (path, oid) in &staged {
+            let bytes = git(&["cat-file", "blob", oid]).map_err(cannot)?;
             if let Some((shape, line)) = find(&bytes) {
-                found = Some((path, shape, line));
+                found = Some((path.clone(), shape, line));
                 break;
             }
         }
@@ -572,8 +896,11 @@ fn check(name: &str, args: &[String], list: &[Known]) -> Result<(), Refusal> {
                 if std::env::var(PASS_ENV).as_deref() == Ok("first") {
                     record_merge()?;
                 }
-            } else if !list.is_empty() {
-                private_staged(list)?;
+            } else {
+                if !list.is_empty() {
+                    private_staged(list)?;
+                }
+                conflict_marks(&staged)?;
             }
         }
         found

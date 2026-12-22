@@ -115,8 +115,8 @@ fn absolute_unless_home(ps: Vec<PathBuf>) -> std::result::Result<Vec<PathBuf>, S
 }
 
 /// The folders, then the files, makibad denies a launch of `role` for read and write, beside the
-/// role's own settings: the base's, the keys where they are now (`MAKIBA_PERSON_KEY` may move
-/// them), `state_db` with SQLite's side files, which hold the same rows, and for a role other than
+/// role's own settings: the base's, the keys and the Claude reader's token (Issue 1748) where they
+/// are now (`MAKIBA_PERSON_KEY` may move them), `state_db` with SQLite's side files, which hold the same rows, and for a role other than
 /// the secretary the person's git credentials (Issue 140, line L-K2).
 fn runtime_denies(
     role: Role,
@@ -146,6 +146,7 @@ fn runtime_denies(
                 crate::cli::gate_key_path(),
                 crate::cli::approval_key_path(),
                 crate::cli::operator_key_path(),
+                crate::cli::reader_token_path(),
                 PathBuf::from(&state_db),
                 PathBuf::from(format!("{state_db}-wal")),
                 PathBuf::from(format!("{state_db}-shm")),

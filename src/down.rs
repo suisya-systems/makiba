@@ -106,6 +106,7 @@ pub fn suspend(w: &StateWriter) -> Result<Vec<String>> {
 pub fn run(dir: &Path, base: &dyn Base, opts: Options) -> std::result::Result<Summary, String> {
     let org = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let org = org.to_string_lossy().into_owned();
+    crate::move_org::hold_shared(dir).map_err(|(_, e)| e)?;
     let w = StateWriter::open(&dir.join("state.db")).map_err(|e| e.to_string())?;
     let suspended = suspend(&w).map_err(|e| e.to_string())?;
     if opts.secretary {
@@ -191,6 +192,10 @@ pub fn main(args: &[String]) -> ExitCode {
         );
     }
     let dir = crate::daemon::state_dir();
+    // Issue 2614: no `makiba move` reads the ledger while this writes it.
+    if let Err((kind, e)) = crate::move_org::hold_shared(&dir) {
+        return fail(kind, e);
+    }
     match stop_daemon(&dir) {
         Ok(true) => println!("makibad: stopped"),
         Ok(false) => println!("makibad: not running"),
