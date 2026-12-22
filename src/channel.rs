@@ -27,7 +27,7 @@
 //!
 //! The ledger stays with `daemon::delivery`: this module carries already-wrapped text and never
 //! reads or marks a message. Which agent a request is for comes from the token only (`Hub::new`
-//! takes the function the door supplies); the token travels in the launch arguments.
+//! takes the function the door supplies); the server reads the token from the launch's door file.
 
 use crate::daemon::delivery::Channel;
 use serde_json::{Value, json};
@@ -582,18 +582,30 @@ fn arg(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
-/// The environment variable the channel server takes its token from (Issue 2509): the agent's
-/// MCP configuration sets it, so the token is never an argument.
-pub const TOKEN_ENV: &str = "MAKIBA_DOOR_TOKEN";
+/// The environment variable a session launched before Issue 2604 has the token in.
+const TOKEN_ENV: &str = "MAKIBA_DOOR_TOKEN";
 
-/// `makiba channel --door <host:port>` with the token in `MAKIBA_DOOR_TOKEN`: MCP on standard
-/// input and output. `--token <token>` is still taken, for a session launched by a makibad from
-/// before Issue 2509 whose program starts this server again; makibad no longer writes it.
+/// `makiba channel --door <host:port> --door-file <path>`: MCP on standard input and output. The
+/// token is read from the launch's door file (`agents::door_config_path`), so neither the arguments
+/// nor the environment of this process, which macOS shows to the user's other processes, hold it
+/// (Issue 2604). Without `--door-file`, `--token <token>` (from before Issue 2509) and
+/// `MAKIBA_DOOR_TOKEN` are still taken, for a session launched earlier whose program starts this
+/// server again; makibad no longer writes either.
 pub fn main(args: &[String]) -> ExitCode {
-    let token =
-        arg(args, "--token").or_else(|| std::env::var(TOKEN_ENV).ok().filter(|t| !t.is_empty()));
+    let token = match arg(args, "--door-file") {
+        Some(file) => match crate::agents::door_token(std::path::Path::new(&file)) {
+            Ok(token) => Some(token),
+            Err(e) => {
+                eprintln!("makiba channel: cannot take the token from the door file {file}: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => {
+            arg(args, "--token").or_else(|| std::env::var(TOKEN_ENV).ok().filter(|t| !t.is_empty()))
+        }
+    };
     let (Some(door), Some(token)) = (arg(args, "--door"), token) else {
-        eprintln!("usage: makiba channel --door <host:port>, with the token in {TOKEN_ENV}");
+        eprintln!("usage: makiba channel --door <host:port> --door-file <path>");
         return ExitCode::from(2);
     };
     let out = Arc::new(Out(Mutex::new(std::io::stdout())));

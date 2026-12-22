@@ -1,8 +1,7 @@
 //! Issue 2509: a door token never appears on a process's command line. The `claude_code` agent
-//! is given its MCP configuration as a file only its owner reads, and its channel server takes
-//! the token from the environment that configuration sets, so neither `claude` nor
-//! `makiba channel` carries the token as an argument; every agent's settings deny the folder of
-//! those files.
+//! is given its MCP configuration as a file only its owner reads, and its channel server reads
+//! the token from that file (Issue 2604), so neither `claude` nor `makiba channel` carries the
+//! token as an argument; every agent's settings deny the folder of those files.
 
 use makiba::agents::claude_code::ClaudeCode;
 use makiba::agents::{Agent, AgentLaunch, DoorAccess, Role};
