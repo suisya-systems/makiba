@@ -2075,6 +2075,11 @@ pub struct Verdict {
     /// Issue 1447: the refusal is condition (a)'s protected paths changed after the test commit
     /// (`evaluate_designed`); the door asks the person to merge the head by hand.
     pub protected_path: bool,
+    /// Issue 2657: the refusal is that a workflow run or a check at head has not finished
+    /// (`evaluate_failed`). The door asks nobody about it yet, and makibad asks again. It stays
+    /// when the door finds that the ledger changed while the gate ran (`ask_again`): that refusal
+    /// too is answered by asking again.
+    pub ci_unfinished: bool,
     /// Issue 1103: a `no_manifest` pull request that lands under `acceptance` without a failing
     /// test: `test_only`, or `refactor_only` (declared and checked by the passed diff review of
     /// the head). Set by the door; `None` on every other path.
@@ -4929,6 +4934,18 @@ fn own_change(repo: &Path, msha: &str, base: &str, head: &str, path: &str) -> Re
     Ok(pm != ph && !base_brought(path, entries, &bases))
 }
 
+/// Whether the check `e` of a head's surface (`Ci::head_surface`) has not finished.
+fn unfinished_check(e: &Value) -> bool {
+    super::prwatch::bucket(e) == "pending"
+}
+
+/// Issue 2657: whether every workflow run and check of `head` has finished, as `evaluate_failed`
+/// reads them; `None` when GitHub could not be read.
+pub(super) fn ci_finished(program: &str, slug: &str, head: &str) -> Option<bool> {
+    let (surface, going) = Ci::new(program).head_surface(slug, head).ok()?;
+    Some(!going && !surface.iter().any(unfinished_check))
+}
+
 /// The gate for a head whose repository's acceptance check failed (Issue 591,
 /// docs/design/acceptance-approval.md 4.4 (1)): it allows only when that check is the one thing
 /// that failed at head, nothing under `.github/` differs from the base, and the failed job's log
@@ -4960,22 +4977,30 @@ pub fn evaluate_failed(
     let h12 = &head[..head.len().min(12)];
     let (surface, going) = ci.head_surface(slug, head)?;
     if going {
+        v.ci_unfinished = true;
         return reject(format!(
             "a workflow run at head {h12} has not finished: ask again once CI has finished"
         ));
     }
-    let mut failed = 0;
-    for e in &surface {
-        let name = e["name"]
+    let name_of = |e: &Value| {
+        e["name"]
             .as_str()
             .or(e["context"].as_str())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_string()
+    };
+    // Issue 2657: before any check that failed, whatever the order GitHub lists them in.
+    if let Some(e) = surface.iter().find(|e| unfinished_check(e)) {
+        v.ci_unfinished = true;
+        return reject(format!(
+            "the check {:?} at head {h12} has not finished: ask again once CI has finished",
+            name_of(e)
+        ));
+    }
+    let mut failed = 0;
+    for e in &surface {
+        let name = name_of(e);
         match (name == check, super::prwatch::bucket(e)) {
-            (_, "pending") => {
-                return reject(format!(
-                    "the check {name:?} at head {h12} has not finished: ask again once CI has finished"
-                ));
-            }
             (true, "fail") => failed += 1,
             (true, _) => {
                 return reject(format!(

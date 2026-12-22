@@ -196,14 +196,13 @@ The base's command and the Read tool on the person key were refused too, by a pe
 What is open. The words in code are the keys of the table in `src/lines.rs`, which `makiba doctor` reads on a Mac:
 
 - `user_temp` (weaker): the per-user temporary and cache folders can be read and listed. By documentation, programs keep their caches there; on Linux the counterpart `~/.cache` lies in the home, which is denied.
-- `volumes` (weaker): `/Volumes`, where other disks are mounted, can be listed. Its Linux counterpart `/mnt` is denied as a whole. Reading a file on another disk was not tried; no setting denies it.
+- `volumes` (not measured): whether `/Volumes`, where other disks are mounted, is closed. In those runs it could be listed; reading a file on another disk was not tried. Since then makiba denies it as a whole (#2617), as it denies `/mnt` on Linux, and no run has tried that deny. As under `/mnt`, only the reading by shell commands is reopened for a launch's own places there, so a launch that must write there is not supported.
 - `failed_start` (weaker): when its sandbox cannot start, the agent program goes on, although the settings ask it to end (`failIfUnavailable`); on Linux it ended. Its shell command was refused for want of a sandbox and did not run. This was asked on that one Mac, with a worker's settings and in one way: the system was made to refuse the start of `/usr/bin/sandbox-exec`. It bears on L-K7, which `failIfUnavailable` holds; since no command ran, no other line lost its holder by it. So makiba asks itself, on every Mac: `makiba up` and the two upgrades before they start or stop anything, and makibad before each launch, start a sandbox that allows everything and runs nothing (`/usr/bin/sandbox-exec`), and refuse when it does not start (#2616). This does not ask whether the agent program's own sandbox profile starts, and makibad asks from its own process, not from the base's terminal. A sandbox that fails only there, or only after the launch, is not seen, and then the agent goes on as measured above. The refusal rests on tests with a stand-in program; it was not measured on a person's Mac.
 - `launchd` (not measured): whether a process started through `launchctl` leaves the sandbox. No such process came to run: `launchctl` ended with exit 1 inside, while the same job ran when submitted from outside any sandbox. It ended with exit 1 also in the control, a sandbox that allows everything, so the run does not tell whether the settings refuse it; why it fails there is not known (#2637).
 - `gh_keychain` (not measured): whether the GitHub CLI's sign-in in the keychain can be read. That Mac held none.
+- `check_inputs` (not measured): whether the shell commands of a code run can write what the git hooks and makibad's push read: the clone's git configuration and that of the run's own repository (L-K3), the hook folder (L-K12) and the list of private strings (L-K14). The settings of a code run deny these writes, and the probe tries them (#2631); no run on a Mac has.
 
 Bearing on no line of the table either: it is not known whether a deny of its own on `/System/Volumes/Data` would work; makiba sets none, since the home was refused by that path without one.
-
-The sandbox also has a part in three lines that the table does not give. L-K3, L-K12 and L-K14 rest on git hooks and makibad's push, and the sandbox denies a worker's commands writing what those read: the clone's git configuration, the hook folder and the list of private strings. None of these writes was tried on macOS, so whether that part holds there is not measured, and a process that left the sandbox (`launchd`) would not be held by it either.
 
 A line is held only when nothing open bears on it:
 
@@ -211,10 +210,13 @@ A line is held only when nothing open bears on it:
 | --- | --- | --- |
 | L-K1 | weaker | `user_temp`, `volumes`, `launchd`, `gh_keychain` |
 | L-K2 | not measured | `launchd`, `gh_keychain` |
+| L-K3 | not measured | `launchd`, `check_inputs` |
 | L-K4 | not measured | `launchd` |
 | L-K5 | not measured | `launchd` |
 | L-K6 | not measured | `launchd` |
 | L-K7 | weaker | `failed_start`, `launchd` |
+| L-K12 | not measured | `launchd`, `check_inputs` |
+| L-K14 | not measured | `launchd`, `check_inputs` |
 | L-K15 | not measured | `launchd` |
 | L-N1 | not measured | `launchd` |
 | L-N2 | not measured | `launchd` |
@@ -237,7 +239,7 @@ A line is held only when nothing open bears on it:
 - **The agent program's shared temporary folder** from outside the sandbox: not measured (#243).
 - **The agent program's sign-in file** as seen from a worker's command: not measured.
 - **The codex reader's outside tool servers, beyond the entry of 2026-12-22 above (#2649).** Not measured: any codex but 0.178.0, and macOS, where codex is not started as a reader yet. That an account's plugin can bring a tool server is from codex's documentation; none was seen to come up. In 0.179.0 on a Mac, before #2649, codex's log named `codex_apps` as a server it could not reach.
-- **The sandbox of the declared tests on macOS (#2533).** Not measured on any Mac as makibad writes it. One of its rules was, added to the second reader's rules, on one Intel Mac (macOS 26.7.5), not on Apple silicon: with `(deny process-info* (target others))` at the end, reading another process's arguments and environment was refused ("Operation not permitted"), and without it both were shown. Denying `kern.proc` or every sysctl, `mach-priv-task-port` or `system-info` did not refuse it there (#2605). The rest is from documentation and from the second reader's entry above. `tests/acceptance_seatbelt_2533.rs` tries the acts in the real sandbox when it is run on a Mac.
+- **The sandbox of the declared tests on Apple silicon (#2533, #2659).** Measured on one Intel Mac only (i9-9880H, macOS 26.7.5). There, in makibad's own profile, a declared Python test was refused decoys of the home's credentials, the makiba keys and `state.db`, the lists of the home and of the state folder, a write outside its run's folder, a port of the machine, and the arguments of a process outside, each of which worked outside; and a Rust, a Python and a Node fix were judged. The installs that were used, and those not tried, are in [`docs/acceptance-check.md`](acceptance-check.md). For that python3 the profile shows the size, owner and times of the folders `/Library` and `/Library/Developer`, not what is in them; and it shows a node reached through a link with its own install folder, less what is credential-named there. One rule was measured apart, added to the second reader's rules: with `(deny process-info* (target others))` at the end, reading another process's arguments and environment was refused ("Operation not permitted"), and without it both were shown. Denying `kern.proc` or every sysctl, `mach-priv-task-port` or `system-info` did not refuse it there (#2605). The rest is from documentation and from the second reader's entry above. `tests/acceptance_seatbelt_2533.rs` tries the acts in the real sandbox when it is run on a Mac.
 
 ## 5. Known holes
 

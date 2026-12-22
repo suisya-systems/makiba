@@ -1034,9 +1034,9 @@ impl Prepare {
         Ok(dir)
     }
 
-    /// Issue 1995: deny the home folder and `/mnt` to the launch whose settings file is `file`,
-    /// and reopen its own places and the build tools under home (`read_scope::allowed`). An
-    /// entry that would reopen another deny is left out and printed. No home folder: refused.
+    /// Issue 1995: deny the home folder and `/mnt` (on macOS `/Volumes`: `read_scope::MOUNT_ROOT`)
+    /// to the launch whose settings file is `file`, and reopen its own places and the build tools
+    /// under home (`read_scope::allowed`). An entry that would reopen another deny is left out and printed. No home folder: refused.
     /// Issue 1996: a worker's build tools are its project's (`project_tools`); the curator's are
     /// every `TOOLS` entry present.
     #[allow(clippy::too_many_arguments)]
@@ -1151,6 +1151,16 @@ impl Prepare {
                 entry.display(),
                 met.display()
             );
+        }
+        // Issue 2651: the absolute path, never one built from TMPDIR: a sandboxed command's TMPDIR
+        // can be another folder than the launch's (Issue 2663).
+        match read_scope::rustup_home(&home, tmp, &scope.kept) {
+            Ok(Some(dir)) => agents::set_env(file, "RUSTUP_HOME", &dir.display().to_string())
+                .map_err(|e| e.to_string())?,
+            Ok(None) => {}
+            Err(e) => eprintln!(
+                "makibad: read scope: no rustup home of links was made, so cargo does not run through rustup's shim in this launch: {e}"
+            ),
         }
         Ok(())
     }
@@ -1359,13 +1369,13 @@ impl Prepare {
         Ok(())
     }
 
-    /// Issue 2032: deny the home folder and `/mnt` to the secretary's Bash, as Issue 1995 does for
-    /// a worker, and reopen only its places: its folder `workplace`, temporary folder `tmp`,
+    /// Issue 2032: deny the home folder and `MOUNT_ROOT` to the secretary's Bash, as Issue 1995
+    /// does for a worker, and reopen only its places: its folder `workplace`, temporary folder `tmp`,
     /// memory folder and the attachments; makiba's share, workers, docs and knowledge folders; the
     /// repositories folder as a whole (a project registered during the session is read at once);
     /// the GitHub CLI's configuration; Claude Code's shell snapshots and this conversation's
     /// folder; the build tools; and the paths the person named (`named`). A named path is a grant,
-    /// not one of makiba's places: it is left out under `/mnt` as a tool is, and when it has a
+    /// not one of makiba's places: it is left out under `MOUNT_ROOT` as a tool is, and when it has a
     /// credential-named part or lies in a place no read list reaches (`secretary_reads::checked`,
     /// Issue 2101). Every entry that holds a character the sandbox reads as a pattern
     /// (`read_scope::plain`, Issue 2117), as spelled or resolved, is left out,
@@ -1434,7 +1444,7 @@ impl Prepare {
         for (spelling, why) in &reach.left {
             eprintln!("makibad: read scope: {spelling} left out: {why}");
         }
-        // Build tools and named paths: neither may lie under `/mnt`.
+        // Build tools and named paths: neither may lie under `MOUNT_ROOT`.
         let (own, own_wild): (Vec<PathBuf>, Vec<PathBuf>) = own.into_iter().partition(|p| !wild(p));
         let (mut others, others_wild): (Vec<PathBuf>, Vec<PathBuf>) =
             reach.kept.into_iter().partition(|p| !wild(p));

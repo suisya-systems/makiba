@@ -2089,13 +2089,35 @@ pub const ENTRIES: &[Entry] = &[
     },
 ];
 
-/// The lines and steps that Issue 2600 asks of the agents' sandbox: of these [`on_mac`] says whether
-/// they hold on macOS as on Linux. Not every line the sandbox has a part in: L-K3, L-K12 and L-K14
-/// rest on git hooks and the push, and the sandbox denies a worker's commands writing what those
-/// read (git's configuration, the hook folder, the list of private strings). No run on a Mac tried
-/// those writes; docs/threat-model.md says so.
+/// The lines and steps the agents' sandbox has a part in holding: of these [`on_mac`] says whether
+/// they hold on macOS as on Linux. They are those of Issue 2600, and L-K3, L-K12 and L-K14, whose
+/// git hooks and push read what the sandbox denies a worker's commands writing (git's
+/// configuration, the hook folder, the list of private strings). A line with a holder that reads
+/// the sandbox's lists is here or in [`SANDBOX_NOT_HOLDING`] (tests/sandbox_holders_2631.rs).
 pub const SANDBOXED: &[Id] = &[
-    L_K1, L_K2, L_K4, L_K5, L_K6, L_K7, L_K15, L_N1, L_N2, L_N8, L_N9, S_11, S_17, S_24,
+    L_K1, L_K2, L_K3, L_K4, L_K5, L_K6, L_K7, L_K12, L_K14, L_K15, L_N1, L_N2, L_N8, L_N9, S_11,
+    S_17, S_24,
+];
+
+/// The lines and steps with a holder that reads the sandbox's lists and that the sandbox does not
+/// hold, each with why.
+pub const SANDBOX_NOT_HOLDING: &[(Id, &str)] = &[
+    (
+        L_K10,
+        "makibad counts the reviews; the lists its holders' files read are the second reader's own sandbox and another line's",
+    ),
+    (
+        L_K11,
+        "a hook refuses input it cannot read; the sandbox plays no part",
+    ),
+    (
+        S_4,
+        "makibad counts the design rounds; the list its holder's file reads is the second reader's own sandbox",
+    ),
+    (
+        S_10,
+        "makibad asks for the diff review; the list its holder's file reads is the second reader's own sandbox",
+    ),
 ];
 
 /// The Mac on which `scripts/probes/agent-sandbox-reach.py` ran, last for a worker, the secretary
@@ -2141,10 +2163,11 @@ pub const MAC_GAPS: &[MacGap] = &[
         state: OnMac::Weaker,
         lines: &[L_K1, S_24],
     },
-    // The Linux counterpart, /mnt, is denied as a whole.
+    // An agent could list it in MAC_RUN. It is denied since (Issue 2617), as /mnt is on Linux, and
+    // no run has tried that deny.
     MacGap {
         key: "volumes",
-        state: OnMac::Weaker,
+        state: OnMac::NotMeasured,
         lines: &[L_K1, S_24],
     },
     // `failIfUnavailable`, a holder of L-K7, ended the agent on Linux and did not there. The agent's
@@ -2159,6 +2182,12 @@ pub const MAC_GAPS: &[MacGap] = &[
         key: "launchd",
         state: OnMac::NotMeasured,
         lines: SANDBOXED,
+    },
+    // The probe tries these writes (Issue 2631); no run on a Mac has answered them.
+    MacGap {
+        key: "check_inputs",
+        state: OnMac::NotMeasured,
+        lines: &[L_K3, L_K12, L_K14],
     },
     MacGap {
         key: "gh_keychain",
