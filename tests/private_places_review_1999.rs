@@ -24,13 +24,21 @@ const PERSON_KEY: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a
 
 const FINDINGS: &str = "FINDINGS: blocker=0 major=0 minor=0";
 
+/// Where this system mounts other disks, and its two deny rules (macOS: Issue 2617). Spelled here,
+/// not taken from the code.
+const MOUNT: [&str; 3] = if cfg!(target_os = "macos") {
+    ["/Volumes", "Read(//Volumes/**)", "Edit(//Volumes/**)"]
+} else {
+    ["/mnt", "Read(//mnt/**)", "Edit(//mnt/**)"]
+};
+
 /// The places every agent is denied, as its settings name them.
-const PLACES: [&str; 4] = ["/mnt", "~/.ssh", "~/.aws", "~/.docker"];
+const PLACES: [&str; 4] = [MOUNT[0], "~/.ssh", "~/.aws", "~/.docker"];
 
 /// The deny rules for those places.
 const RULES: [&str; 8] = [
-    "Read(//mnt/**)",
-    "Edit(//mnt/**)",
+    MOUNT[1],
+    MOUNT[2],
     "Read(~/.ssh/**)",
     "Edit(~/.ssh/**)",
     "Read(~/.aws/**)",

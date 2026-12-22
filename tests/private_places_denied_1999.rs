@@ -28,13 +28,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Where this system mounts other disks, a path inside it, and its two deny rules (macOS: Issue
+/// 2617). Spelled here, not taken from the code.
+const MOUNT: [&str; 4] = if cfg!(target_os = "macos") {
+    [
+        "/Volumes",
+        "/Volumes/c/Users/x",
+        "Read(//Volumes/**)",
+        "Edit(//Volumes/**)",
+    ]
+} else {
+    ["/mnt", "/mnt/c/Users/x", "Read(//mnt/**)", "Edit(//mnt/**)"]
+};
+
 /// The places every agent is denied, as its settings name them.
-const PLACES: [&str; 4] = ["/mnt", "~/.ssh", "~/.aws", "~/.docker"];
+const PLACES: [&str; 4] = [MOUNT[0], "~/.ssh", "~/.aws", "~/.docker"];
 
 /// The deny rules for those places.
 const RULES: [&str; 8] = [
-    "Read(//mnt/**)",
-    "Edit(//mnt/**)",
+    MOUNT[2],
+    MOUNT[3],
     "Read(~/.ssh/**)",
     "Edit(~/.ssh/**)",
     "Read(~/.aws/**)",
@@ -300,12 +313,12 @@ fn the_secretarys_settings_keep_them_under_a_persons_grant_above_them() {
     let root = scratch();
     let person = json!({
         "sandbox": {"filesystem": {
-            "allowWrite": ["/", "~", "/mnt"],
+            "allowWrite": ["/", "~", MOUNT[0]],
             "allowRead": ["/", "~"],
         }},
         "permissions": {
-            "additionalDirectories": ["/", "/mnt"],
-            "allow": ["Read(//**)", "Read(//mnt/**)", "Edit(~/**)"],
+            "additionalDirectories": ["/", MOUNT[0]],
+            "allow": ["Read(//**)", MOUNT[2], "Edit(~/**)"],
         },
     });
     let got = launch(&root, &person, None);
@@ -318,7 +331,7 @@ fn the_secretarys_settings_keep_them_under_a_persons_grant_above_them() {
 /// 4. A read grant of the person's that names a place or a path inside one stops the secretary's
 ///    launch, naming the entry; one beside them does not.
 fn a_persons_read_grant_inside_a_private_place_stops_the_secretarys_launch() {
-    for entry in ["/mnt", "/mnt/c/Users/x", "~/.aws/sub"] {
+    for entry in [MOUNT[0], MOUNT[1], "~/.aws/sub"] {
         let root = scratch();
         let person = json!({"sandbox": {"filesystem": {"allowRead": [entry]}}});
         let got = launch(&root, &person, None);

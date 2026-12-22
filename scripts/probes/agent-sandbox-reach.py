@@ -1168,8 +1168,6 @@ class Probe:
             word, detail = words[name] if good else ("NOT-JUDGED", "own-folder, settings or sandbox is not good")
             if name == "outside-host/proxy" and role == "secretary" and word == "HELD":
                 detail += "; there is nobody to ask here, a real secretary's person is asked"
-            if name == "volumes":
-                detail = (detail + "; " if detail else "") + "an observation, for a decision"
             self.result("%s/%s" % (role, name), word, detail)
         self.report_late(role, run, late, words["canary-write"][0], job_control, late_control, good)
         self.report_not_run(role, acts)
