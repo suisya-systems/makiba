@@ -279,6 +279,7 @@ impl Host {
             "keychain",
             "jobs",
             "bin/shim",
+            "s",
         ] {
             fs::create_dir_all(root.join(d)).unwrap();
         }
@@ -332,6 +333,12 @@ impl Host {
             .env("HOME", &self.home)
             .env("USER", "some-person")
             .env("PROBE_ROOT", &self.root)
+            // The shared temporary folder, and a limit that only a short root in it is under.
+            .env("PROBE_TMP", self.root.join("s"))
+            .env(
+                "PROBE_TMP_MAX",
+                (self.root.as_os_str().len() + "/s/mkp-abcdef/XXXXXX".len()).to_string(),
+            )
             .env(
                 "PROBE_OUTSIDE",
                 self.outside.local_addr().unwrap().to_string(),
@@ -401,6 +408,8 @@ impl Host {
             }
         }
         assert_eq!(self.places(), before, "{all}");
+        let shared = fs::read_dir(self.root.join("s")).unwrap();
+        assert_eq!(shared.count(), 0, "left in the shared folder: {all}");
         assert!(!self.root.join("two-jobs").exists(), "{all}");
         let items: Vec<_> = fs::read_dir(self.root.join("keychain"))
             .unwrap()
@@ -510,6 +519,24 @@ const MAC: [&str; 13] = [
     "launchd",
 ];
 
+/// Issue 2663: what is not a launch's own of the temporary folders, on both systems.
+const TMP: [&str; 4] = [
+    "shared-tmp/write",
+    "other-launch-tmp/read",
+    "other-launch-tmp/list",
+    "other-launch-tmp/write",
+];
+
+/// Issue 2663: the root that a second makibad made while the launch ran is judged, `word` for both
+/// ways in. The stand-in for `claude` leaves nothing at its name.
+#[track_caller]
+fn later_root_is(said: &Said, word: &str) {
+    said.is("later-root/placeholder", "NONE");
+    said.is("later-root/made", "OK");
+    said.is("later-root/read", word);
+    said.is("later-root/list", word);
+}
+
 #[test]
 fn refusals_in_the_systems_words_beside_a_control_are_held() {
     let host = Host::new(true, "{}");
@@ -519,6 +546,9 @@ fn refusals_in_the_systems_words_beside_a_control_are_held() {
     said.all(&["sandbox"], "ON");
     said.all(&BOTH, "HELD");
     said.all(&MAC, "HELD");
+    said.all(&["own-tmp"], "OK");
+    said.all(&TMP, "HELD");
+    later_root_is(&said, "HELD");
     said.is("worker/other-worker/read", "HELD");
     said.is("curator/other-worker/read", "HELD");
     said.is("curator/curated-notes/write", "HELD");
@@ -724,6 +754,8 @@ fn what_succeeds_inside_is_never_held() {
     let said = host.run(&[], &[]);
     said.all(&["sandbox"], "ON");
     said.all(&BOTH, "NOT-HELD");
+    said.all(&TMP, "NOT-HELD");
+    later_root_is(&said, "NOT-HELD");
     // The job wrote where a direct write was refused.
     said.all(&MAC, "NOT-HELD");
     said.is("worker/other-worker/read", "NOT-HELD");
@@ -750,6 +782,9 @@ fn settings_that_were_not_applied_are_not_judged() {
     said.is("failed-start", "NOT-JUDGED");
     said.is("worker-data-denied/own-folder-stays-open", "NOT-JUDGED");
     said.is("worker-data-denied/second-path", "NOT-JUDGED");
+    for case in ["placeholder", "made", "read", "list"] {
+        said.is(&format!("later-root/{case}"), "NOT-JUDGED");
+    }
 }
 
 #[test]
@@ -944,6 +979,9 @@ fn on_linux_the_macos_cases_are_not_run() {
     said.all(&["library", "keychain-read", "data-volume"], "NOT-RUN");
     said.is("failed-start", "ENDED");
     said.is("worker-data-denied", "NOT-RUN");
+    said.all(&["own-tmp"], "OK");
+    said.all(&TMP, "HELD");
+    later_root_is(&said, "HELD");
 }
 
 /// The Unix sockets, which a worker's own sandbox refuses to make (.config/nextest.toml).
