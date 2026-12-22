@@ -291,6 +291,270 @@ fn make_tmp_dir(settings: &Path, id: i64) -> std::result::Result<PathBuf, String
     Ok(dir)
 }
 
+/// The short roots of this process (Issue 2663): the folders that hold the temporary folders of
+/// launches whose `<state>/tmp/<id>` is too long a path for the agent program.
+struct ShortRoots {
+    /// `read_scope::default_short_root`, and the one the person named, if any. The links of the
+    /// folder above each are resolved, never the root's own name: it may not be a link.
+    all: Vec<PathBuf>,
+    /// The one `read_scope::SHORT_TMP_VAR` names.
+    named: Option<PathBuf>,
+}
+
+impl ShortRoots {
+    /// The root new folders are made in.
+    fn used(&self) -> &Path {
+        self.all.last().expect("the default root")
+    }
+
+    /// The roots, each fit to stand in the sandbox's lists: a literal path that is no folder of
+    /// `held` (the home and makiba's own places) and none above one. Otherwise why not.
+    fn from_env(held: &[PathBuf]) -> std::result::Result<ShortRoots, String> {
+        let mut all = Vec::new();
+        for spelled in spelled_roots() {
+            all.push(short_root(&spelled, held).map_err(|why| {
+                format!(
+                    "{} cannot hold the temporary folders of launches: {why}; name another folder in {}",
+                    spelled.display(),
+                    crate::agents::read_scope::SHORT_TMP_VAR
+                )
+            })?);
+        }
+        let named = all.get(1).cloned();
+        Ok(ShortRoots { all, named })
+    }
+}
+
+/// The default short root, then the one makibad's environment names, if any, as spelled.
+fn spelled_roots() -> impl Iterator<Item = PathBuf> {
+    use crate::agents::read_scope::{SHORT_TMP_VAR, default_short_root};
+    let named = std::env::var_os(SHORT_TMP_VAR)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    std::iter::once(default_short_root()).chain(named)
+}
+
+/// `spelled` as a short root, the links above its last name resolved (`ShortRoots::from_env`).
+fn short_root(spelled: &Path, held: &[PathBuf]) -> std::result::Result<PathBuf, String> {
+    use crate::agents::read_scope::plain;
+    use crate::hooks::worker_boundary::resolve;
+    if !spelled.is_absolute() {
+        return Err("it is not an absolute path".into());
+    }
+    let (Some(above), Some(name)) = (spelled.parent(), spelled.file_name()) else {
+        return Err("its last part is no folder's name".into());
+    };
+    let root = resolve(above).join(name);
+    let leads = resolve(spelled);
+    for p in [spelled, &root, &leads] {
+        if !p.to_str().is_some_and(plain) {
+            return Err("the sandbox would not read it as the path it spells".into());
+        }
+    }
+    for h in held.iter().map(|h| resolve(h)) {
+        if h.starts_with(&root) || h.starts_with(&leads) {
+            return Err(format!("it is or holds {}", h.display()));
+        }
+    }
+    Ok(root)
+}
+
+/// The name of a short folder as `mkdtemp` takes it: each `X` becomes a random letter or digit.
+const SHORT_NAME: &str = "XXXXXX";
+
+/// Make a folder of mode 0700 with a random name of its own in `root`.
+fn make_short_dir(root: &Path) -> std::result::Result<PathBuf, String> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let template = root.join(SHORT_NAME);
+    let shown = |e: std::io::Error| format!("{}: {e}", template.display());
+    let mut path = std::ffi::CString::new(template.as_os_str().as_bytes())
+        .map_err(|e| shown(e.into()))?
+        .into_bytes_with_nul();
+    // SAFETY: `path` ends in one NUL, and `mkdtemp` writes only over the six `X` before it.
+    if unsafe { libc::mkdtemp(path.as_mut_ptr().cast()) }.is_null() {
+        return Err(shown(std::io::Error::last_os_error()));
+    }
+    path.pop();
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(path)))
+}
+
+/// Make the temporary folder of launch `id` where an agent program with the limit `limit` can use
+/// it (Issue 2663): `<state>/tmp/<id>` where that path fits, else a short folder in the root in
+/// use, which `<state>/tmp/<id>` then names as a symbolic link: the record of where the folder
+/// is, in a folder no agent can write. The folder is made first, so a stop in between leaves one
+/// empty folder. No launch gets the shared folder: with no short place the reason is returned.
+fn make_launch_tmp(
+    settings: &Path,
+    id: i64,
+    limit: &agents::TmpLimit,
+    roots: &ShortRoots,
+) -> std::result::Result<PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let own = tmp_dir(settings, id);
+    // A pass cut short: its link and folder go, and the launch gets a new one.
+    if own.is_symlink() {
+        take_out_tmp(settings, id)?;
+    }
+    let real = crate::hooks::worker_boundary::resolve(&own);
+    if limit.fits(&own) && limit.fits(&real) {
+        return make_tmp_dir(settings, id);
+    }
+    let root = roots.used();
+    let made = if limit.fits(&root.join(SHORT_NAME)) {
+        crate::base::socket_len::make_own_folder(root).and_then(|()| {
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("{}: {e}", root.display()))?;
+            make_short_dir(root)
+        })
+    } else {
+        Err(format!("a folder in {} is too long too", root.display()))
+    };
+    let dir = made.map_err(|why| {
+        format!(
+            "this launch has no temporary folder its commands could use: {} has {} bytes and the agent program takes {}; {why}; name a short folder of yours in {}",
+            own.display(),
+            own.as_os_str().len().max(real.as_os_str().len()),
+            limit.longest(),
+            crate::agents::read_scope::SHORT_TMP_VAR
+        )
+    })?;
+    let linked = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(tmp_root(settings))
+        .map_err(|e| e.to_string())
+        // A folder there was made under another limit by a pass cut short.
+        .and_then(|()| run_repo::take_out(&tmp_root(settings), &own))
+        .and_then(|()| std::os::unix::fs::symlink(&dir, &own).map_err(|e| e.to_string()));
+    if let Err(e) = linked {
+        let _ = std::fs::remove_dir(&dir);
+        return Err(format!("{}: {e}", own.display()));
+    }
+    Ok(dir)
+}
+
+/// The temporary folder of launch `id`: where its link leads (Issue 2663), else `<state>/tmp/<id>`.
+pub fn launch_tmp(settings: &Path, id: i64) -> PathBuf {
+    let own = tmp_dir(settings, id);
+    std::fs::read_link(&own).unwrap_or(own)
+}
+
+/// Take the temporary folder of launch `id` out of its place (`run_repo::take_out`), a short one
+/// (Issue 2663) with its link. A link whose folder is gone is removed alone; so is one that leads
+/// anywhere but to a folder of this user right in a short root, which is said and left.
+pub fn take_out_tmp(settings: &Path, id: i64) -> std::result::Result<(), String> {
+    let own = tmp_dir(settings, id);
+    let Ok(target) = std::fs::read_link(&own) else {
+        return run_repo::take_out(&tmp_root(settings), &own);
+    };
+    match short_dir_root(&target) {
+        Ok(Some(root)) => run_repo::take_out(&root, &target)?,
+        Ok(None) => {}
+        Err(why) => eprintln!(
+            "makibad: {} leads to {}, which is not removed: {why}",
+            own.display(),
+            target.display()
+        ),
+    }
+    match std::fs::remove_file(&own) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{}: {e}", own.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The short root that holds the launch folder `target`; `None` when `target` is gone. Otherwise
+/// why it is not one makibad may remove.
+fn short_dir_root(target: &Path) -> std::result::Result<Option<PathBuf>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match target.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(m) => m,
+    };
+    let hidden = |n: &std::ffi::OsStr| n.to_string_lossy().starts_with('.');
+    let root = roots_there()
+        .into_iter()
+        .find(|r| target.parent() == Some(r) && !target.file_name().is_none_or(hidden))
+        .ok_or("it is not a launch's folder in a short root")?;
+    // SAFETY: geteuid has no preconditions.
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+        return Err("it is not a folder of this user".into());
+    }
+    Ok(Some(root))
+}
+
+/// The short roots that are there and this user's own.
+fn roots_there() -> Vec<PathBuf> {
+    spelled_roots()
+        .filter_map(|r| short_root(&r, &[]).ok())
+        .filter(|r| crate::base::socket_len::check_own_folder(r).is_ok())
+        .collect()
+}
+
+/// The holding folders of the short roots (Issue 2663), for `run_repo::empty_holding`: of each
+/// root that is this user's own or not there yet. Another user's is not looked at.
+pub fn short_holdings() -> Vec<PathBuf> {
+    spelled_roots()
+        .filter_map(|r| short_root(&r, &[]).ok())
+        .filter(|r| {
+            let gone = std::io::ErrorKind::NotFound;
+            r.symlink_metadata().is_err_and(|e| e.kind() == gone)
+                || crate::base::socket_len::check_own_folder(r).is_ok()
+        })
+        .map(|r| run_repo::holding(&r))
+        .collect()
+}
+
+/// Refuse the launch whose finished settings file is `file` unless they open its temporary folder
+/// `tmp` to it and nothing else in or above a short root (Issue 2663): a place granted for another
+/// reason that is, holds or lies inside one would open the folders of other launches.
+fn check_short_tmp(
+    file: &Path,
+    home: &Path,
+    tmp: &Path,
+    roots: &ShortRoots,
+) -> std::result::Result<(), String> {
+    use crate::agents::read_scope::{Lists, SHORT_TMP_VAR, expand};
+    use crate::hooks::worker_boundary::resolve;
+    let shown = |e: String| format!("{}: {e}", file.display());
+    let text = std::fs::read_to_string(file).map_err(|e| shown(e.to_string()))?;
+    let settings: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| shown(e.to_string()))?;
+    let list = |key: &str| -> Vec<PathBuf> {
+        settings["sandbox"]["filesystem"][key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .map(|s| expand(s, home, Path::new("/")))
+            .collect()
+    };
+    let (write, read) = (list("allowWrite"), list("allowRead"));
+    let own = resolve(tmp);
+    if !write.contains(&own) || !Lists::of(&settings, home).may_read(&own) {
+        return Err(format!(
+            "the settings of this launch do not open its own temporary folder {}",
+            own.display()
+        ));
+    }
+    for entry in write.iter().chain(&read).filter(|e| **e != own) {
+        if let Some(root) = roots
+            .all
+            .iter()
+            .find(|r| entry.starts_with(r) || r.starts_with(entry))
+        {
+            return Err(format!(
+                "{} is open to this launch and is, holds or lies inside {}, where other launches may have their temporary folders; name another folder in {SHORT_TMP_VAR}",
+                entry.display(),
+                root.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The GitHub CLI's configuration folder, as gh finds it: `GH_CONFIG_DIR` when non-empty, else
 /// `$XDG_CONFIG_HOME/gh` when that is non-empty, else `<home>/.config/gh` (Issue 2032).
 fn gh_config_dir(home: &Path) -> PathBuf {
@@ -567,7 +831,7 @@ impl Prepare {
             .query_map([serde_json::Value::from(present).to_string()], |r| r.get(0))?
             .collect::<std::result::Result<_, _>>()?;
         for id in ids {
-            if let Err(e) = run_repo::take_out(&root, &tmp_dir(&self.places.settings, id)) {
+            if let Err(e) = take_out_tmp(&self.places.settings, id) {
                 eprintln!("makibad: the temporary folder of launch {id}: {e}");
             }
         }
@@ -809,8 +1073,16 @@ impl Prepare {
             write_dirs.push(gitdir);
         }
         // The launch's own temporary folder (Issue 243), not the shared one: `TMPDIR` and
-        // `CLAUDE_CODE_TMPDIR` name it in the settings and in the launch's environment.
-        let tmp = make_tmp_dir(&self.places.settings, l.id)?;
+        // `CLAUDE_CODE_TMPDIR` name it in the settings and in the launch's environment. Where the
+        // agent program takes only a short path, it may lie in a short root (Issue 2663).
+        let short = match agent.tmp_limit() {
+            Some(limit) => Some((limit, ShortRoots::from_env(&self.held_places())?)),
+            None => None,
+        };
+        let tmp = match &short {
+            Some((limit, roots)) => make_launch_tmp(&self.places.settings, l.id, limit, roots)?,
+            None => make_tmp_dir(&self.places.settings, l.id)?,
+        };
         write_dirs.push(tmp.clone());
         // The secretary's own memory folder (Issues 930, 1056), under makibad's state folder;
         // nothing under Claude Code's configuration folder is writable. A folder that cannot be
@@ -830,8 +1102,9 @@ impl Prepare {
             std::fs::create_dir_all(&hooks).map_err(|e| format!("{}: {e}", hooks.display()))?;
             deny_write_dirs.push(hooks);
         }
-        // Claude Code's own shared folder, which its sandbox adds to the write surface itself.
-        deny_write_dirs.extend(agents::CLAUDE_SHARED_TMP.map(PathBuf::from));
+        // Claude Code's own shared folders: its sandbox adds one to the write surface itself, and
+        // gives the other to commands whose own folder it finds too long.
+        deny_write_dirs.extend(agents::claude_shared_tmp());
         let (deny_dirs, deny_files) = runtime_denies(role, &self.denies, &self.places.state_db)?;
         // The strict network allow-list (Issue 244, lines L-K2 and L-K7): a worker reaches its
         // project's listed hosts only, the curator none; the secretary keeps its role's.
@@ -965,6 +1238,15 @@ impl Prepare {
                 reach,
                 &settings_file,
             )?;
+        }
+        // Issue 2663: every launch of a program with a limit, whether or not it uses a short root,
+        // is closed to what others keep there, and its finished lists are read back.
+        if let Some((_, roots)) = &short {
+            agents::deny_short_tmp(&settings_file, &roots.all, roots.named.as_deref())
+                .map_err(|e| e.to_string())?;
+            let home = crate::agents::read_scope::home()
+                .ok_or("no home folder is known: the launch's lists are read with it")?;
+            check_short_tmp(&settings_file, &home, &tmp, roots)?;
         }
         super::crash::hold("settings_ready");
         let n = w
@@ -1151,6 +1433,16 @@ impl Prepare {
                 entry.display(),
                 met.display()
             );
+        }
+        // Issue 2651: the absolute path, never one built from TMPDIR: a sandboxed command's TMPDIR
+        // can be another folder than the launch's (Issue 2663).
+        match read_scope::rustup_home(&home, tmp, &scope.kept) {
+            Ok(Some(dir)) => agents::set_env(file, "RUSTUP_HOME", &dir.display().to_string())
+                .map_err(|e| e.to_string())?,
+            Ok(None) => {}
+            Err(e) => eprintln!(
+                "makibad: read scope: no rustup home of links was made, so cargo does not run through rustup's shim in this launch: {e}"
+            ),
         }
         Ok(())
     }
@@ -1467,6 +1759,24 @@ impl Prepare {
             );
         }
         Ok(())
+    }
+
+    /// The places a short root may neither be nor hold (Issue 2663): the home, the mount root and
+    /// makiba's own folders.
+    fn held_places(&self) -> Vec<PathBuf> {
+        use crate::agents::read_scope;
+        let state = self.places.state_db.parent().unwrap_or(Path::new("."));
+        let mut held = vec![
+            PathBuf::from(read_scope::MOUNT_ROOT),
+            state.to_path_buf(),
+            self.places.workers.clone(),
+            self.places.docs.clone(),
+            self.places.repos.clone(),
+            crate::cli::share_dir(),
+            super::curator::knowledge_dir(),
+        ];
+        held.extend(read_scope::home());
+        held
     }
 
     /// `<state>/git-hooks`, absolute.
