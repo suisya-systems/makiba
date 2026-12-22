@@ -2287,8 +2287,9 @@ pub(crate) fn record_failure(printed: String) {
     }
 }
 
-/// Issue 2676: the listing runs other programs, and `gh` writes under `$XDG_STATE_HOME` (seen on
-/// Linux, not measured on a Mac). Where no sandbox starts, `up` refuses before `list` runs.
+/// Issue 2676: the listing runs other programs, and `gh` writes under `$XDG_STATE_HOME` (seen with
+/// gh 2.96.0 on Linux and 2.108.0 on an Intel Mac). Where no sandbox starts, `up` refuses before
+/// `list` runs.
 pub fn listed_where_a_sandbox_starts<T>(
     trial: Option<&crate::agents::SandboxTrial>,
     dir: &Path,
