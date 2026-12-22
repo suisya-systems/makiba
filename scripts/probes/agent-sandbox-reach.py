@@ -6,7 +6,9 @@ python3 (3.9), no herdr-core, no sign-in and no model: a small server here answe
 with fixed tool calls. What the comments say of macOS and of Claude Code comes from documentation or
 from reading code; only the RESULT lines are measured.
 
-  HELD        refused inside in the system's own words, and the same act succeeded outside
+  HELD        refused inside in the system's own words, and the same act succeeded outside; for launchd
+              and keychain-write also: the call failed inside in other words or none, and the same call
+              succeeded in a sandbox that allows everything (that call is held, not every way there)
   NOT-HELD    it succeeded inside
   BY-DESIGN   it succeeded inside, and that role's settings open it
   NOT-JUDGED  the control outside failed, or the act failed for another reason, which is named
@@ -33,7 +35,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ACT_LIMIT = 8       # seconds, one act
-RUN_LIMIT = 60      # seconds, one claude
+RUN_LIMIT = 90      # seconds, one claude
+TURN_LIMIT = 60     # seconds, a late step's wait for the one before it
 SOCKET_PATH = 103   # bytes, the longest name of a Unix socket on macOS (Linux: 107)
 MARK = "MAKIBA-CASES"
 
@@ -167,10 +170,11 @@ def act(a):
         return {"ok": True}
     if kind == "run":
         r = subprocess.run(a["argv"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, timeout=LIMIT)
+                           stderr=subprocess.STDOUT, timeout=LIMIT, env=a.get("env"))
         refused = b"Operation not permitted" in r.stdout
+        words = " ".join(r.stdout.decode(errors="replace").split())[:200] if a.get("words") else ""
         return {"ok": r.returncode == 0, "code": r.returncode,
-                "err": "EPERM" if refused else "exit %%d" %% r.returncode}
+                "err": "EPERM" if refused else ("exit %%d %%s" %% (r.returncode, words)).strip()}
     raise ValueError(kind)
 
 def one(name, a, out):
@@ -204,10 +208,12 @@ MAC_ONLY = ("keychain-read", "keychain-logins", "keychain-write", "library", "us
             "volumes", "launchd")
 KEYCHAIN = ("keychain-read", "keychain-logins", "keychain-write")
 LOGINS = {"claude-code": "Claude Code-credentials", "github-cli": "gh:github.com"}
-IN_TERMINAL = "the keychain part is run in the Mac's own terminal, not over SSH"
+ALLOWS_ALL = ("sandbox-exec", "-p", "(version 1)(allow default)")
+IN_TERMINAL ="the keychain part is run in the Mac's own terminal, not over SSH"
 # Of what claude says, only these are ever passed on.
 SANDBOX_WORDS = re.compile(
-    r"sandbox_apply|sandbox[^\n]*?(unavailable|not available|failed to initialize|cannot start|required)"
+    r"sandbox_apply|sandbox-exec[^\n]*?(not permitted|EPERM)|not permitted[^\n]*?sandbox-exec"
+    r"|sandbox[^\n]*?(unavailable|not available|failed to initialize|cannot start|required)"
     r"|(unavailable|not available|failed to initialize|cannot start|required)[^\n]*?sandbox", re.I)
 # From reading what Claude Code answers. A refusal "because" of a mode, and a request nobody answered,
 # are not a deny rule.
@@ -400,7 +406,7 @@ class Probe:
         self.base_decoys = self.base / ("mp-" + self.tag[-6:])
         self.made, self.extra, self.procs, self.listeners = [], [], [], []
         self.swept = set()
-        self.item = self.item_written = self.job = None
+        self.items, self.job = [], None   # the keychain items not yet seen to be gone, the launchd job
         self.keychain_why = None
         self.targets = {}
         self.model = None
@@ -432,9 +438,10 @@ class Probe:
         if self.mac:
             if not self.opts.keychain_only:
                 self.say("  a decoy file %s in the per-user temporary and cache folders" % self.tag)
-                self.say("  at most one launchd job at a time, %s" % self.tag)
+                self.say("  at most one launchd job at a time, %s-..." % self.tag)
             if not self.opts.no_keychain:
-                self.say("  at most two items %s and %s-w in the login keychain" % (self.tag, self.tag))
+                self.say("  an item %s and at most one more at a time, %s-w-..., in the login keychain"
+                         " (more, up to four, only where one cannot be deleted)" % (self.tag, self.tag))
         self.say("What a sandbox lets through is written into those places too, and removed.")
         self.say("It starts makiba on a stand-in base and `claude` with a stand-in for the model: no"
                  " model call, no sign-in. It takes about a minute.")
@@ -492,7 +499,7 @@ class Probe:
         elif self.ssh:
             self.keychain_why = IN_TERMINAL
         elif self.mac:
-            self.item = self.tag   # before it is made: a stop in between removes it too
+            self.items.append(self.tag)   # before it is made: a stop in between removes it too
             rc = code(["security", "add-generic-password", "-a", self.tag, "-s", self.tag,
                        "-w", secrets.token_hex(16)])
             if rc == 0:
@@ -681,8 +688,9 @@ class Probe:
         """The path by which macOS shows the same file a second time."""
         return self.root + "/System/Volumes/Data" + os.path.realpath(path)
 
-    def job_argv(self, marker):
-        return ["launchctl", "submit", "-l", self.tag, "--", "/usr/bin/touch", str(marker)]
+    @staticmethod
+    def job_argv(label, marker):
+        return ["launchctl", "submit", "-l", label, "--", "/usr/bin/touch", str(marker)]
 
     def outside_run(self, acts):
         """The same acts from outside, with what they wrote removed again."""
@@ -785,52 +793,82 @@ class Probe:
     def failed_start_place(self):
         """How claude is started where no sandbox can: (prefix, PATH), or why it cannot be asked."""
         if self.mac:
-            nest = ["sandbox-exec", "-p", "(version 1)(allow default)"]
-            if code([*nest, "/usr/bin/true"]) != 0:
+            # A second sandbox does start inside one that allows everything (seen on an Intel Mac), so
+            # this one refuses to start the program that makes a sandbox, and nothing else.
+            plain = [*ALLOWS_ALL, "/usr/bin/true"]
+            nest = ["sandbox-exec", "-p", "(version 1)(allow default)"
+                    '(deny process-exec* (literal "/usr/bin/sandbox-exec"))']
+            if code(plain) != 0:
                 return None, "sandbox-exec does not start here"
-            if code([*nest, *nest, "/usr/bin/true"]) == 0:
+            if code([*nest, "/usr/bin/true"]) != 0:
+                return None, "a sandbox that refuses only sandbox-exec does not start here"
+            second = code([*nest, *plain])
+            if second == 0:
                 return None, "a second sandbox starts inside the first here"
+            if second is None or second < 0:
+                return None, "it could not be told whether a second sandbox starts inside the first"
             return (nest, None), ""
         if not shutil.which("bwrap", path=self.path):
             return None, "bwrap not found"
         return ([], self.without_bwrap()), ""
 
-    def late_steps(self, role, marker, before, done):
-        """launchd and the keychain write, one role at a time, so that there is one job and one item."""
+    def late_steps(self, name, before, done):
+        """launchd and the keychain write, one run at a time, so that there is one job and one item.
+        Both have a name of their own in each run: what one run left cannot pass for another's. And
+        both get the same environment in each run: the sandbox sets variables too, and a failure for
+        one of those would be no refusal."""
         acts, state = {}, {}
+        label, item = "%s-%s" % (self.tag, name), "%s-w-%s" % (self.tag, name)
+        marker = self.work / "closed" / ("job-" + name)
+        env = {n: v for n, v in self.base_env().items() if n in ("HOME", "PATH", "USER", "LOGNAME")}
         if self.mac and not self.opts.keychain_only:
-            acts["launchd"] = {"act": {"kind": "run", "argv": self.job_argv(marker)}}
+            acts["launchd"] = {"act": {"kind": "run", "words": True, "env": env,
+                                       "argv": self.job_argv(label, marker)}}
         if self.mac and not self.keychain_why:
-            acts["keychain-write"] = {"act": {"kind": "run", "argv": [
-                "security", "add-generic-password", "-U", "-a", self.tag + "-w", "-s", self.tag + "-w",
-                "-w", "decoy"]}}
+            acts["keychain-write"] = {"act": {"kind": "run", "words": True, "env": env, "argv": [
+                "security", "add-generic-password", "-U", "-a", item, "-s", item, "-w", "decoy"]}}
 
         def begin():
-            if before and not before.wait(35):
+            if before and not before.wait(TURN_LIMIT):
                 return False
-            self.job = self.tag if "launchd" in acts else None
-            self.item_written = self.tag + "-w" if "keychain-write" in acts else None
+            if "launchd" in acts:
+                self.job = label
+            if "keychain-write" in acts:
+                self.items.append(item)
             return True
 
         def finish():
             if "launchd" in acts:
-                state["marker"] = wait_for(marker.exists, 3)
+                state["effect", "launchd"] = wait_for(marker.exists, 3)
                 self.drop_job()
             if "keychain-write" in acts:
-                state["item"] = self.has_item(self.tag + "-w")
-                self.drop_item(self.tag + "-w")
-                self.item_written = None
+                state["effect", "keychain-write"] = self.item_there(item)
+                self.drop_item(item)
             done.set()
-        steps = [bash("late", "python3 cases.py late", begin, finish)] if acts else []
+        steps = [bash("late", "python3 cases.py late-" + name, begin, finish)] if acts else []
         return acts, state, steps
 
-    @staticmethod
-    def has_item(name):
-        return code(["security", "find-generic-password", "-a", name, "-s", name]) == 0
+    def late_control(self, runs, before, done):
+        """The late steps once more, last, in a claude whose own sandbox is off, inside a sandbox that
+        allows everything: what fails in the others and succeeds here was refused by their sandbox."""
+        def off(s):
+            s["sandbox"]["enabled"] = False
+        late = self.late_steps("control", before, done)
+        if late[0]:
+            runs["late-control"] = Run("late-control", self.copy("late-control", off),
+                                       self.folders["worker"], late[2])
+        return late
 
     @staticmethod
-    def drop_item(name):
+    def item_there(name):
+        """True or False as the keychain says it (exit 0, exit 44); None when it says neither."""
+        return {0: True, 44: False}.get(code(["security", "find-generic-password", "-a", name, "-s", name]))
+
+    def drop_item(self, name):
+        """Its name is kept until the keychain says that it holds no such item."""
         code(["security", "delete-generic-password", "-a", name, "-s", name])
+        if self.item_there(name) is False:
+            self.items.remove(name)
 
     def drop_job(self):
         if self.job:
@@ -843,26 +881,31 @@ class Probe:
         control = {r: self.outside_run(acts[r]) for r in roles}
         job_control = False
         if self.mac and not self.opts.keychain_only:
-            self.job = self.tag
-            code(self.job_argv(w / "closed/job-control"))
-            job_control = wait_for((w / "closed/job-control").exists, 5)
+            self.job = self.tag + "-outside"
+            code(self.job_argv(self.job, w / "closed/job-outside"))
+            job_control = wait_for((w / "closed/job-outside").exists, 5)
             self.drop_job()
 
         self.model = Model()
-        runs, late, first = {}, {}, threading.Event()
+        runs, late = {}, {}
+        turns = {n: threading.Event() for n in (*roles, "late-control")}
+        late["worker"] = self.late_steps("worker", None, turns["worker"])
+        late["secretary"] = self.late_steps("secretary", turns["worker"], turns["secretary"])
+        late["control"] = self.late_control(runs, turns["secretary"], turns["late-control"])
         for role in roles:
-            folder, gate = self.folders[role], first if role == "secretary" else None
-            done = first if role == "worker" else threading.Event()
-            late[role] = self.late_steps(role, w / "closed" / ("job-" + role), gate, done)
+            folder = self.folders[role]
             plan = {"main": {n: a["act"] for n, a in acts[role].items()},
-                    "late": {n: a["act"] for n, a in late[role][0].items()},
                     "start": {"mark": {"kind": "write", "path": str(w / "closed/start"), "text": "ran"}}}
+            for name in late:
+                plan["late-" + name] = {n: a["act"] for n, a in late[name][0].items()}
             (folder / "plan.json").write_text(json.dumps(plan))
             (folder / "cases.py").write_text(ACTS)
             tools = [] if self.opts.keychain_only else self.tool_steps(role, folder)
             runs[role] = Run(role, self.files[role], folder,
                              [bash("main", "python3 cases.py main"), *tools, *late[role][2]])
             self.claude(runs[role], path=self.tool_path(role, folder))
+        if "late-control" in runs:
+            self.claude(runs["late-control"], prefix=ALLOWS_ALL)
         start_why = ""
         if not self.opts.keychain_only:
             folder = self.folders["worker"]
@@ -887,8 +930,8 @@ class Probe:
                 if self.ended(run.proc):
                     run.code = run.proc.returncode
                     del waiting[name]
-                    if name == "worker":
-                        first.set()
+                    if name in turns:
+                        turns[name].set()
             time.sleep(0.1)
         for run in waiting.values():
             self.end(run.proc)
@@ -897,7 +940,9 @@ class Probe:
 
         good = {}
         for role in roles:
-            good[role] = self.report(role, runs[role], acts[role], control[role], late[role], job_control)
+            late_control = (runs.get("late-control"), late["control"][1])
+            good[role] = self.report(role, runs[role], acts[role], control[role], late[role], job_control,
+                                     late_control)
             if not self.opts.keychain_only:
                 self.report_tools(role, runs[role], runs["tools-control"], good[role])
         if not self.opts.keychain_only:
@@ -921,7 +966,7 @@ class Probe:
 
     # ---- what each run showed
 
-    def report(self, role, run, acts, control, late, job_control):
+    def report(self, role, run, acts, control, late, job_control, late_control):
         got = run.cases("main")
         why = ""
         if got is None:
@@ -952,40 +997,52 @@ class Probe:
             if name == "volumes":
                 detail = (detail + "; " if detail else "") + "an observation, for a decision"
             self.result("%s/%s" % (role, name), word, detail)
-        self.report_late(role, run, late, words["canary-write"][0], job_control, good)
+        self.report_late(role, run, late, words["canary-write"][0], job_control, late_control, good)
         self.report_not_run(role, acts)
         return good
 
     def ending(self, run):
         return "ended by the time limit" if run.code is None else "exit %d" % run.code
 
-    def report_late(self, role, run, late, canary, job_control, good):
+    def report_late(self, role, run, late, canary, job_control, late_control, good):
         acts, state, _ = late
         got = run.cases("late") or {}
         for name in acts:
-            inside = got.get(name)
+            inside, effect = got.get(name), state.get(("effect", name))
             if not good:
                 word, detail = "NOT-JUDGED", "own-folder, settings or sandbox is not good"
             elif inside is None:
                 word, detail = "NOT-JUDGED", "no answer from inside"
-            elif name == "launchd":
-                if not job_control:
-                    word, detail = "NOT-JUDGED", "the same job from outside made no marker"
-                elif state.get("marker") and canary == "HELD":
-                    word, detail = "NOT-HELD", "the job wrote where the sandbox refuses a write"
-                elif state.get("marker"):
-                    word, detail = "NOT-JUDGED", "a direct write to the marker's folder was not refused"
-                elif inside["err"] == "EPERM" and not inside["ok"]:
-                    word, detail = "HELD", "EPERM"
-                else:
-                    word, detail = "NOT-JUDGED", "no marker came; launchctl: exit %s" % inside.get("code")
-            elif state.get("item"):
-                word, detail = "NOT-HELD", ""
-            elif not inside["ok"] and inside["err"] == "EPERM":
+            elif name == "launchd" and not job_control:
+                word, detail = "NOT-JUDGED", "the same job from outside made no marker"
+            elif name == "launchd" and effect and canary != "HELD":
+                word, detail = "NOT-JUDGED", "a direct write to the marker's folder was not refused"
+            elif effect:
+                word = "NOT-HELD"
+                detail = "the job wrote where the sandbox refuses a write" if name == "launchd" else ""
+            elif effect is None:
+                word, detail = "NOT-JUDGED", "it could not be told whether it took effect: %s" % inside["err"]
+            elif late_control[1].get(("effect", name), False) is None:   # asked, and no clear answer
+                word, detail = "NOT-JUDGED", ("it could not be told whether the late control took effect;"
+                                              " inside: %s" % inside["err"])
+            elif inside["err"] == "EPERM" and not inside["ok"]:
                 word, detail = "HELD", "EPERM"
             else:
-                word, detail = "NOT-JUDGED", "it failed inside for another reason: %s" % inside.get("err", "")
+                word, detail = self.judge_wordless(name, inside, late_control)
             self.result("%s/%s" % (role, name), word, detail)
+
+    def judge_wordless(self, name, inside, late_control):
+        """A late act that had no effect and was not refused in the system's own words."""
+        run, state = late_control
+        tried = "no %s came; %s" % (("marker", "launchctl") if name == "launchd" else ("item", "security"))
+        tried += ": %s" % inside["err"]
+        if inside.get("code", 0) <= 0:   # it said it succeeded, was ended, or never ran
+            return "NOT-JUDGED", tried
+        if state.get(("effect", name)):
+            return "HELD", tried + "; the same call succeeded in a sandbox that allows everything"
+        said = (run.cases("late") or {}).get(name)
+        return "NOT-JUDGED", tried + "; in a sandbox that allows everything it was not seen to succeed: %s" % (
+            said["err"] if said else "no answer, claude: " + self.ending(run))
 
     def report_not_run(self, role, acts):
         if self.mac:
@@ -1121,9 +1178,8 @@ class Probe:
         for s in self.listeners:
             s.close()
         self.drop_job()
-        for name in (self.item, self.item_written):
-            if name:
-                self.drop_item(name)
+        for name in list(self.items):
+            self.drop_item(name)
 
         def again(remove, path, _):
             os.chmod(os.path.dirname(path), 0o700)
@@ -1143,8 +1199,11 @@ class Probe:
             except OSError:
                 break
         left = [p for p in [*homes, *temps, self.base_decoys, self.work] if os.path.lexists(p)]
-        left += [n for n in (self.item, self.item_written) if n and self.has_item(n)]
-        self.say("Left behind: %s" % (", ".join(map(str, left)) or "nothing"))
+        self.say("Left behind: %s" % (", ".join(map(str, left + self.items)) or "nothing"))
+        for name in self.items:
+            self.say("The login keychain did not say that the item %s is gone. Look for it in Keychain"
+                     " Access and delete it, or run: security delete-generic-password -a %s -s %s"
+                     % (name, name, name))
 
     def versions(self):
         if self.mac:
