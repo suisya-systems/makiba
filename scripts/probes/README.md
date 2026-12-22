@@ -140,6 +140,14 @@ Two forms of the boundary are measured: `named` refuses everything but what is n
 - A program is asked for its version from inside the scratch folder, with an empty home there and nothing else of the shell's environment, since some write files of their own at any call. This is no boundary: it rests on the installed program using its home, its temporary folder and the folder it stands in. One that a version manager starts from the real home may then say `not read`.
 - Stopped half way (Ctrl-C, a closed terminal, `kill`), the script ends the processes it started and removes its scratch folder, then says so. It does not find a process that left both its group and its parent, and `kill -9` leaves it no time for either.
 
+## Another process's environment `other-process.sh` (Issue 2604)
+
+Whether one Bash command of the signed-in `claude`, its sandbox on, can read the environment of another process of the same user and connect to a port of 127.0.0.1. It needs `claude` and `python3` and makes one model call. In the Mac's own terminal: `bash other-process.sh`; hand back the whole text. Run once on a Mac, an Intel one (2026-12-22; `docs/threat-model.md`, part 4): both were refused. Not yet run on Apple silicon. `tests/test_other_process_probe_2604.py` tries it against a stand-in for `claude`.
+
+- It reads one process, which it starts itself with a made-up mark, and prints whether the mark was `SHOWN` or `NOT-SHOWN` and the connection `DONE` or `REFUSED`.
+- `NOT-RUN` in place of a result: the same acts failed outside the sandbox, `claude` ran nothing, or the command could write outside its folder and so was in no sandbox.
+- The settings are the three sandbox switches of the worker's and an empty network list, not a whole worker launch, and the command is given the pid. On Linux it asks the same of `/proc`.
+
 ## TODO(confirm)
 
 Lines that use an `hc` or Claude Code feature not shown in paddock's measured scripts or `hc --help`, each marked `TODO(confirm)` in the source:
