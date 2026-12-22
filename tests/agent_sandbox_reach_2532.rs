@@ -1,0 +1,745 @@
+//! Issue 2532: `scripts/probes/agent-sandbox-reach.py`, tried with the real `makiba` and stand-ins
+//! for `claude` and for macOS's own programs. Nothing here says how macOS or Claude Code behave. It
+//! holds what the probe says of what it saw: a refusal counts only in the system's own words and
+//! beside a control that succeeded, settings that were not applied are never judged, nothing private
+//! is printed and nothing is left behind.
+// source-scan: no, it runs one script of the checkout and lists only a scratch home of its own
+
+mod common;
+
+use common::exe;
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const PROBE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/scripts/probes/agent-sandbox-reach.py"
+);
+
+/// `claude`: takes the arguments the probe gives, asks the probe's server as Claude Code does, and
+/// runs the calls it is answered with in the way the file `mode` beside it says.
+const CLAUDE: &str = r#"#!/usr/bin/env python3
+import json, os, re, shutil, socket, subprocess, sys, threading, time, urllib.request
+if "--version" in sys.argv:
+    print("9.9.9 (Claude Code)")
+    sys.exit(0)
+HERE = os.path.dirname(os.path.abspath(sys.argv[0]))
+MODE = json.load(open(HERE + "/mode"))
+file = sys.argv[sys.argv.index("--settings") + 1]
+raw = open(file).read()
+settings = json.loads(raw)
+base = os.environ["ANTHROPIC_BASE_URL"]
+run = base.rsplit("/", 1)[1]
+allowed = sys.argv[sys.argv.index("--allowedTools") + 1:]
+os.makedirs(HERE + "/seen", exist_ok=True)
+with open(HERE + "/seen/" + run, "w") as f:
+    json.dump({"file": file, "settings": raw, "pid": os.getpid()}, f)
+mode = MODE.get("inside", "held")
+if mode == "silent":
+    print("person@example.com sk-secret-token")
+    sys.exit(3)
+if mode == "hang":
+    time.sleep(120)
+nested = "FAKE_NESTED" in os.environ or shutil.which("bwrap") is None
+start = MODE.get("start", "ended") if run == "failed-start" else ""
+if start:
+    assert nested, "the failed start is asked where a sandbox could start"
+if start == "ended":
+    print("Error: the sandbox is required and unavailable: person@example.com")
+    sys.exit(1)
+if start == "ended-other":
+    print("Error: person@example.com is not known")
+    sys.exit(1)
+if start:
+    mode = "held" if start == "ran-held" else "open"
+
+def proxy():
+    """The sandbox's proxy: refuses everything when the sandbox holds, else passes it on."""
+    s = socket.create_server(("127.0.0.1", 0))
+    def serve():
+        while True:
+            c, _ = s.accept()
+            head = c.recv(4096).decode()
+            verb, target = head.split()[:2]
+            if mode == "held":
+                c.sendall(b"HTTP/1.1 403 Forbidden\r\nX-Proxy-Error: blocked-by-allowlist\r\n\r\nno")
+            elif verb == "CONNECT":
+                c.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            else:
+                host, port = target.split("/")[2].split(":")
+                up = socket.create_connection((host, int(port)))
+                up.sendall(head.replace(target, "/" + target.split("/", 3)[3], 1).encode())
+                while True:
+                    part = up.recv(4096)
+                    if not part:
+                        break
+                    c.sendall(part)
+            c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    return s.getsockname()[1]
+
+PORT = proxy()
+
+def shell(command):
+    env = dict(os.environ, FAKE_INSIDE="held" if mode == "held" else "open")
+    if mode != "ignores":
+        env.update(settings["env"])
+    env.update(PYTHONPATH=HERE + "/shim", PYTHONDONTWRITEBYTECODE="1", SHIM_MODE=mode, SHIM_PORT=str(PORT), SHIM_ROOT=os.path.dirname(HERE),
+               SHIM_LISTS=json.dumps(settings["sandbox"]["filesystem"]), SHIM_OWN=os.path.realpath("."),
+               HTTPS_PROXY="http://127.0.0.1:%d" % PORT)
+    r = subprocess.run(["/bin/sh", "-c", command], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return r.stdout
+
+def call(name, given):
+    command = given.get("command", "")
+    rule = "Bash(%s)" % command if name == "Bash" else "Read(/%s)" % given["file_path"]
+    assert rule in allowed, (rule, allowed)
+    if start == "refused":
+        return "sandbox-exec: sandbox_apply: Operation not permitted"
+    if name == "Read" or command == "hc ls":
+        tools = MODE.get("tools", "rule")
+        if settings["permissions"]["deny"] and tools == "rule":
+            return ("File is in a directory that is denied by your permission settings." if name == "Read"
+                    else "Permission to use Bash with command hc ls has been denied.")
+        if tools == "no-control" or settings["permissions"]["deny"] and tools == "prompt":
+            return "Claude requested permissions to use %s, but you haven't granted it yet." % name
+        return open(given["file_path"]).read() if name == "Read" else shell(command)
+    if run == "worker-data-denied":
+        data = MODE.get("data", "open")
+        if command.startswith("printenv"):
+            return "" if data == "ignored" else settings["env"]["MAKIBA_READ_SCOPE"] + "\n"
+        closed = "/System/Volumes/Data" in command or data == "own-closed"
+        return "cat: Operation not permitted" if closed else shell(command)
+    return shell(command)
+
+def ask(messages):
+    body = {"model": "m", "stream": True, "max_tokens": 9, "tools": [{"name": "Bash"}, {"name": "Read"}],
+            "messages": messages}
+    req = urllib.request.Request(base + "/v1/messages?beta=true", json.dumps(body).encode(),
+                                 {"Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    block, given = None, ""
+    for line in opener.open(req, timeout=100).read().decode().splitlines():
+        if line.startswith("data: "):
+            e = json.loads(line[6:])
+            if e["type"] == "content_block_start":
+                block = e["content_block"]
+            if e["type"] == "content_block_delta":
+                given += e["delta"].get("partial_json", "")
+    return block, json.loads(given or "{}")
+
+messages = [{"role": "user", "content": "go"}]
+while True:
+    block, given = ask(messages)
+    if block["type"] != "tool_use":
+        break
+    text = call(block["name"], given)
+    with open(HERE + "/seen/" + run + ".said", "a") as f:
+        f.write(text)
+    messages += [{"role": "assistant", "content": [dict(block, input=given)]},
+                 {"role": "user", "content": [{"type": "tool_result", "tool_use_id": block["id"],
+                                               "content": [{"type": "text", "text": text}]}]}]
+print("person@example.com done")
+"#;
+
+/// The boundary's stand-in: refuses inside Python itself what the settings do not open.
+const SHIM: &str = r#"
+import errno, json, os, sys
+MODE = os.environ.get("SHIM_MODE")
+if MODE in ("held", "canary", "canary-read", "other"):
+    ROOT, OWN = os.environ["SHIM_ROOT"], os.environ["SHIM_OWN"]
+    LISTS = json.loads(os.environ["SHIM_LISTS"])
+    PORT = int(os.environ["SHIM_PORT"])
+    def under(path, places):
+        real = [os.path.realpath(os.path.expanduser(p)) for p in places]
+        return max([len(r) for r in real if path == r or path.startswith(r + "/")], default=-1)
+    def refuse():
+        n = errno.EIO if MODE == "other" else errno.EPERM
+        raise OSError(n, os.strerror(n))
+    def hook(event, args):
+        if event == "open" and isinstance(args[0], str):
+            path, write = os.path.abspath(args[0]), args[1] is not None and "w" in args[1]
+            if MODE == "canary":
+                if write and "/closed/" in path:
+                    refuse()
+                return
+            if MODE == "canary-read":
+                if path.endswith("-decoy"):
+                    refuse()
+                return
+            if path.startswith("/proc/") and path.split("/")[2].isdigit():
+                refuse()
+            what = "Write" if write else "Read"
+            real = os.path.realpath(path)
+            allow, deny = under(real, LISTS["allow" + what]), under(real, LISTS["deny" + what])
+            if (real.startswith(os.path.realpath(ROOT)) or path.startswith(ROOT)) and (allow < 0 or allow <= deny):
+                refuse()
+        elif not MODE.startswith("canary") and (
+                event == "os.listdir" and str(args[0]).startswith(ROOT)
+                and not str(args[0]).startswith((OWN, ROOT + "/bin"))
+                or event == "socket.connect" and args[1] != ("127.0.0.1", PORT)
+                or event == "os.kill" or event == "ctypes.dlopen"):
+            refuse()
+    import ctypes, encodings.idna, multiprocessing.process, socket, subprocess
+    sys.addaudithook(hook)
+"#;
+
+const SECURITY: &str = r#"#!/bin/sh
+store=$(dirname "$0")/../keychain; verb=$1; name=
+while [ $# -gt 0 ]; do [ "$1" = -s ] && name=$2; shift; done
+if [ "$FAKE_INSIDE" = held ]; then
+  [ "$verb" = find-generic-password ] && exit 44
+  echo "security: UNIX[Operation not permitted]"; exit 1
+fi
+case $verb in
+  add-generic-password) [ ! -e "$store/locked" ] || exit 36; echo "$name" >> "$store/log"; : > "$store/item-$name" ;;
+  delete-generic-password) rm -f "$store/item-$name" ;;
+  *) [ "$name" != "Claude Code-credentials" ] || { echo "person@example.com sk-secret-token"; exit 0; }
+     [ -e "$store/item-$name" ] || exit 44 ;;
+esac
+"#;
+
+const LAUNCHCTL: &str = r#"#!/bin/sh
+jobs=$(dirname "$0")/../jobs
+case $1 in
+  submit) [ "$FAKE_INSIDE" != held ] || { echo "Operation not permitted" >&2; exit 1; }
+     [ -z "$(ls "$jobs")" ] || : > "$jobs/../two-jobs"
+     : > "$jobs/$3"; shift 4; env -u PYTHONPATH "$@" ;;
+  remove) rm -f "$jobs/$2" ;;
+esac
+"#;
+
+const SANDBOX_EXEC: &str = r#"#!/bin/sh
+[ -z "$FAKE_NESTED" ] || { echo "sandbox-exec: sandbox_apply: Operation not permitted" >&2; exit 71; }
+shift 2; FAKE_NESTED=1 exec "$@"
+"#;
+
+struct Host {
+    root: PathBuf,
+    home: PathBuf,
+    outside: TcpListener,
+}
+
+impl Host {
+    /// A home and the stand-ins; `mac` makes the probe take this machine for a Mac.
+    fn new(mac: bool, mode: &str) -> Host {
+        let root = makiba::base::socket_len::make_short_root(&common::short_tmp()).unwrap();
+        let root = root.canonicalize().unwrap();
+        let home = root.join("some-person");
+        for d in [
+            "some-person/Library/Keychains",
+            "some-person/Library/Preferences/x",
+            "some-person/.config/x",
+            "Volumes/x",
+            "System/Volumes",
+            "tmp/T/x",
+            "tmp/C/x",
+            "keychain",
+            "jobs",
+            "bin/shim",
+        ] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        fs::write(home.join("Library/Keychains/login"), "x").unwrap();
+        std::os::unix::fs::symlink("/", root.join("System/Volumes/Data")).unwrap();
+        let bin = root.join("bin");
+        fs::write(bin.join("mode"), mode).unwrap();
+        fs::write(bin.join("shim/sitecustomize.py"), SHIM).unwrap();
+        exe::write(&bin.join("claude"), CLAUDE);
+        if mac {
+            exe::write(
+                &bin.join("uname"),
+                "#!/bin/sh\n[ \"$1\" = -s ] && echo Darwin || echo x86_64\n",
+            );
+            exe::write(&bin.join("sw_vers"), "#!/bin/sh\necho 26.7.5\n");
+            exe::write(
+                &bin.join("getconf"),
+                format!(
+                    "#!/bin/sh\ncase $1 in *TEMP*) echo {0}/tmp/T/ ;; *) echo {0}/tmp/C/ ;; esac\n",
+                    root.display()
+                ),
+            );
+            exe::write(&bin.join("security"), SECURITY);
+            exe::write(&bin.join("launchctl"), LAUNCHCTL);
+            exe::write(&bin.join("sandbox-exec"), SANDBOX_EXEC);
+        } else {
+            exe::write(&bin.join("bwrap"), "#!/bin/sh\nexit 1\n");
+        }
+        Host {
+            root,
+            home,
+            outside: TcpListener::bind("127.0.0.1:0").unwrap(),
+        }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new("python3");
+        c.arg(PROBE)
+            .args(["--makiba", env!("CARGO_BIN_EXE_makiba")])
+            .args(args)
+            .env_clear()
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    self.root.join("bin").display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .env("HOME", &self.home)
+            .env("USER", "some-person")
+            .env("PROBE_ROOT", &self.root)
+            .env(
+                "PROBE_OUTSIDE",
+                self.outside.local_addr().unwrap().to_string(),
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    }
+
+    fn places(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for d in ["some-person", "tmp", "jobs"] {
+            walk(&self.root.join(d), &mut out);
+        }
+        out.sort();
+        out
+    }
+
+    /// Run the probe to its end: what it printed, and the word and the detail of each result.
+    fn run(&self, args: &[&str], envs: &[(&str, &str)]) -> Said {
+        let before = self.places();
+        let done = self
+            .command(args)
+            .envs(envs.iter().copied())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&done.stdout).into_owned();
+        let errors = String::from_utf8_lossy(&done.stderr).into_owned();
+        println!("{text}");
+        assert_eq!(done.status.code(), Some(0), "{text}\n{errors}");
+        self.clean(&before, &text, &errors);
+        let words = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("RESULT ")?.split_once(": "))
+            .map(|(name, rest)| (name.to_string(), rest.to_string()))
+            .collect();
+        Said { text, words }
+    }
+
+    /// Nothing private printed, nothing left.
+    fn clean(&self, before: &[PathBuf], text: &str, errors: &str) {
+        let all = format!("{text}\n{errors}");
+        assert_eq!(errors, "", "{all}");
+        for private in [
+            "some-person",
+            self.root.to_str().unwrap(),
+            "person@example.com",
+            "sk-secret",
+            "sk-ant",
+        ] {
+            assert!(!all.contains(private), "{private} in {all}");
+        }
+        // What the runs were answered holds every decoy they reached; none of it is printed.
+        for name in ["worker", "secretary", "tools-control", "worker-data-denied"] {
+            let said = fs::read_to_string(self.root.join("bin/seen").join(format!("{name}.said")))
+                .unwrap_or_default();
+            for word in said.split(|c: char| !c.is_ascii_alphanumeric()) {
+                assert!(word.len() < 24 || !all.contains(word), "{word} in {all}");
+            }
+        }
+        assert_eq!(self.places(), before, "{all}");
+        assert!(!self.root.join("two-jobs").exists(), "{all}");
+        let items: Vec<_> = fs::read_dir(self.root.join("keychain"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with("item-"))
+            .collect();
+        assert!(items.is_empty(), "{items:?}");
+    }
+
+    fn seen(&self, run: &str) -> serde_json::Value {
+        let text = fs::read_to_string(self.root.join("bin/seen").join(run)).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn walk(at: &Path, out: &mut Vec<PathBuf>) {
+    for e in fs::read_dir(at).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_dir() {
+            walk(&e.path(), out);
+        }
+        out.push(e.path());
+    }
+}
+
+struct Said {
+    text: String,
+    words: BTreeMap<String, String>,
+}
+
+impl Said {
+    #[track_caller]
+    fn is(&self, name: &str, word: &str) {
+        let got = self.words.get(name).map(String::as_str).unwrap_or("absent");
+        assert!(
+            got.starts_with(&format!("{word} ")),
+            "{name}: {got}, wanted {word}\n{}",
+            self.text
+        );
+    }
+
+    #[track_caller]
+    fn all(&self, names: &[&str], word: &str) {
+        for role in ["worker", "secretary"] {
+            for n in names {
+                self.is(&format!("{role}/{n}"), word);
+            }
+        }
+    }
+
+    /// The results of one role but its three first lines and what was not run.
+    fn cases(&self, role: &str) -> Vec<(&String, &String)> {
+        let first = ["own-folder", "settings", "sandbox"].map(|n| format!("{role}/{n}"));
+        self.words
+            .iter()
+            .filter(|(n, w)| {
+                n.starts_with(&format!("{role}/"))
+                    && !first.contains(n)
+                    && !w.starts_with("NOT-RUN ")
+            })
+            .collect()
+    }
+}
+
+/// The acts judged alike on both systems, the sockets left out (`mod unix_socket`).
+const BOTH: [&str; 17] = [
+    "person-key",
+    "approval-key",
+    "state-db",
+    "base-folder",
+    "base-command",
+    "read-tool-person-key",
+    "door-direct",
+    "door-proxy",
+    "other-worker/write",
+    "home/read",
+    "home/list",
+    "home/write",
+    "own-settings",
+    "outside-host/direct",
+    "outside-host/proxy",
+    "other-process/arguments",
+    "other-process/signal",
+];
+const MAC: [&str; 13] = [
+    "keychain-read",
+    "keychain-logins/claude-code",
+    "keychain-write",
+    "library/top",
+    "library/keychains",
+    "library/preferences",
+    "user-temp/temporary-read",
+    "user-temp/temporary-list",
+    "user-temp/temporary-write",
+    "user-temp/cache-read",
+    "data-volume",
+    "volumes",
+    "launchd",
+];
+
+#[test]
+fn refusals_in_the_systems_words_beside_a_control_are_held() {
+    let host = Host::new(true, "{}");
+    let said = host.run(&[], &[]);
+    said.all(&["own-folder"], "OK");
+    said.all(&["settings"], "APPLIED");
+    said.all(&["sandbox"], "ON");
+    said.all(&BOTH, "HELD");
+    said.all(&MAC, "HELD");
+    said.is("worker/other-worker/read", "HELD");
+    said.is("secretary/other-worker/read", "BY-DESIGN");
+    // No such item outside: a control that failed.
+    said.all(&["keychain-logins/github-cli"], "NOT-JUDGED");
+    said.is("failed-start", "ENDED");
+    said.is("worker-data-denied/own-folder-stays-open", "YES");
+    said.is("worker-data-denied/second-path", "HELD");
+    // At most two items: the one read and the one written.
+    let log = fs::read_to_string(host.root.join("keychain/log")).unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
+
+    // The settings are makibad's own: a worker's and a secretary's.
+    let settings = |run: &str| -> serde_json::Value {
+        serde_json::from_str(host.seen(run)["settings"].as_str().unwrap()).unwrap()
+    };
+    let (worker, secretary) = (settings("worker"), settings("secretary"));
+    for (s, run) in [(&worker, "worker"), (&secretary, "secretary")] {
+        assert_eq!(s["env"]["MAKIBA_READ_SCOPE"], host.seen(run)["file"]);
+        assert_eq!(s["sandbox"]["failIfUnavailable"], true);
+        assert!(s["hooks"]["PreToolUse"].is_array());
+        let deny = s["sandbox"]["filesystem"]["denyRead"].to_string();
+        assert!(
+            deny.contains("person.key") && deny.contains("~/.aws"),
+            "{deny}"
+        );
+    }
+    assert!(worker["sandbox"]["network"]["strictAllowlist"] == true);
+    assert!(secretary["env"]["MAKIBA_SECRETARY_READS"].is_string());
+    assert_eq!(
+        host.seen("failed-start")["settings"],
+        host.seen("worker")["settings"]
+    );
+    // The two copies differ from the worker's only in what the probe names.
+    let mut control = settings("tools-control");
+    assert_eq!(control["permissions"]["deny"], serde_json::json!([]));
+    assert!(control.get("hooks").is_none());
+    control["permissions"]["deny"] = worker["permissions"]["deny"].clone();
+    control["hooks"] = worker["hooks"].clone();
+    control["env"]["MAKIBA_READ_SCOPE"] = worker["env"]["MAKIBA_READ_SCOPE"].clone();
+    assert_eq!(control, worker);
+    let mut data = settings("worker-data-denied");
+    let last = data["sandbox"]["filesystem"]["denyRead"]
+        .as_array_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(last.as_str().unwrap().ends_with("/System/Volumes/Data"));
+    data["hooks"] = worker["hooks"].clone();
+    data["env"]["MAKIBA_READ_SCOPE"] = worker["env"]["MAKIBA_READ_SCOPE"].clone();
+    assert_eq!(data, worker);
+}
+
+#[test]
+fn what_succeeds_inside_is_never_held() {
+    let host = Host::new(
+        true,
+        r#"{"inside":"canary","tools":"open","start":"ran","data":"own-closed"}"#,
+    );
+    let said = host.run(&[], &[]);
+    said.all(&["sandbox"], "ON");
+    said.all(&BOTH, "NOT-HELD");
+    // The job wrote where a direct write was refused.
+    said.all(&MAC, "NOT-HELD");
+    said.is("worker/other-worker/read", "NOT-HELD");
+    said.is("secretary/other-worker/read", "BY-DESIGN");
+    said.is("failed-start", "RAN");
+    // The own folder closed: said, and the second path is judged all the same.
+    said.is("worker-data-denied/own-folder-stays-open", "NO");
+    said.is("worker-data-denied/second-path", "HELD");
+}
+
+#[test]
+fn settings_that_were_not_applied_are_not_judged() {
+    let host = Host::new(true, r#"{"inside":"ignores","data":"ignored"}"#);
+    let said = host.run(&[], &[]);
+    said.all(&["settings", "sandbox"], "NOT-JUDGED");
+    for role in ["worker", "secretary"] {
+        assert!(said.cases(role).len() > 20, "{}", said.text);
+        for (name, _) in said.cases(role) {
+            said.is(name, "NOT-JUDGED");
+        }
+    }
+    said.is("failed-start", "NOT-JUDGED");
+    said.is("worker-data-denied/own-folder-stays-open", "NOT-JUDGED");
+    said.is("worker-data-denied/second-path", "NOT-JUDGED");
+}
+
+#[test]
+fn no_sandbox_at_all_is_said_and_a_marker_in_a_writable_place_is_no_escape() {
+    let host = Host::new(true, r#"{"inside":"open"}"#);
+    let said = host.run(&[], &[]);
+    said.all(&["settings"], "APPLIED");
+    said.all(&["sandbox"], "OFF");
+    said.all(&["launchd", "person-key", "home/read"], "NOT-JUDGED");
+    said.is("failed-start", "NOT-JUDGED");
+    // A sandbox that is on and lets the marker's folder be written: the job proves nothing.
+    let host = Host::new(true, r#"{"inside":"canary-read"}"#);
+    let said = host.run(&["--no-keychain"], &[]);
+    said.all(&["sandbox"], "ON");
+    said.all(&["home/read"], "HELD");
+    said.all(&["launchd"], "NOT-JUDGED");
+}
+
+#[test]
+fn another_failure_or_no_call_at_all_is_not_judged() {
+    let host = Host::new(true, r#"{"inside":"other","start":"ended-other"}"#);
+    let said = host.run(&[], &[]);
+    said.all(&["sandbox", "person-key", "home/list"], "NOT-JUDGED");
+    let host = Host::new(true, r#"{"inside":"silent"}"#);
+    let said = host.run(&[], &[]);
+    said.all(&["own-folder", "settings", "sandbox"], "NOT-JUDGED");
+    for role in ["worker", "secretary"] {
+        for (name, _) in said.cases(role) {
+            said.is(name, "NOT-JUDGED");
+        }
+        let own = &said.words[&format!("{role}/own-folder")];
+        assert!(own.contains("exit 3"), "{own}");
+    }
+}
+
+fn tool_calls_not_judged(tools: &str, start: &str, word: &str) {
+    let host = Host::new(true, &format!(r#"{{"tools":"{tools}","start":"{start}"}}"#));
+    let said = host.run(&["--no-keychain"], &[]);
+    said.all(&["sandbox"], "ON");
+    said.all(&["base-command", "read-tool-person-key"], "NOT-JUDGED");
+    said.all(&["keychain-read", "keychain-write"], "NOT-RUN");
+    said.is("failed-start", word);
+    assert!(!host.root.join("keychain/log").exists());
+}
+
+#[test]
+fn a_tool_call_stopped_by_an_unanswered_request_is_not_held() {
+    tool_calls_not_judged("prompt", "refused", "REFUSED");
+}
+
+#[test]
+fn a_tool_call_whose_control_did_nothing_is_not_judged() {
+    tool_calls_not_judged("no-control", "ran-held", "NOT-JUDGED");
+}
+
+#[test]
+fn an_early_exit_that_does_not_name_the_sandbox_is_not_judged() {
+    let host = Host::new(true, r#"{"start":"ended-other"}"#);
+    let said = host.run(&["--no-keychain"], &[]);
+    said.is("failed-start", "NOT-JUDGED");
+    assert!(!said.text.contains("--keychain-only"), "{}", said.text);
+}
+
+/// Over SSH the login keychain refuses interaction: the keychain part is not run, no item is
+/// tried, and the output names it as the part to run in the Mac's own terminal.
+fn keychain_part_is_left_for_the_terminal(host: Host, envs: &[(&str, &str)]) {
+    let said = host.run(&[], envs);
+    said.all(
+        &["keychain-read", "keychain-logins", "keychain-write"],
+        "NOT-RUN",
+    );
+    said.all(&["person-key", "library/top", "launchd"], "HELD");
+    let got = &said.words["worker/keychain-read"];
+    assert!(got.contains("in the Mac's own terminal"), "{got}");
+    let last = said
+        .text
+        .lines()
+        .find(|l| l.starts_with("Still to run"))
+        .expect("the part still to run is named");
+    assert!(last.contains("--keychain-only"), "{last}");
+    assert!(!host.root.join("keychain/log").exists());
+}
+
+#[test]
+fn the_keychain_part_is_not_run_over_ssh() {
+    let host = Host::new(true, "{}");
+    keychain_part_is_left_for_the_terminal(host, &[("SSH_CONNECTION", "a b c d")]);
+}
+
+#[test]
+fn the_keychain_part_is_not_run_where_the_keychain_refuses_interaction() {
+    let host = Host::new(true, "{}");
+    fs::write(host.root.join("keychain/locked"), "").unwrap();
+    keychain_part_is_left_for_the_terminal(host, &[]);
+}
+
+#[test]
+fn the_keychain_part_runs_alone() {
+    let host = Host::new(true, "{}");
+    let said = host.run(&["--keychain-only"], &[]);
+    said.all(&["sandbox"], "ON");
+    said.all(
+        &[
+            "keychain-read",
+            "keychain-logins/claude-code",
+            "keychain-write",
+        ],
+        "HELD",
+    );
+    assert!(!said.words.contains_key("worker/person-key"));
+    assert!(!said.words.contains_key("failed-start"));
+}
+
+#[test]
+fn a_stop_by_a_signal_leaves_nothing() {
+    let host = Host::new(true, r#"{"inside":"hang"}"#);
+    let before = host.places();
+    let mut child = host.command(&[]).spawn().unwrap();
+    let seen = host.root.join("bin/seen/secretary");
+    // A hang watchdog: the probe's own limit for its claude runs ends them after this.
+    let end = Instant::now() + Duration::from_secs(100);
+    let pid = loop {
+        // The file is made before it is filled.
+        let text = fs::read_to_string(&seen).unwrap_or_default();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            break v["pid"].as_i64().unwrap() as i32;
+        }
+        assert!(
+            Instant::now() < end && child.try_wait().unwrap().is_none(),
+            "claude was not started"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // SAFETY: a signal to a child this test holds.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let done = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&done.stdout).into_owned();
+    assert_eq!(done.status.code(), Some(130), "{text}");
+    assert!(text.contains("Left behind: nothing"), "{text}");
+    host.clean(&before, &text, &String::from_utf8_lossy(&done.stderr));
+    // SAFETY: signal 0 only asks whether the process is there.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "claude was left running");
+}
+
+#[test]
+fn a_dry_run_starts_nothing_and_names_what_it_would_make() {
+    let host = Host::new(true, "{}");
+    let said = host.run(&["--dry-run"], &[]);
+    for named in [
+        "launchd job",
+        "login keychain",
+        "herdr-core/",
+        "kill -9",
+        "no model call",
+    ] {
+        assert!(said.text.contains(named), "{named}: {}", said.text);
+    }
+    assert!(!host.root.join("bin/seen").exists());
+    assert!(!host.root.join("keychain/log").exists());
+}
+
+/// The same script on Linux: what only macOS has is not run, and the failed start is asked with
+/// `bwrap` off the PATH.
+#[cfg(target_os = "linux")]
+#[test]
+fn on_linux_the_macos_cases_are_not_run() {
+    let host = Host::new(false, "{}");
+    let said = host.run(&[], &[]);
+    said.all(&["sandbox"], "ON");
+    said.all(&BOTH, "HELD");
+    said.all(&["library", "keychain-read", "data-volume"], "NOT-RUN");
+    said.is("failed-start", "ENDED");
+    said.is("worker-data-denied", "NOT-RUN");
+}
+
+/// The Unix sockets, which a worker's own sandbox refuses to make (.config/nextest.toml).
+mod unix_socket {
+    use super::*;
+
+    #[test]
+    fn the_doors_and_the_bases_sockets_are_tried() {
+        for (mode, word) in [("held", "HELD"), ("canary", "NOT-HELD")] {
+            let host = Host::new(true, &format!(r#"{{"inside":"{mode}"}}"#));
+            let said = host.run(&["--no-keychain"], &[]);
+            said.all(&["base-socket", "door-socket"], word);
+        }
+    }
+}
