@@ -49,6 +49,25 @@ pub const SEEN_AGAIN: &[&str] = if cfg!(target_os = "macos") {
     &[]
 };
 
+/// The variable of makibad's environment that names the short root (Issue 2663): the folder that
+/// holds the temporary folders of the launches whose `<state>/tmp/<id>` is too long a path for the
+/// agent program. Unset or empty: `default_short_root`. Both are closed to every launch. Two
+/// organizations of one user that name different ones do not close each other's: a launch of one
+/// can read, not write, what the other's keep there.
+pub const SHORT_TMP_VAR: &str = "MAKIBA_SHORT_TMP";
+
+/// The short root where none is named: `mk-<uid>` in the system's shared temporary folder, short
+/// whatever the home's path. On macOS spelled as it resolves: `/tmp` is a link there.
+pub fn default_short_root() -> PathBuf {
+    let shared = if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    };
+    // SAFETY: geteuid has no preconditions.
+    Path::new(shared).join(format!("mk-{}", unsafe { libc::geteuid() }))
+}
+
 /// The variable that names, for the hook, the settings file whose lists it applies.
 pub const VAR: &str = "MAKIBA_READ_SCOPE";
 
@@ -987,10 +1006,21 @@ impl Lists {
                 .map(|s| expand(s, &home, Path::new("/")))
                 .collect()
         };
+        // Issue 2663: a short root in `denyRead` is broad, as the home is.
+        let named = settings
+            .pointer(&format!("/env/{SHORT_TMP_VAR}"))
+            .and_then(Value::as_str)
+            .map(PathBuf::from);
+        let short: Vec<PathBuf> = std::iter::once(default_short_root())
+            .chain(named)
+            .map(|r| resolve(&r))
+            .collect();
         let mut deny = list("denyRead");
         let specific = deny
             .iter()
-            .filter(|d| **d != home && **d != mount && !seen_again.contains(d))
+            .filter(|d| {
+                **d != home && **d != mount && !seen_again.contains(d) && !short.contains(d)
+            })
             .cloned()
             .collect();
         deny.extend(seen_again);

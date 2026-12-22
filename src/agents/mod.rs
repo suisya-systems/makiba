@@ -857,9 +857,56 @@ pub const TMP_VARS: [&str; 2] = ["TMPDIR", "CLAUDE_CODE_TMPDIR"];
 /// Claude Code's own folder in the shared temporary folder (Issue 243). Its sandbox adds these to
 /// every write surface itself, beside what the settings name (measured 2026-11-26, Claude Code
 /// 2.1.332, probes.md run-tmp-dir), so a folder anyone keeps there would be writable by every
-/// launch; each launch's settings deny writing them. Its per-user folder `claude-<uid>` is moved
-/// into the launch's own folder by `CLAUDE_CODE_TMPDIR` and needs no deny.
+/// launch; each launch's settings deny writing them (`claude_shared_tmp`).
 pub const CLAUDE_SHARED_TMP: [&str; 2] = ["/tmp/claude", "/private/tmp/claude"];
+
+/// Every shared temporary folder a launch's settings deny writing: `CLAUDE_SHARED_TMP` and the
+/// per-user `claude-<uid>` beside each (Issue 2663). `CLAUDE_CODE_TMPDIR` moves the per-user one
+/// into the launch's own folder only while that folder's path is short (`TmpLimit`). Measured
+/// 2026-12-22 on one Intel Mac (claude 2.1.354), over the limit: the commands of every launch got
+/// `/tmp/claude-<uid>` as `TMPDIR`, and one wrote in another's folder there. On Linux (2.1.355) no
+/// launch got it. The deny does not make a long path work: a command's `TMPDIR` is then refused.
+pub fn claude_shared_tmp() -> Vec<PathBuf> {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    CLAUDE_SHARED_TMP
+        .iter()
+        .flat_map(|p| [PathBuf::from(p), PathBuf::from(format!("{p}-{uid}"))])
+        .collect()
+}
+
+/// How long the path of a launch's temporary folder may be for the commands of an agent program
+/// to use it (Issue 2663): the bytes of the path and the `added` bytes the program appends come to
+/// at most `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TmpLimit {
+    pub max: usize,
+    pub added: usize,
+}
+
+impl TmpLimit {
+    pub fn fits(&self, path: &Path) -> bool {
+        path.as_os_str().len() + self.added <= self.max
+    }
+
+    /// The bytes the path itself may have.
+    pub fn longest(&self) -> usize {
+        self.max.saturating_sub(self.added)
+    }
+}
+
+/// Close the short roots `roots` to the commands of the launch whose settings file is `path`
+/// (Issue 2663): each joins `denyRead`, where `read_scope::Lists` reads it as a broad deny, so
+/// that the launch's own folder in `allowRead` opens inside it. `named` is the root the person
+/// named, which the settings carry in their `env` for the hooks that read the lists.
+pub fn deny_short_tmp(path: &Path, roots: &[PathBuf], named: Option<&Path>) -> io::Result<()> {
+    let denies: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+    add_read_denies(path, &denies)?;
+    match named {
+        Some(n) => set_env(path, read_scope::SHORT_TMP_VAR, &n.display().to_string()),
+        None => Ok(()),
+    }
+}
 
 /// Name `tmp` as `TMP_VARS` in the `env` of the settings file at `path`, written by
 /// `write_task_settings`: given with `--settings`, it is applied over what the person's own
@@ -1052,6 +1099,10 @@ pub trait Agent: Send + Sync {
     /// takes one; a resume (`launch.resume`) is never given one.
     fn argv_with_session(&self, launch: &AgentLaunch, _session: Option<&str>) -> Vec<String> {
         self.argv(launch)
+    }
+    /// How long the path of a launch's temporary folder may be (Issue 2663); `None`: any length.
+    fn tmp_limit(&self) -> Option<TmpLimit> {
+        None
     }
     /// The policy list of spec section 7.
     fn startup_dialogs(&self) -> &[DialogPolicy];

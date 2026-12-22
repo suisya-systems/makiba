@@ -258,7 +258,17 @@ Each hole below is filed as an Issue of makiba. For each: what it is, what it wo
 
 **To use it.** A worker writing into, or deleting, a folder under the shared temporary folder that is not its own.
 
-**What limits it.** The write denies above: a launch's own temporary folder is under makibad's state folder, and makiba's write list for a launch names no part of the shared temporary folder.
+**What limits it.** The write denies above: a launch's own temporary folder is under makibad's state folder, and makiba's write list for a launch names no part of the shared temporary folder but the launch's own short folder, where it has one (the next entry).
+
+### A launch's short temporary folder lies in the shared temporary folder (#2663)
+
+**What.** The agent program gives its commands a launch's own temporary folder only while that folder's path is short. Measured on 2026-12-22, on one Intel Mac (macOS 26.7.5, agent program 2.1.354) and one Linux machine (x86_64, 2.1.355), with the settings makibad writes. On the Mac, from a path of 34 bytes on, the commands got the shared `/tmp/claude-<uid>` instead; makibad's launches had 38, and a command of one wrote in another launch's folder there. On Linux up to 74 bytes worked, and from 75 on no command ran at all. So a launch whose folder under makibad's state folder would be too long gets a short one: `mk-<uid>/<random name>` in the system's shared temporary folder, or in the folder `MAKIBA_SHORT_TMP` names. On Linux a usual state folder is short enough, and nothing moves. The per-user shared folder is denied for writes in every launch.
+
+What is weaker there than under the state folder: another user of the machine can make `mk-<uid>` first, and the system may clean the folder. Two makibads of one user that name different folders in `MAKIBA_SHORT_TMP` do not close each other's to reading. Not measured: a launch whose folder is a short one, on either system; Apple silicon. The sandbox probe (`scripts/probes/agent-sandbox-reach.py`) asks for it in its cases `own-tmp`, `shared-tmp`, `other-launch-tmp` and `later-root`.
+
+**To use it.** Another user taking the name stops the launches that need a short folder. To read or write in one, they would have to be the same user, or the machine's administrator.
+
+**What limits it.** makibad uses the root only when it is a real folder of the person's own that nobody else can write, and refuses the launch otherwise, with the reason; no launch falls back to the shared folder. Every launch's sandbox denies reading the root, except the launch's own folder in it, and no write list holds the root: makibad reads each launch's finished settings back and refuses one that opens the root, a folder above it or another place in it. A folder is removed only where makibad's own record leads to it, right in the root.
 
 ### A file tool cannot write the launch's own temporary folder (#2439)
 
