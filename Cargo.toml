@@ -39,3 +39,9 @@ rusqlite = { version = "0.43.0", features = ["bundled", "hooks"] }
 # filled the disk (docs/design/incidents.md).
 [profile.dev]
 debug = "line-tables-only"
+
+# Issue 2653: the dependencies of dev and test builds, never makiba itself, are optimized: the tests
+# need about 38 % less CPU time. Debug assertions and overflow checks stay on. Level 2 saves hardly
+# more and makes a build without a cache half as long again.
+[profile.dev.package."*"]
+opt-level = 1

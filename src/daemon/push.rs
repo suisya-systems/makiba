@@ -1901,14 +1901,15 @@ pub(super) fn run_checker_with_line(
         cancel,
     );
     let _ = run_repo::take_out(&tmp, &scratch);
-    let ran = ran?;
+    let (ran, looked) = ran?;
     if ran.cancelled {
         return Err(CHECK_CANCELLED.to_string());
     }
     if form.withholds_output() {
         let declared = gate::find_manifest(dir, base, sent).ok().flatten();
         let declared = declared.map(|(_, paths)| paths).unwrap_or_default();
-        return Ok(withheld(side, &declared, &ran));
+        let (local, last) = withheld(side, &declared, &ran);
+        return Ok((looked.told(local, &declared), last));
     }
     Ok(read_checker_line(
         side,
@@ -1919,7 +1920,7 @@ pub(super) fn run_checker_with_line(
     ))
 }
 
-/// `run_checker`'s run in its scratch folder.
+/// `run_checker`'s run in its scratch folder, and where the toolchains were looked for.
 fn in_scratch(
     places: &Places,
     dir: &Path,
@@ -1928,7 +1929,7 @@ fn in_scratch(
     boundary: &Path,
     until: std::time::Instant,
     cancel: &std::sync::atomic::AtomicBool,
-) -> std::result::Result<super::review::Ran, String> {
+) -> std::result::Result<(super::review::Ran, Looked), String> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let mkdir = |d: &Path| std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()));
     let (repo, home, tmp, cargo) = (
@@ -1968,6 +1969,10 @@ fn in_scratch(
     let alternates = std::fs::read_to_string(repo.join(".git/objects/info/alternates"))
         .map_err(|e| format!("the scratch clone has no alternates: {e}"))?;
     let person = super::review::person_home();
+    let in_home = |p: &Path| match person.as_deref().map(|h| p.strip_prefix(h)) {
+        Some(Ok(rest)) => format!("~/{}", rest.display()),
+        _ => p.display().to_string(),
+    };
     let bash = super::review::resolve(Path::new("bash")).ok_or("bash is not on PATH")?;
     let form = Form::of(boundary);
     // One mount plan (Issue 2066): the system folders once, bash's own folders, those of git and
@@ -1981,12 +1986,24 @@ fn in_scratch(
     programs.extend(python.clone());
     // Issue 2358: the toolchains declared tests run, where makibad's PATH finds their own binary
     // in its own install (a Node.js install with its global packages, a GOROOT), never a version
-    // manager's shim or a lone link.
+    // manager's shim or a lone link (but on macOS a link to node's own archive, Issue 2659).
+    let mut links: Vec<PathBuf> = vec![];
+    let mut node = "node was looked for on makibad's PATH and not found".to_string();
     for tool in ["node", "go"] {
-        if let Some(p) = super::review::resolve(Path::new(tool))
-            && super::review::toolchain_binary(&p, tool)
-        {
-            programs.push(p);
+        let Some(p) = super::review::resolve(Path::new(tool)) else {
+            continue;
+        };
+        let given = form.toolchain(&p, tool, &deny);
+        if tool == "node" {
+            let how = match &given {
+                Ok(_) => "given to the sandbox".to_string(),
+                Err(why) => format!("not given to the sandbox: {why}"),
+            };
+            node = format!("node was found at {} and {how}", in_home(&p));
+        }
+        if let Ok((program, link)) = given {
+            programs.push(program);
+            links.extend(link);
         }
     }
     let mut extra: Vec<(PathBuf, PathBuf)> = vec![];
@@ -2029,6 +2046,17 @@ fn in_scratch(
     if let Some(ub) = &user_base {
         ro(&mut extra, &ub.join("lib"), &ub.join("lib"));
     }
+    let packages = match &user_base {
+        Some(ub) => format!("your own packages in {}", in_home(&ub.join("lib"))),
+        None => "no folder of your own packages".to_string(),
+    };
+    let looked = Looked {
+        python: match &python {
+            Some(p) => format!("python3 was found at {}, with {packages}", in_home(p)),
+            None => "python3 was looked for on makibad's PATH and not found".to_string(),
+        },
+        node,
+    };
     let mut c = form.judgement(&super::review::Judgement {
         boundary,
         scratch,
@@ -2041,6 +2069,7 @@ fn in_scratch(
         person: person.as_deref(),
         deny: &deny,
         extra: &extra,
+        links: &links,
         args: &[
             s(&script),
             "--side".into(),
@@ -2064,12 +2093,41 @@ fn in_scratch(
     if left.is_zero() {
         return Err(CHECK_TIME_RAN_OUT.to_string());
     }
-    super::review::bounded_until(c, None, left, cancel).map_err(|e| {
+    let ran = super::review::bounded_until(c, None, left, cancel).map_err(|e| {
         format!(
             "the boundary {} could not start the checker: {e}",
             boundary.display()
         )
-    })
+    })?;
+    Ok((ran, looked))
+}
+
+/// Issue 2659: where makibad looked for the toolchains of a judgement, in its own words: nothing of
+/// it is from what the run printed.
+struct Looked {
+    python: String,
+    node: String,
+}
+
+impl Looked {
+    /// `local`, told by `withheld`, with where the toolchain was looked for that its words say was
+    /// missing. The checker reads a `package.json` with python3, so that a python3 that does not
+    /// start leaves a JavaScript test "left to CI".
+    fn told(&self, local: Local, declared: &[String]) -> Local {
+        let Local::Unjudged(mut why) = local else {
+            return local;
+        };
+        let script = |p: &String| ["js", "ts", "jsx", "tsx"].iter().any(|e| p.ends_with(e));
+        let python = why.contains("cannot ask pytest")
+            || (why.contains("left to CI") && declared.iter().any(script));
+        let node = why.contains("node is not on PATH");
+        for (missing, place) in [(python, &self.python), (node, &self.node)] {
+            if missing {
+                why.push_str(&format!(" ({place})"));
+            }
+        }
+        Local::Unjudged(why)
+    }
 }
 
 /// The checker's path in a repository (`gate::CHECKER` is its built-in copy).
