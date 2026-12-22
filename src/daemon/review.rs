@@ -237,6 +237,8 @@ pub(super) struct Judgement<'a> {
     pub(super) deny: &'a [PathBuf],
     /// More that is given read-only, each (source, destination).
     pub(super) extra: &'a [(PathBuf, PathBuf)],
+    /// Links to a program of `programs`, each given as that one link (`Form::toolchain`).
+    pub(super) links: &'a [PathBuf],
     /// What bash is given.
     pub(super) args: &'a [String],
 }
@@ -383,7 +385,7 @@ impl Form {
                 let deny = [j.deny, &tools.hidden].concat();
                 let mut extra = j.extra.to_vec();
                 extra.extend(tools.given.iter().map(|g| (g.clone(), g.clone())));
-                let plan = mounts(
+                let mut plan = mounts(
                     &MountPlan {
                         system: &system,
                         programs: j.programs,
@@ -394,6 +396,10 @@ impl Form {
                     },
                     false,
                 )?;
+                plan.extend(j.links.iter().map(|at| Mount::Link {
+                    to: real(at),
+                    at: at.clone(),
+                }));
                 c.arg("-p")
                     .arg(seatbelt::judge_profile(
                         j.programs, &system, j.person, j.scratch, &plan,
@@ -412,6 +418,26 @@ impl Form {
             .env("CARGO_HOME", j.cargo)
             .env("CARGO_NET_OFFLINE", "true");
         Ok(c)
+    }
+
+    /// The toolchain `tool` (`toolchain_binary`), `found` on makibad's `PATH`, as a local judgement
+    /// is given it: the program whose install is given and, where `found` is a lone link to it,
+    /// that link (Issue 2659). An error says why it is not given.
+    pub(super) fn toolchain(
+        self,
+        found: &Path,
+        tool: &str,
+        deny: &[PathBuf],
+    ) -> Result<(PathBuf, Option<PathBuf>), String> {
+        if toolchain_binary(found, tool) {
+            return Ok((found.to_path_buf(), None));
+        }
+        match self {
+            Form::Seatbelt if tool == "node" => {
+                seatbelt::linked_node(found, deny).map(|p| (p, Some(found.to_path_buf())))
+            }
+            _ => Err(format!("it is not {tool}'s own program in its own install")),
+        }
     }
 
     /// The Cargo cache `from` shown to a local judgement as `at`, in its folder: the mount asked
@@ -3077,9 +3103,12 @@ fn bind_logins(
 /// was measured on one Mac (Intel, macOS 26.7.5), not on Apple silicon.
 #[doc(hidden)]
 pub mod seatbelt {
-    use super::{Mount, program_files, real, too_wide};
+    use super::{Mount, credential_named, program_files, real, too_wide, toolchain_binary};
     use std::ffi::{OsStr, OsString};
     use std::path::{Component, Path, PathBuf};
+
+    /// Apple's command line tools: git, python3, the compiler.
+    const COMMAND_LINE_TOOLS: &str = "/Library/Developer/CommandLineTools";
 
     /// The system folders a reader reads whole. Not `/usr` and `/System`: `/System/Volumes/Data`
     /// is the home again, and `/usr/local` can be the person's own.
@@ -3095,7 +3124,7 @@ pub mod seatbelt {
         "/System/Cryptexes",
         "/System/Volumes/Preboot/Cryptexes",
         "/Library/Apple",
-        "/Library/Developer/CommandLineTools",
+        COMMAND_LINE_TOOLS,
         "/private/etc",
         "/private/var/db/timezone",
         "/private/var/db/dyld",
@@ -3235,6 +3264,38 @@ pub mod seatbelt {
         Ok(end)
     }
 
+    /// Node.js's own program where `found` is a lone link to it (Issue 2659), as a person makes one
+    /// in a folder of their `PATH` for the official archive unpacked elsewhere. The archive is told
+    /// by the `LICENSE` at its top, which a prefix shared with other programs does not have. A link
+    /// in a denied place, in a credential-named folder or in a dependency tree is not followed.
+    /// Seen to work on one Mac (Intel i9-9880H, macOS 26.7.5).
+    pub(super) fn linked_node(found: &Path, deny: &[PathBuf]) -> Result<PathBuf, String> {
+        let (links, program) = way(found)?;
+        let install = program.parent().and_then(Path::parent);
+        if !toolchain_binary(&program, "node")
+            || !install.is_some_and(|i| i.join("LICENSE").is_file())
+        {
+            return Err(
+                "it is not node's own program in an unpacked archive, nor a link to it".into(),
+            );
+        }
+        let private = |p: &Path| {
+            deny.iter()
+                .any(|q| p.starts_with(q) || p.starts_with(real(q)))
+                || p.components().any(|c| {
+                    let c = c.as_os_str();
+                    credential_named(c)
+                        || c == "node_modules"
+                        || c.to_string_lossy().starts_with("credentials")
+                })
+        };
+        let on_the_way = links.iter().map(PathBuf::as_path);
+        if on_the_way.chain([found, &program]).any(private) {
+            return Err("it is reached through a place that is not shown".into());
+        }
+        Ok(program)
+    }
+
     /// The profile of a reader `program` under the plan `mounts`: the fixed rules, then every link
     /// on the way to the program's files, then the plan in its order (in a profile the last rule
     /// that matches holds). An error, on which no reader runs: a mount shown at another place than
@@ -3261,7 +3322,10 @@ pub mod seatbelt {
         scratch: &Path,
         mounts: &[Mount],
     ) -> Result<String, String> {
-        let fixed = start() + PROCESS + DEVICES + JUDGE_SERVICES + SYSCTL;
+        let mut fixed = start() + PROCESS + DEVICES + JUDGE_SERVICES + SYSCTL;
+        // Issue 2659: Apple's python3 asks for its own real path, and does not start where a folder
+        // on that way may not be looked at. Seen on one Mac (Intel i9-9880H, macOS 26.7.5).
+        above(Path::new(COMMAND_LINE_TOOLS), &mut fixed)?;
         let mut out = written(fixed, programs, system, home, mounts)?;
         out.push_str(&format!(
             "(allow network-bind network-inbound network-outbound (subpath {}))\n\
@@ -3370,7 +3434,7 @@ pub mod seatbelt {
         }
         let selected = [
             "/var/db/xcode_select_link",
-            "/Library/Developer/CommandLineTools",
+            COMMAND_LINE_TOOLS,
             "/Applications/Xcode.app/Contents/Developer",
         ]
         .map(PathBuf::from);
