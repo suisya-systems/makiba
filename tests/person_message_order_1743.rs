@@ -70,7 +70,8 @@ fn the_persons_messages_go_in_their_order_across_the_ten_minutes() {
     }
     let pushes: Arc<Mutex<Vec<String>>> = Arc::default();
     let mut delivery = Delivery::new(Box::new(Recording(Arc::clone(&pushes))))
-        .with_window(Duration::from_secs(600));
+        .with_window(Duration::from_secs(600))
+        .with_pass_budget(Duration::MAX);
     let mut pass = || {
         pushes.lock().unwrap().clear();
         delivery.pass(&w).unwrap();

@@ -313,7 +313,7 @@ impl Form {
             writable: None,
             extra: &[],
         };
-        mounts(&plan, self == Form::Bubblewrap)
+        mounts(&plan, self == Form::Bubblewrap, false)
     }
 
     /// The login of `reader` in the round's home: the person's own files bound there, or the
@@ -395,6 +395,7 @@ impl Form {
                         extra: &extra,
                     },
                     false,
+                    true,
                 )?;
                 plan.extend(j.links.iter().map(|at| Mount::Link {
                     to: real(at),
@@ -2679,7 +2680,7 @@ pub struct MountPlan<'a> {
 /// The answer is bubblewrap's arguments; `mounts` is the plan itself.
 #[doc(hidden)]
 pub fn plan_mounts(p: &MountPlan) -> Result<Vec<String>, String> {
-    Ok(bubblewrap(&mounts(p, true)?))
+    Ok(bubblewrap(&mounts(p, true, false)?))
 }
 
 /// One entry of a mount plan (Issue 1748), in the order that holds: a later one is over an earlier
@@ -2724,8 +2725,10 @@ fn bubblewrap(mounts: &[Mount]) -> Vec<String> {
 }
 
 /// The plan `plan_mounts` describes. `resolver`: whether `/etc/resolv.conf`'s real file is given
-/// (a Seatbelt reader looks names up through the system's own service).
-fn mounts(p: &MountPlan, resolver: bool) -> Result<Vec<Mount>, String> {
+/// (a Seatbelt reader looks names up through the system's own service). `by_parts`: whether a node in
+/// a prefix it shares with other programs is given by its own parts (`seatbelt::shared_node`), not
+/// with the whole prefix.
+fn mounts(p: &MountPlan, resolver: bool, by_parts: bool) -> Result<Vec<Mount>, String> {
     let (system, home, deny) = (p.system, p.home, p.deny);
     let mut a: Vec<Mount> = vec![];
     let ro = |a: &mut Vec<Mount>, from: &Path, to: &Path| {
@@ -2793,6 +2796,22 @@ fn mounts(p: &MountPlan, resolver: bool) -> Result<Vec<Mount>, String> {
         let modules = node_root(&f, home, deny);
         match program_root(&f, home, deny) {
             Some(root) if !shown_by(&root, &given, &hidden) => {
+                if by_parts && let Some(parts) = seatbelt::shared_node(&f, deny) {
+                    for d in parts.folders {
+                        if shown_by(&d, &given, &hidden) {
+                            continue;
+                        }
+                        let (entries, failed) = credential_entries(&d);
+                        found.extend(entries);
+                        if failed.is_none() {
+                            folders.push((d.clone(), None));
+                            given.push(d);
+                        }
+                    }
+                    files.push(f);
+                    files.extend(parts.files);
+                    continue;
+                }
                 let (entries, failed) = credential_entries(&root);
                 found.extend(entries);
                 if failed.is_none() {
@@ -3279,21 +3298,87 @@ pub mod seatbelt {
                 "it is not node's own program in an unpacked archive, nor a link to it".into(),
             );
         }
-        let private = |p: &Path| {
-            deny.iter()
-                .any(|q| p.starts_with(q) || p.starts_with(real(q)))
-                || p.components().any(|c| {
-                    let c = c.as_os_str();
-                    credential_named(c)
-                        || c == "node_modules"
-                        || c.to_string_lossy().starts_with("credentials")
-                })
-        };
+        let in_modules = |p: &Path| p.components().any(|c| c.as_os_str() == "node_modules");
         let on_the_way = links.iter().map(PathBuf::as_path);
-        if on_the_way.chain([found, &program]).any(private) {
+        if on_the_way
+            .chain([found, &program])
+            .any(|p| private(p, deny) || in_modules(p))
+        {
             return Err("it is reached through a place that is not shown".into());
         }
         Ok(program)
+    }
+
+    /// Whether `p` lies in a denied place, or it or a folder above it is named as a credential store.
+    fn private(p: &Path, deny: &[PathBuf]) -> bool {
+        deny.iter()
+            .any(|q| p.starts_with(q) || p.starts_with(real(q)))
+            || p.components().any(|c| {
+                let c = c.as_os_str();
+                credential_named(c) || c.to_string_lossy().starts_with("credentials")
+            })
+    }
+
+    /// What of a prefix is node's own, beside its program (`shared_node`).
+    pub(super) struct NodeParts {
+        /// Each given whole, less what is credential-named in it.
+        pub(super) folders: Vec<PathBuf>,
+        /// Files and links, each given alone.
+        pub(super) files: Vec<PathBuf>,
+    }
+
+    /// The parts of node's own where `program` is node in a prefix it shares with other programs
+    /// (Issue 2686), such as `/usr/local`: a prefix with no `LICENSE` at its top (`linked_node`). The
+    /// rest of such a prefix may be large (341,053 entries in one folder of a CI runner's took 46 to
+    /// 99 s to read from a cold disk), and is neither read nor given. Its parts are its headers, its
+    /// global packages, the links in `bin` that lead into those, and the shared libraries directly in
+    /// `lib`, without which a node built against them does not start (from MacPorts' documentation,
+    /// not seen on a Mac). Each lies in the prefix by its real path, and no link on the way to it
+    /// leaves the prefix or passes a `private` place.
+    pub(super) fn shared_node(program: &Path, deny: &[PathBuf]) -> Option<NodeParts> {
+        let root = program.parent().and_then(Path::parent)?;
+        if !toolchain_binary(program, "node") || root.join("LICENSE").is_file() {
+            return None;
+        }
+        let prefix = real(root);
+        // A folder of the prefix's own, not a link to one elsewhere.
+        let own = |rel: &str| {
+            let d = prefix.join(rel);
+            (d.is_dir() && real(&d) == d).then_some(d)
+        };
+        let listed = |rel: &str| {
+            let entries = own(rel).and_then(|d| d.read_dir().ok());
+            entries.into_iter().flatten().flatten().map(|e| e.path())
+        };
+        // Where `at` ends, when nothing on the way to it is another's.
+        let end = |at: &Path| {
+            let (links, end) = way(at).ok()?;
+            let ours = |p: &Path| p.starts_with(&prefix) && !private(p, deny);
+            let all = ours(at) && ours(&end) && links.iter().all(|l| ours(l));
+            (all && end.exists()).then_some(end)
+        };
+        let library = |p: &Path| {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            name.ends_with(".dylib") || name.ends_with(".so") || name.contains(".so.")
+        };
+        let mut files = vec![];
+        let modules = prefix.join("lib/node_modules");
+        files.extend(listed("bin").filter(|at| end(at).is_some_and(|e| e.starts_with(&modules))));
+        for at in listed("lib").filter(|at| library(at)) {
+            if let Some(e) = end(&at).filter(|e| library(e) && e.is_file()) {
+                if e != at {
+                    files.push(e);
+                }
+                files.push(at);
+            }
+        }
+        Some(NodeParts {
+            folders: ["include/node", "lib/node_modules"]
+                .into_iter()
+                .filter_map(own)
+                .collect(),
+            files,
+        })
     }
 
     /// The profile of a reader `program` under the plan `mounts`: the fixed rules, then every link
