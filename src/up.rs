@@ -2287,6 +2287,46 @@ pub(crate) fn record_failure(printed: String) {
     }
 }
 
+/// Issue 2676: the listing runs other programs, and `gh` writes under `$XDG_STATE_HOME` (seen on
+/// Linux, not measured on a Mac). Where no sandbox starts, `up` refuses before `list` runs.
+pub fn listed_where_a_sandbox_starts<T>(
+    trial: Option<&crate::agents::SandboxTrial>,
+    dir: &Path,
+    list: impl FnOnce() -> T,
+) -> Result<T, (ErrorKind, String)> {
+    sandbox_judged(trial, dir)?;
+    Ok(list())
+}
+
+/// Issue 1865: what is missing on this machine, each with its install line, said once before
+/// anything else; nothing is refused here that `run` did not refuse before. `Stop`: a yes to one
+/// of its questions, or a write that did not mend, ends `up`.
+fn listing() -> crate::prereq::Offer {
+    use crate::prereq::Offer;
+    let mut problems = crate::doctor::problems();
+    crate::prereq::add_identity(&mut problems);
+    crate::prereq::list(&problems, &mut std::io::stdout().lock());
+    // Issue 1894: a missing git identity is set only after a yes; asked first, as a yes to
+    // the next question stops `up`.
+    let identity = crate::prereq::offer_identity(
+        &problems,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    );
+    if identity == Offer::Stop {
+        return Offer::Stop;
+    }
+    // Issue 1870: XDG_RUNTIME_DIR unset: one question before anything changes; after a yes
+    // `up` stops here, before the lock, with exit 1 and no failure recorded.
+    crate::prereq::offer_runtime(
+        &problems,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+}
+
 pub fn main(args: &[String]) -> ExitCode {
     if args.iter().any(|a| a != "--no-secretary") {
         eprint!("makiba: bad arguments for up\n{USAGE}");
@@ -2304,34 +2344,16 @@ pub fn main(args: &[String]) -> ExitCode {
     {
         return failed(failure);
     }
-    // Issue 1865: what is missing on this machine, each with its install line, said once before
-    // anything else; nothing is refused here that `run` did not refuse before. Inside an agent
-    // `run` refuses at once, and nothing is listed.
+    // Inside an agent `run` refuses at once, and nothing is listed.
     if agent_variable().is_none() {
-        let mut problems = crate::doctor::problems();
-        crate::prereq::add_identity(&mut problems);
-        crate::prereq::list(&problems, &mut std::io::stdout().lock());
-        // Issue 1894: a missing git identity is set only after a yes; asked first, as a yes to
-        // the next question stops `up`.
-        let identity = crate::prereq::offer_identity(
-            &problems,
-            &mut std::io::stdin().lock(),
-            &mut std::io::stdout(),
-            &mut std::io::stderr(),
-        );
-        if identity == crate::prereq::Offer::Stop {
-            return ExitCode::from(1);
-        }
-        // Issue 1870: XDG_RUNTIME_DIR unset: one question before anything changes; after a yes
-        // `up` stops here, before the lock, with exit 1 and no failure recorded.
-        let offer = crate::prereq::offer_runtime(
-            &problems,
-            &mut std::io::stdin().lock(),
-            &mut std::io::stdout(),
-            &mut std::io::stderr(),
-        );
-        if offer == crate::prereq::Offer::Stop {
-            return ExitCode::from(1);
+        match listed_where_a_sandbox_starts(
+            crate::agents::SandboxTrial::here().as_ref(),
+            &daemon::state_dir(),
+            listing,
+        ) {
+            Err(failure) => return failed(failure),
+            Ok(crate::prereq::Offer::Stop) => return ExitCode::from(1),
+            Ok(crate::prereq::Offer::Continue) => {}
         }
     }
     // Held until `up` ends: no `base upgrade` stops or replaces the base meanwhile, and none
