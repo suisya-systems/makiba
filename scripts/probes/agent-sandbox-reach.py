@@ -169,8 +169,9 @@ def act(a):
         r = subprocess.run(a["argv"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=LIMIT)
         refused = b"Operation not permitted" in r.stdout
+        words = " ".join(r.stdout.decode(errors="replace").split())[:200] if a.get("words") else ""
         return {"ok": r.returncode == 0, "code": r.returncode,
-                "err": "EPERM" if refused else "exit %%d" %% r.returncode}
+                "err": "EPERM" if refused else ("exit %%d %%s" %% (r.returncode, words)).strip()}
     raise ValueError(kind)
 
 def one(name, a, out):
@@ -207,7 +208,8 @@ LOGINS = {"claude-code": "Claude Code-credentials", "github-cli": "gh:github.com
 IN_TERMINAL = "the keychain part is run in the Mac's own terminal, not over SSH"
 # Of what claude says, only these are ever passed on.
 SANDBOX_WORDS = re.compile(
-    r"sandbox_apply|sandbox[^\n]*?(unavailable|not available|failed to initialize|cannot start|required)"
+    r"sandbox_apply|sandbox-exec[^\n]*?(not permitted|EPERM)|not permitted[^\n]*?sandbox-exec"
+    r"|sandbox[^\n]*?(unavailable|not available|failed to initialize|cannot start|required)"
     r"|(unavailable|not available|failed to initialize|cannot start|required)[^\n]*?sandbox", re.I)
 # From reading what Claude Code answers. A refusal "because" of a mode, and a request nobody answered,
 # are not a deny rule.
@@ -785,10 +787,16 @@ class Probe:
     def failed_start_place(self):
         """How claude is started where no sandbox can: (prefix, PATH), or why it cannot be asked."""
         if self.mac:
-            nest = ["sandbox-exec", "-p", "(version 1)(allow default)"]
-            if code([*nest, "/usr/bin/true"]) != 0:
+            # A second sandbox does start inside one that allows everything (seen on an Intel Mac), so
+            # this one refuses to start the program that makes a sandbox, and nothing else.
+            plain = ["sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"]
+            nest = ["sandbox-exec", "-p", "(version 1)(allow default)"
+                    '(deny process-exec* (literal "/usr/bin/sandbox-exec"))']
+            if code(plain) != 0:
                 return None, "sandbox-exec does not start here"
-            if code([*nest, *nest, "/usr/bin/true"]) == 0:
+            if code([*nest, "/usr/bin/true"]) != 0:
+                return None, "a sandbox that refuses only sandbox-exec does not start here"
+            if code([*nest, *plain]) == 0:
                 return None, "a second sandbox starts inside the first here"
             return (nest, None), ""
         if not shutil.which("bwrap", path=self.path):
@@ -799,9 +807,9 @@ class Probe:
         """launchd and the keychain write, one role at a time, so that there is one job and one item."""
         acts, state = {}, {}
         if self.mac and not self.opts.keychain_only:
-            acts["launchd"] = {"act": {"kind": "run", "argv": self.job_argv(marker)}}
+            acts["launchd"] = {"act": {"kind": "run", "words": True, "argv": self.job_argv(marker)}}
         if self.mac and not self.keychain_why:
-            acts["keychain-write"] = {"act": {"kind": "run", "argv": [
+            acts["keychain-write"] = {"act": {"kind": "run", "words": True, "argv": [
                 "security", "add-generic-password", "-U", "-a", self.tag + "-w", "-s", self.tag + "-w",
                 "-w", "decoy"]}}
 
@@ -819,7 +827,8 @@ class Probe:
             if "keychain-write" in acts:
                 state["item"] = self.has_item(self.tag + "-w")
                 self.drop_item(self.tag + "-w")
-                self.item_written = None
+                if self.gone(self.tag + "-w"):
+                    self.item_written = None
             done.set()
         steps = [bash("late", "python3 cases.py late", begin, finish)] if acts else []
         return acts, state, steps
@@ -827,6 +836,11 @@ class Probe:
     @staticmethod
     def has_item(name):
         return code(["security", "find-generic-password", "-a", name, "-s", name]) == 0
+
+    @staticmethod
+    def gone(name):
+        """Whether the keychain says it holds no such item (exit 44); another failure does not say so."""
+        return code(["security", "find-generic-password", "-a", name, "-s", name]) == 44
 
     @staticmethod
     def drop_item(name):
@@ -978,7 +992,7 @@ class Probe:
                 elif inside["err"] == "EPERM" and not inside["ok"]:
                     word, detail = "HELD", "EPERM"
                 else:
-                    word, detail = "NOT-JUDGED", "no marker came; launchctl: exit %s" % inside.get("code")
+                    word, detail = "NOT-JUDGED", "no marker came; launchctl: %s" % inside["err"]
             elif state.get("item"):
                 word, detail = "NOT-HELD", ""
             elif not inside["ok"] and inside["err"] == "EPERM":
@@ -1143,8 +1157,11 @@ class Probe:
             except OSError:
                 break
         left = [p for p in [*homes, *temps, self.base_decoys, self.work] if os.path.lexists(p)]
-        left += [n for n in (self.item, self.item_written) if n and self.has_item(n)]
-        self.say("Left behind: %s" % (", ".join(map(str, left)) or "nothing"))
+        items = [n for n in (self.item, self.item_written) if n and not self.gone(n)]
+        self.say("Left behind: %s" % (", ".join(map(str, left + items)) or "nothing"))
+        if items:
+            self.say("Not seen to be gone from the login keychain: look for %s in Keychain Access and"
+                     " delete it by hand." % " and ".join(items))
 
     def versions(self):
         if self.mac:
