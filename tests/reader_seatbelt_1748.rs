@@ -337,7 +337,7 @@ fn the_fixed_rules_are_the_ones_a_real_reader_was_measured_in() {
 (deny default)
 (allow file-read* (subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/libexec") (subpath "/usr/sbin") (subpath "/usr/share") (subpath "/bin") (subpath "/sbin") (subpath "/System/Library") (subpath "/System/Cryptexes") (subpath "/System/Volumes/Preboot/Cryptexes") (subpath "/Library/Apple") (subpath "/Library/Developer/CommandLineTools") (subpath "/private/etc") (subpath "/private/var/db/timezone") (subpath "/private/var/db/dyld") (subpath "/private/var/select"))
 (allow process-exec) (allow process-fork)
-(allow signal (target same-sandbox)) (allow process-info* (target same-sandbox))
+(allow signal (target same-sandbox)) (allow process-info* (target same-sandbox)) (deny process-info*)
 (allow file-read* (subpath "/dev/fd") (literal "/") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom"))
 (allow file-write* (literal "/dev/null"))
 (allow file-read-metadata (literal "/etc") (literal "/tmp") (literal "/var") (literal "/private") (literal "/private/var"))
@@ -347,6 +347,28 @@ fn the_fixed_rules_are_the_ones_a_real_reader_was_measured_in() {
 (allow system-socket)
 "#;
     assert_eq!(fixed(), expected);
+}
+
+/// Issue 2634: nothing a round adds to the fixed rules comes after the refusal of other processes.
+#[test]
+fn the_rule_on_other_processes_is_the_last_word_on_them() {
+    let given = Mount::ReadWrite {
+        from: "/nowhere/a".into(),
+        to: "/nowhere/a".into(),
+    };
+    let p = profile(
+        Path::new("/bin/sh"),
+        Some(Path::new("/nowhere/home")),
+        &[given, Mount::HiddenFolder("/nowhere/a/b".into())],
+    )
+    .unwrap();
+    let rules = [
+        "(allow process-info* (target same-sandbox))",
+        "(deny process-info*)",
+    ];
+    let at = rules.map(|r| p.find(r).unwrap_or_else(|| panic!("no {r}: {p}")));
+    assert!(at[0] < at[1], "{p}");
+    assert_eq!(p.matches("process-info").count(), rules.len(), "{p}");
 }
 
 /// One review with a Claude reader behind two links: what it is given, and what it is not.
@@ -930,6 +952,104 @@ mod real {
                 "{name} is not {want} inside: {v}"
             );
         }
+    }
+
+    const DECOY: &str = "MAKIBA_TEST_DECOY_2634";
+    const READY: &str = "decoy process: ready";
+
+    /// The decoy, when this binary runs as it (`DECOY` set); otherwise nothing.
+    #[test]
+    fn decoy_process() {
+        if std::env::var_os(DECOY).is_some() {
+            println!("\n{READY}");
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
+    }
+
+    /// A process ended and reaped when dropped.
+    struct Ended(std::process::Child);
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Asks the system for the arguments and environment of itself, of its own child and of the
+    /// process `$ARGV[0]`. A perl, since the profile runs only the system's programs. It holds no
+    /// single quote: a stand-in's shell quotes it so.
+    const ASKS: &str = r#"
+sub see {    # sysctl (202): CTL_KERN (1), KERN_PROCARGS2 (49), the pid
+  my ($pid, @marks) = @_;
+  my $buf = "\0" x 1048576; my $len = pack("Q", length $buf);
+  return "refused ($!)" if syscall(202, pack("i3", 1, 49, $pid), 3, $buf, $len, 0, 0) == -1;
+  my $got = substr($buf, 0, unpack("Q", $len));
+  return join(", ", map { (index($got, $_) >= 0 ? "shown " : "NOT SHOWN ") . $_ } @marks);
+}
+pipe(my $r, my $w);    # closed by the exec of the child: it is up
+my $child = fork();
+if (!$child) { exec "/usr/bin/perl", "-e", "sleep 60", "childmark-2634" or exit 1 }
+close $w; <$r>;
+print "itself: ", see($$, "ownmark-2634"), "; its child: ", see($child, "childmark-2634"),
+  "; the decoy: ", see($ARGV[0], "argmark-2634", "envmark-2634"), ".";
+kill "TERM", $child; waitpid $child, 0;
+"#;
+
+    /// Issue 2634. The decoy is this test binary, since macOS hides the environment of the
+    /// system's own programs.
+    #[test]
+    fn another_process_is_not_shown_to_a_reader() {
+        use std::io::{BufRead, BufReader};
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "real::decoy_process",
+                "--nocapture",
+                "argmark-2634",
+            ])
+            .env(DECOY, "envmark-2634")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let decoy = Ended(child);
+        assert!(out.lines().any(|l| l.unwrap() == READY), "no decoy");
+        let pid = decoy.0.id().to_string();
+
+        let own = "itself: shown ownmark-2634; its child: shown childmark-2634; the decoy: ";
+        let shown = format!("{own}shown argmark-2634, shown envmark-2634.");
+        let refused = format!("{own}refused (Operation not permitted).");
+        let asks = |mut c: Command| {
+            let out = c
+                .args(["/usr/bin/perl", "-e", ASKS, &pid, "ownmark-2634"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(asks(Command::new("/usr/bin/env")), shown, "outside");
+
+        // In the decoy's own process group, which `(target others)` leaves open.
+        // SAFETY: neither call touches memory.
+        let groups = unsafe { (libc::getpgid(decoy.0.id() as libc::pid_t), libc::getpgrp()) };
+        assert_eq!(groups.0, groups.1, "the decoy is in another group");
+        let mut inside = Command::new(BOUNDARY);
+        inside.args(["-p", &fixed()]);
+        assert_eq!(asks(inside), refused, "in the decoy's group");
+
+        // As makibad starts a reader.
+        let (root, _one) = root(true);
+        let o = org(root, "sb-others");
+        let same = o.programs().join("same/claude");
+        stand_in(
+            &same,
+            &format!("t=$(/usr/bin/perl -e '{ASKS}' {pid} ownmark-2634 2>&1)"),
+        );
+        let v = o.review(Path::new("no-codex"), &same, Path::new(BOUNDARY));
+        assert_eq!(v["verdict"], "passed", "{v}");
+        let text = v["text"].as_str().unwrap_or_default();
+        assert!(text.contains(&refused), "a reader of makibad's: {v}");
     }
 
     /// A rule this system does not know stops the start: no program runs unbounded.
