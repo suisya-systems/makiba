@@ -166,17 +166,22 @@ fn a_file_moved_after_it_was_staged_with_its_marks_is_refused() {
     assert!(out.status.success(), "{}", said(&out));
 }
 
-/// The file in conflict is deleted; another new file shows marks on purpose.
+/// The file in conflict is deleted; another new file shows marks on purpose, and may share a line
+/// with the deleted one, or with one side of it.
 #[test]
 fn marks_on_purpose_commit_beside_a_file_deleted_to_end_the_conflict() {
-    let r = Repo::in_conflict("", "a\nb\nc\n", "a\nours\nc\n", "a\ntheirs\nc\n");
-    r.git(&["rm", "-qf", "doc.txt"]);
-    r.write(
-        "guide.txt",
-        "how a conflict looks:\n<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\n",
-    );
-    let out = r.commit();
-    assert!(out.status.success(), "{}", said(&out));
+    let shown = "<<<<<<< example\n=======\n>>>>>>> example\n";
+    for (base, ours, theirs, guide) in [
+        ("a\nb\nc\n", "a\nours\nc\n", "a\ntheirs\nc\n", "shown:\n"),
+        ("a\nb\nc\n", "a\nours\nc\n", "a\ntheirs\nc\n", "a\n"),
+        ("b\n", "ours\n", "theirs\n", "ours\n"),
+    ] {
+        let r = Repo::in_conflict("", base, ours, theirs);
+        r.git(&["rm", "-qf", "doc.txt"]);
+        r.write("guide.txt", &format!("{guide}{shown}"));
+        let out = r.commit();
+        assert!(out.status.success(), "{guide:?}: {}", said(&out));
+    }
 }
 
 /// `HEAD` holds a submodule where the other side changed a file: its commit is no text to compare

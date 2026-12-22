@@ -653,21 +653,35 @@ impl Conflict {
             .map(|(line, _)| line)
     }
 
-    /// Whether `new`, at another path, is this file moved: at least half of its lines that are
-    /// neither blank nor marks are lines of a side.
+    /// Whether `new`, at another path, is this file moved with its marks. git writes both sides of
+    /// a conflict into the file, so `new` holds more than half of the lines of each, and more than
+    /// half of its own lines are theirs (blank lines and marks aside, each line counted once).
+    /// Where git had no two sides to write, as when one deleted the file, it left no marks.
     fn moved_to(&self, new: &[u8]) -> bool {
-        let known: HashSet<&[u8]> = self.sides.iter().flatten().flat_map(|s| lines(s)).collect();
-        let left: HashSet<usize> = marks(new, &self.sizes, self.nested)
-            .into_iter()
-            .map(|(n, _)| n)
+        let text = |bytes| -> HashSet<&[u8]> {
+            let marks = marks(bytes, &self.sizes, self.nested);
+            let marks: HashSet<&[u8]> = marks.into_iter().map(|(_, l)| l).collect();
+            lines(bytes)
+                .filter(|l| !l.trim_ascii().is_empty() && !marks.contains(l))
+                .collect()
+        };
+        let sides: Vec<HashSet<&[u8]>> = self.sides[2..]
+            .iter()
+            .flatten()
+            .map(|side| text(side))
             .collect();
-        let own = lines(new)
-            .enumerate()
-            .filter(|(i, l)| !left.contains(&(i + 1)) && !l.trim_ascii().is_empty());
-        let (all, held) = own.fold((0, 0), |(all, held), (_, l)| {
-            (all + 1, held + usize::from(known.contains(l)))
-        });
-        all > 0 && held * 2 >= all
+        if sides.len() < if self.nested { 1 } else { 2 } {
+            return false;
+        }
+        let new = text(new);
+        let known = new
+            .iter()
+            .filter(|l| sides.iter().any(|side| side.contains(*l)))
+            .count();
+        known * 2 > new.len()
+            && sides
+                .iter()
+                .all(|side| side.intersection(&new).count() * 2 > side.len())
     }
 }
 
