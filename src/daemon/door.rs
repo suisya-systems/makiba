@@ -7852,10 +7852,16 @@ fn auto_still_waits(
     if let Some(gate) = args["auto"]["after_ci"].as_i64() {
         let due = super::auto_merge::ci_due(w.conn(), repo, pr, head, gate).map_err(internal)?;
         let finished = args["auto"]["ci_finished"] == json!(true);
+        // A request made because the hour was over: a CI result since has started it again. No
+        // wait is left (`None`) when this gate judged the head by its finished runs.
+        let waits_on = !finished
+            && super::auto_merge::ci_wait_over(w.conn(), repo, pr, head).map_err(internal)?
+                == Some(false);
         return match due {
             Some(d)
                 if d.readiness == args["auto"]["readiness"].as_i64()
-                    && !(d.watching && finished) =>
+                    && !(d.watching && finished)
+                    && !waits_on =>
             {
                 Ok(())
             }
