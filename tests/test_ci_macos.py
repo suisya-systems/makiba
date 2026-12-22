@@ -37,6 +37,8 @@ VERDICT = "Verdict by the list of what cannot pass on macOS yet"
 NEGATIVE = "The real base is what ran (a missing hc must fail the fixture)"
 WIRE = "makiba::real_base_wire"
 EVENTS = "events_subscribe_sends_a_snapshot_then_notices_and_heartbeats"
+SCRATCH = "The tests' scratch lies outside the per-user folders"
+SCRATCH_DIR = "${{ steps.scratch.outputs.dir }}"
 
 
 def ci_text():
@@ -142,6 +144,16 @@ def problems(text):
             out.append(f"step {names[i]!r} does not run after a failed one")
     if 'export HC_BIN="$HOME/.makiba-base/bin/hc"' not in scripts[checks[1]]:
         out.append("the suite does not name the installed base")
+    # The scratch folder (Issue 2650): made and looked at before the suite, by a step that also runs
+    # after a failed one, and the TMPDIR of the suite, the doctests and the Python tests.
+    made = [i for i, s in enumerate(steps) if s.get("id") == "scratch"]
+    if len(made) != 1 or names[made[0]] != SCRATCH or made[0] > checks[1]:
+        out.append("no one step makes the scratch folder before the suite")
+    elif steps[made[0]].get("if") != "${{ !cancelled() }}":
+        out.append("the scratch folder is not made after a failed step")
+    for i in (checks[1], checks[4], checks[5]):
+        if (steps[i].get("env") or {}).get("TMPDIR") != SCRATCH_DIR or "TMPDIR" in scripts[i]:
+            out.append(f"step {names[i]!r} does not run with the scratch folder as TMPDIR")
     if not jobs["lint"] or CLIPPY not in [s.get("run") for s in jobs["lint"]["steps"]]:
         out.append("clippy is not lint's command")
     uploads = [s for s in steps if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
@@ -189,6 +201,17 @@ def test_a_job_that_would_not_show_a_failure_is_refused(old, new):
     body, lint, tail = rest.partition("\n  lint:\n")
     assert old in body, old
     assert problems(head + mark + body.replace(old, new) + lint + tail)
+
+
+@pytest.mark.parametrize("name", ["Suite on the real base", "Doctests", "Python tests"])
+def test_a_step_without_the_scratch_folder_is_refused(name):
+    other_jobs, job, steps = ci_text().partition("\n  macos:\n")
+    head, mark, rest = steps.partition(f"\n      - name: {name}\n")
+    body, following, tail = rest.partition("\n      - name: ")
+    env = f"        env:\n          TMPDIR: {SCRATCH_DIR}\n"
+    assert body.count(env) == 1
+    said = problems(other_jobs + job + head + mark + body.replace(env, "") + following + tail)
+    assert said == [f"step {name!r} does not run with the scratch folder as TMPDIR"]
 
 
 def test_scope_must_say_whether_the_job_is_needed():
@@ -284,6 +307,48 @@ def program(path, body):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
     path.chmod(0o755)
+
+
+def make_scratch(tmp_path, temp, cache):
+    """The scratch step's run with the home `<tmp_path>/home`, and what it hands to later steps. The
+    stand-in getconf makes and names the per-user folders `temp` and `cache`, or says nothing for ""."""
+    (tmp_path / "home").mkdir(exist_ok=True)
+    says = [f"mkdir -p '{tmp_path / f}'; echo '{tmp_path / f}'" if f else "echo" for f in (temp, cache)]
+    cases = f"DARWIN_USER_TEMP_DIR) {says[0]} ;;\nDARWIN_USER_CACHE_DIR) {says[1]} ;;\n*) exit 1 ;;\n"
+    program(tmp_path / "bin" / "getconf", f'case "$1" in\n{cases}esac\n')
+    out = tmp_path / "out"
+    out.write_text("", encoding="utf-8")
+    r = run_step(SCRATCH, tmp_path, HOME=str(tmp_path / "home"), GITHUB_OUTPUT=str(out))
+    return r, out.read_text(encoding="utf-8")
+
+
+def test_the_scratch_folder_is_new_and_its_users_alone(tmp_path):
+    r, handed = make_scratch(tmp_path, "per-user/T", "per-user/C")
+    assert r.returncode == 0, r.stdout + r.stderr
+    made = tmp_path / "home" / "t"  # short: the tests make Unix sockets in it
+    assert handed == f"dir={made}\n"
+    assert made.stat().st_mode & 0o7777 == 0o700
+    assert f"the tests' TMPDIR: {made.resolve()}\n" in r.stdout
+    assert f"DARWIN_USER_TEMP_DIR: {(tmp_path / 'per-user/T').resolve()}\n" in r.stdout
+    again, _ = make_scratch(tmp_path, "per-user/T", "per-user/C")
+    assert again.returncode != 0, "a folder that was already there is taken"
+
+
+@pytest.mark.parametrize(
+    "temp, cache, says",
+    [
+        ("home", "c", "lies in DARWIN_USER_TEMP_DIR"),
+        ("home/t", "c", "lies in DARWIN_USER_TEMP_DIR"),
+        ("link", "c", "lies in DARWIN_USER_TEMP_DIR"),  # a link on the way, as /var is on a Mac
+        ("c", "home", "lies in DARWIN_USER_CACHE_DIR"),
+        ("", "c", "names no DARWIN_USER_TEMP_DIR"),
+        ("c", "", "names no DARWIN_USER_CACHE_DIR"),
+    ],
+)
+def test_a_scratch_folder_in_a_per_user_folder_is_red(tmp_path, temp, cache, says):
+    (tmp_path / "link").symlink_to(tmp_path / "home")
+    r, _ = make_scratch(tmp_path, temp, cache)
+    assert r.returncode == 1 and says in r.stdout, r.stdout + r.stderr
 
 
 @pytest.mark.parametrize("exits, ends", [(0, 0), (100, 0), (101, 101), (1, 1), (96, 96)])

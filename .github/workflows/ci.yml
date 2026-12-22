@@ -708,6 +708,26 @@ jobs:
       - name: Install the pinned herdr-core
         run: bash scripts/install-base.sh "$HOME/.makiba-base"
       # The steps below run after a failed one too, so that one run shows everything that is wrong.
+      - name: The tests' scratch lies outside the per-user folders
+        # The TMPDIR of the suite, doctest and Python steps (Issue 2650). By documentation a Mac's own
+        # TMPDIR is the folder of DARWIN_USER_TEMP_DIR, which the agents are to be denied (Issue 2618),
+        # and the tests' stand-in homes would lie in it; no person's home does. The path is short,
+        # since the tests make Unix sockets in it. mkdir fails on a folder that is already there.
+        id: scratch
+        if: ${{ !cancelled() }}
+        run: |
+          dir="$HOME/t"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          mkdir -m 700 "$dir"
+          real=$(cd "$dir" && pwd -P)
+          echo "the runner's TMPDIR: ${TMPDIR:-none}; the tests' TMPDIR: $real"
+          for name in DARWIN_USER_TEMP_DIR DARWIN_USER_CACHE_DIR; do
+            own=$(getconf "$name")
+            [ -n "$own" ] || { echo "getconf names no $name"; exit 1; }
+            own=$(cd "$own" && pwd -P)
+            echo "$name: $own"
+            case "$real/" in "$own"/*) echo "the tests' TMPDIR lies in $name"; exit 1 ;; esac
+          done
       - name: Clippy
         if: ${{ !cancelled() }}
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -715,6 +735,8 @@ jobs:
         # nextest exits 100 when tests failed; the verdict judges those by the list. Any other failure
         # (a target that does not build, no base) fails here.
         if: ${{ !cancelled() }}
+        env:
+          TMPDIR: ${{ steps.scratch.outputs.dir }}
         run: |
           export HC_BIN="$HOME/.makiba-base/bin/hc"
           "$HC_BIN" --version
@@ -742,10 +764,14 @@ jobs:
           grep -q "the real base is the pinned release" "$RUNNER_TEMP/negative.log" || { cat "$RUNNER_TEMP/negative.log"; echo "it failed for another reason"; exit 1; }
       - name: Doctests
         if: ${{ !cancelled() }}
+        env:
+          TMPDIR: ${{ steps.scratch.outputs.dir }}
         run: cargo test --locked --doc
       - name: Python tests
         # pytest exits 1 when tests failed; the verdict judges those by the list.
         if: ${{ !cancelled() }}
+        env:
+          TMPDIR: ${{ steps.scratch.outputs.dir }}
         run: |
           dir=target/nextest/ci
           mkdir -p "$dir"
