@@ -37,7 +37,7 @@ Each key is a file in the person's configuration folder (by default `~/.config/m
 
 ### Records
 
-- **`state.db`**: makibad's database of every request, event, message, run and key hash. Only makibad writes it; every agent role is denied reading it and its SQLite side files.
+- **`state.db`**: makibad's database of every request, event, message, run and key hash. Only makibad writes it; every agent role is denied reading it and its SQLite side files. The file `makiba move out` writes holds a copy of it, with every key hash revoked. No permission rule names that file, since its place is the person's choice: the command refuses a place an agent may write, runs only once the base is stopped, makes the file readable by its owner only, and the person deletes it before the next `makiba up` ([moving-to-another-machine.md](moving-to-another-machine.md)).
 - **The knowledge folder**: the curator's lessons. The curator writes it; workers read the index and the notes it names.
 - **The logs**: makibad's log, the agent program's own conversation transcripts, the hooks' records of their refusals, and each session's terminal.
 

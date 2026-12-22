@@ -213,6 +213,24 @@ fn agent_places(
     Ok(out)
 }
 
+/// Refuse `file`, a path already resolved, under a place an agent writes (`agent_places`).
+pub(crate) fn outside_agent_places(
+    c: &Connection,
+    file: &Path,
+    state: &Path,
+) -> std::result::Result<(), String> {
+    for (place, what) in agent_places(c, state)? {
+        if !place.as_os_str().is_empty() && file.starts_with(&place) {
+            return Err(format!(
+                "{} is under {what} ({}), which an agent may write",
+                file.display(),
+                place.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Rules 3 to 5 of design section 2.1, on a value that passed rule 2: the resolved file exists,
 /// is a regular file, is under no place an agent writes, and it and every folder above it are
 /// the user's or root's and writable by nobody else (a sticky folder excepted).
@@ -223,15 +241,7 @@ fn disk_rule(c: &Connection, value: &str, state: &Path) -> std::result::Result<P
     if !meta.is_file() {
         return Err(format!("{} is not a regular file", file.display()));
     }
-    for (place, what) in agent_places(c, state)? {
-        if !place.as_os_str().is_empty() && file.starts_with(&place) {
-            return Err(format!(
-                "{} is under {what} ({}), which an agent may write",
-                file.display(),
-                place.display()
-            ));
-        }
-    }
+    outside_agent_places(c, &file, state)?;
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let mut at = Some(file.as_path());
