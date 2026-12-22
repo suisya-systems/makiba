@@ -39,6 +39,7 @@ WIRE = "makiba::real_base_wire"
 EVENTS = "events_subscribe_sends_a_snapshot_then_notices_and_heartbeats"
 SCRATCH = "The tests' scratch lies outside the per-user folders"
 SCRATCH_DIR = "${{ steps.scratch.outputs.dir }}"
+SCRATCH_MADE = "dir=/private/tmp/t"  # outside the home; a longer name fails the probe's tests on macOS
 
 
 def ci_text():
@@ -151,6 +152,8 @@ def problems(text):
         out.append("no one step makes the scratch folder before the suite")
     elif steps[made[0]].get("if") != "${{ !cancelled() }}":
         out.append("the scratch folder is not made after a failed step")
+    elif scripts[made[0]].splitlines()[0] != SCRATCH_MADE:
+        out.append(f"the scratch folder is not `{SCRATCH_MADE}`")
     for i in (checks[1], checks[4], checks[5]):
         if (steps[i].get("env") or {}).get("TMPDIR") != SCRATCH_DIR or "TMPDIR" in scripts[i]:
             out.append(f"step {names[i]!r} does not run with the scratch folder as TMPDIR")
@@ -212,6 +215,13 @@ def test_a_step_without_the_scratch_folder_is_refused(name):
     assert body.count(env) == 1
     said = problems(other_jobs + job + head + mark + body.replace(env, "") + following + tail)
     assert said == [f"step {name!r} does not run with the scratch folder as TMPDIR"]
+
+
+@pytest.mark.parametrize("place", ['dir="$HOME/t"', "dir=/private/tmp/makiba"])
+def test_a_scratch_folder_in_the_home_or_with_a_longer_name_is_refused(place):
+    assert ci_text().count(f" {SCRATCH_MADE}\n") == 1
+    said = problems(ci_text().replace(f" {SCRATCH_MADE}\n", f" {place}\n"))
+    assert said == [f"the scratch folder is not `{SCRATCH_MADE}`"]
 
 
 def test_scope_must_say_whether_the_job_is_needed():
@@ -296,10 +306,11 @@ def test_in_doubt_the_pull_request_gets_the_job(tmp_path, repo):
     assert needed(tmp_path, "", base) == "macos=run\n"
 
 
-def run_step(name, cwd, **env):
+def run_step(name, cwd, swap=("", ""), **env):
     env = {"PATH": f"{cwd / 'bin'}:/usr/bin:/bin", "HOME": str(cwd), **env}
+    script = step(name)["run"].replace(*swap)
     return subprocess.run(
-        ["bash", "-e", "-c", step(name)["run"]], cwd=cwd, env=env, capture_output=True, text=True, timeout=60
+        ["bash", "-e", "-c", script], cwd=cwd, env=env, capture_output=True, text=True, timeout=60
     )
 
 
@@ -310,22 +321,23 @@ def program(path, body):
 
 
 def make_scratch(tmp_path, temp, cache):
-    """The scratch step's run with the home `<tmp_path>/home`, and what it hands to later steps. The
-    stand-in getconf makes and names the per-user folders `temp` and `cache`, or says nothing for ""."""
-    (tmp_path / "home").mkdir(exist_ok=True)
+    """The scratch step's run with `<tmp_path>/shared` for /private/tmp, and what it hands to later
+    steps. The stand-in getconf makes and names the per-user folders `temp` and `cache`, or says
+    nothing for ""."""
+    (tmp_path / "shared").mkdir(exist_ok=True)
     says = [f"mkdir -p '{tmp_path / f}'; echo '{tmp_path / f}'" if f else "echo" for f in (temp, cache)]
     cases = f"DARWIN_USER_TEMP_DIR) {says[0]} ;;\nDARWIN_USER_CACHE_DIR) {says[1]} ;;\n*) exit 1 ;;\n"
     program(tmp_path / "bin" / "getconf", f'case "$1" in\n{cases}esac\n')
     out = tmp_path / "out"
     out.write_text("", encoding="utf-8")
-    r = run_step(SCRATCH, tmp_path, HOME=str(tmp_path / "home"), GITHUB_OUTPUT=str(out))
+    r = run_step(SCRATCH, tmp_path, (SCRATCH_MADE, f"dir='{tmp_path}/shared/t'"), GITHUB_OUTPUT=str(out))
     return r, out.read_text(encoding="utf-8")
 
 
 def test_the_scratch_folder_is_new_and_its_users_alone(tmp_path):
     r, handed = make_scratch(tmp_path, "per-user/T", "per-user/C")
     assert r.returncode == 0, r.stdout + r.stderr
-    made = tmp_path / "home" / "t"  # short: the tests make Unix sockets in it
+    made = tmp_path / "shared" / "t"
     assert handed == f"dir={made}\n"
     assert made.stat().st_mode & 0o7777 == 0o700
     assert f"the tests' TMPDIR: {made.resolve()}\n" in r.stdout
@@ -337,16 +349,16 @@ def test_the_scratch_folder_is_new_and_its_users_alone(tmp_path):
 @pytest.mark.parametrize(
     "temp, cache, says",
     [
-        ("home", "c", "lies in DARWIN_USER_TEMP_DIR"),
-        ("home/t", "c", "lies in DARWIN_USER_TEMP_DIR"),
+        ("shared", "c", "lies in DARWIN_USER_TEMP_DIR"),
+        ("shared/t", "c", "lies in DARWIN_USER_TEMP_DIR"),
         ("link", "c", "lies in DARWIN_USER_TEMP_DIR"),  # a link on the way, as /var is on a Mac
-        ("c", "home", "lies in DARWIN_USER_CACHE_DIR"),
+        ("c", "shared", "lies in DARWIN_USER_CACHE_DIR"),
         ("", "c", "names no DARWIN_USER_TEMP_DIR"),
         ("c", "", "names no DARWIN_USER_CACHE_DIR"),
     ],
 )
 def test_a_scratch_folder_in_a_per_user_folder_is_red(tmp_path, temp, cache, says):
-    (tmp_path / "link").symlink_to(tmp_path / "home")
+    (tmp_path / "link").symlink_to(tmp_path / "shared")
     r, _ = make_scratch(tmp_path, temp, cache)
     assert r.returncode == 1 and says in r.stdout, r.stdout + r.stderr
 

@@ -712,12 +712,15 @@ jobs:
       - name: The tests' scratch lies outside the per-user folders
         # The TMPDIR of the suite, doctest and Python steps (Issue 2650). By documentation a Mac's own
         # TMPDIR is the folder of DARWIN_USER_TEMP_DIR, which the agents are to be denied (Issue 2618),
-        # and the tests' stand-in homes would lie in it; no person's home does. The path is short,
-        # since the tests make Unix sockets in it. mkdir fails on a folder that is already there.
+        # and the tests' stand-in homes would lie in it; no person's home does. It is not in the
+        # runner's home: a test's merge message names a path in it, and makibad pushes no message that
+        # names the home. The path is short, since the tests make Unix sockets in it, and its last
+        # name is one letter: by reading, with two the macOS probe's socket path, which perl cuts at
+        # 104 bytes, ends in a test's stand-in home. mkdir fails on a folder that is already there.
         id: scratch
         if: ${{ !cancelled() }}
         run: |
-          dir="$HOME/t"
+          dir=/private/tmp/t
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
           mkdir -m 700 "$dir"
           real=$(cd "$dir" && pwd -P)
