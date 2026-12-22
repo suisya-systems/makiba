@@ -3455,7 +3455,7 @@ pub mod seatbelt {
             .strip_suffix(READER_NETWORK)
             .ok_or("the reader's rules do not end with its network")?;
         let fixed = format!("{closed}(allow system-socket)\n");
-        let mut out = written(fixed,&[program.to_path_buf()], &system, home, mounts)?;
+        let mut out = written(fixed, &[program.to_path_buf()], &system, home, mounts)?;
         let program = quoted(&real(program))?;
         let it = format!("(process-path {program})");
         for (i, (file, link)) in links.iter().enumerate() {
