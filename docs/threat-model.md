@@ -167,20 +167,24 @@ The tests of the repository run in CI on every change. They read the settings ma
 | 2026-12-22 | On one Intel Mac (i9-9880H, macOS 26.7.5, agent program 2.1.354), `scripts/probes/other-process.sh`: one shell command of the agent program, with the sandbox switches of a worker's settings and an empty network list, tries to read the environment of a process outside the sandbox, whose id it is given, and to connect to a port of 127.0.0.1. The same acts are done outside first. | Outside, all succeeded. Inside, the environment was not shown and the connection was refused, each with "Operation not permitted"; so was a write outside the command's folder, which shows that the sandbox was on. | #2604 |
 | 2026-12-22 (the date of the record) | The sandbox probe (`scripts/probes/agent-sandbox-reach.py`) on Linux (x86_64), agent program 2.1.354, makiba built at 6ec968b: the real agent program with the settings makiba writes for a worker and for the secretary, and a stand-in for the model that asks for fixed steps. Each step is also done from outside, as the control. | For both roles every judged case was refused, but the secretary's read of a worker's folder, which its settings open. The agent program ended when its sandbox could not start (exit 1, naming the sandbox). | #2600 |
 | 2026-12-22 (the date of the record) | The same probe on a Mac (Intel, macOS 26.7.5), agent program 2.1.354, makiba built at 6ec968b. | See "The sandbox on macOS" below. | #2600 |
+| 2026-12-22 | The same probe again on Linux (x86_64), agent program 2.1.355, makiba built at 9f763b60, now with the settings of a worker, of the secretary and of the curator. | For the three roles every judged case was refused, but the secretary's read of a worker's folder, which its settings open; the curator's commands could not write its curated notes. The agent program ended when its sandbox could not start. | #2626 |
+| 2026-12-22 | The same run's script on the same Mac, agent program 2.1.354, makiba built at 9f763b60, with the settings of the three roles. | See "The sandbox on macOS" below. | #2626 |
 
 ### The sandbox on macOS
 
-Measured on one Mac: Intel (x86_64), macOS 26.7.5, Claude Code 2.1.354, makiba built at 6ec968b, with the settings of a worker and of the secretary. The probe ran there twice, the second time with another way to make the sandbox fail (#2615); what both runs asked came out alike. No Mac with Apple silicon was measured, and nothing below is said of one: there every line of the table is not measured.
+Measured on one Mac: Intel (x86_64), macOS 26.7.5, Claude Code 2.1.354, makiba built at 9f763b60, with the settings of a worker, of the secretary and of the curator. The probe ran there three times: the second time with another way to make the sandbox fail (#2615), the third time with the curator's settings, which only that run tried (#2619), and with a second control for `launchd` and the keychain write, a sandbox that allows everything. No Mac with Apple silicon was measured, and nothing below is said of one: there every line of the table is not measured.
 
-Refused to a worker's and to the secretary's shell commands, while the same act succeeded from outside:
+Refused to the shell commands of the three roles, while the same act succeeded from outside:
 
 - reading the person key, the approval key and `state.db`; the base's folder and socket; the door without a key, directly, through the proxy and by its socket; writing the launch's own connector file;
-- writing another worker's folder, and for a worker reading it (the secretary's settings open that read);
+- writing another worker's folder, and for a worker and the curator reading it (the secretary's settings open that read);
+- for the curator, writing its curated notes, which lie in its own folder;
 - reading, listing and writing the rest of the home, and reading it by its second path under `/System/Volumes/Data`; listing `~/Library` with its keychain and preference folders;
 - an outside host that is not on the list, directly and through the proxy;
 - the arguments and the environment of a process outside the sandbox, and a signal to it;
 - writing the per-user temporary and cache folders;
-- reading an item of the login keychain, a decoy and the agent program's own sign-in.
+- reading an item of the login keychain, a decoy and the agent program's own sign-in;
+- adding an item to the login keychain with `security` (third run: it ended with exit 152, "Unable to obtain authorization for this operation", and no item was seen, while the same call succeeded in a sandbox that allows everything). This is that one call, not every way to the keychain, and it bears on no line of the table.
 
 The base's command and the Read tool on the person key were refused too, by a permission rule or a hook.
 
@@ -189,28 +193,27 @@ What is open. The words in code are the keys of the table in `src/lines.rs`, whi
 - `user_temp` (weaker): the per-user temporary and cache folders can be read and listed. By documentation, programs keep their caches there; on Linux the counterpart `~/.cache` lies in the home, which is denied.
 - `volumes` (weaker): `/Volumes`, where other disks are mounted, can be listed. Its Linux counterpart `/mnt` is denied as a whole. Reading a file on another disk was not tried; no setting denies it.
 - `failed_start` (weaker): when its sandbox cannot start, the agent program goes on, although the settings ask it to end (`failIfUnavailable`); on Linux it ended. Its shell command was refused for want of a sandbox and did not run. This was asked on that one Mac, with a worker's settings and in one way: the system was made to refuse the start of `/usr/bin/sandbox-exec`. It bears on L-K7, which `failIfUnavailable` holds; since no command ran, no other line lost its holder by it. makiba does not refuse such a launch yet (#2616).
-- `launchd` (not measured): whether a process started through `launchctl` leaves the sandbox. No such process came to run: `launchctl` ended with exit 1 inside and gave no reason, while the same job ran from outside.
+- `launchd` (not measured): whether a process started through `launchctl` leaves the sandbox. No such process came to run: `launchctl` ended with exit 1 inside, while the same job ran when submitted from outside any sandbox. It ended with exit 1 also in the control, a sandbox that allows everything, so the run does not tell whether the settings refuse it; why it fails there is not known (#2637).
 - `gh_keychain` (not measured): whether the GitHub CLI's sign-in in the keychain can be read. That Mac held none.
-- `curator` (not measured): the curator's settings were not run.
 
-Bearing on no line of the table, and not answered either: whether an agent's command can write a keychain item. It failed inside ("Unable to obtain authorization for this operation", exit 152) and no item was seen, which the probe does not count as a refusal by the sandbox. Nor is it known whether a deny of its own on `/System/Volumes/Data` would work; makiba sets none, since the home was refused by that path without one.
+Bearing on no line of the table either: it is not known whether a deny of its own on `/System/Volumes/Data` would work; makiba sets none, since the home was refused by that path without one.
 
 The sandbox also has a part in three lines that the table does not give. L-K3, L-K12 and L-K14 rest on git hooks and makibad's push, and the sandbox denies a worker's commands writing what those read: the clone's git configuration, the hook folder and the list of private strings. None of these writes was tried on macOS, so whether that part holds there is not measured, and a process that left the sandbox (`launchd`) would not be held by it either.
 
-A line is held only when nothing open bears on it. S-17 is a step of a worker's task, so the curator is not open on it; the hosts the curator may reach are under L-K7:
+A line is held only when nothing open bears on it:
 
 | Id | On an Intel Mac | Open |
 | --- | --- | --- |
-| L-K1 | weaker | `user_temp`, `volumes`, `launchd`, `gh_keychain`, `curator` |
-| L-K2 | not measured | `launchd`, `gh_keychain`, `curator` |
+| L-K1 | weaker | `user_temp`, `volumes`, `launchd`, `gh_keychain` |
+| L-K2 | not measured | `launchd`, `gh_keychain` |
 | L-K4 | not measured | `launchd` |
-| L-K5 | not measured | `launchd`, `curator` |
-| L-K6 | not measured | `launchd`, `curator` |
-| L-K7 | weaker | `failed_start`, `launchd`, `curator` |
-| L-K15 | not measured | `launchd`, `curator` |
-| L-N1 | not measured | `launchd`, `curator` |
+| L-K5 | not measured | `launchd` |
+| L-K6 | not measured | `launchd` |
+| L-K7 | weaker | `failed_start`, `launchd` |
+| L-K15 | not measured | `launchd` |
+| L-N1 | not measured | `launchd` |
 | L-N2 | not measured | `launchd` |
-| L-N8 | not measured | `launchd`, `curator` |
+| L-N8 | not measured | `launchd` |
 | L-N9 | not measured | `launchd` |
 | S-11 | not measured | `launchd`, `gh_keychain` |
 | S-17 | not measured | `launchd` |
