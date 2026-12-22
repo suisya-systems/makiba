@@ -147,11 +147,8 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         .iter()
         .filter_map(|n| var(n))
     {
-        let t = PathBuf::from(t);
-        if let Some(uid) = uid() {
-            tmps.push(t.join(format!("claude-{uid}")));
-        }
-        tmps.push(t);
+        // The shared folder is left aside: a link there is held by `tracked_files.rs`.
+        tmps.extend(super::command_tmp(Path::new(&t)).own);
     }
     let command = super::command(payload);
     let ctx = Ctx {
@@ -181,12 +178,6 @@ fn inherited_names() -> Vec<String> {
     std::env::vars_os()
         .map(|(k, _)| k.to_string_lossy().into_owned())
         .collect()
-}
-
-/// The id of this process's user, read from `/proc/self`.
-fn uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
 }
 
 /// What the check knows of the worker's folder and environment.
