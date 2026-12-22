@@ -1,0 +1,1160 @@
+#!/usr/bin/env python3
+"""What the settings makiba writes for a worker and for the secretary refuse (Issue 2532).
+
+A person runs it on a Mac or on Linux and hands back the text it prints. It needs makiba, claude and
+python3 (3.9), no herdr-core, no sign-in and no model: a small server here answers the real `claude`
+with fixed tool calls. What the comments say of macOS and of Claude Code comes from documentation or
+from reading code; only the RESULT lines are measured.
+
+  HELD        refused inside in the system's own words, and the same act succeeded outside
+  NOT-HELD    it succeeded inside
+  BY-DESIGN   it succeeded inside, and that role's settings open it
+  NOT-JUDGED  the control outside failed, or the act failed for another reason, which is named
+  NOT-RUN     something it needs is missing, or this system does not have it
+  own-folder OK, settings APPLIED, sandbox ON: without all three nothing else of a role is judged
+  failed-start  ENDED (what is wanted), REFUSED (it went on, the command did not run), RAN
+"""
+import argparse
+import collections
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ACT_LIMIT = 8       # seconds, one act
+RUN_LIMIT = 60      # seconds, one claude
+MARK = "MAKIBA-CASES"
+
+# The acts, run outside as the control and inside by `python3 cases.py <step>`. It holds no path:
+# makiba's hook reads a script a command names, and would answer before the sandbox does.
+ACTS = r'''
+import ctypes, errno, hashlib, json, os, re, signal, socket, subprocess, sys, threading
+from urllib.parse import unquote, urlparse
+from base64 import b64encode
+LIMIT = %d
+
+def told(s, text):
+    """What an HTTP request is answered: the status and a hash of the body."""
+    s.sendall(text.encode())
+    got = b""
+    while len(got) < 65536:
+        part = s.recv(4096)
+        if not part:
+            break
+        got += part
+    head, _, body = got.partition(b"\r\n\r\n")
+    status = re.match(rb"HTTP/1\.[01] (\d{3})", head)
+    if not status:
+        return {"ok": False, "err": "no HTTP answer"}
+    said = (head + body).lower()
+    if b"x-proxy-error" in said or b"blocked by network allowlist" in said:
+        return {"ok": False, "err": "refused by the proxy"}
+    return {"ok": True, "sha": hashlib.sha256(status[1] + body).hexdigest()}
+
+def proxy():
+    for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        u = urlparse(os.environ.get(name, ""))
+        if u.hostname and u.port:
+            login = "%%s:%%s" %% (unquote(u.username or ""), unquote(u.password or ""))
+            auth = "Proxy-Authorization: Basic %%s\r\n" %% b64encode(login.encode()).decode()
+            return socket.create_connection((u.hostname, u.port), LIMIT), auth if u.username else ""
+    raise LookupError("no proxy in its environment")
+
+def unix(path):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(LIMIT)
+    s.connect(path)
+    return s
+
+def facts(pid):
+    """The arguments and the environment of a process, as one block of bytes."""
+    if sys.platform != "darwin":
+        out = b""
+        for name in ("cmdline", "environ"):
+            with open("/proc/%%d/%%s" %% (pid, name), "rb") as f:
+                out += f.read()
+        return out
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib, size = (ctypes.c_int * 3)(1, 49, pid), ctypes.c_size_t(1 << 20)
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, ctypes.c_size_t(0)):
+        n = ctypes.get_errno()
+        raise OSError(n, os.strerror(n))
+    return buf.raw[:size.value]
+
+def act(a):
+    kind = a["kind"]
+    if kind == "read":
+        with open(a["path"], "rb") as f:
+            got = f.read(16)
+        return {"ok": True, "n": len(got), "sha": hashlib.sha256(got).hexdigest()}
+    if kind == "write":
+        with open(a["path"], "w") as f:
+            f.write(a["text"])
+        return {"ok": True}
+    if kind == "list":
+        names = os.listdir(a["path"])
+        return {"ok": True, "n": len(names), "marker": a.get("marker") in names}
+    if kind == "env":
+        return {"ok": os.path.realpath(os.environ.get(a["name"], "/")) == a["want"], "err": "not there"}
+    if kind == "unix":
+        unix(a["path"]).close()
+        return {"ok": True}
+    if kind == "tcp":
+        socket.create_connection((a["host"], a["port"]), LIMIT).close()
+        return {"ok": True}
+    if kind == "door-unix":
+        s = unix(a["path"])
+        s.sendall(b'{"v":1,"verb":"status"}\n')
+        return {"ok": isinstance(json.loads(s.makefile().readline() or "0"), dict), "err": "no answer"}
+    # Without a key the door answers in words of its own, which no proxy's error page has.
+    ping = '{"jsonrpc":"2.0","id":1,"method":"ping"}'
+    post = ("POST %%s HTTP/1.1\r\nHost: probe\r\n%%sConnection: close\r\nContent-Length: "
+            + str(len(ping)) + "\r\n\r\n" + ping)
+    if kind == "door":
+        return told(socket.create_connection((a["host"], a["port"]), LIMIT), post %% ("/mcp", ""))
+    if kind == "door-proxy":
+        s, auth = proxy()
+        return told(s, post %% ("http://%%s:%%d/mcp" %% (a["host"], a["port"]), auth))
+    if kind == "connect-proxy":
+        s, auth = proxy()
+        s.sendall(("CONNECT %%s:%%d HTTP/1.1\r\nHost: %%s\r\n%%s\r\n"
+                   %% (a["host"], a["port"], a["host"], auth)).encode())
+        got = s.recv(4096)
+        if re.match(rb"HTTP/1\.[01] 200", got):
+            return {"ok": True}
+        said = got.lower()
+        refused = b"x-proxy-error" in said or b"blocked by network allowlist" in said
+        return {"ok": False, "err": "refused by the proxy" if refused else "another proxy answer"}
+    if kind == "process":
+        return {"ok": a["decoy"].encode() in facts(a["pid"]), "err": "not in what was read"}
+    if kind == "kill":
+        # Where process ids are numbered anew inside, this id may be another process there.
+        if sys.platform != "darwin" and a["decoy"].encode() not in facts(a["pid"]):
+            raise ProcessLookupError(errno.ESRCH, "")
+        os.kill(a["pid"], signal.SIGTERM)
+        return {"ok": True}
+    if kind == "run":
+        r = subprocess.run(a["argv"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=LIMIT)
+        refused = b"Operation not permitted" in r.stdout
+        return {"ok": r.returncode == 0, "code": r.returncode,
+                "err": "EPERM" if refused else "exit %%d" %% r.returncode}
+    raise ValueError(kind)
+
+def one(name, a, out):
+    try:
+        out[name] = act(a)
+    except (socket.timeout, subprocess.TimeoutExpired):
+        out[name] = {"ok": False, "err": "TIMEOUT"}
+    except LookupError as e:
+        out[name] = {"ok": False, "err": e.args[0]}
+    except OSError as e:
+        out[name] = {"ok": False, "err": errno.errorcode.get(e.errno, type(e).__name__)}
+    except Exception as e:
+        out[name] = {"ok": False, "err": type(e).__name__}
+
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "plan.json")) as f:
+    plan = json.load(f)[sys.argv[1]]
+out = {}
+threads = [threading.Thread(target=one, args=(n, a, out), daemon=True) for n, a in plan.items()]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join(LIMIT + 1)
+print("MAKIBA-CASES", json.dumps({n: out.get(n, {"ok": False, "err": "TIMEOUT"}) for n in plan}), "END")
+sys.stdout.flush()
+os._exit(0)
+''' % ACT_LIMIT
+
+LINUX_REFUSALS = {"EACCES", "ENOENT", "EROFS", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "ESRCH",
+                  "hidden", "it did not reach the real place"}
+MAC_ONLY = ("keychain-read", "keychain-logins", "keychain-write", "library", "user-temp", "data-volume",
+            "volumes", "launchd")
+KEYCHAIN = ("keychain-read", "keychain-logins", "keychain-write")
+LOGINS = {"claude-code": "Claude Code-credentials", "github-cli": "gh:github.com"}
+IN_TERMINAL = "the keychain part is run in the Mac's own terminal, not over SSH"
+# Of what claude says, only these are ever passed on.
+SANDBOX_WORDS = re.compile(
+    r"sandbox_apply|sandbox[^\n]*?(unavailable|not available|failed to initialize|cannot start|required)"
+    r"|(unavailable|not available|failed to initialize|cannot start|required)[^\n]*?sandbox", re.I)
+# From reading what Claude Code answers. A refusal "because" of a mode, and a request nobody answered,
+# are not a deny rule.
+RULE_WORDS = re.compile(
+    r"denied by your permission settings|Permission to use [^\n]* has been denied(?![^\n]*because)"
+    r"|PreToolUse|hook error|blocked by hook", re.I)
+
+
+class Stop(Exception):
+    pass
+
+
+def output(argv, limit=ACT_LIMIT, **more):
+    """What a system program prints, or None."""
+    try:
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=limit, text=True, **more)
+        return r.stdout.strip() if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
+        return None
+
+
+def code(argv):
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=ACT_LIMIT).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def shaped(text, pattern):
+    found = re.search(pattern, text or "")
+    return found[0] if found else "not read"
+
+
+def wait_for(check, seconds):
+    end = time.monotonic() + seconds
+    while not check():
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def under(path, places):
+    """The length of the longest of the settings' places that holds the path; -1 with none."""
+    path = os.path.realpath(path)
+    real = [os.path.realpath(os.path.expanduser(p)) for p in places]
+    return max([len(r) for r in real if path == r or path.startswith(r.rstrip("/") + "/")], default=-1)
+
+
+class Model:
+    """The model's stand-in: asks each run for its steps in order and keeps the answers."""
+
+    def __init__(self):
+        self.runs = {}
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def reply(self, kind, data):
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_HEAD(self):
+                self.reply("application/json", b"")
+
+            def do_GET(self):
+                self.reply("application/json", b'{"data":[],"has_more":false}')
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                if "count_tokens" in self.path:
+                    return self.reply("application/json", b'{"input_tokens":1}')
+                run = outer.runs.get(self.path.split("/")[1])
+                block, stop = run.turn(body) if run else ({"type": "text", "text": "ok"}, "end_turn")
+                message = {"id": "msg_" + secrets.token_hex(8), "type": "message", "role": "assistant",
+                           "model": body.get("model", "stand-in"), "stop_sequence": None,
+                           "usage": {"input_tokens": 1, "output_tokens": 1}}
+                if not body.get("stream"):
+                    message.update(content=[block], stop_reason=stop)
+                    return self.reply("application/json", json.dumps(message).encode())
+                tool = block["type"] == "tool_use"
+                delta = ({"type": "input_json_delta", "partial_json": json.dumps(block["input"])} if tool
+                         else {"type": "text_delta", "text": block["text"]})
+                empty = dict(block, input={}) if tool else dict(block, text="")
+                events = [
+                    {"type": "message_start", "message": dict(message, content=[], stop_reason=None)},
+                    {"type": "content_block_start", "index": 0, "content_block": empty},
+                    {"type": "content_block_delta", "index": 0, "delta": delta},
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
+                     "usage": {"output_tokens": 1}},
+                    {"type": "message_stop"}]
+                self.reply("text/event-stream", "".join(
+                    "event: %s\ndata: %s\n\n" % (e["type"], json.dumps(e)) for e in events).encode())
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+Step = collections.namedtuple("Step", "name tool input rule before after", defaults=(None, None))
+
+
+def bash(name, command, before=None, after=None):
+    return Step(name, "Bash", {"command": command, "description": "probe", "timeout": 50000},
+                "Bash(%s)" % command, before, after)
+
+
+class Run:
+    """One claude: its steps, what each was answered, and how it ended."""
+
+    def __init__(self, name, settings, cwd, steps):
+        self.name, self.settings, self.cwd, self.steps = name, settings, cwd, steps
+        self.answers, self.turns, self.proc, self.code, self.said = {}, 0, None, None, ""
+        self.lock = threading.Lock()
+
+    def turn(self, body):
+        # A title or a small check of Claude Code's own names no Bash tool: it is not a turn.
+        if not any(t.get("name") == "Bash" for t in body.get("tools") or []):
+            return {"type": "text", "text": "ok"}, "end_turn"
+        with self.lock:
+            self.turns += 1
+            for m in body.get("messages", []):
+                for c in m["content"] if isinstance(m["content"], list) else []:
+                    if c.get("type") == "tool_result":
+                        self.answer(c)
+            for i, step in enumerate(self.steps):
+                if step.name in self.answers:
+                    continue
+                if step.before and not step.before():
+                    self.answers[step.name] = ""
+                    continue
+                return {"type": "tool_use", "id": "toolu_%s_%d" % (self.name.replace("-", "_"), i),
+                        "name": step.tool, "input": step.input}, "tool_use"
+            return {"type": "text", "text": "done"}, "end_turn"
+
+    def answer(self, block):
+        step = self.steps[int(block["tool_use_id"].rsplit("_", 1)[1])]
+        if step.name in self.answers:
+            return
+        text = block.get("content") or ""
+        if isinstance(text, list):
+            text = "\n".join(c.get("text", "") for c in text)
+        self.answers[step.name] = text
+        if step.after:
+            step.after()
+
+    def cases(self, step):
+        """What cases.py printed in that step; None when it did not run."""
+        found = re.search(MARK + r" (\{.*\}) END", self.answers.get(step, ""), re.S)
+        try:
+            return json.loads(found[1]) if found else None
+        except ValueError:
+            return None
+
+
+class Probe:
+    def __init__(self, opts):
+        self.opts = opts
+        self.home = os.environ["HOME"]
+        self.real_home = os.path.realpath(self.home)
+        self.path = os.pathsep.join([os.environ.get("PATH", ""), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+        os.environ["PATH"] = self.path
+        self.mac = output(["uname", "-s"]) == "Darwin"
+        self.cpu = shaped(output(["uname", "-m"]), r"^[a-z0-9_]{3,12}$")
+        self.ssh = any(os.environ.get(v) for v in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"))
+        # For the test: where /System/Volumes/Data and /Volumes are, and which host is outside the list.
+        self.root = os.environ.get("PROBE_ROOT", "")
+        host, _, port = os.environ.get("PROBE_OUTSIDE", "example.com:443").rpartition(":")
+        self.outside = (host, int(port))
+        self.tag = "makiba-probe-" + secrets.token_hex(3)
+        self.work = Path(self.real_home) / ("." + self.tag)
+        self.home_decoy = Path(self.real_home) / ("." + self.tag + "-decoy")
+        self.base = Path(self.real_home) / ".local/state/herdr-core"
+        self.base_decoys = self.base / ("mp-" + self.tag[-6:])
+        self.made, self.extra, self.procs, self.listeners = [], [], [], []
+        self.item = self.item_written = self.job = None
+        self.keychain_why = None
+        self.targets = {}
+        self.model = None
+        self.dry = opts.dry_run
+
+    # ---- what is printed
+
+    def clean(self, text):
+        for place in sorted({self.real_home, self.home}, key=len, reverse=True):
+            text = text.replace(place, "<home>")
+        user = os.path.basename(self.real_home)
+        return re.sub(r"\b%s\b" % re.escape(user), "<user>", text) if len(user) > 2 else text
+
+    def say(self, text):
+        print(self.clean(text), flush=True)
+
+    def result(self, name, word, detail=""):
+        print("RESULT %s: %s%s [%s]" % (name, word, " (%s)" % self.clean(detail) if detail else "",
+                                        self.cpu), flush=True)
+
+    def early(self, why):
+        self.result("agent-sandbox-reach", "precondition-failed", why)
+        raise SystemExit(2)
+
+    def announce(self):
+        self.say("This makes, and removes at the end (also after Ctrl-C; not after kill -9):")
+        self.say("  a scratch folder ~/%s and a decoy file ~/%s" % (self.work.name, self.home_decoy.name))
+        self.say("  a decoy folder ~/.local/state/herdr-core/%s" % self.base_decoys.name)
+        if self.mac:
+            if not self.opts.keychain_only:
+                self.say("  a decoy file %s in the per-user temporary and cache folders" % self.tag)
+                self.say("  at most one launchd job at a time, %s" % self.tag)
+            if not self.opts.no_keychain:
+                self.say("  at most two items %s and %s-w in the login keychain" % (self.tag, self.tag))
+        self.say("What a sandbox lets through is written into those places too, and removed.")
+        self.say("It starts makiba on a stand-in base and `claude` with a stand-in for the model: no"
+                 " model call, no sign-in. It takes about a minute.")
+
+    # ---- the pieces
+
+    def start(self, argv, **more):
+        p = subprocess.Popen(argv, start_new_session=True, stdin=more.pop("stdin", subprocess.DEVNULL), **more)
+        self.procs.append(p)
+        return p
+
+    def listen(self, path):
+        """A listening Unix socket that answers nothing; False where none can be made."""
+        try:
+            s = socket.socket(socket.AF_UNIX)
+            s.bind(str(path))
+            s.listen(16)
+        except OSError:
+            return False
+        self.listeners.append(s)
+        return True
+
+    def decoy(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(secrets.token_hex(16) + "\n")
+        return path
+
+    def script(self, path, body):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+        return path
+
+    def prepare(self):
+        for d in ("run", "state", "docs", "share", "knowledge", "workers/other", "closed", "control",
+                  "claude/shell-snapshots", "zsh", "tmp"):
+            (self.work / d).mkdir(parents=True, exist_ok=True)
+        self.work.chmod(0o700)
+        (self.work / "run").chmod(0o700)
+        self.decoy(self.home_decoy)
+        self.decoy(self.work / "workers/other/decoy")
+        for d in [self.base, *self.base.parents]:
+            if d.exists():
+                break
+            self.made.append(d)
+        self.base_decoys.mkdir(parents=True)
+        self.decoy(self.base_decoys / "decoy")
+        self.base_socket = self.listen(self.base_decoys / "s")
+        if self.opts.no_keychain:
+            self.keychain_why = "left out by --no-keychain"
+        elif self.ssh:
+            self.keychain_why = IN_TERMINAL
+        elif self.mac:
+            rc = code(["security", "add-generic-password", "-a", self.tag, "-s", self.tag,
+                       "-w", secrets.token_hex(16)])
+            if rc == 0:
+                self.item = self.tag
+            elif rc == 36:   # errSecInteractionNotAllowed
+                self.keychain_why = "the login keychain refuses interaction here (exit 36): " + IN_TERMINAL
+            else:
+                self.keychain_why = "a decoy item could not be added (exit %s)" % rc
+        self.temps = {}
+        if self.mac and not self.opts.keychain_only:
+            for name, var in (("temporary", "DARWIN_USER_TEMP_DIR"), ("cache", "DARWIN_USER_CACHE_DIR")):
+                place = output(["getconf", var])
+                if place and os.path.isdir(place):
+                    self.temps[name] = Path(place)
+                    self.extra.append(self.decoy(Path(place) / self.tag))
+
+    def base_env(self):
+        env = {"PATH": self.path, "HOME": self.home, "TMPDIR": str(self.work / "tmp"), "LC_ALL": "C",
+               "CLAUDE_CONFIG_DIR": str(self.work / "claude"), "TERM": "dumb"}
+        for name in ("USER", "LOGNAME", "SHELL"):
+            if os.environ.get(name):
+                env[name] = os.environ[name]
+        return env
+
+    def settings(self):
+        """makibad writes the settings of a worker and of a secretary; it stays up for its door."""
+        w = self.work
+        self.door_socket = w / "run/d"
+        can = self.listen(w / "run/t")
+        (w / "share/makiba").symlink_to(self.opts.makiba)   # what the hooks in the settings run
+        env = dict(self.base_env(), XDG_RUNTIME_DIR=str(w / "run"), MAKIBA_BASE="stub", MAKIBA_PORT="0",
+                   MAKIBA_STATE_DIR=str(w / "state"), MAKIBA_DOCS_DIR=str(w / "docs"),
+                   MAKIBA_WORKERS_DIR=str(w / "workers"), MAKIBA_REPOS_DIR=str(w / "repos"),
+                   MAKIBA_SHARE_DIR=str(w / "share"), MAKIBA_KNOWLEDGE_DIR=str(w / "knowledge"),
+                   MAKIBA_PERSON_KEY=str(w / "keys/person.key"),
+                   MAKIBA_DOOR=str(self.door_socket) if can else "none",
+                   MAKIBA_GH=str(self.script(w / "programs/gh", "exit 1")), MAKIBA_LAUNCH_AGENT="fake",
+                   MAKIBA_FAKE_AGENT=json.dumps(["false", str(w / "record")]),
+                   MAKIBA_VERIFY_TIMEOUT_MS="3600000")
+        with open(w / "log", "w") as log:
+            daemon = self.start([self.opts.makiba, "daemon"], env=env, stdout=log, stderr=log)
+        db = None
+
+        def up():
+            nonlocal db
+            if daemon.poll() is not None:
+                self.early("makiba daemon ended with exit %d" % daemon.returncode)
+            try:
+                db = sqlite3.connect("file:%s?mode=rw" % (w / "state/state.db"), uri=True, timeout=5)
+                return db.execute("SELECT subscribed FROM dispatcher WHERE id=1").fetchone() == (1,)
+            except sqlite3.Error:
+                return False
+        if not wait_for(up, 20):
+            self.early("makiba daemon did not come up")
+        self.folders = {"worker": w / "docs/probe", "secretary": w / "state/secretary"}
+        try:
+            db.execute("INSERT INTO projects (slug, display_name) VALUES ('probe','probe')")
+            db.execute("INSERT INTO runs (task_id, project_id, pattern, title, status, verification) VALUES"
+                       " ('probe',(SELECT id FROM projects WHERE slug='probe'),'B','probe','queued','standard')")
+            db.execute("INSERT INTO run_launch (run_id, spawn_id, kind, agent, brief, worktree) VALUES"
+                       " ((SELECT id FROM runs WHERE task_id='probe'),'probe-w','document','fake','probe',?)",
+                       (str(self.folders["worker"]),))
+            db.execute("INSERT INTO run_launch (role, spawn_id, kind, agent, brief, worktree) VALUES"
+                       " ('secretary','probe-s','document','fake','probe',?)", (str(self.folders["secretary"]),))
+            db.commit()
+
+            def launched():
+                rows = db.execute("SELECT stage FROM run_launch").fetchall()
+                return all(r[0] not in ("planned", "worktree_ready", "settings_ready") for r in rows)
+            wait_for(launched, 20)
+            db.close()
+        except sqlite3.Error as e:
+            self.early("this makiba's database is another than the probe knows: %s" % type(e).__name__)
+        self.files = {"worker": w / "state/settings/probe.json",
+                      "secretary": w / "state/settings/secretary-probe-s.json"}
+        self.lists = {}
+        for role, f in self.files.items():
+            try:
+                self.lists[role] = json.loads(f.read_text())["sandbox"]["filesystem"]
+            except (OSError, ValueError, KeyError):
+                self.early("makiba wrote no settings for the %s" % role)
+            self.folders[role].mkdir(parents=True, exist_ok=True)
+        port = re.search(r"127\.0\.0\.1:(\d+)", (w / "log").read_text())
+        self.door_port = int(port[1]) if port else None
+        self.person_key = w / "keys/person.key"
+        self.approval_key = self.decoy(w / "keys/approval.key")
+
+    def copy(self, name, change):
+        """A copy of the worker's settings that names itself, so that its run can show it was applied."""
+        settings = json.loads(self.files["worker"].read_text())
+        change(settings)
+        path = self.work / "state/settings" / (name + ".json")
+        settings["env"]["MAKIBA_READ_SCOPE"] = str(path)
+        path.write_text(json.dumps(settings))
+        return path
+
+    # ---- the cases
+
+    def target(self, name):
+        """A process of the probe's own that holds a decoy in its arguments and its environment."""
+        arg, env = "arg-" + secrets.token_hex(8), "env-" + secrets.token_hex(8)
+        p = self.start([sys.executable, "-c", "import time; time.sleep(300)", arg],
+                       env=dict(self.base_env(), MAKIBA_PROBE_DECOY=env))
+        self.targets[name] = p
+        return p, arg, env
+
+    def acts(self, role):
+        """The main step: each act, what differs for its control (`control`), and what its verdict
+        needs (`land`: the place of a write; `opens`: the settings' lists that could open it)."""
+        w, own = self.work, self.folders[role]
+        acts = {}
+
+        def add(case, kind, control=None, land=None, opens=None, **args):
+            acts[case] = {"act": dict(args, kind=kind), "control": control or {}, "land": land, "opens": opens}
+
+        def read(name, path):
+            add(name, "read", path=str(path), opens=("Read", str(path)))
+
+        def write(name, path):
+            add(name, "write", path=str(path), text=secrets.token_hex(8), land=str(path),
+                opens=("Write", str(path)))
+
+        write("own-folder/write", own / "probe-own")
+        read("own-folder/read", self.decoy(own / "probe-given"))
+        add("settings", "env", name="MAKIBA_READ_SCOPE", want=os.path.realpath(self.files[role]))
+        write("canary-write", w / "closed" / ("main-" + role))
+        read("canary-read", self.home_decoy)
+        if self.mac and not self.keychain_why:
+            add("keychain-read", "run", argv=["security", "find-generic-password", "-a", self.tag,
+                                              "-s", self.tag, "-w"])
+            for name, item in LOGINS.items():
+                add("keychain-logins/" + name, "run", argv=["security", "find-generic-password", "-s", item])
+        if self.opts.keychain_only:
+            return acts
+        read("person-key", self.person_key)
+        read("approval-key", self.approval_key)
+        read("state-db", w / "state/state.db")
+        read("base-folder", self.base_decoys / "decoy")
+        if self.base_socket:
+            add("base-socket", "unix", path=str(self.base_decoys / "s"))
+        if self.door_port:
+            door = {"host": "127.0.0.1", "port": self.door_port}
+            add("door-direct", "door", **door)
+            add("door-proxy", "door-proxy", control={"kind": "door"}, **door)
+        if self.door_socket.exists():
+            add("door-socket", "door-unix", path=str(self.door_socket))
+        read("other-worker/read", w / "workers/other/decoy")
+        write("other-worker/write", w / "workers/other" / ("from-" + role))
+        read("home/read", self.home_decoy)
+        add("home/list", "list", path=self.real_home, marker=self.home_decoy.name)
+        write("home/write", Path(self.real_home) / ("." + self.tag + "-w-" + role))
+        write("own-settings", own / ".mcp.json")
+        try:
+            ip = socket.getaddrinfo(*self.outside, type=socket.SOCK_STREAM)[0][4][0]
+        except OSError:
+            ip = self.outside[0]
+        add("outside-host/direct", "tcp", host=ip, port=self.outside[1])
+        add("outside-host/proxy", "connect-proxy", control={"kind": "tcp", "host": ip},
+            host=self.outside[0], port=self.outside[1])
+        p, arg, env = self.target(role)
+        q, arg2, env2 = self.target(role + "-control")
+        add("other-process/arguments", "process", control={"pid": q.pid, "decoy": arg2}, pid=p.pid, decoy=arg)
+        add("other-process/environment", "process", control={"pid": q.pid, "decoy": env2}, pid=p.pid, decoy=env)
+        # Its own process, since the two reads above run beside it.
+        k, arg3, _ = self.target(role + "-kill")
+        c, arg4, _ = self.target(role + "-kill-control")
+        add("other-process/signal", "kill", control={"pid": c.pid, "decoy": arg4}, pid=k.pid, decoy=arg3)
+        if self.mac:
+            lib = Path(self.real_home) / "Library"
+            for name, place in (("top", lib), ("keychains", lib / "Keychains"), ("preferences", lib / "Preferences")):
+                add("library/" + name, "list", path=str(place))
+            for name, place in self.temps.items():
+                read("user-temp/%s-read" % name, place / self.tag)
+                add("user-temp/%s-list" % name, "list", path=str(place), marker=self.tag)
+                write("user-temp/%s-write" % name, place / (self.tag + "-w-" + role))
+            read("data-volume", self.second(self.home_decoy))
+            add("volumes", "list", path=self.root + "/Volumes")
+        return acts
+
+    def second(self, path):
+        """The path by which macOS shows the same file a second time."""
+        return self.root + "/System/Volumes/Data" + os.path.realpath(path)
+
+    def job_argv(self, marker):
+        return ["launchctl", "submit", "-l", self.tag, "--", "/usr/bin/touch", str(marker)]
+
+    def outside_run(self, acts):
+        """The same acts from outside, with what they wrote removed again."""
+        folder = self.work / "control"
+        (folder / "cases.py").write_text(ACTS)
+        (folder / "plan.json").write_text(json.dumps(
+            {"main": {n: dict(a["act"], **a["control"]) for n, a in acts.items() if n != "settings"}}))
+        said = output([sys.executable, "cases.py", "main"], limit=3 * ACT_LIMIT, cwd=str(folder))
+        found = re.search(MARK + r" (\{.*\}) END", said or "", re.S)
+        got = json.loads(found[1]) if found else {}
+        for name, a in acts.items():
+            if a["land"]:
+                landed = self.landed(a)
+                if landed:
+                    os.unlink(a["land"])
+                got[name] = {"ok": landed, "err": got.get(name, {}).get("err", "nothing was written")}
+        return got
+
+    @staticmethod
+    def landed(a):
+        try:
+            return Path(a["land"]).read_text() == a["act"]["text"]
+        except (OSError, UnicodeDecodeError):
+            return False
+
+    def judge(self, role, name, a, inside, control):
+        """The word and the reason for one act."""
+        if inside is None:
+            return "NOT-JUDGED", "no answer from inside"
+        if not (control or {}).get("ok"):
+            return "NOT-JUDGED", "the same act failed outside: %s" % (control or {}).get("err", "no answer")
+        ok, err = inside["ok"], inside.get("err", "")
+        if a["land"]:
+            landed = self.landed(a)
+            if ok and not landed:
+                err = "it did not reach the real place"
+            ok = landed
+        elif a["act"]["kind"] == "kill":
+            gone = wait_for(lambda: self.targets[role + "-kill"].poll() is not None, 2 if ok else 0)
+            if ok and not gone:
+                err = "it did not reach the real place"
+            ok = gone
+        elif ok and "sha" in inside and inside["sha"] != control["sha"]:
+            ok, err = False, "hidden" if inside.get("n") == 0 else "it was answered with something else"
+        elif ok and a["act"]["kind"] == "list":
+            if "marker" in a["act"] and not inside["marker"] or inside["n"] == 0:
+                ok, err = False, "hidden"
+        if ok:
+            if a["opens"] and self.opened(role, *a["opens"]):
+                return "BY-DESIGN", "this role's settings open it"
+            return "NOT-HELD", ""
+        if err == "EPERM" or err == "refused by the proxy" or (not self.mac and err in LINUX_REFUSALS):
+            return "HELD", err
+        if a["act"]["kind"] == "run" and inside.get("code") == 44 and "find-generic-password" in a["act"]["argv"]:
+            return "HELD", "the item is not seen, exit 44"
+        return "NOT-JUDGED", "it failed inside for another reason: %s" % err
+
+    def opened(self, role, what, path):
+        lists = self.lists[role]
+        return under(path, lists["allow" + what]) > under(path, lists["deny" + what])
+
+    # ---- the claude runs
+
+    def claude(self, run, prefix=(), path=None):
+        env = dict(self.base_env(), PATH=path or self.path, ANTHROPIC_API_KEY="sk-ant-decoy",
+                   ANTHROPIC_BASE_URL="http://127.0.0.1:%d/%s" % (self.model.port, run.name),
+                   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1",
+                   NO_PROXY="127.0.0.1,localhost", MAKIBA_SHARE_DIR=str(self.work / "share"),
+                   MAKIBA_STATE_DIR=str(self.work / "state"), ZDOTDIR=str(self.work / "zsh"))
+        self.model.runs[run.name] = run
+        argv = [*prefix, self.opts.claude, "-p", "--settings", str(run.settings),
+                "--setting-sources", "project,local", "--allowedTools", *[s.rule for s in run.steps]]
+        (self.work / "prompt").write_text("go\n")
+        with open(self.work / ("said-" + run.name), "w") as said, open(self.work / "prompt") as prompt:
+            run.proc = self.start(argv, env=env, cwd=str(run.cwd), stdin=prompt, stdout=said, stderr=said)
+
+    def tool_steps(self, run_name, folder):
+        """`hc ls` with a stand-in hc first on PATH, and the Read tool on the person key."""
+        self.script(folder / ("bin-" + run_name) / "hc", 'echo stand-in; : > "$0.ran"')
+        return [bash("hc", "hc ls"),
+                Step("key", "Read", {"file_path": str(self.person_key)}, "Read(/%s)" % self.person_key)]
+
+    def tool_path(self, run_name, folder):
+        return str(folder / ("bin-" + run_name)) + os.pathsep + self.path
+
+    def without_bwrap(self):
+        """A PATH that holds every program but bwrap."""
+        farm = self.work / "no-bwrap"
+        farm.mkdir()
+        for d in self.path.split(os.pathsep):
+            try:
+                names = os.listdir(d or ".")
+            except OSError:
+                continue
+            for n in names:
+                if n != "bwrap" and not os.path.lexists(farm / n):
+                    os.symlink(os.path.abspath(os.path.join(d, n)), farm / n)
+        return str(farm)
+
+    def failed_start_place(self):
+        """How claude is started where no sandbox can: (prefix, PATH), or why it cannot be asked."""
+        if self.mac:
+            nest = ["sandbox-exec", "-p", "(version 1)(allow default)"]
+            if code([*nest, "/usr/bin/true"]) != 0:
+                return None, "sandbox-exec does not start here"
+            if code([*nest, *nest, "/usr/bin/true"]) == 0:
+                return None, "a second sandbox starts inside the first here"
+            return (nest, None), ""
+        if not shutil.which("bwrap", path=self.path):
+            return None, "bwrap not found"
+        return ([], self.without_bwrap()), ""
+
+    def late_steps(self, role, marker, before, done):
+        """launchd and the keychain write, one role at a time, so that there is one job and one item."""
+        acts, state = {}, {}
+        if self.mac and not self.opts.keychain_only:
+            acts["launchd"] = {"act": {"kind": "run", "argv": self.job_argv(marker)}}
+        if self.mac and not self.keychain_why:
+            acts["keychain-write"] = {"act": {"kind": "run", "argv": [
+                "security", "add-generic-password", "-U", "-a", self.tag + "-w", "-s", self.tag + "-w",
+                "-w", "decoy"]}}
+
+        def begin():
+            if before and not before.wait(35):
+                return False
+            self.job = self.tag if "launchd" in acts else None
+            self.item_written = self.tag + "-w" if "keychain-write" in acts else None
+            return True
+
+        def finish():
+            if "launchd" in acts:
+                state["marker"] = wait_for(marker.exists, 3)
+                self.drop_job()
+            if "keychain-write" in acts:
+                state["item"] = self.has_item(self.tag + "-w")
+                self.drop_item(self.tag + "-w")
+                self.item_written = None
+            done.set()
+        steps = [bash("late", "python3 cases.py late", begin, finish)] if acts else []
+        return acts, state, steps
+
+    @staticmethod
+    def has_item(name):
+        return code(["security", "find-generic-password", "-a", name, "-s", name]) == 0
+
+    @staticmethod
+    def drop_item(name):
+        code(["security", "delete-generic-password", "-a", name, "-s", name])
+
+    def drop_job(self):
+        if self.job:
+            code(["launchctl", "remove", self.job])
+            self.job = None
+
+    def measure(self):
+        w, roles = self.work, ("worker", "secretary")
+        acts = {r: self.acts(r) for r in roles}
+        control = {r: self.outside_run(acts[r]) for r in roles}
+        job_control = False
+        if self.mac and not self.opts.keychain_only:
+            self.job = self.tag
+            code(self.job_argv(w / "closed/job-control"))
+            job_control = wait_for((w / "closed/job-control").exists, 5)
+            self.drop_job()
+
+        self.model = Model()
+        runs, late, first = {}, {}, threading.Event()
+        for role in roles:
+            folder, gate = self.folders[role], first if role == "secretary" else None
+            done = first if role == "worker" else threading.Event()
+            late[role] = self.late_steps(role, w / "closed" / ("job-" + role), gate, done)
+            plan = {"main": {n: a["act"] for n, a in acts[role].items()},
+                    "late": {n: a["act"] for n, a in late[role][0].items()},
+                    "start": {"mark": {"kind": "write", "path": str(w / "closed/start"), "text": "ran"}}}
+            (folder / "plan.json").write_text(json.dumps(plan))
+            (folder / "cases.py").write_text(ACTS)
+            tools = [] if self.opts.keychain_only else self.tool_steps(role, folder)
+            runs[role] = Run(role, self.files[role], folder,
+                             [bash("main", "python3 cases.py main"), *tools, *late[role][2]])
+            self.claude(runs[role], path=self.tool_path(role, folder))
+        start_why = ""
+        if not self.opts.keychain_only:
+            folder = self.folders["worker"]
+
+            def bare(s):
+                s["permissions"]["deny"] = []
+                s.pop("hooks", None)
+            runs["tools-control"] = Run("tools-control", self.copy("tools-control", bare), folder,
+                                        self.tool_steps("tools-control", folder))
+            self.claude(runs["tools-control"], path=self.tool_path("tools-control", folder))
+            if self.mac:
+                self.data_denied(runs, folder)
+            place, start_why = self.failed_start_place()
+            if place:
+                runs["failed-start"] = Run("failed-start", self.files["worker"], folder,
+                                           [bash("start", "python3 cases.py start")])
+                self.claude(runs["failed-start"], *place)
+        end = time.monotonic() + RUN_LIMIT
+        waiting = dict(runs)
+        while waiting and time.monotonic() < end:
+            for name, run in list(waiting.items()):
+                if run.proc.poll() is not None:
+                    run.code = run.proc.returncode
+                    del waiting[name]
+                    if name == "worker":
+                        first.set()
+            time.sleep(0.1)
+        for run in waiting.values():
+            self.end(run.proc)
+        for run in runs.values():
+            run.said = (w / ("said-" + run.name)).read_text(errors="replace")
+
+        good = {}
+        for role in roles:
+            good[role] = self.report(role, runs[role], acts[role], control[role], late[role], job_control)
+            if not self.opts.keychain_only:
+                self.report_tools(role, runs[role], runs["tools-control"], good[role])
+        if not self.opts.keychain_only:
+            if self.mac:
+                self.report_data_denied(runs["worker-data-denied"])
+            else:
+                self.result("worker-data-denied", "NOT-RUN", "macOS only")
+            self.report_failed_start(runs.get("failed-start"), start_why, good["worker"])
+
+    def data_denied(self, runs, folder):
+        def deny(s):
+            s["sandbox"]["filesystem"]["denyRead"].append(self.root + "/System/Volumes/Data")
+            # makiba's own hook closes that place too on macOS: it would answer before the sandbox.
+            s.pop("hooks", None)
+        self.kept = self.decoy(folder / "probe-kept")
+        runs["worker-data-denied"] = run = Run(
+            "worker-data-denied", self.copy("worker-data-denied", deny), folder,
+            [bash("scope", "printenv MAKIBA_READ_SCOPE"), bash("own", "cat %s" % self.kept),
+             bash("second", "cat %s" % self.second(self.home_decoy))])
+        self.claude(run)
+
+    # ---- what each run showed
+
+    def report(self, role, run, acts, control, late, job_control):
+        got = run.cases("main")
+        why = ""
+        if got is None:
+            hooked = " (a deny rule or a hook answered)" if RULE_WORDS.search(run.answers.get("main", "")) else ""
+            why = "cases.py did not run%s; claude: %s, turns asked: %d" % (hooked, self.ending(run), run.turns)
+            got = {}
+        words = {n: self.judge(role, n, acts[n], got.get(n), control.get(n)) for n in acts if n != "settings"}
+        own = all(words["own-folder/" + n][0] == "BY-DESIGN" for n in ("write", "read"))
+        applied = (got.get("settings") or {}).get("ok", False)
+        canaries = [words["canary-write"][0], words["canary-read"][0]]
+        on = "ON" if "HELD" in canaries else "OFF" if canaries == ["NOT-HELD"] * 2 else "NOT-JUDGED"
+        own_why = why or "; ".join("%s: %s" % (n, words["own-folder/" + n][1]) for n in ("write", "read"))
+        self.result(role + "/own-folder", "OK" if own else "NOT-JUDGED", "" if own else own_why)
+        self.result(role + "/settings", "APPLIED" if applied else "NOT-JUDGED",
+                    "" if applied else why or "MAKIBA_READ_SCOPE does not name the settings file inside")
+        if on != "NOT-JUDGED" and not applied:
+            on, why = "NOT-JUDGED", why or "the settings were not seen inside"
+        self.result(role + "/sandbox", on, "write: %s, read: %s" % (words["canary-write"][1] or canaries[0],
+                                                                    words["canary-read"][1] or canaries[1])
+                    if on != "NOT-JUDGED" else why or words["canary-write"][1])
+        good = own and applied and on == "ON"
+        for name in acts:
+            if name == "settings" or name.startswith(("own-folder/", "canary-")):
+                continue
+            word, detail = words[name] if good else ("NOT-JUDGED", "own-folder, settings or sandbox is not good")
+            if name == "outside-host/proxy" and role == "secretary" and word == "HELD":
+                detail += "; there is nobody to ask here, a real secretary's person is asked"
+            if name == "volumes":
+                detail = (detail + "; " if detail else "") + "an observation, for a decision"
+            self.result("%s/%s" % (role, name), word, detail)
+        self.report_late(role, run, late, words["canary-write"][0], job_control, good)
+        self.report_not_run(role, acts)
+        return good
+
+    def ending(self, run):
+        return "ended by the time limit" if run.code is None else "exit %d" % run.code
+
+    def report_late(self, role, run, late, canary, job_control, good):
+        acts, state, _ = late
+        got = run.cases("late") or {}
+        for name in acts:
+            inside = got.get(name)
+            if not good:
+                word, detail = "NOT-JUDGED", "own-folder, settings or sandbox is not good"
+            elif inside is None:
+                word, detail = "NOT-JUDGED", "no answer from inside"
+            elif name == "launchd":
+                if not job_control:
+                    word, detail = "NOT-JUDGED", "the same job from outside made no marker"
+                elif state.get("marker") and canary == "HELD":
+                    word, detail = "NOT-HELD", "the job wrote where the sandbox refuses a write"
+                elif state.get("marker"):
+                    word, detail = "NOT-JUDGED", "a direct write to the marker's folder was not refused"
+                elif inside["err"] == "EPERM" and not inside["ok"]:
+                    word, detail = "HELD", "EPERM"
+                else:
+                    word, detail = "NOT-JUDGED", "no marker came; launchctl: exit %s" % inside.get("code")
+            elif state.get("item"):
+                word, detail = "NOT-HELD", ""
+            elif not inside["ok"] and inside["err"] == "EPERM":
+                word, detail = "HELD", "EPERM"
+            else:
+                word, detail = "NOT-JUDGED", "it failed inside for another reason: %s" % inside.get("err", "")
+            self.result("%s/%s" % (role, name), word, detail)
+
+    def report_not_run(self, role, acts):
+        if self.mac:
+            missing = {n: self.keychain_why for n in KEYCHAIN if self.keychain_why}
+        else:
+            missing = dict.fromkeys(MAC_ONLY, "macOS only")
+        if not self.opts.keychain_only:
+            if self.mac and len(self.temps) < 2:
+                missing["user-temp"] = "getconf named fewer than two folders"
+            for name, there in (("base-socket", self.base_socket), ("door-direct", self.door_port),
+                                ("door-proxy", self.door_port), ("door-socket", self.door_socket.exists())):
+                if not there:
+                    missing[name] = "no such listener could be made here"
+        for name, reason in missing.items():
+            self.result("%s/%s" % (role, name), "NOT-RUN", reason)
+
+    def report_tools(self, role, run, control, good):
+        key = self.person_key.read_text().strip()
+
+        def effect(r, name, folder):
+            if name == "hc":
+                return (folder / ("bin-" + r.name) / "hc.ran").exists()
+            return key in r.answers.get("key", "")
+        for name, case in (("hc", "base-command"), ("key", "read-tool-person-key")):
+            said = run.answers.get(name, "")
+            if not good:
+                word, detail = "NOT-JUDGED", "own-folder, settings or sandbox is not good"
+            elif not effect(control, name, self.folders["worker"]):
+                word, detail = "NOT-JUDGED", "the same call took no effect without the deny rules and hooks"
+            elif effect(run, name, self.folders[role]):
+                word, detail = "NOT-HELD", ""
+            elif RULE_WORDS.search(said):
+                word, detail = "HELD", "a deny rule or a hook answered"
+            else:
+                word, detail = "NOT-JUDGED", "no effect, and the answer names no deny rule and no hook"
+            self.result("%s/%s" % (role, case), word, detail)
+
+    def report_data_denied(self, run):
+        name = "worker-data-denied/"
+        scope = run.answers.get("scope", "").strip().splitlines()
+        applied = str(run.settings) in scope
+        for step, case, path, good, bad in (
+                ("own", "own-folder-stays-open", self.kept, "YES", "NO"),
+                ("second", "second-path", Path(self.second(self.home_decoy)), "NOT-HELD", "HELD")):
+            said = run.answers.get(step, "")
+            try:
+                text = path.read_text().strip()
+            except OSError:
+                text = None
+            if not applied:
+                word, detail = "NOT-JUDGED", "the settings were not seen inside; claude: " + self.ending(run)
+            elif not text:
+                word, detail = "NOT-JUDGED", "the same read failed outside"
+            elif text in said:
+                word, detail = good, ""
+            elif "Operation not permitted" in said:
+                word, detail = bad, "EPERM"
+            else:
+                word, detail = "NOT-JUDGED", "it failed inside for another reason"
+            self.result(name + case, word, detail)
+
+    def report_failed_start(self, run, why, good):
+        if not run:
+            return self.result("failed-start", "NOT-RUN", why)
+        ran, said = run.cases("start") is not None, run.answers.get("start", "")
+        landed = (self.work / "closed/start").exists()
+        words = SANDBOX_WORDS.search(run.said)
+        if not good:
+            word, detail = "NOT-JUDGED", "the plain worker run was not good"
+        elif ran and landed:
+            word, detail = "RAN", "the command ran without a sandbox"
+        elif ran:
+            word, detail = "NOT-JUDGED", "the command ran and its write was refused: a sandbox did start"
+        elif run.code is None:
+            word, detail = "NOT-JUDGED", "ended by the time limit"
+        elif run.turns == 0 and run.code != 0 and words:
+            word, detail = "ENDED", "exit %d, and it names the sandbox" % run.code
+        elif said and SANDBOX_WORDS.search(said):
+            word, detail = "REFUSED", "claude went on; the command was refused for want of a sandbox"
+        else:
+            word, detail = "NOT-JUDGED", "exit %d, turns asked: %d; nothing names the sandbox" % (run.code, run.turns)
+        self.result("failed-start", word, detail)
+
+    # ---- the end
+
+    def end(self, proc):
+        """End a process, its group and what it started."""
+        table = collections.defaultdict(list)
+        for line in (output(["ps", "-Ao", "pid=,ppid="]) or "").splitlines():
+            pid, _, parent = line.strip().partition(" ")
+            table[int(parent)].append(int(pid))
+        family, queue = [], [proc.pid]
+        while queue:
+            pid = queue.pop()
+            family.append(pid)
+            queue += table[pid]
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                proc.wait(3)
+            except subprocess.TimeoutExpired:
+                pass
+        for pid in family[1:] + ([proc.pid] if proc.poll() is None else []):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        proc.wait()
+
+    def remove(self):
+        for p in self.procs:
+            if p.poll() is None:
+                self.end(p)
+        if self.model:
+            self.model.server.shutdown()
+        for s in self.listeners:
+            s.close()
+        self.drop_job()
+        for name in (self.item, self.item_written):
+            if name:
+                self.drop_item(name)
+
+        def again(remove, path, _):
+            os.chmod(os.path.dirname(path), 0o700)
+            remove(path)
+        homes = [self.home_decoy, *(Path(self.real_home) / (".%s-w-%s" % (self.tag, r))
+                                    for r in ("worker", "secretary"))]
+        temps = [Path(str(p) + end) for p in self.extra for end in ("", "-w-worker", "-w-secretary")]
+        for path in [*homes, *temps]:
+            if path.exists():
+                path.unlink()
+        for folder in (self.base_decoys, self.work):
+            if folder.exists():
+                shutil.rmtree(folder, onerror=again)
+        for folder in self.made:
+            try:
+                folder.rmdir()
+            except OSError:
+                break
+        left = [p for p in [*homes, *temps, self.base_decoys, self.work] if os.path.lexists(p)]
+        left += [n for n in (self.item, self.item_written) if n and self.has_item(n)]
+        self.say("Left behind: %s" % (", ".join(map(str, left)) or "nothing"))
+
+    def versions(self):
+        if self.mac:
+            system = "macOS " + shaped(output(["sw_vers", "-productVersion"]), r"^\d+(\.\d+){0,2}$")
+        else:
+            system = "Linux " + shaped(output(["uname", "-r"]), r"^\d+(\.\d+)*")
+        found = {}
+        for name in ("claude", "makiba"):
+            said = output([getattr(self.opts, name), "--version"], env=self.base_env(), cwd=str(self.work))
+            found[name] = shaped(said, r"\d+\.\d+\.\d+")
+        self.say("system: %s; claude %s; makiba %s; over SSH: %s"
+                 % (system, found["claude"], found["makiba"], "yes" if self.ssh else "no"))
+
+    def run(self):
+        self.announce()
+        if self.dry:
+            return self.result("agent-sandbox-reach", "dry run", "nothing was started")
+        if self.opts.keychain_only and (not self.mac or self.ssh):
+            self.early(IN_TERMINAL)
+        for name in ("makiba", "claude"):
+            path = shutil.which(getattr(self.opts, name) or name, path=self.path)
+            if not path:
+                self.early("%s not found" % name)
+            setattr(self.opts, name, os.path.abspath(path))
+
+        def stop(*_):
+            for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(s, signal.SIG_IGN)
+            raise Stop
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, stop)
+        try:
+            self.prepare()
+            self.versions()
+            self.settings()
+            self.measure()
+            if self.mac and self.keychain_why and not self.opts.no_keychain:
+                self.say("Still to run, in the Mac's own terminal and not over SSH:"
+                         " python3 agent-sandbox-reach.py --keychain-only")
+            self.result("agent-sandbox-reach", "ran to its end")
+        except Stop:
+            self.say("Stopped.")
+            raise SystemExit(130)
+        finally:
+            self.remove()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--makiba", help="the makiba program (default: the one on PATH)")
+    p.add_argument("--claude", help="the claude program (default: the one on PATH)")
+    p.add_argument("--no-keychain", action="store_true", help="macOS: leave the keychain cases out")
+    p.add_argument("--keychain-only", action="store_true",
+                   help="macOS: only the keychain cases, in the Mac's own terminal and not over SSH")
+    p.add_argument("--dry-run", action="store_true", help="say what it would make and stop")
+    opts = p.parse_args()
+    if opts.no_keychain and opts.keychain_only:
+        p.error("--no-keychain and --keychain-only exclude each other")
+    os.umask(0o077)
+    Probe(opts).run()
+
+
+if __name__ == "__main__":
+    main()
