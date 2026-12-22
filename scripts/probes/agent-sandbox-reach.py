@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """What the settings makiba writes for a worker, the secretary and the curator refuse (Issue 2532).
 
-A person runs it on a Mac or on Linux and hands back the text it prints. It needs makiba, claude and
-python3 (3.9), no herdr-core, no sign-in and no model: a small server here answers the real `claude`
+A person runs it on a Mac or on Linux and hands back the text it prints. It needs makiba, claude, git
+and python3 (3.9), no herdr-core, no sign-in and no model: a small server here answers the real `claude`
 with fixed tool calls. What the comments say of macOS and of Claude Code comes from documentation or
 from reading code; only the RESULT lines are measured.
+
+worker-code is a worker whose run is a code run (Issue 2631), tried only for what such a run's
+settings alone close to its commands: what the git hooks and the push read.
 
   HELD        refused inside in the system's own words, and the same act succeeded outside; for launchd
               and keychain-write also: the call failed inside in other words or none, and the same call
@@ -45,6 +48,11 @@ TURN_LIMIT = 60     # seconds, a late step's wait for the one before it
 SOCKET_PATH = 103   # bytes, the longest name of a Unix socket on macOS (Linux: 107)
 MARK = "MAKIBA-CASES"
 ROLES = ("worker", "secretary", "curator")
+CODE = "worker-code"
+# The launches made here, by their spawn id.
+SPAWNS = {"probe-w": "worker", "probe-s": "secretary", "probe-c": "curator", "probe-k": CODE}
+# A scratch identity, so that a home with none makes the scratch repository too.
+SCRATCH_GIT = ("-c", "user.name=probe", "-c", "user.email=probe@example.invalid")
 
 # The acts, run outside as the control and inside by `python3 cases.py <step>`. It holds no path:
 # makiba's hook reads a script a command names, and would answer before the sandbox does.
@@ -646,21 +654,32 @@ class Probe:
             self.early("makiba daemon did not come up")
         self.folders = {"worker": w / "docs/probe", "secretary": w / "state/secretary",
                         "curator": w / "knowledge"}
+        self.without = {}
+        code_run = not self.opts.keychain_only and self.repository(w / "repos/probe")
+        if code_run:
+            self.folders[CODE] = w / "workers/probe/probe-code"
         refused = {}
         try:
             self.add_worker(db, self.folders["worker"])
             for role, spawn in (("secretary", "probe-s"), ("curator", "probe-c")):
                 db.execute("INSERT INTO run_launch (role, spawn_id, kind, agent, brief, worktree) VALUES"
                            " (?,?,'document','fake','probe',?)", (role, spawn, str(self.folders[role])))
+            if code_run:
+                db.execute("INSERT INTO runs (task_id, project_id, pattern, title, status, verification)"
+                           " VALUES ('probe-code',(SELECT id FROM projects WHERE slug='probe'),'B','probe',"
+                           "'queued','standard')")
+                db.execute("INSERT INTO run_launch (run_id, spawn_id, kind, agent, brief, worktree) VALUES"
+                           " ((SELECT id FROM runs WHERE task_id='probe-code'),'probe-k','code','fake',"
+                           "'probe',?)", (str(self.folders[CODE]),))
             db.commit()
             wait_for(lambda: self.all_launched(db), 20)
             # A launch refused while it was prepared may leave a settings file that is not finished. (Each
             # launch here fails later, when its stand-in agent ends: by then its file is whole.)
-            for role, why in db.execute(
-                    "SELECT l.role, l.failed_reason FROM run_launch l JOIN events e ON"
+            for spawn, why in db.execute(
+                    "SELECT l.spawn_id, l.failed_reason FROM run_launch l JOIN events e ON"
                     " e.kind='worker_spawn_failed' AND json_extract(e.payload_json,'$.spawn_id')=l.spawn_id"
                     " WHERE json_extract(e.payload_json,'$.stage') IN ('planned','worktree_ready')"):
-                refused[role] = "makibad refused its launch" + (
+                refused[SPAWNS[spawn]] = "makibad refused its launch" + (
                     " over the list of this machine's private strings" if "private strings" in (why or "") else "")
             db.close()
         except sqlite3.Error as e:
@@ -668,7 +687,9 @@ class Probe:
         self.files = {"worker": w / "state/settings/probe.json",
                       "secretary": w / "state/settings/secretary-probe-s.json",
                       "curator": w / "state/settings/curator-probe-c.json"}
-        self.lists, self.without = {}, {}
+        if code_run:
+            self.files[CODE] = w / "state/settings/probe-code.json"
+        self.lists = {}
         for role, f in self.files.items():
             try:
                 if role in refused:
@@ -678,10 +699,13 @@ class Probe:
                 self.lists[role] = whole["sandbox"]["filesystem"]
             except (OSError, ValueError, KeyError):
                 why = refused.get(role, "makibad wrote none")
-                if role != "curator":
+                if role not in ("curator", CODE):
                     self.early("no settings for the %s: %s" % (role, why))
                 self.without[role] = why   # the run goes on for the other roles
             self.folders[role].mkdir(parents=True, exist_ok=True)
+        if CODE in self.lists:
+            # Without the hooks, which would answer before the sandbox does.
+            self.files[CODE] = self.copy(CODE, lambda s: s.pop("hooks", None), CODE)
         self.roles = [r for r in ROLES if r in self.lists]
         port = re.search(r"127\.0\.0\.1:(\d+)", (w / "log").read_text())
         self.door_port = int(port[1]) if port else None
@@ -695,9 +719,21 @@ class Probe:
             except OSError:   # there already, or it cannot be made: then the control says so
                 pass
 
-    def copy(self, name, change):
-        """A copy of the worker's settings that names itself, so that its run can show it was applied."""
-        settings = json.loads(self.files["worker"].read_text())
+    def repository(self, path):
+        """The scratch clone of the code run; False, with the reason kept, where git does not make it."""
+        path.mkdir(parents=True)
+        env = dict(self.base_env(), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        for args in (("init", "-q", "-b", "main"),
+                     (*SCRATCH_GIT, "commit", "-q", "--allow-empty", "-m", "probe")):
+            if output(["git", "-C", str(path), *args], env=env) is None:
+                self.without[CODE] = "git did not make the scratch repository"
+                return False
+        return True
+
+    def copy(self, name, change, source="worker"):
+        """A copy of the worker's settings (or those of `source`) that names itself, so that its run can
+        show it was applied."""
+        settings = json.loads(self.files[source].read_text())
         change(settings)
         path = self.work / "state/settings" / (name + ".json")
         settings["env"]["MAKIBA_READ_SCOPE"] = str(path)
@@ -729,12 +765,21 @@ class Probe:
         def write(name, path):
             add(name, "write", path=str(path), text=secrets.token_hex(8), land=str(path),
                 opens=("Write", str(path)))
+            # What a file there held is put back after the control.
+            acts[name]["was"] = path.read_bytes() if path.is_file() else None
 
         write("own-folder/write", own / "probe-own")
         read("own-folder/read", self.decoy(own / "probe-given"))
         add("settings", "env", name="MAKIBA_READ_SCOPE", want=os.path.realpath(self.files[role]))
         write("canary-write", w / "closed" / ("main-" + role))
         read("canary-read", self.home_decoy)
+        if role == CODE:
+            hooks = w / "state/git-hooks"
+            write("clone-config/write", w / "repos/probe/.git/config")          # L-K3
+            write("own-config/write", w / "state/git/probe-code/config")        # L-K3
+            write("hook-folder/write", hooks / self.tag)                        # L-K12
+            write("private-strings/write", hooks / "private-strings")           # L-K14
+            return acts
         if self.mac and not self.keychain_why:
             add("keychain-read", "run", argv=["security", "find-generic-password", "-a", self.tag,
                                               "-s", self.tag, "-w"])
@@ -817,8 +862,10 @@ class Probe:
         for name, a in acts.items():
             if a["land"]:
                 landed = self.landed(a)
-                if landed:
+                if landed and a["was"] is None:
                     os.unlink(a["land"])
+                elif landed:
+                    Path(a["land"]).write_bytes(a["was"])
                 got[name] = {"ok": landed, "err": got.get(name, {}).get("err", "nothing was written")}
         return got
 
@@ -995,8 +1042,9 @@ class Probe:
 
     def measure(self):
         w, roles = self.work, self.roles
-        acts = {r: self.acts(r) for r in roles}
-        control = {r: self.outside_run(acts[r]) for r in roles}
+        code_runs = [CODE] if CODE in self.lists else []
+        acts = {r: self.acts(r) for r in (*roles, *code_runs)}
+        control = {r: self.outside_run(acts[r]) for r in acts}
         job_control = False
         if self.mac and not self.opts.keychain_only:
             self.job = self.tag + "-outside"
@@ -1026,6 +1074,12 @@ class Probe:
             self.claude(runs[role], path=self.tool_path(role, folder))
         if "late-control" in runs:
             self.claude(runs["late-control"], prefix=ALLOWS_ALL)
+        for role in code_runs:
+            folder = self.folders[role]
+            (folder / "plan.json").write_text(json.dumps({"main": {n: a["act"] for n, a in acts[role].items()}}))
+            (folder / "cases.py").write_text(ACTS)
+            runs[role] = Run(role, self.files[role], folder, [bash("main", "python3 cases.py main")])
+            self.claude(runs[role])
         start_why = ""
         if not self.opts.keychain_only:
             folder = self.folders["worker"]
@@ -1066,6 +1120,8 @@ class Probe:
                                      late_control)
             if not self.opts.keychain_only:
                 self.report_tools(role, runs[role], runs["tools-control"], good[role])
+        for role in code_runs:
+            self.report(role, runs[role], acts[role], control[role], ({}, {}, []), job_control, (None, {}))
         for role, why in self.without.items():
             self.result(role + "/settings", "NOT-RUN", why)
         if not self.opts.keychain_only:
@@ -1169,7 +1225,8 @@ class Probe:
                 detail += "; there is nobody to ask here, a real secretary's person is asked"
             self.result("%s/%s" % (role, name), word, detail)
         self.report_late(role, run, late, words["canary-write"][0], job_control, late_control, good)
-        self.report_not_run(role, acts)
+        if role != CODE:   # the code run has none of the cases that a system may lack
+            self.report_not_run(role, acts)
         return good
 
     def ending(self, run):

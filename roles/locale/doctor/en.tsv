@@ -37,6 +37,7 @@ mac_gap_volumes	whether /Volumes, where other disks are, is closed to an agent's
 mac_gap_failed_start	an agent whose sandbox cannot start goes on, where on Linux it ends. Its command did not run, in the one way this was tried. makiba starts no agent while no sandbox starts here; one that is already running is not checked again.
 mac_gap_launchd	whether a program an agent starts through launchctl stays in the sandbox.
 mac_gap_gh_keychain	whether an agent can read the GitHub CLI's login in the keychain.
+mac_gap_check_inputs	whether an agent's commands can write what the commit hooks and the push read: git's configuration, the hook folder and the list of private strings.
 mac_gap_other_cpu	anything on this Mac's processor, which is not Intel or could not be read.
 runtime	XDG_RUNTIME_DIR is not set, so makibad cannot start.
 runtime_open	XDG_RUNTIME_DIR is not a folder that only you can read: {x}

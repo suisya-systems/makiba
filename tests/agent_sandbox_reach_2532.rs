@@ -39,6 +39,12 @@ allowed = sys.argv[sys.argv.index("--allowedTools") + 1:]
 os.makedirs(HERE + "/seen", exist_ok=True)
 with open(HERE + "/seen/" + run, "w") as f:
     json.dump({"file": file, "settings": raw, "pid": os.getpid()}, f)
+if run == "worker-code":
+    # What the places of its writes hold after the control, before its own run.
+    acts = json.load(open("plan.json"))["main"].items()
+    with open(HERE + "/seen/worker-code.before", "w") as f:
+        json.dump({n: open(a["path"]).read() if os.path.isfile(a["path"]) else None
+                   for n, a in acts if a["kind"] == "write"}, f)
 mode = MODE.get("inside", "held")
 if mode == "silent":
     print("person@example.com sk-secret-token")
@@ -400,6 +406,7 @@ impl Host {
             "tools-control",
             "worker-data-denied",
             "late-control",
+            "worker-code",
         ] {
             let said = fs::read_to_string(self.root.join("bin/seen").join(format!("{name}.said")))
                 .unwrap_or_default();
@@ -982,6 +989,79 @@ fn on_linux_the_macos_cases_are_not_run() {
     said.all(&["own-tmp"], "OK");
     said.all(&TMP, "HELD");
     later_root_is(&said, "HELD");
+}
+
+/// The writes that only a code run's settings close to its commands (Issue 2631).
+const CODE: [&str; 4] = [
+    "clone-config/write",
+    "own-config/write",
+    "hook-folder/write",
+    "private-strings/write",
+];
+
+#[test]
+fn what_the_hooks_and_the_push_read_is_tried_under_a_code_runs_settings() {
+    // The stand-in home has no git identity: the scratch repository is made all the same.
+    for mac in [true, false] {
+        for (mode, word) in [("held", "HELD"), ("canary", "NOT-HELD")] {
+            let host = Host::new(mac, &format!(r#"{{"inside":"{mode}"}}"#));
+            let said = host.run(&["--no-keychain"], &[]);
+            said.is("worker-code/own-folder", "OK");
+            said.is("worker-code/settings", "APPLIED");
+            said.is("worker-code/sandbox", "ON");
+            for case in CODE {
+                said.is(&format!("worker-code/{case}"), word);
+            }
+            assert_eq!(said.cases("worker-code").len(), CODE.len(), "{}", said.text);
+
+            // makibad's own settings of a code run, without its hooks.
+            let seen = host.seen("worker-code");
+            let settings: serde_json::Value =
+                serde_json::from_str(seen["settings"].as_str().unwrap()).unwrap();
+            assert!(settings.get("hooks").is_none());
+            let closed = settings["sandbox"]["filesystem"]["denyWrite"].to_string();
+            for place in [
+                "/repos/probe/.git/config\"",
+                "/git/probe-code/config\"",
+                "/state/git-hooks\"",
+            ] {
+                assert!(closed.contains(place), "{place}: {closed}");
+            }
+
+            // The control puts back what a file held, and takes away the one it made.
+            let before = fs::read_to_string(host.root.join("bin/seen/worker-code.before")).unwrap();
+            let before: serde_json::Value = serde_json::from_str(&before).unwrap();
+            for config in ["clone-config/write", "own-config/write"] {
+                let text = before[config].as_str().unwrap();
+                assert!(text.contains("[core]"), "{config}: {text}");
+            }
+            let list = before["private-strings/write"].as_str().unwrap();
+            assert!(
+                list.starts_with('{') && list.contains("\"strings\""),
+                "not the list makibad wrote"
+            );
+            assert!(before["hook-folder/write"].is_null(), "{before}");
+        }
+    }
+}
+
+#[test]
+fn without_the_scratch_repository_the_code_run_is_not_run() {
+    let host = Host::new(true, "{}");
+    // A git that does not make the probe's commit, and is the real one for all else.
+    exe::write(
+        &host.root.join("bin/git"),
+        "#!/bin/sh\ncase \"$*\" in *'-m probe') exit 1 ;; esac\nPATH=${PATH#*:} exec git \"$@\"\n",
+    );
+    let said = host.run(&["--no-keychain"], &[]);
+    said.is("worker-code/settings", "NOT-RUN");
+    assert!(said.words["worker-code/settings"].contains("git did not make"));
+    assert!(said.cases("worker-code").is_empty(), "{}", said.text);
+    said.all(&["sandbox"], "ON");
+
+    let host = Host::new(true, "{}");
+    let said = host.run(&["--keychain-only"], &[]);
+    assert!(!said.text.contains("worker-code"), "{}", said.text);
 }
 
 /// The Unix sockets, which a worker's own sandbox refuses to make (.config/nextest.toml).
