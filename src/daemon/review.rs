@@ -3522,6 +3522,13 @@ fn run_other(
     attempt: u32,
 ) -> Result<(Ran, Stream), String> {
     let mut c = bounded_reader_at(boundary, program, Reader::Other, places, snap, attempt)?;
+    // Issue 2649: codex starts by itself a tool server for the apps of the account it is signed in
+    // with (`codex_apps`), and takes the account's plugins, which by its documentation can bring
+    // tool servers. Both are on by default, and their traffic is not the boundary's to see, so both
+    // are turned off here. A codex that does not know a name ends before it asks the model, and the
+    // round falls to the other reader. `mcp_servers={}` takes away no server of the person's own
+    // config.toml: codex lays it over that file, and an empty table changes nothing (Issue 2656).
+    // Measured on codex-cli 0.178.0, Linux (`scripts/probes/codex-outside-tools.py`).
     c.args([
         "exec",
         "--json",
@@ -3532,6 +3539,10 @@ fn run_other(
         "approval_policy=\"never\"",
         "-c",
         "mcp_servers={}",
+        "-c",
+        "features.apps=false",
+        "-c",
+        "features.plugins=false",
         &snap.round_prompt(design, question),
     ]);
     let ran = bounded(c, None, until.saturating_duration_since(Instant::now()))?;
