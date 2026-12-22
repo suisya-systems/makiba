@@ -15,6 +15,7 @@ pub mod holder_cost;
 pub mod hooks;
 pub mod lines;
 pub mod metrics;
+pub mod move_org;
 pub mod pending;
 pub mod prereq;
 pub mod restart;

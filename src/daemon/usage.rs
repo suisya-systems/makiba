@@ -78,6 +78,17 @@ struct Cursor {
     skipped: i64,
 }
 
+/// What one turn left.
+#[derive(Default)]
+struct Left {
+    /// Whether a file was read further.
+    moved: bool,
+    /// The files not read to their end: a budget ended before them.
+    behind: Vec<String>,
+    /// The folders that could not be listed and the files that could not be read, with the error.
+    unread: Vec<String>,
+}
+
 impl Pass {
     pub fn new() -> Pass {
         Pass {
@@ -122,6 +133,29 @@ impl Pass {
             return Ok(());
         }
         self.next_look = now + self.every;
+        self.turn(w).map(|_| ())
+    }
+
+    /// Turns with no wait between them until every file of every outstanding folder was read to
+    /// its end (Issue 2614: `makiba move out`, with every session ended). `Err` names what could
+    /// not be read; a folder whose agent has no reader is said and passed over, as in `run`.
+    pub fn catch_up(&mut self, w: &StateWriter) -> Result<std::result::Result<(), Vec<String>>> {
+        loop {
+            let left = self.turn(w)?;
+            if !left.unread.is_empty() {
+                return Ok(Err(left.unread));
+            }
+            if left.behind.is_empty() {
+                return Ok(Ok(()));
+            }
+            if !left.moved {
+                return Ok(Err(left.behind));
+            }
+        }
+    }
+
+    fn turn(&mut self, w: &StateWriter) -> Result<Left> {
+        let mut left = Left::default();
         w.transaction(take_in_launches)?;
         let folders = outstanding(w)?;
         let mut agents: HashMap<String, Option<Box<dyn Agent>>> = HashMap::new();
@@ -141,9 +175,9 @@ impl Pass {
                 Some(Some(Err(e))) => {
                     // Not listed is not empty: the folder stays outstanding.
                     let at = f.worktree.clone();
-                    self.say(format!("folder {at}"), || {
-                        format!("cannot list the sessions of {at}: {e}")
-                    });
+                    let line = format!("cannot list the sessions of {at}: {e}");
+                    left.unread.push(line.clone());
+                    self.say(format!("folder {at}"), || line);
                     continue;
                 }
                 _ => {
@@ -167,7 +201,9 @@ impl Pass {
                 let meta = match std::fs::metadata(&path) {
                     Ok(m) => m,
                     Err(e) => {
-                        self.say(format!("file {key}"), || format!("cannot read {key}: {e}"));
+                        let line = format!("cannot read {key}: {e}");
+                        left.unread.push(line.clone());
+                        self.say(format!("file {key}"), || line);
                         done = false;
                         continue;
                     }
@@ -200,11 +236,16 @@ impl Pass {
                             now_read = next;
                         }
                         Err(e) => {
-                            self.say(format!("file {key}"), || format!("cannot read {key}: {e}"));
+                            let line = format!("cannot read {key}: {e}");
+                            left.unread.push(line.clone());
+                            self.say(format!("file {key}"), || line);
                             done = false;
                             continue;
                         }
                     }
+                }
+                if now_read.seen < size {
+                    left.behind.push(format!("{key} was not read to its end"));
                 }
                 if now_read.offset != was.offset
                     || now_read.skipping != was.skipping
@@ -222,8 +263,9 @@ impl Pass {
             }
         }
         if calls.is_empty() && reads.is_empty() && settle.is_empty() {
-            return Ok(());
+            return Ok(left);
         }
+        left.moved = !reads.is_empty();
         w.transaction(|w| {
             let c = w.conn();
             for (i, call) in &calls {
@@ -263,7 +305,8 @@ impl Pass {
                 )?;
             }
             Ok(())
-        })
+        })?;
+        Ok(left)
     }
 
     /// Read `path` from `at` for at most `want` bytes: the next state, the whole lines read (as

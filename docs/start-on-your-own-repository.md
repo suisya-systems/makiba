@@ -228,6 +228,6 @@ makiba down
 makiba up
 ```
 
-`makiba down` records the state and ends the workers' terminals; `makiba up` brings the work back. `makiba down --secretary` also ends the secretary, and `--stop-base` the base. To update makiba, run `makiba upgrade` ([installing.md](installing.md), "Update").
+`makiba down` records the state and ends the workers' terminals; `makiba up` brings the work back. `makiba down --secretary` also ends the secretary, and `--stop-base` the base. To update makiba, run `makiba upgrade` ([installing.md](installing.md), "Update"). To go on with your history on another machine, see [moving-to-another-machine.md](moving-to-another-machine.md).
 
 When something seems wrong, run `makiba doctor`. It says, in your language, what is wrong on this machine and how to mend it, also when makibad is not running. It changes nothing.

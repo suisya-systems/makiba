@@ -138,6 +138,9 @@ fn new_notes(notes: &[OsString], baseline: Option<&HashSet<String>>) -> usize {
 /// sent its report to the secretary after it and before the next `curator_counted` (event ids,
 /// not times, give the order; one curator runs at a time). A launch that failed, or a curator
 /// ended at its time limit, reported nothing, so neither moves it. `None` when there is none.
+///
+/// A count from before the newest `ledger_moved` (Issue 2614) counts whatever its folder: the
+/// knowledge folder was carried over to this machine, where its path may be another one.
 fn last_reported(w: &StateWriter, folder: &str) -> Result<Option<Value>> {
     let payload: Option<String> = w
         .conn()
@@ -145,7 +148,8 @@ fn last_reported(w: &StateWriter, folder: &str) -> Result<Option<Value>> {
             "SELECT c.payload_json FROM events c
              JOIN run_launch l ON l.spawn_id = json_extract(c.payload_json, '$.spawn_id')
              WHERE c.kind = 'curator_counted'
-               AND json_extract(c.payload_json, '$.knowledge') = ?1
+               AND (json_extract(c.payload_json, '$.knowledge') = ?1
+                 OR c.id < COALESCE((SELECT max(id) FROM events WHERE kind = 'ledger_moved'), 0))
                AND l.role = 'curator' AND l.stage = 'verified'
                AND EXISTS (
                  SELECT 1 FROM messages m
