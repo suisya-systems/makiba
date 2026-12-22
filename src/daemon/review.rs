@@ -3255,18 +3255,17 @@ pub mod seatbelt {
 
     /// The rules of every round, in parts: those of the profile a real Claude reader worked in. A
     /// local judgement (`judge_profile`) has `PROCESS`, `DEVICES` and `SYSCTL` of them.
+    ///
+    /// The last rule of `PROCESS` keeps the arguments and environment of the person's other
+    /// processes from a reader (Issue 2634) and from a declared test (Issue 2655). Seen for both on
+    /// one Mac (Intel i9-9880H, macOS 26.7.5), not on Apple silicon: a program in the profile was
+    /// refused them and still shown the sandbox's own processes. Not `(target others)`: there that
+    /// showed it every process of its own process group.
     const PROCESS: &str = r#"(allow process-exec) (allow process-fork)
-(allow signal (target same-sandbox)) (allow process-info* (target same-sandbox))"#;
+(allow signal (target same-sandbox)) (allow process-info* (target same-sandbox)) (deny process-info*)
+"#;
 
-    /// Keeps the arguments and environment of the person's other processes from a reader (Issue
-    /// 2634), on the line of the allow before it. Seen on one Mac (Intel i9-9880H, macOS 26.7.5),
-    /// not on Apple silicon: a program in the profile was refused them and still shown the
-    /// sandbox's own processes. Not `(target others)`: there that showed it every process of its
-    /// own process group.
-    const READER_OTHERS: &str = " (deny process-info*)";
-
-    const DEVICES: &str = r#"
-(allow file-read* (subpath "/dev/fd") (literal "/") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom"))
+    const DEVICES: &str = r#"(allow file-read* (subpath "/dev/fd") (literal "/") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom"))
 (allow file-write* (literal "/dev/null"))
 (allow file-read-metadata (literal "/etc") (literal "/tmp") (literal "/var") (literal "/private") (literal "/private/var"))
 "#;
@@ -3282,7 +3281,8 @@ pub mod seatbelt {
 
     /// The sysctl names are there so that a reader is given no more of the machine than it was
     /// measured with. They do NOT keep the arguments and environment of the person's other
-    /// processes from it: no sysctl rule did (`docs/threat-model.md`); `READER_OTHERS` does.
+    /// processes from it: no sysctl rule did (`docs/threat-model.md`); the last rule of
+    /// `PROCESS` does.
     const SYSCTL: &str = r#"(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "machdep.") (sysctl-name-prefix "kern.os") (sysctl-name "kern.version") (sysctl-name "kern.hostname") (sysctl-name "kern.argmax") (sysctl-name "kern.maxproc") (sysctl-name "kern.maxfiles") (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.ngroups") (sysctl-name "kern.boottime") (sysctl-name "kern.usrstack64") (sysctl-name "kern.secure_kernel") (sysctl-name "kern.iossupportversion") (sysctl-name "kern.willshutdown") (sysctl-name "vm.loadavg") (sysctl-name "sysctl.proc_cputype"))
 "#;
 
@@ -3302,7 +3302,7 @@ pub mod seatbelt {
 
     /// The fixed part of a reader's profile.
     pub fn fixed() -> String {
-        start() + PROCESS + READER_OTHERS + DEVICES + READER_SERVICES + SYSCTL + READER_NETWORK
+        start() + PROCESS + DEVICES + READER_SERVICES + SYSCTL + READER_NETWORK
     }
 
     /// `p` in a profile's quotes. One that would need an escape is refused, not escaped.
@@ -3490,9 +3490,7 @@ pub mod seatbelt {
     /// The profile of a local judgement of declared tests (Issue 2533): `profile`'s rules less every
     /// way to the network, for several `programs`, with the `system` folders of `toolchains` beside
     /// `SYSTEM`. A Unix socket is the run's own only in `scratch`: that rule rests on documentation,
-    /// not on a run on a Mac. The last rule keeps the arguments and environment of the person's
-    /// other processes from a declared test: added to the reader's rules it did so on one Mac (Intel,
-    /// macOS 26.7.5), not seen on Apple silicon.
+    /// not on a run on a Mac.
     pub fn judge_profile(
         programs: &[PathBuf],
         system: &[&Path],
@@ -3506,8 +3504,7 @@ pub mod seatbelt {
         above(Path::new(COMMAND_LINE_TOOLS), &mut fixed)?;
         let mut out = written(fixed, programs, system, home, mounts)?;
         out.push_str(&format!(
-            "(allow network-bind network-inbound network-outbound (subpath {}))\n\
-             (deny process-info* (target others))\n",
+            "(allow network-bind network-inbound network-outbound (subpath {}))\n",
             quoted(&real(scratch))?
         ));
         Ok(out)
