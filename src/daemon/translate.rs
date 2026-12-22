@@ -471,6 +471,7 @@ fn ask_run(
         .map_err(|why| format!("the boundary cannot start: {why}"))?;
     let program = review::resolve(&programs.same)
         .ok_or_else(|| format!("{} not on PATH", programs.same.display()))?;
+    review::login_ready(&boundary)?;
     let folder: PathBuf = super::prepare::tmp_root(&places.settings);
     let snap = Snapshot::empty(folder, "words")?;
     let mut c = review::bounded_reader(&boundary, &program, Reader::Same, places, &snap)?;

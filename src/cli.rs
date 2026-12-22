@@ -90,6 +90,13 @@ pub fn approval_staging_path() -> PathBuf {
     PathBuf::from(staged)
 }
 
+/// `reader.token` beside the person key: where the person puts the token of `claude setup-token` on
+/// macOS, for the Claude reader's sign-in (Issue 1748). No variable of its own moves it. Every agent
+/// role's settings deny it, no reader sees it, and no output shows it, on every system.
+pub fn reader_token_path() -> PathBuf {
+    person_key_path().with_file_name("reader.token")
+}
+
 /// The namespace an acceptance approval is signed in, and the head of the allowed-signers line.
 pub const APPROVAL_NAMESPACE: &str = "makiba-acceptance-approval";
 
