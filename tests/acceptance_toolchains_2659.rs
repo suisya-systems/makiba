@@ -455,6 +455,100 @@ fn apples_python_and_a_linked_node_are_given_and_what_is_missing_is_named() {
     );
 }
 
+/// Issue 2686: of a prefix that node shares with other programs, as `/usr/local` can be, only what
+/// is node's own is given, and the rest is not even read. Reading all of it for credential-named
+/// files took minutes on a CI runner.
+#[test]
+fn a_node_in_a_shared_prefix_is_given_by_its_own_parts() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world();
+    let home = w.root.join("home");
+
+    let at = home.join("one");
+    archive(&at, false);
+    for f in [
+        "include/node/.netrc",
+        ".npmrc",
+        "etc/credentials",
+        "etc/credentials.d/libx.dylib",
+        "lib/credentials.dylib",
+        "lib/libuv.1.dylib",
+        "lib/libhidden.dylib",
+        "lib/libpassed.dylib",
+        "bin/other",
+        "share/rows",
+        "lib/android/file",
+    ] {
+        put(&at.join(f), "x\n");
+    }
+    for (to, from) in [
+        ("../lib/node_modules/npm/index.js", "bin/npm"),
+        ("../etc/credentials", "bin/tool"),
+        ("libuv.1.dylib", "lib/libuv.dylib"),
+        ("../etc/credentials", "lib/libkey.dylib"),
+        ("../etc/credentials.d/libx.dylib", "lib/libdir.dylib"),
+        ("../share/rows", "lib/librows.dylib"),
+        ("../lib/libpassed.dylib", "etc/credentials-link"),
+        ("../etc/credentials-link", "lib/libchain.dylib"),
+        (
+            "../../libhidden.dylib",
+            "lib/node_modules/pkg/credentials.json",
+        ),
+    ] {
+        link(Path::new(to), &at.join(from));
+    }
+    let got = w.push("one", JS, Some(&at.join("bin")), &no_node());
+    for f in [
+        "bin/node",
+        "bin/npm",
+        "lib/node_modules/npm/index.js",
+        "include/node/node_version.h",
+        "lib/libuv.1.dylib",
+        "lib/libuv.dylib",
+    ] {
+        assert!(readable(&got.profile, &at.join(f)), "{f} is not readable");
+    }
+    for f in [
+        // Credential-named, in each place of the prefix.
+        "lib/node_modules/npm/.npmrc",
+        "include/node/.netrc",
+        ".npmrc",
+        "etc/credentials",
+        "lib/credentials.dylib",
+        // Where a credential-named link in a part that is given leads.
+        "lib/libhidden.dylib",
+        // Where a link of `bin` or `lib` leads, or what it passes.
+        "etc/credentials.d/libx.dylib",
+        "etc/credentials-link",
+        // What is not node's.
+        "bin/other",
+        "share/rows",
+        "lib/android/file",
+    ] {
+        assert!(!readable(&got.profile, &at.join(f)), "{f} is readable");
+    }
+    let given = "node was found at ~/one/bin/node and given to the sandbox";
+    assert!(got.told.contains(given), "{}", got.told);
+
+    // A folder of the rest that nobody may open, which only a read of the whole prefix would meet;
+    // and headers that are a link to another place.
+    let at = home.join("two");
+    archive(&at, false);
+    let outside = home.join("headers");
+    std::fs::rename(at.join("include/node"), &outside).unwrap();
+    link(&outside, &at.join("include/node"));
+    let closed = at.join("lib/android/closed");
+    std::fs::create_dir_all(&closed).unwrap();
+    let mode = std::fs::Permissions::from_mode;
+    std::fs::set_permissions(&closed, mode(0o000)).unwrap(); // not an executable: a folder
+    let got = w.push("two", JS, Some(&at.join("bin")), &no_node());
+    std::fs::set_permissions(&closed, mode(0o700)).unwrap(); // not an executable: a folder
+    let npm = at.join("lib/node_modules/npm/index.js");
+    assert!(readable(&got.profile, &npm), "npm is not readable");
+    let header = outside.join("node_version.h");
+    assert!(!readable(&got.profile, &header), "a linked folder is given");
+}
+
 /// Nothing of such a link is shown, and it is named.
 #[test]
 fn a_link_to_anything_but_an_unpacked_node_is_not_followed() {
