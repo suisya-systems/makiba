@@ -199,11 +199,12 @@ fn world() -> &'static World {
             std::env::set_var("MAKIBA_DOCS_DIR", root.join("docs"));
             std::env::set_var("MAKIBA_PERSON_KEY", root.join("config/makiba/person.key"));
             std::env::set_var("GH_TOKEN", SENTINEL);
+            // The stand-in `gh` answers no read of CI: it is asked again at once.
+            std::env::set_var("MAKIBA_GATE_READ_WAIT_MS", "0");
             for v in [
                 "MAKIBA_GATE_KEY",
                 "MAKIBA_APPROVAL_KEY",
                 "MAKIBA_OPERATOR_KEY",
-                "MAKIBA_MERGE_APPROVAL_MODE",
                 "CLAUDE_CONFIG_DIR",
                 "CODEX_HOME",
                 "XDG_CONFIG_HOME",
