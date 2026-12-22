@@ -189,6 +189,7 @@ impl Org {
             pushes: Arc::clone(&self.pushes),
         }))
         .with_clock(Box::new(move || SystemTime::now() + ahead))
+        .with_pass_budget(Duration::MAX)
         // Issue 2298: the secretary's conversation (its key row has no launch identity).
         .with_seen(Box::new(move |spawn| {
             spawn.is_none().then(|| shown.lock().unwrap().clone())

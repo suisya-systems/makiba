@@ -604,6 +604,7 @@ fn a_closed_task_wakes_nobody_at_its_landing() {
     let delivery = |ahead: Duration, pushes: &Arc<Mutex<Vec<(String, String)>>>| {
         Delivery::new(Box::new(Recording(Arc::clone(pushes))))
             .with_clock(Box::new(move || SystemTime::now() + ahead))
+            .with_pass_budget(Duration::MAX)
             .with_agent(Box::new(Fake::new(
                 Path::new("agent"),
                 Path::new("record"),
