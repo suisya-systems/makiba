@@ -3199,7 +3199,7 @@ fn bind_logins(
 /// was measured on one Mac (Intel, macOS 26.7.5), not on Apple silicon.
 #[doc(hidden)]
 pub mod seatbelt {
-    use super::{Mount, entry, program_files, real, too_wide};
+    use super::{Mount, program_files, real, too_wide};
     use std::ffi::{OsStr, OsString};
     use std::path::{Component, Path, PathBuf};
 
@@ -3410,7 +3410,7 @@ pub mod seatbelt {
             for kept in [Some(link.as_path()), link.parent()].into_iter().flatten() {
                 out.push_str(&format!(
                     "(deny file-write* (literal {}))\n",
-                    quoted(&entry(kept))?
+                    quoted(&super::entry(kept))?
                 ));
             }
         }
