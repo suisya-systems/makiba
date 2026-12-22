@@ -192,7 +192,7 @@ What is open. The words in code are the keys of the table in `src/lines.rs`, whi
 
 - `user_temp` (weaker): the per-user temporary and cache folders can be read and listed. By documentation, programs keep their caches there; on Linux the counterpart `~/.cache` lies in the home, which is denied.
 - `volumes` (weaker): `/Volumes`, where other disks are mounted, can be listed. Its Linux counterpart `/mnt` is denied as a whole. Reading a file on another disk was not tried; no setting denies it.
-- `failed_start` (weaker): when its sandbox cannot start, the agent program goes on, although the settings ask it to end (`failIfUnavailable`); on Linux it ended. Its shell command was refused for want of a sandbox and did not run. This was asked on that one Mac, with a worker's settings and in one way: the system was made to refuse the start of `/usr/bin/sandbox-exec`. It bears on L-K7, which `failIfUnavailable` holds; since no command ran, no other line lost its holder by it. makiba does not refuse such a launch yet (#2616).
+- `failed_start` (weaker): when its sandbox cannot start, the agent program goes on, although the settings ask it to end (`failIfUnavailable`); on Linux it ended. Its shell command was refused for want of a sandbox and did not run. This was asked on that one Mac, with a worker's settings and in one way: the system was made to refuse the start of `/usr/bin/sandbox-exec`. It bears on L-K7, which `failIfUnavailable` holds; since no command ran, no other line lost its holder by it. So makiba asks itself, on every Mac: `makiba up` and the two upgrades before they start or stop anything, and makibad before each launch, start a sandbox that allows everything and runs nothing (`/usr/bin/sandbox-exec`), and refuse when it does not start (#2616). This does not ask whether the agent program's own sandbox profile starts, and makibad asks from its own process, not from the base's terminal. A sandbox that fails only there, or only after the launch, is not seen, and then the agent goes on as measured above. The refusal rests on tests with a stand-in program; it was not measured on a person's Mac.
 - `launchd` (not measured): whether a process started through `launchctl` leaves the sandbox. No such process came to run: `launchctl` ended with exit 1 inside and gave no reason, while the same job ran from outside.
 - `gh_keychain` (not measured): whether the GitHub CLI's sign-in in the keychain can be read. That Mac held none.
 
@@ -230,6 +230,7 @@ A line is held only when nothing open bears on it:
 - **GitHub's hosts against the network list.** The sandbox probe tried one outside host that is not on the list, and it was refused. That GitHub's hosts are refused to a worker's command is not measured; only the settings are tested.
 - **The agent program's shared temporary folder** from outside the sandbox: not measured (#243).
 - **The agent program's sign-in file** as seen from a worker's command: not measured.
+- **The sandbox of the declared tests on macOS (#2533).** Not measured on any Mac as makibad writes it. One of its rules was, added to the second reader's rules, on one Intel Mac (macOS 26.7.5), not on Apple silicon: with `(deny process-info* (target others))` at the end, reading another process's arguments and environment was refused ("Operation not permitted"), and without it both were shown. Denying `kern.proc` or every sysctl, `mach-priv-task-port` or `system-info` did not refuse it there (#2605). The rest is from documentation and from the second reader's entry above. `tests/acceptance_seatbelt_2533.rs` tries the acts in the real sandbox when it is run on a Mac.
 
 ## 5. Known holes
 
@@ -290,6 +291,14 @@ Each hole below is filed as an Issue of makiba. For each: what it is, what it wo
 **To use it.** A program inside the sandbox that makes the system call. The Claude reader has only tools that read, list and search files, and none that runs a command, so a hostile text in a change cannot ask for it; a flaw in the reader's own program could. codex runs commands, which could make the call, and for that reason too it is not started on macOS.
 
 **What limits it.** Nothing read can be used on this machine's door, whose port and socket are refused inside the sandbox. It could be carried out, over port 443 or in the reader's answer; an answer that holds a makiba key, a door token in use or a token of a known shape is withheld, and any other secret of the person's shell would not be known as one.
+
+### On macOS the sandbox of the declared tests holds less than on Linux (#2533)
+
+**What.** Before a push makibad runs the declared tests of a worker's branch, code the worker wrote, in a sandbox with no network. On Linux that sandbox shows no other process, and ends every process of the run with it. On macOS one rule refuses the run the arguments and environment of the person's other processes; it was seen to on one Intel Mac only (part 4). Where it does not hold, a test could read there what the entry above lists. A process of the run that leaves its process group outlives it: it stays inside the sandbox, and may write the folder of its own run. macOS can also refuse a test something that Linux gives it (a port of its own), so a test can fail there for the sandbox alone.
+
+**To use it.** A declared test that reads another process and then gets what it read out: there is no network, so by what it prints, or by a file of its run's folder.
+
+**What limits it.** Nothing a run printed is kept or passed on: the worker and the secretary get words of makibad's own, the declared paths and the exit status. What a test can still say is which of those few words it causes, a few bits a push. The run's folder is not readable by a worker's sandbox and is taken away after the run, and no two runs get one folder. A failure at the test commit is not taken as proof, and one at head that says "Operation not permitted" is not taken as a judgement: CI, or the person, judges it.
 
 ## 6. Conditions under which the premises fail
 

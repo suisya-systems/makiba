@@ -3,8 +3,8 @@
 //! the only step that cannot be undone (stopping the core, which ends every terminal's program of
 //! the session).
 //!
-//! It composes what exists: `up::agent_variable`, `up::check_claude` and `up::check_git` (the
-//! start's prerequisites), `down::stop_daemon` and `down::run` (the stop), `up::run` (the start),
+//! It composes what exists: `up::agent_variable`, `up::check_claude`, `up::check_git` and
+//! `up::check_sandbox` (the start's prerequisites), `down::stop_daemon` and `down::run` (the stop), `up::run` (the start),
 //! `version::compare_with_pinned` (the pin), `Base::list_session` (the inventory) and
 //! `scripts/install-base.sh`, the only installer, carried here and run with `bash`.
 //!
@@ -541,6 +541,8 @@ fn run(secretary: bool) -> Result<(), Failure> {
     };
     crate::up::check_claude()?;
     crate::up::check_git()?;
+    // Issue 2616: before the stop, since the start at the end would refuse.
+    crate::up::check_sandbox()?;
     // Issue 1919: before the stop, since the start at the end would fail without a door place.
     crate::up::check_door_place("base upgrade")?;
     if std::env::var("MAKIBA_BASE").as_deref() == Ok("stub") {

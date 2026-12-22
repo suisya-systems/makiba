@@ -27,13 +27,14 @@ command_line_tools	/usr/bin の {x} は、Apple の Command Line Tools を入れ
 command_line_tools.fix	次を実行してから、makiba up を実行してください: xcode-select --install
 seatbelt	ここではサンドボックス（Seatbelt、/usr/bin/sandbox-exec）が起動できないため、窓口とワーカーが起動できません。
 seatbelt.fix	次が成功する必要があります: {x}
+seatbelt_up	何も起動せず、何も停止していません。
 reader_boundary_mac	macOS ではまだ使えません: レビュー読み手としての codex。代わりに新しい Claude のセッションがレビューします。これには claude setup-token で作ったトークンが必要です。person.key と同じフォルダの reader.token（既定は ~/.config/makiba/reader.token）に、あなただけが読める形で置いてください。トークンがないと、ここではレビューが動きません。
 mac_sandbox	エージェントのサンドボックスを実測した Mac は 1 台だけです（Intel、macOS {macos}、Claude Code {claude}、makiba {makiba}）。Linux と同じには守れないこと、まだわからないことを、関係する線（docs/threat-model.md の番号）とともに示します。
 mac_weaker	Linux より弱い: {what}（{lines}）
 mac_not_measured	未測定: {what}（{lines}）
 mac_gap_user_temp	エージェントのコマンドが、あなたの一時フォルダとキャッシュフォルダ（ユーザーごとのもの）を読めます。
 mac_gap_volumes	エージェントのコマンドが、ほかのディスクのある /Volumes の一覧を見られます。中身の読み取りを禁じる設定もありません。
-mac_gap_failed_start	サンドボックスが起動できなくても、エージェントが終了せずに動き続けます（Linux では終了します）。試した 1 通りの方法では、コマンドは実行されませんでした。
+mac_gap_failed_start	サンドボックスが起動できなくても、エージェントが終了せずに動き続けます（Linux では終了します）。試した 1 通りの方法では、コマンドは実行されませんでした。ここでサンドボックスを起動できない間、makiba はエージェントを起動しません。すでに動いているエージェントは確認し直しません。
 mac_gap_launchd	エージェントが launchctl で起動したプログラムが、サンドボックスの中にとどまるかどうか。
 mac_gap_gh_keychain	キーチェーンにある GitHub CLI のログイン情報を、エージェントが読めるかどうか。
 mac_gap_other_cpu	この Mac のプロセッサでの動作すべて。Intel ではないか、種類を読み取れませんでした。

@@ -36,6 +36,7 @@
 use super::gate;
 use super::pr_open::{self, Commit};
 use super::prepare::Places;
+use super::review::Form;
 use super::run_repo;
 use super::serial;
 use crate::db::Result;
@@ -1653,12 +1654,12 @@ const LOCAL_LINES: usize = 40;
 const LOCAL_LINE_CHARS: usize = 300;
 
 /// Issue 2001: the boundary program the local judgement runs in (`MAKIBA_ACCEPTANCE_BOUNDARY`,
-/// default `bwrap`), as `MAKIBA_REVIEW_BOUNDARY` names the review's.
+/// default `review::BOUNDARY`, this system's), as `MAKIBA_REVIEW_BOUNDARY` names the review's.
 pub(super) fn acceptance_boundary() -> PathBuf {
     std::env::var_os("MAKIBA_ACCEPTANCE_BOUNDARY")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("bwrap"))
+        .unwrap_or_else(|| PathBuf::from(super::review::BOUNDARY))
 }
 
 /// Issue 2001: whether the place `destination::push` sends to already holds `sent` on `branch`: read from
@@ -1759,17 +1760,24 @@ fn local_acceptance(
         }
         Err(e) => return Ok(unjudged(e.0)),
     }
+    let boundary = acceptance_boundary();
     Ok(
         match run_checker_with_line(
             places,
             dir,
             &format!("acceptance-{}", j.command),
             (base, sent, side),
-            &acceptance_boundary(),
+            &boundary,
             LOCAL_CAP,
             &std::sync::atomic::AtomicBool::new(false),
         ) {
             Ok((Local::Unjudged(why), _)) => unjudged(why),
+            // Issue 2533: it goes, and CI judges it; here it is no proof that the test fails first.
+            Ok((Local::Go, _))
+                if side == "test-commit" && Form::of(&boundary).may_fail_a_test() =>
+            {
+                (Local::Go, Evidence::Unjudged(MAY_BE_THE_BOUNDARY.into()))
+            }
             Ok((local, last)) => (local, Evidence::Judged { side, last }),
             Err(why) => unjudged(why),
         },
@@ -1814,6 +1822,9 @@ impl Evidence {
         }
     }
 }
+
+/// Issue 2533: the evidence of a test commit whose tests fail in a boundary that may itself be why.
+const MAY_BE_THE_BOUNDARY: &str = "on macOS a failure at the test commit may be the boundary's own";
 
 /// Issue 2078: `run_checker`'s error when its `cancel` flag ended the run.
 pub(super) const CHECK_CANCELLED: &str = "the check was stopped";
@@ -1867,9 +1878,18 @@ pub(super) fn run_checker_with_line(
         .ok_or("the state folder is not known")?
         .join("tmp");
     std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let form = Form::of(boundary);
+    let (scratch, earlier) = form.scratch_name(scratch);
     let scratch = tmp.join(scratch);
     // What a run stopped by a restart left.
     run_repo::take_out(&tmp, &scratch)?;
+    if let Some(earlier) = earlier {
+        for e in std::fs::read_dir(&tmp).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with(&earlier) {
+                run_repo::take_out(&tmp, &e.path())?;
+            }
+        }
+    }
     std::fs::create_dir(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
     let ran = in_scratch(
         places,
@@ -1884,6 +1904,11 @@ pub(super) fn run_checker_with_line(
     let ran = ran?;
     if ran.cancelled {
         return Err(CHECK_CANCELLED.to_string());
+    }
+    if form.withholds_output() {
+        let declared = gate::find_manifest(dir, base, sent).ok().flatten();
+        let declared = declared.map(|(_, paths)| paths).unwrap_or_default();
+        return Ok(withheld(side, &declared, &ran));
     }
     Ok(read_checker_line(
         side,
@@ -1944,33 +1969,16 @@ fn in_scratch(
         .map_err(|e| format!("the scratch clone has no alternates: {e}"))?;
     let person = super::review::person_home();
     let bash = super::review::resolve(Path::new("bash")).ok_or("bash is not on PATH")?;
-    let mut a: Vec<String> = [
-        "--unshare-net",
-        "--unshare-pid",
-        "--unshare-ipc",
-        "--unshare-uts",
-        "--die-with-parent",
-        "--new-session",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--tmpfs",
-        "/tmp",
-    ]
-    .map(String::from)
-    .to_vec();
+    let form = Form::of(boundary);
     // One mount plan (Issue 2066): the system folders once, bash's own folders, those of git and
     // python3 where they are installed elsewhere (a Python of its own with pytest in it), the
     // scratch folder read-write, and what is bound into it or beside it read-only (`extra`), with
     // every denied place and credential-named entry masked where any of them shows it.
     let deny = super::review::denied(places, person.as_deref());
     let mut programs = vec![bash.clone()];
-    for tool in ["git", "python3"] {
-        if let Some(p) = super::review::resolve(Path::new(tool)) {
-            programs.push(p);
-        }
-    }
+    let python = super::review::resolve(Path::new("python3"));
+    programs.extend(super::review::resolve(Path::new("git")));
+    programs.extend(python.clone());
     // Issue 2358: the toolchains declared tests run, where makibad's PATH finds their own binary
     // in its own install (a Node.js install with its global packages, a GOROOT), never a version
     // manager's shim or a lone link.
@@ -1998,8 +2006,7 @@ fn in_scratch(
         ro(&mut extra, &ch.join("bin"), &ch.join("bin"));
         for sub in ["registry", "git"] {
             if ch.join(sub).exists() {
-                mkdir(&cargo.join(sub))?;
-                ro(&mut extra, &ch.join(sub), &cargo.join(sub));
+                extra.push(form.cargo_cache(&ch.join(sub), &cargo.join(sub))?);
             }
         }
     }
@@ -2017,37 +2024,31 @@ fn in_scratch(
     let user_base = std::env::var_os("PYTHONUSERBASE")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| person.as_ref().map(|h| h.join(".local")))
+        .or_else(|| form.python_user_base(person.as_deref(), python.as_deref()))
         .filter(|b| b.join("lib").is_dir());
     if let Some(ub) = &user_base {
         ro(&mut extra, &ub.join("lib"), &ub.join("lib"));
     }
-    a.extend(super::review::plan_mounts(&super::review::MountPlan {
-        system: &super::review::SYSTEM.map(Path::new),
+    let mut c = form.judgement(&super::review::Judgement {
+        boundary,
+        scratch,
+        repo: &repo,
+        home: &home,
+        tmp: &tmp,
+        cargo: &cargo,
+        bash: &bash,
         programs: &programs,
-        home: person.as_deref(),
+        person: person.as_deref(),
         deny: &deny,
-        writable: Some(scratch),
         extra: &extra,
-    })?);
-    a.extend(["--chdir".into(), s(&repo), "--".into(), s(&bash)]);
-    a.extend([
-        s(&script),
-        "--side".into(),
-        side.into(),
-        base.into(),
-        sent.into(),
-    ]);
-    let mut c = Command::new(boundary);
-    c.current_dir(&repo).args(a).env_clear();
-    if let Some(path) = std::env::var_os("PATH") {
-        c.env("PATH", path);
-    }
-    c.env("HOME", &home)
-        .env("TMPDIR", &tmp)
-        .env("CARGO_HOME", &cargo)
-        .env("CARGO_NET_OFFLINE", "true")
-        .env("LANG", "C.UTF-8");
+        args: &[
+            s(&script),
+            "--side".into(),
+            side.into(),
+            base.into(),
+            sent.into(),
+        ],
+    })?;
     if let Some(rh) = &rustup_home {
         c.env("RUSTUP_HOME", rh);
     }
@@ -2174,6 +2175,114 @@ fn read_checker_only(
             checker_line()
         )),
     }
+}
+
+/// Issue 2533: what a checker line that names a declared path may say of it, in the checker's own
+/// words (scripts/acceptance-check.sh), and then the reasons of its environment.
+const SAID_OF_PATH: [&str; 14] = [
+    "passes at the test commit",
+    "fails at the test commit",
+    "does not pass at the test commit",
+    "fails at head",
+    "does not pass at head",
+    "does not build or load",
+    "runs no test",
+    "collects no test",
+    "was not run by",
+    "skips a test",
+    "ignores a test",
+    "leads outside the tree",
+    "is not a file",
+    "could not run",
+];
+const SAID_OF_ENVIRONMENT: [&str; 6] = [
+    "cannot ask pytest",
+    "node is not on PATH",
+    "go is not on PATH",
+    "npm ci failed",
+    "git worktree add failed",
+    "left to CI",
+];
+
+/// Issue 2533: `read_checker_line` for a run whose output is withheld: the same judgement, told in
+/// makibad's words. No byte of what the run printed is in the answer, only which of the fixed words
+/// it held, beside the `declared` paths, which makibad read from git, and the exit status. A
+/// refusal whose output holds the system's "Operation not permitted" may be the boundary's own, so
+/// it is unjudged.
+fn withheld(side: &'static str, declared: &[String], ran: &super::review::Ran) -> (Local, String) {
+    let refused_act = ran
+        .out
+        .to_ascii_lowercase()
+        .contains("operation not permitted");
+    let local = read_checker_only(side, ran.code, ran.timed_out, &ran.out, &ran.err);
+    let last = ran.out.lines().rev().find(|l| !l.trim().is_empty());
+    let last = ["pass", "none", "fail", "unjudged"]
+        .map(|w| format!("ACCEPTANCE: {w}"))
+        .into_iter()
+        .find(|w| last == Some(w.as_str()));
+    let ended = last.is_some();
+    let last = last.unwrap_or_else(|| "it printed no last line of the checker's".to_string());
+    let mut said: Vec<String> = vec![];
+    let mut add = |s: String| {
+        let s = clip_line(&s, LOCAL_LINE_CHARS);
+        if said.len() < LOCAL_LINES && !said.contains(&s) {
+            said.push(s);
+        }
+    };
+    let mut others = false;
+    let lines = ran
+        .out
+        .lines()
+        .filter_map(|l| l.strip_prefix("acceptance-check: "));
+    for l in lines.filter(|l| !l.ends_with("(expected)") && !l.ends_with(" passes at head")) {
+        let path = declared.iter().filter(|p| l.contains(p.as_str()));
+        let path = path.max_by_key(|p| p.len());
+        let of_path = SAID_OF_PATH.iter().find(|w| l.contains(**w));
+        let of_environment = SAID_OF_ENVIRONMENT.iter().find(|w| l.contains(**w));
+        if let (Some(p), Some(w)) = (path, of_path) {
+            add(format!("{p}: {w}"));
+        }
+        if let Some(w) = of_environment {
+            add(w.to_string());
+        }
+        others |= l != "not approvable"
+            && of_environment.is_none()
+            && (path.is_none() || of_path.is_none());
+    }
+    let local = match local {
+        Local::Go => Local::Go,
+        Local::Refused { .. } if refused_act => Local::Unjudged(
+            "a declared test met \"operation not permitted\" in the macOS boundary, which may be \
+             the boundary's own refusal"
+                .to_string(),
+        ),
+        Local::Refused { side, .. } => {
+            if others {
+                add("the checker said more, which is not shown on macOS".to_string());
+            }
+            said.push(
+                "What the tests printed is not shown on macOS: run them in your worktree."
+                    .to_string(),
+            );
+            Local::Refused { side, lines: said }
+        }
+        Local::Unjudged(_) => {
+            let why = match ran.code {
+                _ if ran.timed_out => format!(
+                    "the check ran past its cap of {} minutes",
+                    LOCAL_CAP.as_secs() / 60
+                ),
+                None => "the checker was ended by a signal".to_string(),
+                Some(n) if !ended => {
+                    format!("the boundary or the checker ended early, with exit status {n}")
+                }
+                Some(_) if said.is_empty() => "the checker could not judge it".to_string(),
+                Some(_) => format!("the checker could not judge it: {}", said.join("; ")),
+            };
+            Local::Unjudged(why)
+        }
+    };
+    (local, last)
 }
 
 /// `line` cut to `max` characters, with an ellipsis when cut.
@@ -4252,6 +4361,69 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
 mod tests {
     use super::*;
     use crate::db::writer::RunUpsert;
+
+    /// Issue 2533: the words a withheld run is told in are the checker's own.
+    #[test]
+    fn the_words_of_a_withheld_run_are_in_the_checker() {
+        let code: String = gate::CHECKER
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for w in SAID_OF_PATH.iter().chain(&SAID_OF_ENVIRONMENT) {
+            // The checker names the side in a variable where one line serves both.
+            let by_side = w.replace(" the test commit", " $w").replace(" head", " $w");
+            assert!(code.contains(w) || code.contains(&by_side), "{w}");
+        }
+    }
+
+    /// Issue 2533: a withheld run is told by the fixed words and the declared paths alone.
+    #[test]
+    fn a_withheld_run_is_told_in_fixed_words() {
+        let ran = |code: Option<i32>, out: &str| super::super::review::Ran {
+            ok: code == Some(0),
+            out: out.into(),
+            err: "SECRET\n".into(),
+            timed_out: false,
+            code,
+            cancelled: false,
+        };
+        let declared = ["tests/a.rs".to_string(), "tests/a.rs.rs".to_string()];
+        let told = |code, out: &str| withheld("head", &declared, &ran(code, out));
+        let refused = "acceptance-check: tests/a.rs.rs fails at head SECRET\n  SECRET\n\
+                       acceptance-check: SECRET\nacceptance-check: not approvable\n\
+                       ACCEPTANCE: fail\n";
+        let (local, last) = told(Some(1), refused);
+        let Local::Refused { side, lines } = local else {
+            panic!("{refused}");
+        };
+        assert_eq!((side, last.as_str()), ("head", "ACCEPTANCE: fail"));
+        assert_eq!(lines[0], "tests/a.rs.rs: fails at head");
+        assert!(lines[1].starts_with("the checker said more"), "{lines:?}");
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(!lines.concat().contains("SECRET"), "{lines:?}");
+
+        let passed = "acceptance-check: tests/a.rs passes at head SECRET\nACCEPTANCE: pass\n";
+        let (local, last) = told(Some(0), passed);
+        assert!(matches!(local, Local::Go) && last == "ACCEPTANCE: pass");
+
+        let act = refused.replace("  SECRET", "  Operation not permitted");
+        let unjudged = "acceptance-check: SECRET\nACCEPTANCE: unjudged\n";
+        for (code, out, why) in [
+            (Some(1), act.as_str(), "not permitted"),
+            (Some(3), unjudged, "could not judge"),
+            (Some(7), "SECRET\n", "exit status 7"),
+            (None, "SECRET\n", "ended by a signal"),
+        ] {
+            let (local, last) = told(code, out);
+            let Local::Unjudged(said) = local else {
+                panic!("{out}");
+            };
+            assert!(said.contains(why), "{said}");
+            let all = said + &last;
+            assert!(!all.contains("SECRET"), "{all}");
+        }
+    }
 
     fn job(task: &str, judged: Option<&str>) -> Job {
         Job {

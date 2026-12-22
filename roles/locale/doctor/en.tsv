@@ -27,13 +27,14 @@ command_line_tools	{x} in /usr/bin only start the installer of Apple's Command L
 command_line_tools.fix	Run: xcode-select --install, then run: makiba up
 seatbelt	The sandbox cannot start here (Seatbelt, /usr/bin/sandbox-exec), so the secretary and the workers cannot start.
 seatbelt.fix	This must succeed: {x}
+seatbelt_up	Nothing was started or stopped.
 reader_boundary_mac	Not available on macOS yet: codex as the review reader. A fresh Claude session reviews instead, and it needs a token of claude setup-token in reader.token beside the person key (by default ~/.config/makiba/reader.token), readable by you alone. Without the token no review runs here.
 mac_sandbox	The agents' sandbox was measured on one Mac only (Intel, macOS {macos}, Claude Code {claude}, makiba at {makiba}). Below is what does not hold as on Linux or is not known, with the lines of docs/threat-model.md it bears on.
 mac_weaker	Weaker than on Linux: {what} ({lines})
 mac_not_measured	Not measured: {what} ({lines})
 mac_gap_user_temp	an agent's commands can read your per-user temporary and cache folders.
 mac_gap_volumes	an agent's commands can list /Volumes, where other disks are, and no setting denies reading them.
-mac_gap_failed_start	an agent whose sandbox cannot start goes on, where on Linux it ends. Its command did not run, in the one way this was tried.
+mac_gap_failed_start	an agent whose sandbox cannot start goes on, where on Linux it ends. Its command did not run, in the one way this was tried. makiba starts no agent while no sandbox starts here; one that is already running is not checked again.
 mac_gap_launchd	whether a program an agent starts through launchctl stays in the sandbox.
 mac_gap_gh_keychain	whether an agent can read the GitHub CLI's login in the keychain.
 mac_gap_other_cpu	anything on this Mac's processor, which is not Intel or could not be read.
