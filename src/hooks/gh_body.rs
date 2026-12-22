@@ -9,10 +9,12 @@
 //! What the hook reads must be what gh submits, so a checked call stands alone: one simple command
 //! whose first word is gh, with no other command, no redirection, and every word read with
 //! certainty by merge-gate's own `tokens` (a body-file path written `$TMPDIR/...` or `$HOME/...`
-//! aside, which the hook expands from its own environment). The options that take the title or
-//! body from elsewhere (`--editor`, `--web`, `--recover`, `--template`, `--fill...`) are refused.
-//! A body file is read only under `$TMPDIR` or the secretary's folder (`CLAUDE_PROJECT_DIR`), at
-//! most 1 MiB of UTF-8.
+//! aside: `$HOME` is the hook's own, and `$TMPDIR/<name>` is the one file of that name in the
+//! folders the command's `$TMPDIR` may be, `tmp_file`, since the hook's own `TMPDIR` is not the
+//! command's, Issue 2672). The options that take the title or body from elsewhere (`--editor`,
+//! `--web`, `--recover`, `--template`, `--fill...`) are refused. A body file is read only under the
+//! launch's own temporary folder or the secretary's folder (`CLAUDE_PROJECT_DIR`), never in the
+//! temporary folder all launches share (`in_a_place`), at most 1 MiB of UTF-8.
 //!
 //! The rules (skills/issue/SKILL.md, skills/pull-request/SKILL.md), each refusal naming its rule:
 //!
@@ -581,6 +583,77 @@ fn plain_text(value: &str, raw: &str, what: &str) -> Field {
     Field::Text(value.to_string())
 }
 
+/// Why a body file that no folder holds is not read.
+const NOT_THERE: &str =
+    "cannot be read: it is not there; write it first, in an earlier call or with the Write tool";
+/// Why a body file in the shared temporary folder is not read.
+const IN_SHARED: &str = "is in the shared temporary folder, which every launch of this user may use; write the body in this launch's own temporary folder and give its full path";
+
+/// `dir` with its links resolved, or as it is when it is not there.
+fn resolved(dir: &Path) -> PathBuf {
+    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+/// The one file `$TMPDIR/<rest>` of a command is, `tmp` being the folders its `$TMPDIR` may be
+/// (Issue 2672); else why it is not known. Whatever may be there counts as there (a dangling link,
+/// a folder that cannot be read), so that a doubt refuses.
+pub fn tmp_file(tmp: &super::CommandTmp, rest: &str) -> Result<PathBuf, String> {
+    // Joined as text, as the shell joins them.
+    let in_dir = |d: &Path| PathBuf::from(format!("{}/{rest}", d.display()));
+    let there = |p: &Path| match std::fs::symlink_metadata(p) {
+        Ok(_) => true,
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    };
+    let shared = resolved(&tmp.shared);
+    let mut own = tmp
+        .own
+        .iter()
+        .filter(|d| resolved(d) != shared)
+        .map(|d| in_dir(d))
+        .filter(|p| there(p));
+    match (own.next(), own.next(), there(&in_dir(&tmp.shared))) {
+        (Some(p), None, false) => Ok(p),
+        (None, _, false) => Err(NOT_THERE.into()),
+        (None, _, true) => Err(IN_SHARED.into()),
+        _ => Err(
+            "is in more than one of the folders a command's $TMPDIR may be, so the hook cannot tell which file the command reads; write the file's full path"
+                .into(),
+        ),
+    }
+}
+
+/// `Ok` when the body file `real` (links resolved) lies in the launch's own temporary folder or in
+/// the secretary's folder, and not in the shared temporary folder, unless that place itself lies
+/// inside the shared one.
+pub fn in_a_place(
+    real: &Path,
+    tmp: Option<&super::CommandTmp>,
+    secretary: Option<&Path>,
+) -> Result<(), String> {
+    let places: Vec<PathBuf> = tmp
+        .and_then(|t| t.own.last())
+        .map(PathBuf::as_path)
+        .into_iter()
+        .chain(secretary)
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .filter(|p| real.starts_with(p))
+        .collect();
+    if places.is_empty() {
+        return Err(
+            "is outside $TMPDIR and the secretary's folder; write the body to a file under $TMPDIR"
+                .into(),
+        );
+    }
+    let shared = tmp.map(|t| resolved(&t.shared));
+    match shared.filter(|s| real.starts_with(s)) {
+        Some(s) if !places.iter().any(|p| p.starts_with(&s) && *p != s) => Err(IN_SHARED.into()),
+        _ => Ok(()),
+    }
+}
+
 /// The body read from the file `value` names (as written: `raw`).
 fn body_file(value: &str, raw: &str, env: &Env) -> Field {
     let bad = |why: String| Field::Unreadable(format!("the body file {value:?} {why}"));
@@ -596,6 +669,7 @@ fn body_file(value: &str, raw: &str, env: &Env) -> Field {
     // A variable or `~` that the shell expands, read from the word as written (an escaped or
     // single-quoted `$` is text, not a variable). The expansion and the rest are joined as the
     // shell joins them, as text: `$TMPDIR//etc/x` is `<tmpdir>//etc/x`, not `/etc/x`.
+    let tmp = env.tmpdir.as_deref().map(super::command_tmp);
     let path = if let Some((name, rest)) = expansion_path(raw) {
         let base = match name {
             "TMPDIR" => env.tmpdir.clone(),
@@ -613,7 +687,13 @@ fn body_file(value: &str, raw: &str, env: &Env) -> Field {
                     "names ${name} unquoted, whose value the shell would split or glob; write it as \"${name}/<name>\""
                 ));
             }
-            Some(b) => PathBuf::from(format!("{}/{rest}", b.display())),
+            Some(b) => match &tmp {
+                Some(t) if name == "TMPDIR" => match tmp_file(t, &rest) {
+                    Ok(p) => p,
+                    Err(why) => return bad(why),
+                },
+                _ => PathBuf::from(format!("{}/{rest}", b.display())),
+            },
             None => {
                 return bad(format!(
                     "names ${name}, which the hook's environment does not set"
@@ -634,18 +714,10 @@ fn body_file(value: &str, raw: &str, env: &Env) -> Field {
         }
     };
     let Ok(real) = std::fs::canonicalize(&path) else {
-        return bad("cannot be read: it is not there; write it first, in an earlier call or with the Write tool".into());
+        return bad(NOT_THERE.into());
     };
-    let inside = [&env.tmpdir, &env.secretary]
-        .into_iter()
-        .flatten()
-        .filter_map(|p| std::fs::canonicalize(p).ok())
-        .any(|p| real.starts_with(p));
-    if !inside {
-        return bad(
-            "is outside $TMPDIR and the secretary's folder; write the body to a file under $TMPDIR"
-                .into(),
-        );
+    if let Err(why) = in_a_place(&real, tmp.as_ref(), env.secretary.as_deref()) {
+        return bad(why);
     }
     match std::fs::metadata(&real) {
         Ok(m) if m.is_file() && m.len() <= BODY_LIMIT => {}
