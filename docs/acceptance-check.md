@@ -186,7 +186,7 @@ The shard jobs, `tests-py` and `acceptance` take `needs: scope` and `if: ${{ !ca
 
 | Job | At T | Otherwise |
 |---|---|---|
-| `tests-shard`, `real-base-shard`, `tests-py` | skipped | the whole suite under nextest in slices, the whole suite on the real base in slices, and `python3 -m pytest -q tests` |
+| `tests-shard`, `real-base-shard`, `tests-py` | skipped | the whole suite under nextest in slices, the whole suite on the real base in slices, and `python3 -m pytest -q tests -n 4 --dist loadfile` (four files at once, by pytest-xdist) |
 | `tests` | checkout, cache and Python setup, then one step: `cargo test --locked --no-fail-fast --test <n> ...` for every declared Rust target, then `python3 -m pytest -q <paths>` for the declared Python tests whatever Cargo returned (a kind with none declared is not run); it fails when either failed | the verdict over `tests-shard` and `tests-py` |
 | `real-base` | one step that prints why and succeeds; no install, no build | the verdict over `real-base-shard`, or over `real-base-reach` (below) |
 | `acceptance` | one step that prints why, then `ACCEPTANCE: fail`, and exits 1; no checkout, no build | the checker on `pull_request`, the judged-at-head step on `merge_group` |
