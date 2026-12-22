@@ -17,6 +17,11 @@ impl Repo {
     /// `base` on `main`, then `theirs` on `side` and `ours` on `main`, merged into a conflict; the
     /// hooks are on from there. Each is the text of `doc.txt`; `attributes` is `.gitattributes`.
     fn in_conflict(attributes: &str, base: &str, ours: &str, theirs: &str) -> Repo {
+        Repo::moved(attributes, base, ("doc.txt", ours), ("doc.txt", theirs))
+    }
+
+    /// As `in_conflict`, each side with the name it moves `doc.txt` to.
+    fn moved(attributes: &str, base: &str, ours: (&str, &str), theirs: (&str, &str)) -> Repo {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let (wt, staging, hooks) = (root.join("wt"), root.join("staging"), root.join("hooks"));
@@ -33,10 +38,12 @@ impl Repo {
         r.write("doc.txt", base);
         r.commit_all("base");
         r.git(&["checkout", "-q", "-b", "side"]);
-        r.write("doc.txt", theirs);
+        std::fs::remove_file(r.wt.join("doc.txt")).unwrap();
+        r.write(theirs.0, theirs.1);
         r.commit_all("theirs");
         r.git(&["checkout", "-q", "main"]);
-        r.write("doc.txt", ours);
+        std::fs::remove_file(r.wt.join("doc.txt")).unwrap();
+        r.write(ours.0, ours.1);
         r.commit_all("ours");
         r.git(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
         let out = r.git_out(&["merge", "-q", "side"]);
@@ -118,6 +125,76 @@ fn the_separators_both_sides_added_commit() {
         "doc.txt",
         "a\nSummary\n=======\nours\nLicense\n=======\ntheirs\n",
     );
+    let out = r.commit();
+    assert!(out.status.success(), "{}", said(&out));
+}
+
+/// Both sides rename the file, each to another name: git records its own merge, not the sides.
+#[test]
+fn lines_like_marks_stay_in_a_file_renamed_on_both_sides() {
+    let text = |line: &str| {
+        format!(
+            "Heading\n=======\n{line}\n1\n2\n3\n4\n5\n6\n<<<<<<< shown\nx\n>>>>>>> shown\n7\n8\n"
+        )
+    };
+    let (ours, theirs) = (text("ours"), text("theirs"));
+    let r = Repo::moved("", &text("b"), ("one.txt", &ours), ("two.txt", &theirs));
+    let marked = r.commit();
+    assert!(!marked.status.success(), "the conflict's own marks passed");
+    for name in ["one.txt", "two.txt"] {
+        assert!(
+            said(&marked).contains(&format!("{name}, line 3")),
+            "{}",
+            said(&marked)
+        );
+        r.write(name, &text("both"));
+    }
+    let out = r.commit();
+    assert!(out.status.success(), "{}", said(&out));
+}
+
+#[test]
+fn a_file_moved_after_it_was_staged_with_its_marks_is_refused() {
+    let r = Repo::in_conflict("", "a\nb\nc\n", "a\nours\nc\n", "a\ntheirs\nc\n");
+    r.git(&["add", "doc.txt"]);
+    r.git(&["mv", "doc.txt", "moved.txt"]);
+    let out = r.commit();
+    assert!(!out.status.success(), "the moved file was not refused");
+    assert!(said(&out).contains("moved.txt, line 2"), "{}", said(&out));
+    r.write("moved.txt", "a\nboth\nc\n");
+    let out = r.commit();
+    assert!(out.status.success(), "{}", said(&out));
+}
+
+/// The file in conflict is deleted; another new file shows marks on purpose.
+#[test]
+fn marks_on_purpose_commit_beside_a_file_deleted_to_end_the_conflict() {
+    let r = Repo::in_conflict("", "a\nb\nc\n", "a\nours\nc\n", "a\ntheirs\nc\n");
+    r.git(&["rm", "-qf", "doc.txt"]);
+    r.write(
+        "guide.txt",
+        "how a conflict looks:\n<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\n",
+    );
+    let out = r.commit();
+    assert!(out.status.success(), "{}", said(&out));
+}
+
+/// `HEAD` holds a submodule where the other side changed a file: its commit is no text to compare
+/// with, and the resolution commits.
+#[test]
+fn a_conflict_with_a_submodule_commits_once_resolved() {
+    let r = Repo::in_conflict("", "a\nb\n", "a\nours\n", "a\ntheirs\n");
+    r.git(&["merge", "--abort"]);
+    let link = format!("160000,{},doc.txt", "1".repeat(40));
+    r.git(&["update-index", "--cacheinfo", &link]);
+    r.git(&["commit", "-qm", "a submodule"]);
+    std::fs::remove_file(r.wt.join("doc.txt")).unwrap();
+    std::fs::create_dir(r.wt.join("doc.txt")).unwrap();
+    let out = r.git_out(&["merge", "-q", "side"]);
+    assert!(!out.status.success(), "the merge met no conflict");
+    r.git(&["rm", "-q", "--cached", "doc.txt"]);
+    std::fs::remove_dir(r.wt.join("doc.txt")).unwrap();
+    r.write("doc.txt", "a\nboth\n");
     let out = r.commit();
     assert!(out.status.success(), "{}", said(&out));
 }

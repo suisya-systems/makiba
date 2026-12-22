@@ -54,7 +54,7 @@ use super::Refusal;
 use super::private_strings::{self, Kind, Known, Tally};
 use crate::base::process;
 use regex::bytes::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -479,6 +479,29 @@ fn object(rev: &str) -> Result<Option<String>, String> {
     }
 }
 
+/// The blob of `path` in `HEAD`; none before a first commit, or when `HEAD` has no file there.
+fn blob_at_head(path: &str) -> Result<Option<String>, String> {
+    if head_commit().is_none() {
+        return Ok(None);
+    }
+    // `<mode> <type> <oid>` TAB `<path>` NUL.
+    let raw = git(&[
+        "--literal-pathspecs",
+        "ls-tree",
+        "-z",
+        "--full-tree",
+        "HEAD",
+        "--",
+        path,
+    ])?;
+    let raw = String::from_utf8_lossy(&raw);
+    let mut words = raw.split(['\t', ' ']).skip(1);
+    Ok(match (words.next(), words.next()) {
+        (Some("blob"), Some(oid)) => Some(oid.to_string()),
+        _ => None,
+    })
+}
+
 /// Each path git's index records as having been in conflict and staged since, with the blobs that
 /// were in conflict there by stage (1 the base, 2 ours, 3 theirs): its resolve-undo entries,
 /// `<mode> <oid> <stage>` TAB `<path>` NUL.
@@ -490,12 +513,14 @@ fn were_in_conflict() -> Result<HashMap<String, HashMap<String, String>>, String
         let Some((meta, path)) = entry.split_once('\t') else {
             return Err("cannot read git ls-files --resolve-undo".into());
         };
-        let [_, oid, stage] = meta.split(' ').collect::<Vec<_>>()[..] else {
+        let [mode, oid, stage] = meta.split(' ').collect::<Vec<_>>()[..] else {
             return Err("cannot read git ls-files --resolve-undo".into());
         };
-        out.entry(path.to_string())
-            .or_default()
-            .insert(stage.to_string(), oid.to_string());
+        let stages = out.entry(path.to_string()).or_default();
+        // A submodule's commit is no blob.
+        if mode != "160000" {
+            stages.insert(stage.to_string(), oid.to_string());
+        }
     }
     Ok(out)
 }
@@ -571,74 +596,145 @@ fn marks<'a>(bytes: &'a [u8], sizes: &[usize], nested: bool) -> Vec<(usize, &'a 
             _ => false,
         })
     };
-    bytes
-        .split(|&b| b == b'\n')
-        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+    lines(bytes)
         .enumerate()
         .filter(|(_, l)| shaped(l))
         .map(|(i, l)| (i + 1, l))
         .collect()
 }
 
-/// Issue 2608: no `staged` file that was in conflict still holds git's conflict marks. The same
-/// line as often as `HEAD`'s file or a side of the conflict holds it, or as both sides together
-/// add it to the base, was not left by the conflict and passes; one more is refused. A path with
-/// only one blob that was in conflict gives none to compare with: in a rename/rename conflict git
-/// records there its own merge, marks and all. git keeps the record
-/// after the commit that ends the conflict, until a merge or a checkout makes the index again; it
+/// The lines of `bytes`, without their ends.
+fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+}
+
+/// A path that was in conflict, and what a file resolved from it is compared with.
+struct Conflict {
+    path: String,
+    sizes: Vec<usize>,
+    /// Only one blob was in conflict here, as where both sides renamed the file: git recorded its
+    /// own merge, whose marks are one longer.
+    nested: bool,
+    /// `HEAD`'s file, the base, ours and theirs, as far as there are such.
+    sides: [Option<Vec<u8>>; 4],
+}
+
+impl Conflict {
+    /// The first line of `new` that is a mark the sides do not explain. The same line as often as
+    /// `HEAD`'s file or a side holds it, or as both sides together add it to the base, was not
+    /// left by the conflict; one more was. In git's own merge its longer marks explain nothing.
+    fn first_mark_left(&self, new: &[u8]) -> Option<usize> {
+        let mut counts: [HashMap<&[u8], usize>; 4] = Default::default();
+        for (i, side) in self.sides.iter().enumerate() {
+            let side = side.as_deref().unwrap_or_default();
+            for (_, l) in marks(side, &self.sizes, self.nested) {
+                let run = l.iter().take_while(|&&b| b == l[0]).count();
+                if i > 0 && self.nested && self.sizes.iter().any(|s| run == s + 1) {
+                    continue;
+                }
+                *counts[i].entry(l).or_default() += 1;
+            }
+        }
+        let mut seen: HashMap<&[u8], usize> = HashMap::new();
+        marks(new, &self.sizes, self.nested)
+            .into_iter()
+            .find(|(_, l)| {
+                let [head, base, ours, theirs] =
+                    [0, 1, 2, 3].map(|i| counts[i].get(l).copied().unwrap_or(0));
+                let n = seen.entry(l).or_default();
+                *n += 1;
+                *n > head
+                    .max(ours)
+                    .max(theirs)
+                    .max((ours + theirs).saturating_sub(base))
+            })
+            .map(|(line, _)| line)
+    }
+
+    /// Whether `new`, at another path, is this file moved: at least half of its lines that are
+    /// neither blank nor marks are lines of a side.
+    fn moved_to(&self, new: &[u8]) -> bool {
+        let known: HashSet<&[u8]> = self.sides.iter().flatten().flat_map(|s| lines(s)).collect();
+        let left: HashSet<usize> = marks(new, &self.sizes, self.nested)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        let own = lines(new)
+            .enumerate()
+            .filter(|(i, l)| !left.contains(&(i + 1)) && !l.trim_ascii().is_empty());
+        let (all, held) = own.fold((0, 0), |(all, held), (_, l)| {
+            (all + 1, held + usize::from(known.contains(l)))
+        });
+        all > 0 && held * 2 >= all
+    }
+}
+
+/// Issue 2608: no `staged` file that was in conflict still holds git's conflict marks (see
+/// `Conflict::first_mark_left`). A path that was in conflict and is no longer in the index may
+/// have been moved, so the other staged files are looked at for it too. git keeps its record of a
+/// conflict after the commit that ends it, until a merge or a checkout makes the index again; it
 /// is read then too, since a squash merge or `cherry-pick -n` leaves no sign of a step in progress.
 fn conflict_marks(staged: &[(String, String)]) -> Result<(), Refusal> {
     let cannot = |why: String| Refusal::new(MARKS_LINE, "the staged files", why);
     let blob = |oid: &str| git(&["cat-file", "blob", oid]).map_err(cannot);
-    let conflicted = were_in_conflict().map_err(cannot)?;
-    let paths: Vec<&str> = staged
-        .iter()
-        .map(|(path, _)| path.as_str())
-        .filter(|path| conflicted.contains_key(*path))
-        .collect();
+    let recorded = were_in_conflict().map_err(cannot)?;
+    let mut paths: Vec<&str> = Vec::new();
+    let mut gone: HashSet<&str> = HashSet::new();
+    for path in recorded.keys() {
+        if staged.iter().any(|(p, _)| p == path) {
+            paths.push(path);
+        } else if object(&format!(":0:{path}")).map_err(cannot)?.is_none() {
+            paths.push(path);
+            gone.insert(path);
+        }
+    }
     if paths.is_empty() {
         return Ok(());
     }
-    let sizes = mark_sizes(&paths).map_err(cannot)?;
+    let mut sizes = mark_sizes(&paths).map_err(cannot)?;
+    let mut conflicts: Vec<Conflict> = Vec::new();
+    for path in paths {
+        let stages = &recorded[path];
+        let in_head = blob_at_head(path).map_err(cannot)?;
+        let mut sides: [Option<Vec<u8>>; 4] = Default::default();
+        for (i, oid) in [
+            in_head.as_ref(),
+            stages.get("1"),
+            stages.get("2"),
+            stages.get("3"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sides[i] = oid.map(|oid| blob(oid)).transpose()?;
+        }
+        conflicts.push(Conflict {
+            path: path.to_string(),
+            sizes: sizes
+                .remove(path)
+                .ok_or_else(|| cannot(format!("git check-attr did not name {path}")))?,
+            nested: stages.len() == 1,
+            sides,
+        });
+    }
     let mut held = Vec::new();
     for (path, oid) in staged {
-        let Some(stages) = conflicted.get(path) else {
+        let here = conflicts.iter().find(|c| c.path == *path);
+        if here.is_none() && gone.is_empty() {
             continue;
-        };
-        let nested = stages.len() == 1;
-        let sizes = sizes
-            .get(path)
-            .ok_or_else(|| cannot(format!("git check-attr did not name {path}")))?;
+        }
         let new = blob(oid)?;
-        let left = marks(&new, sizes, nested);
-        if left.is_empty() {
-            continue;
-        }
-        // How often each mark line stands in `HEAD`'s file, the base, ours and theirs.
-        let in_head = object(&format!("HEAD:{path}")).map_err(cannot)?;
-        let stage = |n: &str| stages.get(n).filter(|_| !nested).cloned();
-        let mut counts: Vec<HashMap<Vec<u8>, usize>> = Vec::new();
-        for side in [in_head, stage("1"), stage("2"), stage("3")] {
-            let mut count = HashMap::new();
-            if let Some(side) = side {
-                for (_, l) in marks(&blob(&side)?, sizes, nested) {
-                    *count.entry(l.to_vec()).or_default() += 1;
-                }
-            }
-            counts.push(count);
-        }
-        let mut seen: HashMap<&[u8], usize> = HashMap::new();
-        let extra = left.iter().find(|(_, l)| {
-            let [head, base, ours, theirs] =
-                [0, 1, 2, 3].map(|i| counts[i].get(*l).copied().unwrap_or(0));
-            let n = seen.entry(l).or_default();
-            *n += 1;
-            *n > head
-                .max(ours)
-                .max(theirs)
-                .max((ours + theirs).saturating_sub(base))
-        });
-        if let Some((line, _)) = extra {
+        let line = match here {
+            Some(conflict) => conflict.first_mark_left(&new),
+            None => conflicts
+                .iter()
+                .filter(|c| gone.contains(c.path.as_str()))
+                .filter_map(|c| c.first_mark_left(&new).filter(|_| c.moved_to(&new)))
+                .min(),
+        };
+        if let Some(line) = line {
             held.push(format!("{path}, line {line}"));
         }
     }
