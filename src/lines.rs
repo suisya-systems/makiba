@@ -2089,8 +2089,11 @@ pub const ENTRIES: &[Entry] = &[
     },
 ];
 
-/// The lines and steps that the agents' sandbox holds, alone or beside other holders (Issue 2600):
-/// of these [`on_mac`] says whether they hold on macOS as on Linux.
+/// The lines and steps that Issue 2600 asks of the agents' sandbox: of these [`on_mac`] says whether
+/// they hold on macOS as on Linux. Not every line the sandbox has a part in: L-K3, L-K12 and L-K14
+/// rest on git hooks and the push, and the sandbox denies a worker's commands writing what those
+/// read (git's configuration, the hook folder, the list of private strings). No run on a Mac tried
+/// those writes; docs/threat-model.md says so.
 pub const SANDBOXED: &[Id] = &[
     L_K1, L_K2, L_K4, L_K5, L_K6, L_K7, L_K15, L_N1, L_N2, L_N8, L_N9, S_11, S_17, S_24,
 ];
@@ -2161,7 +2164,9 @@ pub const MAC_GAPS: &[MacGap] = &[
         state: OnMac::NotMeasured,
         lines: &[L_K1, L_K2, S_11],
     },
-    // Every line whose statement is not limited to a worker or to the secretary.
+    // Every line whose statement is not limited to a worker or to the secretary. S-17 is a step of a
+    // worker's task, and its named holder reads a worker's settings; the curator's host list is
+    // L-K7's.
     MacGap {
         key: "curator",
         state: OnMac::NotMeasured,
@@ -2185,8 +2190,8 @@ pub fn mac_gaps(cpu: Option<&str>) -> &'static [MacGap] {
     }
 }
 
-/// Whether `id` holds on a Mac with the processor `cpu`; `None` for a line the sandbox does not
-/// hold.
+/// Whether `id` holds on a Mac with the processor `cpu`; `None` for a line that is not in
+/// [`SANDBOXED`].
 pub fn on_mac(id: Id, cpu: Option<&str>) -> Option<OnMac> {
     SANDBOXED.contains(&id).then(|| state_by(id, mac_gaps(cpu)))
 }

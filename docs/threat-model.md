@@ -195,7 +195,9 @@ What is open. The words in code are the keys of the table in `src/lines.rs`, whi
 
 Bearing on no line of the table, and not answered either: whether an agent's command can write a keychain item. It failed inside ("Unable to obtain authorization for this operation", exit 152) and no item was seen, which the probe does not count as a refusal by the sandbox. Nor is it known whether a deny of its own on `/System/Volumes/Data` would work; makiba sets none, since the home was refused by that path without one.
 
-A line is held only when nothing open bears on it:
+The sandbox also has a part in three lines that the table does not give. L-K3, L-K12 and L-K14 rest on git hooks and makibad's push, and the sandbox denies a worker's commands writing what those read: the clone's git configuration, the hook folder and the list of private strings. None of these writes was tried on macOS, so whether that part holds there is not measured, and a process that left the sandbox (`launchd`) would not be held by it either.
+
+A line is held only when nothing open bears on it. S-17 is a step of a worker's task, so the curator is not open on it; the hosts the curator may reach are under L-K7:
 
 | Id | On an Intel Mac | Open |
 | --- | --- | --- |
