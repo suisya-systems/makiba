@@ -7,8 +7,11 @@
 //!
 //! Claude Code 2.1.346 says `allowRead` "takes precedence over denyRead for matching paths"; its
 //! reference says a specific `denyRead` entry stays blocked inside a broader `allowRead` folder.
-//! No entry this module keeps is, holds or lies inside a `denyRead` entry other than the two broad
+//! No entry this module keeps is, holds or lies inside a `denyRead` entry other than the broad
 //! ones, so no other deny is reopened under either reading.
+//!
+//! Issue 2618: on macOS the account's temporary and cache folders (`user_folders`) are denied as
+//! `MOUNT_ROOT` is: only the launch's own places inside one are reopened.
 //!
 //! Issue 1996: a worker's launch reopens not every `TOOLS` entry but `ALWAYS`, the `GROUPS` its
 //! worktree's files show (`recognise`) and the project's kept list (`read_paths`, drafted at
@@ -57,6 +60,64 @@ pub const SEEN_AGAIN: &[&str] = if cfg!(target_os = "macos") {
 } else {
     &[]
 };
+
+/// The folders the system gives this account for temporary files and caches outside its home,
+/// links resolved, denied to every agent as a whole (Issue 2618). On macOS the two that
+/// `getconf DARWIN_USER_TEMP_DIR` and `DARWIN_USER_CACHE_DIR` name, whatever `TMPDIR` and `HOME`
+/// say; elsewhere none. An error, when the system names one that no list can hold, refuses the
+/// launch.
+pub fn user_folders() -> Result<Vec<PathBuf>, String> {
+    system_folders()
+        .into_iter()
+        .map(|(name, said)| user_folder(&said).map_err(|why| format!("{name}: {why}")))
+        .collect()
+}
+
+/// The folder the system named by `said`, links resolved, or why no read list can hold it.
+pub fn user_folder(said: &[u8]) -> Result<PathBuf, String> {
+    let text = std::str::from_utf8(said).map_err(|_| "the system names no UTF-8 path")?;
+    if !Path::new(text).is_absolute() {
+        return Err(format!("the system names no absolute path: {text:?}"));
+    }
+    let real = resolve(Path::new(text));
+    match unwritable(text, &real) {
+        Some(why) => Err(why),
+        None => Ok(real),
+    }
+}
+
+/// What the system answers for each of the account's folders; empty when it has no answer.
+#[cfg(target_os = "macos")]
+fn system_folders() -> Vec<(&'static str, Vec<u8>)> {
+    let ask = |name: libc::c_int| {
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        // SAFETY: `confstr` writes at most the length it is given into `buf`.
+        let n = unsafe { libc::confstr(name, buf.as_mut_ptr().cast(), buf.len()) };
+        // The length counts the closing NUL; one longer than `buf` was cut short.
+        buf.truncate(if n > buf.len() {
+            0
+        } else {
+            n.saturating_sub(1)
+        });
+        buf
+    };
+    vec![
+        (
+            "the per-user temporary folder",
+            ask(libc::_CS_DARWIN_USER_TEMP_DIR),
+        ),
+        (
+            "the per-user cache folder",
+            ask(libc::_CS_DARWIN_USER_CACHE_DIR),
+        ),
+    ]
+}
+
+/// Linux keeps such files in the home, which is denied.
+#[cfg(not(target_os = "macos"))]
+fn system_folders() -> Vec<(&'static str, Vec<u8>)> {
+    Vec::new()
+}
 
 /// The variable of makibad's environment that names the short root (Issue 2663): the folder that
 /// holds the temporary folders of the launches whose `<state>/tmp/<id>` is too long a path for the
@@ -728,8 +789,17 @@ const MORE_PRIVATE: &[&str] = &["~/.gnupg", "~/.config/gh"];
 /// `PRIVATE_PLACES`, `~/.gnupg`, `~/.config/gh` or a git credential file; or a part of it (as
 /// spelled or resolved) is a credential name (`CREDENTIAL_NAMES`, or one starting `.yarnrc` or
 /// `credentials`). Home and `/` hold `~/.ssh`. A spelling that is not absolute nor `~/` crosses.
-/// Every route that writes or applies a read list asks this.
+/// Every route that writes or applies a read list asks this. One of `user_folders` is crossed as
+/// `MOUNT_ROOT` is, and every spelling crosses when they cannot be learnt (Issue 2618).
 pub fn crossing(spelling: &str, home: &Path) -> Option<String> {
+    match user_folders() {
+        Ok(users) => crossing_with(spelling, home, &users),
+        Err(why) => Some(format!("{spelling}: no read list can be checked: {why}")),
+    }
+}
+
+/// `crossing`, with the account's folders `users` (resolved).
+pub fn crossing_with(spelling: &str, home: &Path, users: &[PathBuf]) -> Option<String> {
     if spelling != "~" && !spelling.starts_with("~/") && !Path::new(spelling).is_absolute() {
         return Some(format!("{spelling} is neither absolute nor under ~/"));
     }
@@ -760,7 +830,15 @@ pub fn crossing(spelling: &str, home: &Path) -> Option<String> {
             ));
         }
     }
-    None
+    users
+        .iter()
+        .find(|u| real.starts_with(u) || u.starts_with(&real))
+        .map(|u| {
+            format!(
+                "{spelling} is, holds or lies inside {}, which no read list reaches",
+                u.display()
+            )
+        })
 }
 
 /// The part of `spelling` (`~`, `~/x` in `home`, or absolute), as spelled or with its links
@@ -942,14 +1020,29 @@ pub fn rustup_links(
 ///
 /// A closed target no literal specific deny can close refuses the launch, the file left as it
 /// was: one that is not UTF-8 or holds a character the sandbox reads as a pattern; one that is or
-/// holds home or `mount_root` (both read as the broad denies, never as specific ones) or `/`; one
-/// that is, holds or lies inside an own place.
+/// holds home, `mount_root` or one of `user_folders` (all read as the broad denies, never as
+/// specific ones) or `/`; one that is, holds or lies inside an own place.
+///
+/// Issue 2618: `user_folders` are denied too, for every role; when they cannot be learnt the
+/// launch is refused, the file left as it was.
 pub fn write(
     file: &Path,
     home: &Path,
     mount_root: &Path,
     own: &[PathBuf],
     reach: &Reach,
+) -> Result<Scope, String> {
+    write_with(file, home, mount_root, own, reach, &user_folders()?)
+}
+
+/// `write`, with the account's folders `users` (resolved).
+pub fn write_with(
+    file: &Path,
+    home: &Path,
+    mount_root: &Path,
+    own: &[PathBuf],
+    reach: &Reach,
+    users: &[PathBuf],
 ) -> Result<Scope, String> {
     let home = resolve(home);
     let mount = resolve(mount_root);
@@ -960,6 +1053,9 @@ pub fn write(
             Some(t) if !plain(t) => Some("the sandbox would read it as a pattern"),
             Some(_) if home.starts_with(c) || mount.starts_with(c) => Some(
                 "it is or holds the home folder or the mount root, which are denied only whole",
+            ),
+            Some(_) if users.iter().any(|u| u.starts_with(c)) => Some(
+                "it is or holds the account's temporary or cache folder, which is denied only whole",
             ),
             Some(_) => own_real
                 .iter()
@@ -988,9 +1084,13 @@ pub fn write(
         .map(|c| c.display().to_string())
         .collect();
     deny.extend(closed.iter().cloned());
-    let scope = allowed(own, &reach.kept, &deny, &home, mount_root);
+    let scope = allowed_with(own, &reach.kept, &deny, &home, mount_root, users);
     // The denies first: a write cut short after them leaves the launch reading less, not more.
-    super::add_read_denies(file, &closed).map_err(|e| format!("{}: {e}", file.display()))?;
+    let denies: Vec<String> = closed
+        .into_iter()
+        .chain(users.iter().map(|u| u.display().to_string()))
+        .collect();
+    super::add_read_denies(file, &denies).map_err(|e| format!("{}: {e}", file.display()))?;
     super::set_read_scope(file, &home, mount_root, &scope.kept)
         .map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(scope)
@@ -1007,7 +1107,8 @@ pub struct Scope {
 /// settings' `denyRead` entries `deny` as spelled there. An entry is left out when it is, holds or
 /// lies inside a `denyRead` entry other than `home` and `mount_root`, when it holds `home` or
 /// `mount_root` (it would undo the broad deny), and, for a tool, when it lies under `mount_root`
-/// (the task's own places may: a person may keep workers there).
+/// (the task's own places may: a person may keep workers there). `user_folders` are broad as
+/// `mount_root` is (Issue 2618); when they cannot be learnt, no tool is kept.
 pub fn allowed(
     own: &[PathBuf],
     tools: &[PathBuf],
@@ -1015,12 +1116,32 @@ pub fn allowed(
     home: &Path,
     mount_root: &Path,
 ) -> Scope {
+    match user_folders() {
+        Ok(users) => allowed_with(own, tools, deny, home, mount_root, &users),
+        Err(_) => {
+            let mut scope = allowed_with(own, &[], deny, home, mount_root, &[]);
+            let all = tools.iter().map(|t| (resolve(t), PathBuf::from("/")));
+            scope.left.extend(all);
+            scope
+        }
+    }
+}
+
+/// `allowed`, with the account's folders `users` (resolved).
+pub fn allowed_with(
+    own: &[PathBuf],
+    tools: &[PathBuf],
+    deny: &[String],
+    home: &Path,
+    mount_root: &Path,
+    users: &[PathBuf],
+) -> Scope {
     let home = resolve(home);
     let mount = resolve(mount_root);
     let specific: Vec<PathBuf> = deny
         .iter()
         .map(|d| expand(d, &home, Path::new("/")))
-        .filter(|d| *d != home && *d != mount)
+        .filter(|d| *d != home && *d != mount && !users.contains(d))
         .collect();
     let mut scope = Scope::default();
     let entries = own
@@ -1033,6 +1154,11 @@ pub fn allowed(
             Some(home.clone())
         } else if mount.starts_with(&entry) || (!is_own && entry.starts_with(&mount)) {
             Some(mount.clone())
+        } else if let Some(u) = users
+            .iter()
+            .find(|u| u.starts_with(&entry) || (!is_own && entry.starts_with(u)))
+        {
+            Some(u.clone())
         } else {
             specific
                 .iter()
@@ -1060,15 +1186,28 @@ pub struct Lists {
 
 impl Lists {
     /// The `allowRead` and `denyRead` lists of `settings`, with `home` for `~`, and this system's
-    /// `SEEN_AGAIN` closed.
+    /// `SEEN_AGAIN` closed. A `denyRead` entry that is one of `user_folders` is broad (Issue 2618);
+    /// when they cannot be learnt it counts as a specific one, which refuses more.
     pub fn of(settings: &Value, home: &Path) -> Lists {
         let seen_again: Vec<&Path> = SEEN_AGAIN.iter().map(Path::new).collect();
-        Lists::with(settings, home, &seen_again)
+        let users = user_folders().unwrap_or_default();
+        Lists::with_user(settings, home, &seen_again, &users)
     }
 
     /// `of`, with the folders `seen_again` closed as the home is: broadly, so that an `allowRead`
-    /// entry inside one still opens (Issue 2556).
+    /// entry inside one still opens (Issue 2556). No account folder is known.
     pub fn with(settings: &Value, home: &Path, seen_again: &[&Path]) -> Lists {
+        Lists::with_user(settings, home, seen_again, &[])
+    }
+
+    /// `with`, with the account's folders `users` (resolved): a `denyRead` entry that is one of
+    /// them is broad. One the settings do not deny is not closed by this.
+    pub fn with_user(
+        settings: &Value,
+        home: &Path,
+        seen_again: &[&Path],
+        users: &[PathBuf],
+    ) -> Lists {
         let home = resolve(home);
         let seen_again: Vec<PathBuf> = seen_again.iter().map(|p| resolve(p)).collect();
         let mount = resolve(Path::new(MOUNT_ROOT));
@@ -1095,7 +1234,11 @@ impl Lists {
         let specific = deny
             .iter()
             .filter(|d| {
-                **d != home && **d != mount && !seen_again.contains(d) && !short.contains(d)
+                **d != home
+                    && **d != mount
+                    && !seen_again.contains(d)
+                    && !users.contains(d)
+                    && !short.contains(d)
             })
             .cloned()
             .collect();
