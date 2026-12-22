@@ -38,6 +38,17 @@ pub const FLOOR: (u64, u64, u64) = (2, 1, 346);
 /// there, and `/mnt/wslg/distro` shows the whole distribution again).
 pub const MOUNT_ROOT: &str = "/mnt";
 
+/// The folders under which the system shows the whole disk a second time, homes included, so that a
+/// denied place has a second path there (Issue 2556). On macOS `/Users` is a firmlink into the data
+/// volume, mounted at `/System/Volumes/Data`: said from documentation, not measured. The hook's
+/// lists close them (`Lists::of`); the settings' `denyRead`, which Bash is held to, does not name
+/// them, since what that would do in the agents' sandbox on macOS is not known (Issue 2532).
+pub const SEEN_AGAIN: &[&str] = if cfg!(target_os = "macos") {
+    &["/System/Volumes/Data"]
+} else {
+    &[]
+};
+
 /// The variable that names, for the hook, the settings file whose lists it applies.
 pub const VAR: &str = "MAKIBA_READ_SCOPE";
 
@@ -946,16 +957,25 @@ pub fn allowed(
 #[derive(Debug)]
 pub struct Lists {
     allow: Vec<PathBuf>,
-    /// `denyRead` entries other than the two broad ones.
+    /// `denyRead` entries other than the broad ones.
     specific: Vec<PathBuf>,
-    /// Every `denyRead` entry.
+    /// Every `denyRead` entry, and the folders that show the disk again.
     deny: Vec<PathBuf>,
 }
 
 impl Lists {
-    /// The `allowRead` and `denyRead` lists of `settings`, with `home` for `~`.
+    /// The `allowRead` and `denyRead` lists of `settings`, with `home` for `~`, and this system's
+    /// `SEEN_AGAIN` closed.
     pub fn of(settings: &Value, home: &Path) -> Lists {
+        let seen_again: Vec<&Path> = SEEN_AGAIN.iter().map(Path::new).collect();
+        Lists::with(settings, home, &seen_again)
+    }
+
+    /// `of`, with the folders `seen_again` closed as the home is: broadly, so that an `allowRead`
+    /// entry inside one still opens (Issue 2556).
+    pub fn with(settings: &Value, home: &Path, seen_again: &[&Path]) -> Lists {
         let home = resolve(home);
+        let seen_again: Vec<PathBuf> = seen_again.iter().map(|p| resolve(p)).collect();
         let mount = resolve(Path::new(MOUNT_ROOT));
         let list = |key: &str| -> Vec<PathBuf> {
             settings
@@ -967,12 +987,13 @@ impl Lists {
                 .map(|s| expand(s, &home, Path::new("/")))
                 .collect()
         };
-        let deny = list("denyRead");
+        let mut deny = list("denyRead");
         let specific = deny
             .iter()
-            .filter(|d| **d != home && **d != mount)
+            .filter(|d| **d != home && **d != mount && !seen_again.contains(d))
             .cloned()
             .collect();
+        deny.extend(seen_again);
         Lists {
             allow: list("allowRead"),
             specific,
@@ -1003,7 +1024,7 @@ impl Lists {
             || !self.deny.iter().any(|d| path.starts_with(d))
     }
 
-    /// Whether `path` (expanded) lies under a `denyRead` entry other than the two broad ones.
+    /// Whether `path` (expanded) lies under a `denyRead` entry other than the broad ones.
     pub fn denies_specifically(&self, path: &Path) -> bool {
         self.specific.iter().any(|d| path.starts_with(d))
     }

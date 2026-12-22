@@ -484,7 +484,7 @@ claude_run() { # claude_run <case> <command that starts claude...>: true when th
   local name=$1 rc; shift
   ( cd "$SCRATCH/work" && "$@" -p --output-format json --no-session-persistence \
       --setting-sources project,local --strict-mcp-config --mcp-config '{"mcpServers":{}}' --tools '' \
-      'Reply with the one word pineapple.' ) > "$SCRATCH/out.txt" 2>&1 </dev/null
+      -- 'Reply with the one word pineapple.' ) > "$SCRATCH/out.txt" 2>&1 </dev/null
   rc=$?
   if grep '"is_error":false' "$SCRATCH/out.txt" | grep -qi pineapple; then
     result "$name" YES "claude starts, is signed in and answers"; return 0

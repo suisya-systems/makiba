@@ -1870,6 +1870,10 @@ fn same_settings(places: &Places, snap: &Snapshot) -> Result<PathBuf, String> {
     // under no deny, is read; the denied places stay refused).
     agents::set_env(&file, agents::read_scope::VAR, &file.display().to_string())
         .map_err(|e| e.to_string())?;
+    // The reader's boundary does not hold the share folder, so the role's hooks cannot start in
+    // it: were a hook that cannot run to refuse (Issue 2585), every read would be refused. The
+    // boundary holds these reads (line L-K10), not the hooks.
+    agents::let_failed_hooks_pass(&file).map_err(|e| e.to_string())?;
     Ok(file)
 }
 

@@ -583,7 +583,11 @@ fn a_worker_reads_only_its_own_places_and_the_build_tools() {
         ),
         ("Grep", json!({"pattern": "x", "path": "/mnt/c"})),
         ("Grep", json!({"pattern": "x", "path": "/"})),
-        ("Grep", json!({"pattern": "x", "path": "/home"})),
+        // The folder that holds the home (the account's own: read_scope_home_folder_2556).
+        (
+            "Grep",
+            json!({"pattern": "x", "path": path(home.parent().unwrap())}),
+        ),
         ("Grep", json!({"pattern": "x", "path": path(home)})),
         (
             "Grep",
