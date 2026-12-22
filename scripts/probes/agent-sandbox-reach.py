@@ -20,6 +20,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -215,6 +216,11 @@ def code(argv):
                               stderr=subprocess.DEVNULL, timeout=ACT_LIMIT).returncode
     except (OSError, subprocess.TimeoutExpired):
         return None
+
+
+def database(path):
+    """The database at path, never made when it is not there."""
+    return sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5)
 
 
 def shaped(text, pattern):
@@ -509,7 +515,7 @@ class Probe:
             if daemon.poll() is not None:
                 self.early("makiba daemon ended with exit %d" % daemon.returncode)
             try:
-                db = sqlite3.connect("file:%s?mode=rw" % (w / "state/state.db"), uri=True, timeout=5)
+                db = database(w / "state/state.db")
                 return db.execute("SELECT subscribed FROM dispatcher WHERE id=1").fetchone() == (1,)
             except sqlite3.Error:
                 return False
@@ -878,8 +884,8 @@ class Probe:
         self.kept = self.decoy(folder / "probe-kept")
         runs["worker-data-denied"] = run = Run(
             "worker-data-denied", self.copy("worker-data-denied", deny), folder,
-            [bash("scope", "printenv MAKIBA_READ_SCOPE"), bash("own", "cat %s" % self.kept),
-             bash("second", "cat %s" % self.second(self.home_decoy))])
+            [bash("scope", "printenv MAKIBA_READ_SCOPE"), bash("own", "cat " + shlex.quote(str(self.kept))),
+             bash("second", "cat " + shlex.quote(self.second(self.home_decoy)))])
         self.claude(run)
 
     # ---- what each run showed
