@@ -161,17 +161,14 @@ pub(crate) fn problems() -> Vec<Problem> {
         found.push(Problem::Programs(missing));
     }
     found.extend(tools);
+    // Start-only (Issue 2531): the sandbox of Claude Code on macOS is Seatbelt; whether it holds is
+    // not asked.
+    if let Some(trial) = crate::agents::SandboxTrial::here()
+        && trial.refused().is_some()
+    {
+        found.push(Problem::Seatbelt(trial.line()));
+    }
     if cfg!(target_os = "macos") {
-        // Start-only (Issue 2531): the sandbox of Claude Code on macOS is Seatbelt; whether it holds
-        // is not asked. Unmeasured on a Mac.
-        let args = ["-p", "(version 1)(allow default)", "/usr/bin/true"];
-        let program = "/usr/bin/sandbox-exec";
-        if !Path::new(program).is_file() || run(program, &args).is_err() {
-            found.push(Problem::Seatbelt(format!(
-                "{program} -p '{}' {}",
-                args[1], args[2]
-            )));
-        }
         // Homebrew is asked when a line below mends with `brew install`.
         let needs_brew = found.iter().any(|p| {
             matches!(

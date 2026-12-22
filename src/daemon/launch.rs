@@ -43,6 +43,9 @@
 //!
 //! Every launch's `worker_spawned` records as `rules` the version of the rules as placed when its
 //! terminal was started (Issue 1634, `agents::rules_version`).
+//!
+//! On macOS every launch first asks whether a sandbox starts (Issue 2616, `agents::SandboxTrial`),
+//! and fails with the reason when none does.
 
 use crate::agents::{self, Agent, AgentLaunch, DoorAccess, Role};
 use crate::base::Terminal;
@@ -199,6 +202,9 @@ pub struct Launch {
     settings: PathBuf,
     door: String,
     priority: WorkerPriority,
+    /// Asked before each launch (Issue 2616); `None` where the agent program ends an agent whose
+    /// sandbox cannot start.
+    sandbox: Option<agents::SandboxTrial>,
     /// Launches this process started whose record is not written yet, by spawn id.
     pending: Mutex<BTreeMap<String, Pending>>,
     /// Launches this process failed after the base refused them, by spawn id, with when they
@@ -264,6 +270,7 @@ impl Launch {
             settings: state.join("settings"),
             door,
             priority: WorkerPriority::default(),
+            sandbox: agents::SandboxTrial::here(),
             pending: Mutex::new(BTreeMap::new()),
             failed: Mutex::new(BTreeMap::new()),
         }
@@ -272,6 +279,12 @@ impl Launch {
     /// The priority every worker launch of this process carries (Issue 626).
     pub fn with_priority(mut self, priority: WorkerPriority) -> Launch {
         self.priority = priority;
+        self
+    }
+
+    /// `trial` in place of this system's own, for a test (Issue 2616).
+    pub fn with_sandbox(mut self, trial: agents::SandboxTrial) -> Launch {
+        self.sandbox = Some(trial);
         self
     }
 
@@ -629,6 +642,10 @@ impl Launch {
             0 => {}
             1 => return adopt(w, row, ours[0]),
             n => return Outcome::Several(format!("{n} terminals carry {TAG_SPAWN}={}", row.spawn)),
+        }
+        // Issue 2616: before anything is changed for this launch.
+        if let Some(why) = self.sandbox.as_ref().and_then(|s| s.refused()) {
+            return Outcome::Down(why);
         }
         // A relaunch ends the run's earlier terminals of this organization first: the shell a core
         // stop left in place of a kept one, or a failed resume's (both hold the name).
