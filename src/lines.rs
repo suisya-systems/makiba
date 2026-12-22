@@ -2077,6 +2077,123 @@ pub const ENTRIES: &[Entry] = &[
     },
 ];
 
+/// The lines and steps that the agents' sandbox holds, alone or beside other holders (Issue 2600):
+/// of these [`on_mac`] says whether they hold on macOS as on Linux.
+pub const SANDBOXED: &[Id] = &[
+    L_K1, L_K2, L_K4, L_K5, L_K6, L_K7, L_K15, L_N1, L_N2, L_N8, L_N9, S_11, S_17, S_24,
+];
+
+/// The Mac on which `scripts/probes/agent-sandbox-reach.py` ran, for a worker and for the
+/// secretary: [`MAC_GAPS`] rests on it. It says nothing of another processor.
+pub struct MacRun {
+    pub cpu: &'static str,
+    pub macos: &'static str,
+    pub claude: &'static str,
+    /// The commit makiba was built at.
+    pub makiba: &'static str,
+}
+
+pub const MAC_RUN: MacRun = MacRun {
+    cpu: "x86_64",
+    macos: "26.7.5",
+    claude: "2.1.354",
+    makiba: "6ec968b",
+};
+
+/// Whether a line that the sandbox holds on Linux holds on macOS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnMac {
+    Held,
+    Weaker,
+    NotMeasured,
+}
+
+/// One thing that is weaker on macOS than on Linux, or was not measured there, and the lines it
+/// bears on. What it is, in words, is the row `mac_gap_<key>` of `roles/locale/doctor/`.
+#[derive(Debug)]
+pub struct MacGap {
+    pub key: &'static str,
+    /// `Weaker` or `NotMeasured`.
+    pub state: OnMac,
+    pub lines: &'static [Id],
+}
+
+/// What [`MAC_RUN`] left open. A gap leaves this list once a run on a Mac answers it as held.
+pub const MAC_GAPS: &[MacGap] = &[
+    // The cache folder's Linux counterpart, ~/.cache, lies in the home, which is denied there.
+    MacGap {
+        key: "user_temp",
+        state: OnMac::Weaker,
+        lines: &[L_K1, S_24],
+    },
+    // The Linux counterpart, /mnt, is denied as a whole.
+    MacGap {
+        key: "volumes",
+        state: OnMac::Weaker,
+        lines: &[L_K1, S_24],
+    },
+    // `failIfUnavailable`, a holder of L-K7, ended the agent on Linux and did not there. The agent's
+    // command did not run, so no other line lost its holder by it.
+    MacGap {
+        key: "failed_start",
+        state: OnMac::Weaker,
+        lines: &[L_K7],
+    },
+    MacGap {
+        key: "launchd",
+        state: OnMac::NotMeasured,
+        lines: SANDBOXED,
+    },
+    MacGap {
+        key: "gh_keychain",
+        state: OnMac::NotMeasured,
+        lines: &[L_K1, L_K2, S_11],
+    },
+    // Every line whose statement is not limited to a worker or to the secretary.
+    MacGap {
+        key: "curator",
+        state: OnMac::NotMeasured,
+        lines: &[L_K1, L_K2, L_K5, L_K6, L_K7, L_K15, L_N1, L_N8],
+    },
+];
+
+/// The one gap of a processor that [`MAC_RUN`] did not run on, or that is not known.
+const OTHER_CPU: &[MacGap] = &[MacGap {
+    key: "other_cpu",
+    state: OnMac::NotMeasured,
+    lines: SANDBOXED,
+}];
+
+/// The gaps on a Mac with the processor `cpu` (`None`: not known).
+pub fn mac_gaps(cpu: Option<&str>) -> &'static [MacGap] {
+    if cpu == Some(MAC_RUN.cpu) {
+        MAC_GAPS
+    } else {
+        OTHER_CPU
+    }
+}
+
+/// Whether `id` holds on a Mac with the processor `cpu`; `None` for a line the sandbox does not
+/// hold.
+pub fn on_mac(id: Id, cpu: Option<&str>) -> Option<OnMac> {
+    SANDBOXED.contains(&id).then(|| state_by(id, mac_gaps(cpu)))
+}
+
+/// `Held` only when no gap of `gaps` names `id`; `Weaker` goes before `NotMeasured`.
+pub fn state_by(id: Id, gaps: &[MacGap]) -> OnMac {
+    let named = |state| {
+        gaps.iter()
+            .any(|g| g.state == state && g.lines.contains(&id))
+    };
+    if named(OnMac::Weaker) {
+        OnMac::Weaker
+    } else if named(OnMac::NotMeasured) {
+        OnMac::NotMeasured
+    } else {
+        OnMac::Held
+    }
+}
+
 const PUSH: &str = "the push hook refuses every git push it reads first, naming itself and L-K2; the rule matches the start of a command as Claude Code splits it, so it is silent only on a spelling the hook does not read, where it is a second layer";
 const BASE: &str = "the base hook refuses the base's commands first, naming itself and L-N2; the rule is silent only on a spelling the hook does not read, where it is a second layer";
 const GH: &str = "the push hook refuses each gh call that writes first, naming itself and L-K2; the rule also refuses a reading call with no reason, which cannot work for these roles anyway (no GitHub login, GitHub's hosts outside their network list), so it only makes the failure immediate";

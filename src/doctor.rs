@@ -278,7 +278,44 @@ fn requirements(r: &mut Report) {
     // (`MAKIBA_REVIEW_BOUNDARY` defaults to bubblewrap).
     if cfg!(target_os = "macos") {
         r.state("reader_boundary_mac", &[]);
+        let brand = run("/usr/sbin/sysctl", &["-n", "machdep.cpu.brand_string"]).ok();
+        let lines = mac_sandbox(&r.words, mac_cpu(brand.as_deref()));
+        r.state.extend(lines);
     }
+}
+
+/// The processor of this Mac by `brand`, what `sysctl` answered (`None`: it did not): the one
+/// `lines::MAC_RUN` ran on, only on a positive answer. The processor this program was built for
+/// does not tell it: an Intel build runs on Apple silicon too. The spellings rest on documentation
+/// (Issue 2600); one that is not known errs to "not measured".
+pub fn mac_cpu(brand: Option<&str>) -> Option<&'static str> {
+    brand?.starts_with("Intel").then_some("x86_64")
+}
+
+/// What the agents' sandbox does not hold on a Mac with the processor `cpu`, or was not measured to
+/// hold, with the lines each bears on (`lines::mac_gaps`, Issue 2600). Nothing to mend, so no
+/// problem.
+pub fn mac_sandbox(words: &Words, cpu: Option<&str>) -> Vec<String> {
+    use crate::lines::{MAC_RUN, OnMac, mac_gaps};
+    let ran = [
+        ("macos", MAC_RUN.macos.to_string()),
+        ("claude", MAC_RUN.claude.to_string()),
+        ("makiba", MAC_RUN.makiba.to_string()),
+    ];
+    let mut out = vec![words.fill("mac_sandbox", &ran)];
+    for gap in mac_gaps(cpu) {
+        let key = match gap.state {
+            OnMac::Weaker => "mac_weaker",
+            _ => "mac_not_measured",
+        };
+        let ids: Vec<String> = gap.lines.iter().map(|id| id.to_string()).collect();
+        let vals = [
+            ("what", words.get(&format!("mac_gap_{}", gap.key))),
+            ("lines", ids.join(", ")),
+        ];
+        out.push(words.fill(key, &vals));
+    }
+    out
 }
 
 fn the_base(r: &mut Report) {
