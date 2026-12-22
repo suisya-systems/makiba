@@ -2903,7 +2903,7 @@ fn reading(
     let boundary = match &plan.boundary {
         Ok(b) => b.clone(),
         Err(why) => {
-            return withheld(Answer {
+            let a = Answer {
                 established: false,
                 reader: "none".into(),
                 fallback_reason: None,
@@ -2917,7 +2917,8 @@ fn reading(
                 attempts: 1,
                 cut: false,
                 usage: Vec::new(),
-            });
+            };
+            return withheld(a, &places.state_db);
         }
     };
     // Issue 2214: whether the other model's program fell back because its model was unavailable.
@@ -2940,7 +2941,7 @@ fn reading(
                 // A failure before anything was read is the program not usable, and so is its
                 // model being unavailable (Issue 2214): fall back once.
                 if plan.same.is_none() || !(before_reading || a.unavailable) {
-                    return withheld(asked_only(a, asks, design));
+                    return withheld(asked_only(a, asks, design), &places.state_db);
                 }
                 other_unavailable = a.unavailable;
                 other_cut = a.cut;
@@ -2955,7 +2956,7 @@ fn reading(
         Err(why) => why.clone(),
     };
     let Some(same) = &plan.same else {
-        return withheld(Answer {
+        let a = Answer {
             established: false,
             reader: "none".into(),
             fallback_reason: None,
@@ -2969,7 +2970,8 @@ fn reading(
             attempts: 1,
             cut: false,
             usage: Vec::new(),
-        });
+        };
+        return withheld(a, &places.state_db);
     };
     // A fresh session that could not review either (it could not start, or failed before it read
     // anything) leaves the pass one whose reader was unavailable when codex's model was: the round
@@ -3020,7 +3022,7 @@ fn reading(
         },
     };
     a.fallback_reason = Some(fallback_reason);
-    withheld(asked_only(a, asks, design))
+    withheld(asked_only(a, asks, design), &places.state_db)
 }
 
 /// What in `text` must not leave makibad: a token shape of the secret scanner or a key's content.
@@ -3047,17 +3049,34 @@ pub fn secret_in(text: &str) -> Option<String> {
 
 /// A diagnostic string as it may be returned: replaced when it carries a secret.
 pub fn scrub(text: String) -> String {
-    match secret_in(&text) {
+    scrubbed(secret_in(&text), text)
+}
+
+fn scrubbed(shape: Option<String>, text: String) -> String {
+    match shape {
         Some(shape) => format!("(withheld: it carried {shape})"),
         None => text,
     }
 }
 
-/// An answer with a secret in it comes back empty, not established; its diagnostics are scrubbed.
-fn withheld(mut a: Answer) -> Answer {
+/// As `secret_in`, and a door token some agent may still use, by the keys of `state_db` (Issue
+/// 2604). When they cannot be read, a text that may hold one counts as holding it.
+fn secret_or_token_in(text: &str, state_db: &Path) -> Option<String> {
+    secret_in(text).or_else(|| match super::door::holds_live_token(state_db, text) {
+        Ok(held) => held.then(|| "a door token".to_string()),
+        Err(e) => Some(format!(
+            "what may be a door token (the keys could not be read: {e})"
+        )),
+    })
+}
+
+/// An answer with a secret or a live door token in it comes back empty, not established; its
+/// diagnostics are scrubbed.
+fn withheld(mut a: Answer, state_db: &Path) -> Answer {
+    let scrub = |text: String| scrubbed(secret_or_token_in(&text, state_db), text);
     a.fallback_reason = a.fallback_reason.map(scrub);
     a.reason = a.reason.map(scrub);
-    if let Some(shape) = secret_in(&a.text) {
+    if let Some(shape) = secret_or_token_in(&a.text, state_db) {
         a.established = false;
         a.unavailable = false;
         a.cut = false;

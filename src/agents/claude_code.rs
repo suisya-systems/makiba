@@ -119,16 +119,17 @@ impl Agent for ClaudeCode {
         argv
     }
 
-    /// The door's tools, and the channel server, which gets the token in its environment from
-    /// this configuration, never as an argument (Issue 2509).
+    /// The door's tools, and the channel server, which is given the path of the file this
+    /// configuration is written to and reads the token there: neither its arguments (Issue 2509)
+    /// nor its environment (Issue 2604) hold it.
     fn mcp_config(&self, launch: &AgentLaunch) -> String {
         let door = launch.door;
         let mut config: serde_json::Value =
             serde_json::from_str(&super::mcp_config(door)).expect("mcp_config is JSON");
+        let file = super::door_config_path(launch.settings_file);
         config["mcpServers"][CHANNEL_SERVER] = serde_json::json!({
             "command": self.makiba.display().to_string(),
-            "args": ["channel", "--door", door.address],
-            "env": {crate::channel::TOKEN_ENV: door.token},
+            "args": ["channel", "--door", door.address, "--door-file", file.display().to_string()],
         });
         config.to_string()
     }
