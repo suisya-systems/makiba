@@ -3,15 +3,16 @@
 //! wins (`tests/common/makibad.rs`).
 //!
 //! Nothing here writes into the installed folder, also when the helper is wrong: `check_env` only
-//! reads and sets variables, and every command has a current folder that does not exist, so that
-//! `spawn` fails after the helper made the command ready and nothing runs.
+//! reads and sets variables, and every command gets a variable that holds a NUL byte, so that
+//! `spawn` fails after the helper made the command ready and nothing runs. `CLAUDECODE` is set
+//! too, on which `up` refuses before it does anything.
 
 mod common;
 
 use common::makibad;
 use std::ffi::{CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const SHARE: &str = "MAKIBA_SHARE_DIR";
 const DATA: &str = "XDG_DATA_HOME";
@@ -53,8 +54,8 @@ fn unset(name: &str) {
 
 /// The share folder a child of `c` would resolve to, as `share_dir` does, once the helper made `c`
 /// ready. `cleared` says whether the test cleared the command's environment. Nothing runs.
-fn given(c: &mut makibad::Makibad, nowhere: &Path, cleared: bool) -> PathBuf {
-    c.current_dir(nowhere);
+fn given(c: &mut makibad::Makibad, cleared: bool) -> PathBuf {
+    c.env("CLAUDECODE", "1").env("NOTHING_RUNS", "\0");
     assert!(c.spawn().is_err(), "nothing may run");
     let mut share = PathBuf::new();
     c.with(|c| {
@@ -74,6 +75,10 @@ fn given(c: &mut makibad::Makibad, nowhere: &Path, cleared: bool) -> PathBuf {
                 .unwrap_or_else(|| ".".into())
                 .join("makiba")
         });
+        // A relative one is read from the command's current folder.
+        if let Some(dir) = c.get_current_dir() {
+            share = dir.join(&share);
+        }
     });
     share
 }
@@ -84,7 +89,6 @@ fn a_started_makibad_never_uses_the_installed_share_folder() {
     let installed = home.join(".local/share/makiba");
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
-    let nowhere = root.join("no-such-folder");
     let mine = root.join("home");
     let under_mine = mine.join(".local/share/makiba");
     let share = makiba::cli::share_dir;
@@ -122,18 +126,32 @@ fn a_started_makibad_never_uses_the_installed_share_folder() {
     set("HOME", &home);
     let mut c = makibad::up(&root);
     c.env(SHARE, &installed);
-    assert_ne!(given(&mut c, &nowhere, false), installed, "named on it");
+    assert_ne!(given(&mut c, false), installed, "named on it");
 
     let mut c = makibad::up(&root);
     c.env_remove(SHARE);
-    assert_ne!(given(&mut c, &nowhere, false), installed, "the HOME alone");
+    assert_ne!(given(&mut c, false), installed, "the HOME alone");
     // The same command again, with a HOME of the test's own.
     c.env("HOME", &mine);
-    assert_eq!(given(&mut c, &nowhere, false), under_mine, "a second start");
+    assert_eq!(given(&mut c, false), under_mine, "a second start");
 
     let mut c = makibad::up(&root);
     c.env(SHARE, &installed).env("HOME", &mine);
-    assert_eq!(given(&mut c, &nowhere, false), under_mine, "a HOME on it");
+    assert_eq!(given(&mut c, false), under_mine, "a HOME on it");
+
+    // A folder the command names wins over its HOME, also the one the process holds.
+    let mut c = makibad::up(&root);
+    c.env(SHARE, share()).env("HOME", &mine);
+    assert_eq!(
+        given(&mut c, false),
+        root.join("share"),
+        "named beside HOME"
+    );
+
+    // A relative name that leads to the installed folder from the command's current folder.
+    let mut c = makibad::up(&root);
+    c.env(SHARE, ".local/share/makiba").current_dir(&home);
+    assert_ne!(given(&mut c, false), installed, "a relative name");
 
     // Cleared, the command does not have the process's MAKIBA_SHARE_DIR.
     let knowledge = makibad::knowledge(&root);
@@ -141,7 +159,7 @@ fn a_started_makibad_never_uses_the_installed_share_folder() {
     c.env_clear()
         .env(makibad::KNOWLEDGE_ENV, &knowledge)
         .env("HOME", &home);
-    assert_ne!(given(&mut c, &nowhere, true), installed, "env_clear");
+    assert_ne!(given(&mut c, true), installed, "env_clear");
 
     let mut c = makibad::up(&root);
     c.with(|c| {
@@ -149,5 +167,5 @@ fn a_started_makibad_never_uses_the_installed_share_folder() {
             .env(makibad::KNOWLEDGE_ENV, &knowledge)
             .env("HOME", &home);
     });
-    assert_ne!(given(&mut c, &nowhere, true), installed, "cleared in with");
+    assert_ne!(given(&mut c, true), installed, "cleared in with");
 }

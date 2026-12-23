@@ -158,8 +158,12 @@ fn own_share() -> PathBuf {
 }
 
 /// Give a start whose variables `var` reads another share folder where it would use the installed
-/// one: the variables to change, each with its new value or `None` to take it away.
-fn apart(var: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, Option<OsString>)> {
+/// one: the variables to change, each with its new value or `None` to take it away. A relative
+/// folder is read from `from`, the folder the start runs in, or else from this process's.
+fn apart(
+    var: impl Fn(&str) -> Option<OsString>,
+    from: Option<&Path>,
+) -> Vec<(&'static str, Option<OsString>)> {
     let read = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let (mut share, mut data, home) = (read(SHARE_ENV), read(DATA_ENV), read("HOME"));
     // As `makiba::cli::share_dir` resolves it.
@@ -170,6 +174,7 @@ fn apart(var: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, Option<Os
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("makiba")
         });
+        let dir = from.map(|f| f.join(&dir)).unwrap_or(dir);
         let dir = std::path::absolute(&dir).unwrap_or(dir);
         let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
         real(&dir) == real(installed_share())
@@ -198,7 +203,7 @@ fn apart(var: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, Option<Os
 fn keep_process_apart() {
     static LOCK: Mutex<()> = Mutex::new(());
     let _held = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    for (name, value) in apart(|name| std::env::var_os(name)) {
+    for (name, value) in apart(|name| std::env::var_os(name), None) {
         if std::env::var_os(name) == value {
             continue;
         }
@@ -415,11 +420,14 @@ impl Makibad {
     /// root where the test named none: here, so that an `env_clear` does not lose it.
     fn ready(&mut self) -> &mut Command {
         self.check();
-        let changes = apart(|name| match self.0.get_envs().find(|(k, _)| *k == name) {
-            Some((_, v)) => v.map(OsStr::to_os_string),
-            None if self.1 => None,
-            None => std::env::var_os(name),
-        });
+        let changes = apart(
+            |name| match self.0.get_envs().find(|(k, _)| *k == name) {
+                Some((_, v)) => v.map(OsStr::to_os_string),
+                None if self.1 => None,
+                None => std::env::var_os(name),
+            },
+            self.0.get_current_dir(),
+        );
         for (name, value) in changes {
             match value {
                 Some(v) => self.0.env(name, v),
