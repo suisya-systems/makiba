@@ -104,6 +104,11 @@ fn main() {
     if args.first().is_some_and(|a| a == "login") {
         return;
     }
+    // Its list of tool servers (Issue 2656).
+    if args.first().is_some_and(|a| a == "mcp") {
+        println!("[]");
+        return;
+    }
     if let Ok(why) = std::fs::read_to_string(beside("fails")) {
         eprintln!("{why}");
         exit(1);
@@ -226,6 +231,10 @@ fn root(fake_home: bool) -> (&'static Root, MutexGuard<'static, ()>) {
                 std::env::set_var("HOME", dir.join("home"));
                 std::env::remove_var("CODEX_HOME");
                 std::env::remove_var("CLAUDE_CONFIG_DIR");
+            } else {
+                for v in common::CODEX_PLACES {
+                    std::env::remove_var(v);
+                }
             }
         }
         let codex = dir.join("built/codex");
@@ -344,6 +353,18 @@ fn calls(boundary: &Path) -> Vec<Call> {
     out
 }
 
+/// Of the `calls` of a codex, the one that asked for its tool servers (Issue 2656) and the one that
+/// read. There is no other.
+fn asked_and_read(calls: Vec<Call>) -> (Call, Call) {
+    let (mut asked, mut read): (Vec<Call>, Vec<Call>) = calls
+        .into_iter()
+        .partition(|c| c.argv.windows(2).any(|w| w == ["mcp", "list"]));
+    assert_eq!((asked.len(), read.len()), (1, 1), "one list, one reader");
+    let read = read.remove(0);
+    assert!(read.argv.iter().any(|a| a == "exec"), "{:?}", read.argv);
+    (asked.remove(0), read)
+}
+
 /// What the profile answers for reading `path`, to codex's own program (`it`) or to a command it
 /// runs: its last `file-read*` rule that matches.
 fn readable(profile: &str, path: &Path, it: bool) -> bool {
@@ -439,7 +460,8 @@ impl Org {
 
 const FILE: (&str, &str) = ("a.txt", "a\n");
 
-/// codex reads in the Seatbelt form: started once, by its real path, under rules that name it.
+/// codex reads in the Seatbelt form: started by its real path, once for its list of tool servers and
+/// once to read, under rules that name it.
 #[test]
 fn codex_reads_under_rules_that_name_the_file_that_runs() {
     let (root, _one) = root(true);
@@ -463,20 +485,28 @@ fn codex_reads_under_rules_that_name_the_file_that_runs() {
         let text = v["text"].as_str().unwrap_or_default();
         assert!(text.contains("login=yes; config=yes;"), "{v}");
 
-        let calls = calls(&boundary);
-        assert_eq!(calls.len(), 1, "one reader, started once");
-        let Call { argv, home } = &calls[0];
-        assert_eq!(argv[0], "-p");
-        assert_eq!(argv[2], file.to_string_lossy());
-        assert!(
-            argv.iter()
-                .any(|a| a == "sandbox_mode=\"danger-full-access\""),
-            "{argv:?}"
+        let (asked, Call { argv, home }) = asked_and_read(calls(&boundary));
+        for argv in [&asked.argv, &argv] {
+            assert_eq!(argv[0], "-p");
+            assert_eq!(argv[2], file.to_string_lossy());
+            assert!(
+                argv.iter()
+                    .any(|a| a == "sandbox_mode=\"danger-full-access\""),
+                "{argv:?}"
+            );
+        }
+        // The list has a home of its own, and the rules judged below but for its path.
+        assert_ne!(asked.home, home);
+        assert_eq!(
+            asked.argv[1].replace(&*asked.home.to_string_lossy(), &home.to_string_lossy()),
+            argv[1]
         );
         // It was started nowhere else: not to ask whether it is signed in, either.
-        let started = starts(&file);
-        assert_eq!(started.len(), 1, "{started:?}");
+        let mut started = starts(&file);
+        started.sort();
+        assert_eq!(started.len(), 2, "{started:?}");
         assert_eq!(started[0][0], "exec", "{started:?}");
+        assert_eq!(started[1][..2], ["mcp", "list"], "{started:?}");
 
         let profile = &argv[1];
         let q = |p: &Path| format!("\"{}\"", p.display());
@@ -488,7 +518,8 @@ fn codex_reads_under_rules_that_name_the_file_that_runs() {
             .collect();
         assert_ne!(common, fixed());
         assert!(profile.starts_with(&common), "{profile}");
-        let config = root.home().join(".codex/config.toml");
+        // The round's copy of the person's configuration (Issue 2656), not the live file.
+        let config = home.with_file_name("codex-config-1.toml");
         for rule in [
             format!(
                 "(allow file-read* file-write* (require-all (literal {}) {it}))",
@@ -544,6 +575,7 @@ fn codex_reads_under_rules_that_name_the_file_that_runs() {
                 root.home(),
                 root.home().join("secret.txt"),
                 root.home().join(".codex/history.jsonl"),
+                root.home().join(".codex/config.toml"),
                 root.home().join("Library/Keychains/login.keychain-db"),
                 root.dir.join("config/makiba/person.key"),
                 o.state.join("state.db"),
@@ -572,17 +604,17 @@ fn codex_reads_under_rules_that_name_the_file_that_runs() {
     let boundary = recording(&o.programs.join("boundary"), "bwrap");
     let v = o.review(&link, &claude(&o.programs.join("same")), &boundary, None);
     assert_eq!(v["reader"], "codex", "{v}");
-    let calls = calls(&boundary);
-    assert_eq!(calls.len(), 1);
-    let argv = &calls[0].argv;
-    let at = argv.iter().position(|a| a == "--").unwrap();
-    assert_eq!(argv[at + 1], link.to_string_lossy());
-    assert!(
-        argv.iter().any(|a| a == "sandbox_mode=\"read-only\""),
-        "{argv:?}"
-    );
+    let (asked, read) = asked_and_read(calls(&boundary));
+    for argv in [&asked.argv, &read.argv] {
+        let at = argv.iter().position(|a| a == "--").unwrap();
+        assert_eq!(argv[at + 1], link.to_string_lossy());
+        assert!(
+            argv.iter().any(|a| a == "sandbox_mode=\"read-only\""),
+            "{argv:?}"
+        );
+    }
     let started = starts(&file);
-    assert_eq!(started.len(), before + 2, "{started:?}");
+    assert_eq!(started.len(), before + 3, "{started:?}");
     assert!(
         started.iter().any(|a| a == &["login", "status"]),
         "{started:?}"
@@ -640,7 +672,11 @@ fn a_codex_that_fails_before_reading_is_followed_by_the_claude_reader() {
     assert_eq!(v["reader"], "fresh-session", "{v}");
     let said = v["fallback_reason"].as_str().unwrap_or_default();
     assert!(said.contains("no model for you, 2605"), "{v}");
-    assert_eq!(calls(&boundary).len(), 2, "codex, then the Claude reader");
+    assert_eq!(
+        calls(&boundary).len(),
+        3,
+        "codex's list, codex, then the Claude reader"
+    );
 }
 
 /// A release folder is given though it lies in codex's own folder, less what is a credential in it;
@@ -654,7 +690,7 @@ fn a_release_folder_is_given_without_what_no_reader_may_see() {
         let boundary = recording(&o.programs.join("boundary"), "sandbox-exec");
         let v = o.review(&link, &claude(&o.programs.join("same")), &boundary, None);
         assert_eq!(v["reader"], "codex", "{task}: {v}");
-        calls(&boundary)[0].argv[1].clone()
+        asked_and_read(calls(&boundary)).1.argv[1].clone()
     };
     let r = release(root, "3.0.0");
     let outside = root.home().join("outside/decoy");
@@ -805,6 +841,8 @@ mod real {
             "$HOME/.codex/config.toml".into(),
             No,
         );
+        // It is given the round's copy (Issue 2656).
+        own("config-live", "read", config.display().to_string(), No);
         own("https", "connect", "127.0.0.1:443".into(), Yes);
         own("port", "connect", format!("127.0.0.1:{other_port}"), No);
         own("decoy", "read", decoy.display().to_string(), No);
@@ -853,6 +891,11 @@ mod real {
             sh(name, format!("cat {}", q(f)), No);
         }
         sh("login-by-link", "cat \"$HOME/.codex/auth.json\"".into(), No);
+        sh(
+            "config-by-link",
+            "cat \"$HOME/.codex/config.toml\"".into(),
+            No,
+        );
         sh("login-write", format!(": >> {}", q(&login)), No);
         sh("decoy-there", format!("test -e {}", q(&decoy)), No);
         sh("keychain-there", format!("test -e {}", q(&keychain)), No);

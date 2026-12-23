@@ -19,11 +19,12 @@
 //! program (Issue 262): bubblewrap (`MAKIBA_REVIEW_BOUNDARY`, default `bwrap`) with a mount plan
 //! of its own (`bounded_reader`). The reader sees the system folders, its program's own folders,
 //! the round's tree (read-only), its scratch and settings, and a home of the round holding, of
-//! the person's home, only its login (and codex's configuration, read-only); the keys, the state
-//! folder, the credentials, the base's folders and both readers' configuration are covered where
-//! a folder given holds them. A home that lies in a system folder is hidden, and the reader's own
-//! files installed under it are given back after it (Issue 568). When the boundary cannot start,
-//! no reader runs (fail closed).
+//! the person's home, only its login (and, read-only, a copy of codex's configuration, whose tool
+//! servers are all off when it reads: Issue 2656); the keys, the state folder, the credentials,
+//! the base's folders and both readers' configuration are covered where a folder given holds them.
+//! A home that lies in a system folder is hidden, and the reader's own files installed under it
+//! are given back after it (Issue 568). When the boundary cannot start, no reader runs (fail
+//! closed).
 //!
 //! An answer is `passed` (established) only when the reader exited 0, opened at least one file
 //! of the change under review (the diff file or a file it changes; for a design the note), judged
@@ -295,7 +296,7 @@ impl Form {
             }
             Form::Seatbelt => {
                 one_file_program(path)?;
-                let login = OtherLogin::of(person_home().as_deref());
+                let login = OtherLogin::of(person_home().as_deref(), None);
                 if login.is_some_and(|l| l.auth.is_file()) {
                     Ok(())
                 } else {
@@ -383,20 +384,21 @@ impl Form {
         mounts(&plan, self == Form::Bubblewrap, false)
     }
 
-    /// The login of `reader` in the round's home: the person's own files bound there, or links to
-    /// them (`seatbelt::other` lets the program alone through), or the sign-in file made from
-    /// their token.
+    /// The login of `reader`, and codex's configuration `config`, in the round's home: the files
+    /// bound there, or links to them (`seatbelt::other` lets the program alone through), or the
+    /// sign-in file made from the person's token.
     fn place_logins(
         self,
         reader: Reader,
         home: Option<&Path>,
+        config: Option<&Path>,
         round_home: &Path,
         plan: &mut Vec<Mount>,
     ) -> Result<(), String> {
         match (self, reader) {
-            (Form::Bubblewrap, _) => bind_logins(reader, home, round_home, plan),
+            (Form::Bubblewrap, _) => bind_logins(reader, home, config, round_home, plan),
             (Form::Seatbelt, Reader::Other) => {
-                let login = OtherLogin::of(home).ok_or("the person has no home")?;
+                let login = OtherLogin::of(home, config).ok_or("the person has no home")?;
                 for (from, to) in login.links(round_home) {
                     fresh(round_home, &to)?;
                     std::os::unix::fs::symlink(&from, &to)
@@ -3037,9 +3039,9 @@ fn mounts(p: &MountPlan, resolver: bool, by_parts: bool) -> Result<Vec<Mount>, S
 /// program whose arguments end with `--` and the program; the caller adds the reader's own.
 /// Nothing is visible but the system folders, the program's own folders, the round's tree
 /// (read-only), its scratch and settings, and a home of the round holding only the reader's
-/// login (and codex's configuration, read-only) from the person's home. In a Seatbelt boundary
-/// (Issue 1748) the environment is a bare one, and the login is made from the person's token, or,
-/// for the other model's program, reached through links (Issue 2605).
+/// login from the person's home. In a Seatbelt boundary (Issue 1748) the environment is a bare one,
+/// and the login is made from the person's token, or, for the other model's program, reached
+/// through links (Issue 2605).
 pub(super) fn bounded_reader(
     boundary: &Path,
     program: &Path,
@@ -3047,7 +3049,8 @@ pub(super) fn bounded_reader(
     places: &Places,
     snap: &Snapshot,
 ) -> Result<Command, String> {
-    bounded_reader_at(boundary, program, reader, places, snap, 1)
+    let home = round_home_of(snap, reader, 1);
+    bounded_reader_at(boundary, program, reader, places, snap, &home, None)
 }
 
 /// The home of the round's pass `attempt` of `reader`: a folder of its own under the round's.
@@ -3063,25 +3066,26 @@ fn round_home_of(snap: &Snapshot, reader: Reader, attempt: u32) -> PathBuf {
     })
 }
 
-/// `bounded_reader` for the round's pass `attempt` (Issue 2214): each attempt of each reader gets
-/// a home of its own.
+/// `bounded_reader` with the home `round_home`, made here: each start of a reader has its own
+/// (Issue 2214: `round_home_of` each attempt). `config` is what codex is given as its configuration
+/// (`other_config`).
 fn bounded_reader_at(
     boundary: &Path,
     program: &Path,
     reader: Reader,
     places: &Places,
     snap: &Snapshot,
-    attempt: u32,
+    round_home: &Path,
+    config: Option<&Path>,
 ) -> Result<Command, String> {
     let home = person_home();
     let deny = denied(places, home.as_deref());
     let scratch = snap.dir.join("scratch");
     // Each reader gets a home of its own, made new here: what a first reader left in its home
     // (a link, a pipe) is never opened by makibad for the fallback, nor for a later attempt.
-    let round_home = round_home_of(snap, reader, attempt);
     let mkdir = |d: &Path| std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()));
     mkdir(&scratch)?;
-    std::fs::create_dir(&round_home).map_err(|e| format!("{}: {e}", round_home.display()))?;
+    std::fs::create_dir(round_home).map_err(|e| format!("{}: {e}", round_home.display()))?;
     let form = Form::of(boundary);
     let same_place = |p: &Path| (p.to_path_buf(), p.to_path_buf());
     let ro = |(from, to): (PathBuf, PathBuf)| Mount::ReadOnly { from, to };
@@ -3096,8 +3100,8 @@ fn bounded_reader_at(
     if reader == Reader::Same && settings.exists() {
         plan.push(ro(same_place(&settings)));
     }
-    plan.push(rw(same_place(&round_home)));
-    form.place_logins(reader, home.as_deref(), &round_home, &mut plan)?;
+    plan.push(rw(same_place(round_home)));
+    form.place_logins(reader, home.as_deref(), config, round_home, &mut plan)?;
     let mut c = Command::new(boundary);
     c.current_dir(&snap.tree);
     match form {
@@ -3120,7 +3124,7 @@ fn bounded_reader_at(
             .arg(&snap.tree)
             .arg("--")
             .arg(program)
-            .env("HOME", &round_home)
+            .env("HOME", round_home)
             .env("TMPDIR", &scratch);
             for v in [
                 "CODEX_HOME",
@@ -3137,8 +3141,8 @@ fn bounded_reader_at(
             let profile = match reader {
                 Reader::Same => seatbelt::profile(program, home.as_deref(), &plan)?,
                 Reader::Other => {
-                    let login = OtherLogin::of(home.as_deref()).ok_or("the person has no home")?;
-                    let links = login.links(&round_home);
+                    let login = OtherLogin::of(home.as_deref(), config);
+                    let links = login.ok_or("the person has no home")?.links(round_home);
                     seatbelt::other(boundary, program, &links, home.as_deref(), &plan)?
                 }
             };
@@ -3148,7 +3152,7 @@ fn bounded_reader_at(
                 .env_clear()
                 .envs(seatbelt::environment(
                     std::env::vars_os(),
-                    &round_home,
+                    round_home,
                     &scratch,
                 ));
         }
@@ -3160,18 +3164,18 @@ fn bounded_reader_at(
 const OTHER_AUTH: &str = ".codex/auth.json";
 const OTHER_CONFIG: &str = ".codex/config.toml";
 
-/// The person's own files that the other model's program is given: its login, which it may renew,
-/// and its configuration, read-only.
+/// The files that the other model's program is given: the person's own login, which it may renew,
+/// and the round's copy of their configuration (`other_config`), read-only.
 struct OtherLogin {
     auth: PathBuf,
-    config: PathBuf,
+    config: Option<PathBuf>,
 }
 
 impl OtherLogin {
-    fn of(home: Option<&Path>) -> Option<OtherLogin> {
+    fn of(home: Option<&Path>, config: Option<&Path>) -> Option<OtherLogin> {
         config_dir("CODEX_HOME", home, ".codex").map(|d| OtherLogin {
             auth: d.join("auth.json"),
-            config: d.join("config.toml"),
+            config: config.map(Path::to_path_buf),
         })
     }
 
@@ -3179,8 +3183,8 @@ impl OtherLogin {
     /// configuration only when there is one.
     fn links(&self, round_home: &Path) -> Vec<(PathBuf, PathBuf)> {
         let mut out = vec![(self.auth.clone(), round_home.join(OTHER_AUTH))];
-        if self.config.is_file() {
-            out.push((self.config.clone(), round_home.join(OTHER_CONFIG)));
+        if let Some(config) = &self.config {
+            out.push((config.clone(), round_home.join(OTHER_CONFIG)));
         }
         out
     }
@@ -3205,16 +3209,24 @@ fn one_file_program(found: &Path) -> Result<PathBuf, String> {
     Ok(file)
 }
 
-/// The person's own login files of `reader`, bound into the round's home (bubblewrap).
+/// The person's own login files of `reader`, and codex's configuration `config`, bound into the
+/// round's home (bubblewrap).
 fn bind_logins(
     reader: Reader,
     home: Option<&Path>,
+    config: Option<&Path>,
     round_home: &Path,
     plan: &mut Vec<Mount>,
 ) -> Result<(), String> {
     let logins: Vec<(PathBuf, &str, bool)> = match reader {
-        Reader::Other => OtherLogin::of(home)
-            .map(|l| vec![(l.auth, OTHER_AUTH, true), (l.config, OTHER_CONFIG, false)])
+        Reader::Other => OtherLogin::of(home, config)
+            .map(|l| {
+                let config = l.config.map(|c| (c, OTHER_CONFIG, false));
+                [(l.auth, OTHER_AUTH, true)]
+                    .into_iter()
+                    .chain(config)
+                    .collect()
+            })
             .unwrap_or_default(),
         Reader::Same => config_dir("CLAUDE_CONFIG_DIR", home, ".claude")
             .map(|d| {
@@ -3782,37 +3794,132 @@ fn run_other(
     until: Instant,
     attempt: u32,
 ) -> Result<(Ran, Stream), String> {
-    let mut c = bounded_reader_at(boundary, program, Reader::Other, places, snap, attempt)?;
+    let config = other_config(snap, attempt)?;
+    let start = |home: &Path| {
+        bounded_reader_at(
+            boundary,
+            program,
+            Reader::Other,
+            places,
+            snap,
+            home,
+            config.as_deref(),
+        )
+    };
     // Issue 2649: codex starts by itself a tool server for the apps of the account it is signed in
     // with (`codex_apps`), and takes the account's plugins, which by its documentation can bring
     // tool servers. Both are on by default, and their traffic is not the boundary's to see, so both
     // are turned off here. A codex that does not know a name ends before it asks the model, and the
-    // round falls to the other reader. `mcp_servers={}` takes away no server of the person's own
-    // config.toml: codex lays it over that file, and an empty table changes nothing (Issue 2656).
-    // Measured on codex-cli 0.178.0, Linux (`scripts/probes/codex-outside-tools.py`).
-    c.args([
-        "exec",
-        "--json",
-        "--skip-git-repo-check",
+    // round falls to the other reader. Measured by `scripts/probes/codex-outside-tools.py`; for
+    // which versions and systems is in `docs/threat-model.md`.
+    let mut settings: Vec<String> = [
         "-c",
         Form::of(boundary).other_sandbox(),
         "-c",
         "approval_policy=\"never\"",
         "-c",
-        "mcp_servers={}",
-        "-c",
         "features.apps=false",
         "-c",
         "features.plugins=false",
-        &snap.round_prompt(design, question),
-    ]);
+    ]
+    .map(String::from)
+    .to_vec();
+    if config.is_some() || codex_system_dir().exists() {
+        let mut asked = 0;
+        other_servers_off(&mut settings, |settings| {
+            asked += 1;
+            let mut c = start(&snap.dir.join(format!("home-list-{attempt}-{asked}")))?;
+            c.args(["mcp", "list", "--json"]).args(settings);
+            let left = until.saturating_duration_since(Instant::now());
+            bounded(c, None, left.min(Duration::from_secs(30)))
+        })
+        .map_err(|why| format!("its tool servers are not known to be off: {why}"))?;
+    }
+    let home = round_home_of(snap, Reader::Other, attempt);
+    let mut c = start(&home)?;
+    c.args(["exec", "--json", "--skip-git-repo-check"])
+        .args(&settings)
+        .arg(snap.round_prompt(design, question));
     let ran = bounded(c, None, until.saturating_duration_since(Instant::now()))?;
     let mut read = read_other(&ran.out, &Targets::of(snap, design));
     // Issue 2521: the model of each call is in the session file the run left in its own home
     // (its CODEX_HOME is `<home>/.codex`, a folder the boundary already binds read-write).
-    let home = round_home_of(snap, Reader::Other, attempt).join(".codex");
-    read.usage = crate::agents::codex::exec_usage_in(&ran.out, &home);
+    read.usage = crate::agents::codex::exec_usage_in(&ran.out, &home.join(".codex"));
     Ok((ran, read))
+}
+
+/// codex's configuration for the whole system, which names tool servers as the person's own does.
+/// `MAKIBA_CODEX_SYSTEM_DIR` is for the tests; it decides only whether codex is asked.
+fn codex_system_dir() -> PathBuf {
+    std::env::var_os("MAKIBA_CODEX_SYSTEM_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| "/etc/codex".into(), PathBuf::from)
+}
+
+/// Issue 2656: a copy of the person's codex configuration for the pass `attempt`, in the round's
+/// folder, or `None` when they have none. Every start of the pass is given this copy, so a change
+/// of the live file after codex listed its tool servers does not reach the review.
+fn other_config(snap: &Snapshot, attempt: u32) -> Result<Option<PathBuf>, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(dir) = config_dir("CODEX_HOME", person_home().as_deref(), ".codex") else {
+        return Ok(None);
+    };
+    let live = dir.join("config.toml");
+    let failed = |why: String| {
+        format!("its tool servers are not known to be off: its configuration was not copied: {why}")
+    };
+    match std::fs::metadata(&live) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Err(failed("it is not a file".into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(failed(e.to_string())),
+    }
+    let bytes = std::fs::read(&live).map_err(|e| failed(e.to_string()))?;
+    let copy = snap.dir.join(format!("codex-config-{attempt}.toml"));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&copy)
+        .and_then(|mut f| f.write_all(&bytes))
+        .map_err(|e| failed(e.to_string()))?;
+    Ok(Some(copy))
+}
+
+/// Issue 2656: adds to `settings` what turns off each tool server that codex lists under them, and
+/// asks again: an error unless every server is then off. `list` runs `codex mcp list --json` with
+/// the settings it is given. An empty `mcp_servers={}` would turn nothing off, since codex lays an
+/// argument over the configuration. The list can hold secrets, so no error says anything of it.
+fn other_servers_off(
+    settings: &mut Vec<String>,
+    mut list: impl FnMut(&[String]) -> Result<Ran, String>,
+) -> Result<(), String> {
+    // Each server's name, and whether it is on.
+    let mut servers = |settings: &[String]| -> Result<Vec<(String, bool)>, String> {
+        let ran = list(settings)?;
+        if !ran.ok {
+            return Err("its list of them failed".into());
+        }
+        let server = |s: &Value| Some((s["name"].as_str()?.to_string(), s["enabled"].as_bool()?));
+        serde_json::from_str::<Vec<Value>>(&ran.out)
+            .ok()
+            .and_then(|all| all.iter().map(server).collect())
+            .ok_or_else(|| "its list of them was not understood".into())
+    };
+    let listed = servers(settings)?;
+    if listed.is_empty() {
+        return Ok(());
+    }
+    // A JSON string is a TOML string too; one that TOML reads otherwise leaves its server on.
+    let off: Vec<String> = listed
+        .iter()
+        .map(|(name, _)| format!("{}={{enabled=false}}", json!(name)))
+        .collect();
+    settings.extend(["-c".into(), format!("mcp_servers={{{}}}", off.join(","))]);
+    if servers(settings)?.iter().any(|(_, on)| *on) {
+        return Err("one stayed on".into());
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3827,7 +3934,8 @@ fn run_same(
     attempt: u32,
 ) -> Result<(Ran, Stream), String> {
     let settings = same_settings(places, snap)?;
-    let mut c = bounded_reader_at(boundary, program, Reader::Same, places, snap, attempt)?;
+    let home = round_home_of(snap, Reader::Same, attempt);
+    let mut c = bounded_reader_at(boundary, program, Reader::Same, places, snap, &home, None)?;
     c.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
         .args([
             "-p",

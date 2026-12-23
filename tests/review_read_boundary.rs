@@ -106,6 +106,11 @@ fn root(fake_home: bool) -> &'static Path {
                 ] {
                     std::env::remove_var(v);
                 }
+            } else {
+                // The real codex reads its own configuration.
+                for v in common::CODEX_PLACES {
+                    std::env::remove_var(v);
+                }
             }
         }
         (root, fake_home)
@@ -122,23 +127,24 @@ fn home() -> PathBuf {
 }
 
 /// A stand-in program at `path`: it appends its arguments (one per line, then a line `--`) to
-/// `<path>.args` and its folder to `<path>.cwd`, answers `login status` with `login`, and else
-/// runs `body`.
+/// `<path>.args` and its folder to `<path>.cwd`, answers `login status` with `login` and
+/// `mcp list` with no server (Issue 2656), and else runs `body`.
 fn stand_in(path: &Path, login: i32, body: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" -- >> \"$0.args\"\npwd >> \"$0.cwd\"\nif [ \"$1\" = login ]; then exit {login}; fi\n{body}\n"
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" -- >> \"$0.args\"\npwd >> \"$0.cwd\"\nif [ \"$1\" = login ]; then exit {login}; fi\nif [ \"$1\" = mcp ]; then echo '[]'; exit 0; fi\n{body}\n"
     );
     common::exe::write(path, script);
 }
 
 /// A stand-in boundary at `path`: each call writes its arguments, NUL-separated, to a file
-/// `<path>.argv.<pid>` and then runs what follows the first `--`.
+/// `<path>.argv.<pid>`, keeps a copy of the file it would show as codex's configuration in
+/// `<path>.config.<pid>`, and then runs what follows the first `--`.
 fn recording_boundary(path: &Path) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     common::exe::write(
         path,
-        "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$0.argv.$$\"\nwhile [ $# -gt 0 ]; do a=$1; shift; [ \"$a\" = -- ] && break; done\nexec \"$@\"\n",
+        "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$0.argv.$$\"\nwhile [ $# -gt 0 ]; do\n  case \"$3\" in */.codex/config.toml) [ \"$1\" = --ro-bind ] && cat \"$2\" > \"$0.config.$$\";; esac\n  a=$1; shift; [ \"$a\" = -- ] && break\ndone\nexec \"$@\"\n",
     );
 }
 
@@ -402,8 +408,9 @@ fn assert_hidden(argv: &[String], o: &Org) {
 }
 
 /// The other model's reader runs inside the boundary and sees its round's tree read-only, its
-/// own home of the round and, of the person's home, only its login and configuration: not the
-/// history beside them, though its program lies in the same folder.
+/// own home of the round and, of the person's home, only its login: not the history beside it,
+/// though its program lies in the same folder. Its configuration is a read-only copy of the
+/// person's (Issue 2656). The start that asks it for its tool servers is held to the same.
 #[test]
 fn the_other_reader_runs_inside_the_boundary_and_sees_only_its_round() {
     let mut o = org("rb1", true);
@@ -419,11 +426,37 @@ fn the_other_reader_runs_inside_the_boundary_and_sees_only_its_round() {
     assert_eq!(v["verdict"], "passed", "{v}");
     assert_eq!(v["reader"], "codex", "{v}");
 
-    let started = reader_calls(&boundary);
+    let (asked, started): (Vec<_>, Vec<_>) = reader_calls(&boundary)
+        .into_iter()
+        .partition(|a| command(a).get(1).is_some_and(|c| c == "mcp"));
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let h = home();
+    for argv in asked.iter().chain(&started) {
+        assert_eq!(Path::new(&command(argv)[0]), other.as_path(), "{argv:?}");
+        assert_hidden(argv, &o);
+        assert_eq!(
+            binds_under(argv, &h),
+            BTreeSet::from([(h.join(".codex/auth.json"), true), (other.clone(), false),]),
+            "{argv:?}"
+        );
+        let configs: Vec<bool> = mounts(argv)
+            .into_iter()
+            .filter(|(at, _)| at.ends_with(".codex/config.toml"))
+            .map(|(_, m)| matches!(m, Mount::Bind { rw: false, .. }))
+            .collect();
+        assert_eq!(configs, [true], "one read-only configuration: {argv:?}");
+    }
+    let shown: Vec<String> = std::fs::read_dir(boundary.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().contains("bwrap.config."))
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+    assert_eq!(shown, ["model = \"decoy\"\n"; 2], "the person's own words");
+
     assert_eq!(started.len(), 1, "{started:?}");
     let argv = &started[0];
     let cmd = command(argv);
-    assert_eq!(Path::new(&cmd[0]), other.as_path(), "{argv:?}");
     assert_eq!(cmd.get(1).map(String::as_str), Some("exec"), "{argv:?}");
 
     let cwd = PathBuf::from(lines(&with(&other, "cwd")).last().unwrap());
@@ -435,17 +468,6 @@ fn the_other_reader_runs_inside_the_boundary_and_sees_only_its_round() {
         "{argv:?}"
     );
 
-    assert_hidden(argv, &o);
-    let h = home();
-    assert_eq!(
-        binds_under(argv, &h),
-        BTreeSet::from([
-            (h.join(".codex/auth.json"), true),
-            (h.join(".codex/config.toml"), false),
-            (other.clone(), false),
-        ]),
-        "{argv:?}"
-    );
     let round_home = cwd.parent().unwrap().join("home");
     assert_eq!(
         visible(argv, &round_home),
@@ -541,7 +563,7 @@ fn trying_reader(path: &Path, login: i32, fallback: bool, paths: &[&Path]) {
         "printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"command\":\"cat MAKIBA_REVIEW.diff\",\"exit_code\":0,\"status\":\"completed\"}}'\nprintf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"%s\\\\n%s\"}}\\n' \"$t\" 'FINDINGS: blocker=0 major=0 minor=0'"
     };
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = login ]; then exit {login}; fi\n[ {fallback} = true ] && cat > /dev/null\nr() {{ if cat \"$1\" > /dev/null 2>&1; then echo 0; else echo 1; fi; }}\nt=\"{tries}MAKIBA_REVIEW.diff=$(r MAKIBA_REVIEW.diff)\"\n{event}\n"
+        "#!/bin/sh\nif [ \"$1\" = login ]; then exit {login}; fi\nif [ \"$1\" = mcp ]; then echo '[]'; exit 0; fi\n[ {fallback} = true ] && cat > /dev/null\nr() {{ if cat \"$1\" > /dev/null 2>&1; then echo 0; else echo 1; fi; }}\nt=\"{tries}MAKIBA_REVIEW.diff=$(r MAKIBA_REVIEW.diff)\"\n{event}\n"
     );
     common::exe::write(path, script);
 }
