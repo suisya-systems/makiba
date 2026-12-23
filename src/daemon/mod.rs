@@ -479,7 +479,6 @@ fn serve_until(
     }
     let mut exe_watch = exe::Watch::start(Arc::clone(&stop));
     let mut hooks_program = hooks_program::HooksProgram::of_this_makibad();
-    let mut agent_shell = hooks_program::HooksProgram::of_this_agent_shell(&w);
     // Issue 272: calling the person back; its seams are read now.
     let mut person_call = call::Call::new(dir);
     let base = connect();
@@ -617,6 +616,7 @@ fn serve_until(
     let launch = launch::Launch::new(dir, door_addr)
         .with_priority(launch::WorkerPriority::from_env())
         .with_agent_shell(crate::agents::agent_shell::AgentShell::here());
+    launch.agent_shell_at_start(&w);
     let mut curator = curator::Curator::from_env(dir);
     // `makiba up` asks for the secretary (Issue 43), read once, at start; renewals and relaunches
     // (Issue 46) run whatever it says.
@@ -741,7 +741,7 @@ fn serve_until(
                 eprintln!("makibad: the hooks' program: {e}");
             }
             // Issue 2724: and the program the agents' commands start through, on macOS.
-            if let Some(Err(e)) = agent_shell.as_mut().map(|p| p.pass(&w)) {
+            if let Err(e) = launch.watch_agent_shell(&w) {
                 eprintln!("makibad: the agents' shell: {e}");
             }
         });

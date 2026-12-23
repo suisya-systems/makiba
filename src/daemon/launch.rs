@@ -48,6 +48,7 @@
 //! and fails with the reason when none does. It also fails when its agent's shell commands could not
 //! be started without a connection to `launchd` (Issue 2724, `agents::agent_shell`).
 
+use super::hooks_program::HooksProgram;
 use crate::agents::agent_shell::{self, AgentShell};
 use crate::agents::{self, Agent, AgentLaunch, DoorAccess, Role};
 use crate::base::Terminal;
@@ -210,6 +211,9 @@ pub struct Launch {
     /// The program each launch's shell commands start through (Issue 2724); `None` where they start
     /// as they are, and until `makibad` hands it in.
     agent_shell: Option<AgentShell>,
+    /// The watch over that program's link: one for the launches and for `makibad`'s own look, since
+    /// it keeps what it could not write yet.
+    shell_watch: Option<Mutex<HooksProgram>>,
     /// Launches this process started whose record is not written yet, by spawn id.
     pending: Mutex<BTreeMap<String, Pending>>,
     /// Launches this process failed after the base refused them, by spawn id, with when they
@@ -277,6 +281,7 @@ impl Launch {
             priority: WorkerPriority::default(),
             sandbox: agents::SandboxTrial::here(),
             agent_shell: None,
+            shell_watch: None,
             pending: Mutex::new(BTreeMap::new()),
             failed: Mutex::new(BTreeMap::new()),
         }
@@ -296,8 +301,32 @@ impl Launch {
 
     /// The program the agents' shell commands start through (Issue 2724).
     pub fn with_agent_shell(mut self, shell: Option<AgentShell>) -> Launch {
+        self.shell_watch = shell
+            .as_ref()
+            .map(|s| Mutex::new(HooksProgram::of_shell(s)));
         self.agent_shell = shell;
         self
+    }
+
+    /// `f` of the watch over the agents' shell; nothing where agents have none.
+    fn shell_watch(&self, f: impl FnOnce(&mut HooksProgram) -> Result<()>) -> Result<()> {
+        match &self.shell_watch {
+            Some(watch) => f(&mut watch.lock().unwrap_or_else(|e| e.into_inner())),
+            None => Ok(()),
+        }
+    }
+
+    /// `HooksProgram::at_start` for the agents' shell, once, at `makibad`'s start.
+    pub fn agent_shell_at_start(&self, w: &StateWriter) {
+        let _ = self.shell_watch(|watch| {
+            watch.at_start(w);
+            Ok(())
+        });
+    }
+
+    /// `makibad`'s regular look at the agents' shell.
+    pub fn watch_agent_shell(&self, w: &StateWriter) -> Result<()> {
+        self.shell_watch(|watch| watch.pass(w))
     }
 
     /// The agents' shell of a launch of `agent`. The test agent runs no command through its
@@ -758,11 +787,11 @@ impl Launch {
         if let Some(shell) = self.agent_shell(&*agent) {
             let settings =
                 settings_file(&self.settings, row.task.as_deref(), &row.role, &row.spawn);
-            // A wrong link that agents alive now have used is written down before it is put right.
-            if let Err(e) = super::hooks_program::HooksProgram::of_shell(shell)
-                .look(w, std::time::Instant::now())
-            {
-                return Outcome::Down(e.to_string());
+            // A wrong link that agents alive now may have used is put right by the watch, which
+            // writes it down; `ready` alone would leave no trace of it.
+            if let Err(e) = self.shell_watch(|watch| watch.look(w, std::time::Instant::now())) {
+                eprintln!("makibad: {}: the agents' shell: {e}", row.name());
+                return Outcome::Later;
             }
             if let Err(why) = shell.ready(&settings) {
                 return Outcome::Down(format!(

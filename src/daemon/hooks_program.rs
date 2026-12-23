@@ -95,16 +95,11 @@ impl HooksProgram {
         HooksProgram::new(shell.link().to_path_buf(), own, WAIT).of_agent_shell()
     }
 
-    /// The pass over this organization's agents' shell; `None` where agents have none.
-    pub fn of_this_agent_shell(w: &StateWriter) -> Option<HooksProgram> {
-        Some(HooksProgram::of_shell(&AgentShell::here()?).at_start(w))
-    }
-
     /// At `makibad`'s start: a link that is not there at all is made with no anomaly, for an
     /// earlier `makibad` may never have made it, and nothing runs through a name that is missing.
     /// Whatever else is there is left to the pass, which writes it down: commands may have run
     /// through it with their connection to `launchd`.
-    pub fn at_start(self, w: &StateWriter) -> HooksProgram {
+    pub fn at_start(&self, w: &StateWriter) {
         let gone = std::fs::symlink_metadata(&self.entry)
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
         if gone && runs_for_an_agent(w).unwrap_or(false) && self.put_back().is_ok() {
@@ -113,7 +108,6 @@ impl HooksProgram {
                 self.entry.display()
             );
         }
-        self
     }
 
     /// Whether what is at the entry is what the agents need there.
