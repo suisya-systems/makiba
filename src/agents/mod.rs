@@ -272,6 +272,58 @@ fn write_settings(
     Ok(())
 }
 
+/// A launch's settings while they are prepared (Issue 2548). A run's settings file is the one the
+/// hooks of its earlier worker read at every call, and that worker's terminal may still run while a
+/// relaunch is prepared: so the steps write a file of their own, which no agent is told of, and
+/// `place` puts the finished one at its path once, whole. Dropped without `place`, as when a step
+/// refuses the launch, it leaves the file at that path as it was.
+pub struct SettingsDraft {
+    file: PathBuf,
+    to: PathBuf,
+}
+
+impl SettingsDraft {
+    /// The draft of the settings file `to`: `drafts/<its name>` beside it. makibad alone prepares
+    /// launches, one at a time, so a draft a crash left is written over.
+    pub fn of(to: &Path) -> io::Result<SettingsDraft> {
+        let name = to
+            .file_name()
+            .ok_or_else(|| io::Error::other("a settings file needs a name"))?;
+        let dir = to.with_file_name("drafts");
+        std::fs::create_dir_all(&dir)?;
+        Ok(SettingsDraft {
+            file: dir.join(name),
+            to: to.to_path_buf(),
+        })
+    }
+
+    /// The file the steps write.
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+
+    /// Put the draft in place, its read scope naming the file it becomes. Refused without a read
+    /// scope (`set_read_scope`): such a file would open the home to the hooks that read it.
+    pub fn place(self) -> io::Result<()> {
+        let text = std::fs::read_to_string(&self.file)?;
+        let mut settings: serde_json::Value =
+            serde_json::from_str(&text).map_err(io::Error::other)?;
+        if !settings["env"][read_scope::VAR].is_string() {
+            return Err(io::Error::other("the settings hold no read scope"));
+        }
+        settings["env"][read_scope::VAR] = self.to.display().to_string().into();
+        write_settings(&self.to, &settings, written_on(&self.file, &text))
+    }
+}
+
+impl Drop for SettingsDraft {
+    fn drop(&mut self) {
+        for f in [&self.file, &self.file.with_extension("prepared")] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
 /// That the settings file `path` of a launch of `role` was written on this binary's
 /// `settings.json`, or does not exist. Asked before anything outside this module adds to it.
 pub fn prepared_here(path: &Path, role: Role) -> io::Result<()> {

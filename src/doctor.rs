@@ -271,8 +271,8 @@ fn requirements(r: &mut Report) {
             Problem::Identity { .. } | Problem::IdentityRefused(_) => {}
         }
     }
-    // Not a problem to mend and never "ok": codex does not run in the reader's boundary on macOS
-    // yet, and the Claude reader there needs its token file (Issue 1748).
+    // Not a problem to mend and never "ok": what each reader needs on macOS, codex (Issue 2605) and
+    // the Claude reader (Issue 1748), and where codex was not measured.
     if cfg!(target_os = "macos") {
         r.state("reader_boundary_mac", &[]);
         let brand = run("/usr/sbin/sysctl", &["-n", "machdep.cpu.brand_string"]).ok();

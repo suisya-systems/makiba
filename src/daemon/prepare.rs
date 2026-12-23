@@ -238,8 +238,8 @@ fn named_left_out(
 
 /// The `left_out` of `named` at the secretary's next launch (Issue 2096), by the deny list that
 /// launch writes: its role's, `runtime_denies` of `state_db` and the base's `denies`, the private
-/// places, the doors folder (Issue 2509) and the targets it closes. `None` when the list cannot be
-/// built.
+/// places, the doors folder (Issue 2509), the targets it closes and the account's own folders
+/// (`read_scope::user_folders`, Issue 2618). `None` when the list cannot be built.
 pub(crate) fn secretary_left_out(
     named: &[PathBuf],
     state_db: &Path,
@@ -258,7 +258,8 @@ pub(crate) fn secretary_left_out(
             .display()
             .to_string(),
     );
-    let closed = read_scope::tool_reach(&home).closed;
+    let mut closed = read_scope::tool_reach(&home).closed;
+    closed.extend(read_scope::user_folders().ok()?);
     deny.extend(closed.iter().map(|c| c.display().to_string()));
     let mount = Path::new(read_scope::MOUNT_ROOT);
     Some(named_left_out(named, &deny, &home, mount).1)
@@ -1129,12 +1130,16 @@ impl Prepare {
         } else {
             None
         };
-        let settings_file = super::launch::settings_file(
+        let placed = super::launch::settings_file(
             &self.places.settings,
             l.task.as_deref(),
             &l.role,
             &l.spawn,
         );
+        // Issue 2548: every step below writes the draft; the run's earlier worker, whose terminal
+        // ends only when the launch starts, goes on reading the file it was started with.
+        let draft = agents::SettingsDraft::of(&placed).map_err(|e| e.to_string())?;
+        let settings_file = draft.file().to_path_buf();
         agent
             .write_task_settings(&settings_file, &settings)
             .map_err(|e| e.to_string())?;
@@ -1239,6 +1244,12 @@ impl Prepare {
                 &settings_file,
             )?;
         }
+        // What the launch step adds to every agent (Issues 1999, 2509), so that the file put in
+        // place lacks no read deny; that step adds them again, for a launch an older makibad
+        // prepared.
+        agents::deny_private_places(&settings_file).map_err(|e| e.to_string())?;
+        agents::deny_door_files(&settings_file, &agents::doors_dir(&placed))
+            .map_err(|e| e.to_string())?;
         // Issue 2663: every launch of a program with a limit, whether or not it uses a short root,
         // is closed to what others keep there, and its finished lists are read back.
         if let Some((_, roots)) = &short {
@@ -1248,6 +1259,7 @@ impl Prepare {
                 .ok_or("no home folder is known: the launch's lists are read with it")?;
             check_short_tmp(&settings_file, &home, &tmp, roots)?;
         }
+        draft.place().map_err(|e| e.to_string())?;
         super::crash::hold("settings_ready");
         let n = w
             .write(|| {
@@ -1715,7 +1727,8 @@ impl Prepare {
             .flatten()
             .filter_map(|v| v.as_str().map(String::from))
             .collect();
-        deny.extend(reach.closed.iter().map(|c| c.display().to_string()));
+        let users = read_scope::user_folders()?;
+        deny.extend((reach.closed.iter().chain(&users)).map(|closed| closed.display().to_string()));
         let (named, refused) = named_left_out(named, &deny, &home, mount);
         for left in &refused {
             eprintln!(

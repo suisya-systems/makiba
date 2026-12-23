@@ -9,6 +9,7 @@
 //! No `makibad` runs here: the launch step is driven on the stand-in base, and the ledger of the
 //! report is written with `StateWriter`.
 
+use makiba::agents::{Role, rules_for};
 use makiba::base::stub::Stub;
 use makiba::daemon::launch::Launch;
 use makiba::db::writer::{NewEvent, RunUpsert, StateWriter};
@@ -45,6 +46,12 @@ fn repository_files() -> BTreeMap<String, Vec<u8>> {
         }
     }
     walk(&root.join("skills"), "skills", &mut files);
+    // On macOS a worker is given one more line than the repository's file holds (Issue 2652), and
+    // the version is of what is given.
+    if cfg!(target_os = "macos") {
+        let given = rules_for(Role::Worker, true).unwrap().into_owned();
+        files.insert("roles/worker/rules.md".into(), given.into_bytes());
+    }
     files
 }
 
