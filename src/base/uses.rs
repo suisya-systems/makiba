@@ -129,4 +129,14 @@ pub const USES: &[Use] = &[
             f("holders[].terminals", "integer"),
         ],
     },
+    Use {
+        method: "machine.exec",
+        params: &["argv", "cwd", "timeout"],
+        result: &[
+            f("code", "integer"),
+            f("stdout", "string"),
+            f("timed_out", "boolean"),
+            f("truncated", "boolean"),
+        ],
+    },
 ];

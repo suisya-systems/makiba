@@ -37,6 +37,8 @@ mac_gap_loaded_job	an agent's command can start a job that launchd already holds
 mac_gap_application	whether an agent's command can start an application with open. The one call tried failed, with the application's program said to be missing; no other application was tried.
 mac_gap_gh_keychain	whether an agent can read the GitHub CLI's login in the keychain.
 mac_gap_other_cpu	anything on this Mac's processor, which is not Intel or could not be read.
+mac_agent_shell	Agents' commands on a Mac have no connection to launchd, so some programs fail in them: ssh, git over ssh, and programs that ask the system for the account (seen with Python's pwd, and with node's os.userInfo() and os.homedir() when HOME is not set; others were not tried). This also holds for what you type after ! in the secretary's session. Your own terminal is not changed.
+mac_agent_shell_prefix	Your CLAUDE_CODE_SHELL_PREFIX in {x} is not used for agents: makiba starts their commands through its own program.
 runtime	XDG_RUNTIME_DIR is not set, so makibad cannot start.
 runtime_open	XDG_RUNTIME_DIR is not a folder that only you can read: {x}
 runtime.fix	Set it as section 1 of this page says: {url}
