@@ -478,11 +478,16 @@ fn unread(why: &str) -> DoorError {
     )
 }
 
-/// The HTTP status a failed call of gh names.
+/// The HTTP status of a failed call: gh's own line `gh: <message> (HTTP <status>)`, read at its end
+/// only, since the message can hold anything. None when gh wrote no such line or more than one.
 fn status(e: &GhError) -> Option<u16> {
     let GhError::Failed(f) = e else { return None };
-    let (_, after) = f.stderr.split_once("HTTP ")?;
-    after.get(..3)?.parse().ok()
+    let mut all = f.stderr.lines().filter_map(|l| {
+        let said = l.trim_end().strip_prefix("gh: ")?.strip_suffix(')')?;
+        let (_, code) = said.rsplit_once("(HTTP ")?;
+        code.parse::<u16>().ok()
+    });
+    all.next().filter(|_| all.next().is_none())
 }
 
 fn address(repo: &str, n: i64) -> String {

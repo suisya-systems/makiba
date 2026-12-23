@@ -21,6 +21,8 @@ const SECRET: &str = "quiet-otter-host-77";
 
 const STAND_IN: &str = r##"#!/bin/sh
 case "$*" in
+  *"--method POST"*issues/3/comments*) echo "gh: upstream said HTTP 422 at quiet-otter-host-77 (HTTP 502)" >&2; exit 1 ;;
+  *issues/3) echo '{"number":3,"html_url":"https://github.com/o/p/issues/3","title":"T","state":"open"}' ;;
   *"--method POST"*) echo "gh: broken pipe at quiet-otter-host-77" >&2; exit 1 ;;
   *issues/1) echo '{"number":1,"html_url":"https://github.com/o/p/issues/1","title":"T","state":"open","comments":0,"labels":[],"user":{"login":"someone"},"body":"Seen on quiet-otter-host-77."}' ;;
   *) echo "gh: no file /at/quiet-otter-host-77" >&2; exit 1 ;;
@@ -97,8 +99,21 @@ fn no_private_string_reaches_the_record_by_the_token_or_the_answer() {
     assert_eq!(e.kind, ErrorKind::Unavailable, "{e:?}");
     assert!(e.message.contains("it may have been written"), "{e:?}");
 
+    // A status inside what gh says is not the status of the call: the outcome is not known.
+    let comment = json!({"action": "comment", "number": 3, "body": "Hello."});
+    for _ in 0..2 {
+        let e = ask(&secretary, comment.clone(), "d").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unavailable, "{e:?}");
+        assert!(e.message.contains("it may have been written"), "{e:?}");
+        assert!(!e.message.contains("nothing was written"), "{e:?}");
+    }
+
     let all = rows();
     let states: Vec<&str> = all.iter().map(|r| r.0.as_str()).collect();
-    assert_eq!(states, ["rejected", "done", "failed", "failed"], "{all:?}");
+    assert_eq!(
+        states,
+        ["rejected", "done", "failed", "failed", "failed"],
+        "{all:?}"
+    );
     assert!(!format!("{all:?}").contains(SECRET), "{all:?}");
 }
