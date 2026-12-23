@@ -511,9 +511,12 @@ fn run(secretary: bool) -> Result<(), Failure> {
     if let Some(v) = crate::up::agent_variable() {
         return Err((
             ErrorKind::Denied,
-            format!(
-                "{v} is set: this shell is inside an agent or a terminal of the base. Run `makiba \
-                 base upgrade` from the person's login shell"
+            crate::up::agent_refusal(
+                "makiba base upgrade",
+                format!(
+                    "{v} is set: this shell is inside an agent or a terminal of the base. Run \
+                     `makiba base upgrade` from the person's login shell"
+                ),
             ),
         ));
     }

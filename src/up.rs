@@ -37,9 +37,28 @@ pub(crate) const STARTED: &str = "makibad: started";
 
 /// The variable that shows `up` runs inside an agent or in a terminal of the base, if any.
 pub(crate) fn agent_variable() -> Option<String> {
+    agent_variables().next()
+}
+
+fn agent_variables() -> impl Iterator<Item = String> {
     std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
-        .find(|k| k.starts_with("CLAUDE") || base::TERMINAL_VARS.contains(&k.as_str()))
+        .filter(|k| k.starts_with("CLAUDE") || base::TERMINAL_VARS.contains(&k.as_str()))
+}
+
+/// The one of `agent_variables` a person also exports by hand (Issue 2738).
+const HAND_SET: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+
+/// The words of a verb that refuses for `agent_variable`: `as_inside`, unless `HAND_SET` is the
+/// only sign, so that the shell may well be the person's own. Never a variable's value.
+pub(crate) fn agent_refusal(command: &str, as_inside: String) -> String {
+    if agent_variables().any(|k| k != HAND_SET) {
+        return as_inside;
+    }
+    format!(
+        "{HAND_SET} is set in this shell, and `{command}` does not run with it: unset it (`unset \
+         {HAND_SET}`), or open a new terminal without it, and run `{command}` again"
+    )
 }
 
 /// Claude Code's own variable, if any: this program was started by an agent, wherever it runs.
@@ -633,9 +652,13 @@ pub(crate) fn run(secretary: bool) -> Result<(), Failure> {
     if let Some(v) = agent_variable() {
         return Err((
             ErrorKind::Denied,
-            format!(
-                "{v} is set: this shell is inside an agent or a terminal of the base, and what \
-                 starts the base hands its environment to every terminal. Run `makiba up` from a login shell"
+            agent_refusal(
+                "makiba up",
+                format!(
+                    "{v} is set: this shell is inside an agent or a terminal of the base, and what \
+                     starts the base hands its environment to every terminal. Run `makiba up` from \
+                     a login shell"
+                ),
             ),
         ));
     }
@@ -1607,9 +1630,12 @@ fn operator_key_make() -> Result<(), Failure> {
     if let Some(v) = agent_variable() {
         return Err((
             ErrorKind::Denied,
-            format!(
-                "{v} is set: this shell is inside an agent or a terminal of the base; run it from \
-                 a login shell"
+            agent_refusal(
+                "makiba approval-key --operator",
+                format!(
+                    "{v} is set: this shell is inside an agent or a terminal of the base; run it \
+                     from a login shell"
+                ),
             ),
         ));
     }
@@ -1668,9 +1694,12 @@ fn approval_key_make() -> Result<(), Failure> {
     if let Some(v) = agent_variable() {
         return Err((
             ErrorKind::Denied,
-            format!(
-                "{v} is set: this shell is inside an agent or a terminal of the base; run it from \
-                 a login shell"
+            agent_refusal(
+                "makiba approval-key --make",
+                format!(
+                    "{v} is set: this shell is inside an agent or a terminal of the base; run it \
+                     from a login shell"
+                ),
             ),
         ));
     }
