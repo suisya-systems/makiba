@@ -228,6 +228,8 @@ What the denies of the per-user folders and of `/Volumes` leave to know:
   - Not judged: Objective-C with modules, which fails there with and without the deny. Not tried: a crate with dependencies from the registry.
 - makiba denies `/Volumes` as a whole (#2617), as it denies `/mnt` on Linux. As there, only the reading by shell commands is reopened for a launch's own places, so a launch that must write there is not supported.
 
+Python packages the person installed for themselves (#2744). On macOS `pip install --user` with Apple's `python3` puts them in `~/Library/Python/<version>`. makiba opens each version's `lib` and `bin` there, for reading only, to the launches that read `~/.local/lib` on Linux: a worker whose project shows Python, the curator, and the secretary's shell commands. The rest of `~/Library` stays closed, and a `lib` or `bin` that a link leads elsewhere is not opened. As on Linux, a `lib` is opened whole and not searched, so a file with a credential inside it can be read. Seen on one Intel Mac on 2026-12-23 (agent program 2.1.357, Python 3.9.6): with a worker's settings a test ran with such a pytest, was not run for want of pytest without the two folders, and files beside them were refused. Apple silicon was not measured.
+
 Bearing on no line of the table either: it is not known whether a deny of its own on `/System/Volumes/Data` would work; makiba sets none, since the home was refused by that path without one.
 
 A line is held only when nothing open bears on it:
