@@ -22,6 +22,25 @@ use std::process::{Command, Output};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// The variables that say where the configuration of the person's codex is (Issue 2656).
+pub const CODEX_PLACES: [&str; 2] = ["CODEX_HOME", "MAKIBA_CODEX_SYSTEM_DIR"];
+
+/// Issue 2656: makibad asks a codex that has a configuration for its tool servers, which most
+/// stand-in codexes cannot answer. So no test sees the codex of the machine it runs on, unless it
+/// makes a home of its own and removes `CODEX_PLACES`.
+extern "C" fn apart_from_the_machines_codex() {
+    for v in CODEX_PLACES {
+        // SAFETY: the system calls this before `main`, while the process has one thread.
+        unsafe { std::env::set_var(v, "/nonexistent/makiba-test-codex") };
+    }
+}
+
+/// What the system calls when a test binary starts. The macOS name is from documentation.
+#[used]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+#[cfg_attr(not(target_os = "macos"), unsafe(link_section = ".init_array"))]
+static AT_START: extern "C" fn() = apart_from_the_machines_codex;
+
 /// The line the fixture's terminal prints.
 pub const LINE: &str = "makiba-fixture-line";
 

@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """Which outside tool servers does codex start, and offer its model, with makibad's arguments?
-(Issue 2649.)
+(Issues 2649 and 2656.)
 
 usage: python3 scripts/probes/codex-outside-tools.py [CODEX]     (default: codex on PATH)
 
 It needs no sign-in and calls no model. It makes a scratch folder in the home, removed at the end,
-with a codex home of its own and a made-up sign-in, and stands in for the account's service and the
-model on 127.0.0.1. codex may also try to reach its own hosts by itself; only the made-up sign-in is
-there to send. The person's own codex home is not read. About ten seconds.
+with a codex home of its own and a made-up sign-in, and stands in for the account's service, a tool
+server and the model on 127.0.0.1. codex may also try to reach its own hosts by itself; only the
+made-up sign-in is there to send. The person's own codex home is not read. About 15 seconds.
 
-Two servers wait to be started: `codex_apps`, the account's apps, and `personal`, a server in the
-codex home's config.toml. codex runs with the arguments makibad gave before Issue 2649 (`before`, the
-control), then with the two it gives since (`now`). For each server a line says whether codex started
-it and whether the request to the model named it; `plugins` says whether codex asked the account for
-its plugins. A run in which the model was not asked says nothing about the servers.
+Three servers wait to be started: `codex_apps`, the account's apps, and two in the codex home's
+config.toml: `per.sonal`, started as a command, and `remote`, reached by URL. codex runs with the
+arguments makibad gave before Issue 2649 (`before`, the control), then as makibad starts it now
+(`now`): `codex mcp list --json` is asked for the names, each is turned off by name, and the list is
+asked again. For each server a line says whether codex started it and whether the request to the
+model named it; `plugins` says whether codex asked the account for its plugins. A run in which the
+model was not asked says nothing about the servers.
 """
 import base64
 import http.server
@@ -28,9 +30,10 @@ import threading
 import time
 
 # As in `run_other` of src/daemon/review.rs.
-BEFORE = ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"', "-c", "mcp_servers={}"]
-NOW = BEFORE + ["-c", "features.apps=false", "-c", "features.plugins=false"]
-
+BOUNDS = ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
+BEFORE = BOUNDS + ["-c", "mcp_servers={}"]
+NOW = BOUNDS + ["-c", "features.apps=false", "-c", "features.plugins=false"]
+YES = {True: "yes", False: "no"}
 
 
 def answer(asked, tool):
@@ -54,7 +57,7 @@ def answer(asked, tool):
 
 
 def personal(mark):
-    """The server in config.toml, this script as codex starts it: it leaves `mark`, and offers one tool."""
+    """The command server, this script as codex starts it: it leaves `mark`, and offers one tool."""
     open(mark, "w").close()
     for line in sys.stdin:
         asked = json.loads(line)
@@ -63,7 +66,8 @@ def personal(mark):
 
 
 class Service(http.server.BaseHTTPRequestHandler):
-    """The account's service and the model. `server.seen` holds the paths, `server.asked` the requests."""
+    """The account's service, the server reached by URL and the model. `server.seen` holds the paths,
+    `server.asked` the requests to the model."""
 
     protocol_version = "HTTP/1.1"
 
@@ -85,11 +89,11 @@ class Service(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("content-length") or 0))
         self.server.seen.append(self.path)
-        if self.path.endswith("/ps/mcp"):
+        if self.path.endswith(("/ps/mcp", "/remote/mcp")):
             asked = json.loads(body)
             if "id" not in asked:
                 return self.reply(202, "")
-            return self.reply(200, answer(asked, "account_tool"))
+            return self.reply(200, answer(asked, "a_tool"))
         if self.path.endswith("/responses"):
             self.server.asked.append(body.decode("utf-8", "replace"))
             said = {"type": "message", "role": "assistant", "id": "m", "content": [{"type": "output_text", "text": "done"}]}
@@ -140,35 +144,57 @@ base_url = "{at}/v1"
 wire_api = "responses"
 requires_openai_auth = true
 supports_websockets = false
-[mcp_servers.personal]
+[mcp_servers."per.sonal"]
 command = {json.dumps(sys.executable)}
 args = {json.dumps([os.path.abspath(__file__), "--personal", mark])}
+[mcp_servers.remote]
+url = "{at}/remote/mcp"
 [features]
 enable_request_compression = false
 """)
     env = {k: os.environ[k] for k in ("PATH", "LANG", "TMPDIR") if k in os.environ}
     env.update(HOME=home, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
-    command = [codex, "exec", "--json", "--skip-git-repo-check", *args, "say done"]
+
+    def call(*command):
+        return subprocess.run(
+            [codex, *command], cwd=tree, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60
+        )
+
+    def listed():
+        """The servers codex lists: each name, and whether it is on."""
+        return {s["name"]: s["enabled"] for s in json.loads(call("mcp", "list", "--json", *args).stdout)}
+
     try:
-        done = subprocess.run(command, cwd=tree, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        if name == "now":
+            first = listed()
+            off = ",".join(json.dumps(n) + "={enabled=false}" for n in first)
+            args = [*args, "-c", "mcp_servers={" + off + "}"]
+            print(f"LIST {name}: {first}; started by the list: {YES[os.path.exists(mark)]}; turned off: {listed()}")
+            service.seen.clear()  # The first list asks the server reached by URL how to sign in.
+        done = call("exec", "--json", "--skip-git-repo-check", *args, "say done")
         ended, said = f"exit {done.returncode}", done.stderr
     except subprocess.TimeoutExpired:
         ended, said = "stopped after 60 seconds", ""
+    except (ValueError, KeyError, TypeError):
+        ended, said = "not started", "its list of servers could not be read"
     service.shutdown()
     service.server_close()
     asked = bool(service.asked)
     text = "".join(service.asked)
-    yes = {True: "yes", False: "no"}
-    print(f"RUN {name}: codex {ended}, model asked: {yes[asked]}")
+    print(f"RUN {name}: codex {ended}, model asked: {YES[asked]}")
     if not asked:
         # Only the last line, with the scratch folder's path taken out.
         last = (said.strip().splitlines() or ["nothing"])[-1].replace(scratch, "<scratch>")
         print(f"  codex said: {last[:300]}")
         return False
-    apps = any(p.endswith("/ps/mcp") for p in service.seen)
-    print(f"  codex_apps: started {yes[apps]}, offered {yes['mcp__codex_apps' in text]}")
-    print(f"  personal:   started {yes[os.path.exists(mark)]}, offered {yes['mcp__personal' in text]}")
-    print(f"  plugins:    asked for {yes[any('/ps/plugins/' in p for p in service.seen)]}")
+
+    def line(server, started, offered):
+        print(f"  {server + ':':12}started {YES[started]}, offered {YES[offered in text]}")
+
+    line("codex_apps", any(p.endswith("/ps/mcp") for p in service.seen), "mcp__codex_apps")
+    line("per.sonal", os.path.exists(mark), "mcp__per_sonal")
+    line("remote", any(p.endswith("/remote/mcp") for p in service.seen), "mcp__remote")
+    print(f"  plugins:    asked for {YES[any('/ps/plugins/' in p for p in service.seen)]}")
     return True
 
 
