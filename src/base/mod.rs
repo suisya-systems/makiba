@@ -76,6 +76,13 @@ pub enum CoreEnvironment {
     Carried,
     /// The process `pid` serves the socket, and `gaps` say what it lacks or holds otherwise.
     Lacks { pid: u32, gaps: Vec<String> },
+    /// As `Lacks` by what the system shows of the process, and the core gave no answer that counts
+    /// to what its programs get: `why` (Issue 2737).
+    Unanswered {
+        pid: u32,
+        gaps: Vec<String>,
+        why: String,
+    },
     /// The process `pid` serves the socket, and its environment cannot be read.
     Unreadable { pid: u32, error: String },
     /// The process `pid` serves the socket, and the system showed nothing of its environment
@@ -99,6 +106,16 @@ pub fn lacks_environment(session: &str, pid: u32, gaps: &[String], exe: &str) ->
          with `{run} down --stop-base`, keep herdr-app or whatever started it from starting one \
          again meanwhile, then run `{run} up` again.",
         gaps.join("; ")
+    )
+}
+
+/// The sentence added to `lacks_environment` where the core was asked what its programs get and
+/// gave no answer that counts, `why` (Issue 2737): the gaps are the process's own, then.
+pub fn programs_not_told(why: &str) -> String {
+    format!(
+        "That is what the system shows of the core's process, which for a core that macOS's \
+         launchd started can be launchd's own; asked what its programs get, the core gave no \
+         answer that counts ({why})."
     )
 }
 
@@ -177,7 +194,8 @@ pub fn socket_process_told(by: process::ToldBy) -> Option<&'static str> {
 
 /// The environment of the core listening at `session`'s socket against the one `Base::start`
 /// gives the core. The process is the one the kernel names (`process::peer_pid`); where it names
-/// none (a test endpoint), the one the core names (`server.status`).
+/// none (a test endpoint), the one the core names (`server.status`). Where that process does not
+/// show the environment, the core is asked what its programs get (`or_as_programs_get`).
 pub fn core_environment_of(session: &str, timeout: Duration) -> CoreEnvironment {
     let socket = session_socket(session);
     let pid = socket_server_pid(&socket)
@@ -185,7 +203,30 @@ pub fn core_environment_of(session: &str, timeout: Duration) -> CoreEnvironment 
     let Some(pid) = pid else {
         return CoreEnvironment::NoPid;
     };
-    judge_environment(pid, process::environment(pid))
+    or_as_programs_get(judge_environment(pid, process::environment(pid)), |pid| {
+        herdr::programs_environment(&socket, pid, timeout)
+    })
+}
+
+/// `own`, judged from the core's process, or what the core's programs get where that process lacks
+/// the environment or shows nothing of it (Issue 2737): `ask` asks the core `pid` for it. The
+/// process of a core that macOS's launchd started shows launchd's environment; its programs get
+/// the one the core was handed. The same on every system, whoever started the core. With no answer
+/// that counts, `own` stands.
+pub fn or_as_programs_get(
+    own: CoreEnvironment,
+    ask: impl FnOnce(u32) -> Result<process::Variables, String>,
+) -> CoreEnvironment {
+    let (CoreEnvironment::Lacks { pid, .. } | CoreEnvironment::Withheld { pid }) = own else {
+        return own;
+    };
+    match (ask(pid), own) {
+        (Ok(found), _) => judge_environment(pid, Ok(found)),
+        (Err(why), CoreEnvironment::Lacks { pid, gaps }) => {
+            CoreEnvironment::Unanswered { pid, gaps, why }
+        }
+        (Err(_), own) => own,
+    }
 }
 
 /// What the read `found` of the environment of the core's process `pid` says of it.
