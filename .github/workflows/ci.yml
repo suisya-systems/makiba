@@ -179,9 +179,10 @@ jobs:
           pattern: tests-shard-*
           path: shards
       - name: Verdict over the shards
-        # Green only when every needed job succeeded and the shards' reports show each non-ignored
-        # test run by exactly one of them (tests/test_ci_shards.py). The same text in `tests` and
-        # `real-base`; it is here, not in a script, so that the protection of .github/ covers it.
+        # Green only when every needed job succeeded and the shards' reports name the same targets,
+        # each built by exactly one of them, and show each non-ignored test run by exactly one
+        # (tests/test_ci_shards.py). The same text in `tests` and `real-base`; it is here, not in a
+        # script, so that the protection of .github/ covers it.
         if: github.event_name != 'pull_request' || needs.scope.outputs.test_commit != 'true'
         env:
           RESULTS: tests-shard=${{ needs.tests-shard.result }} tests-py=${{ needs.tests-py.result }}
@@ -198,29 +199,31 @@ jobs:
               if r.partition("=")[2] != "success":
                   bad.append(f"job result {r!r} is not success")
           root = Path(sys.argv[1])
-          folders = sorted({p.parent for n in ("shard", "list.json", "junit.xml") for p in root.rglob(n)})
-          shards, listed, assigned, ran, cases = [], None, collections.Counter(), collections.Counter(), []
+          files = ("shard", "targets", "list.json", "junit.xml")
+          folders = sorted({p.parent for n in files for p in root.rglob(n)})
+          shards, listed, cases = [], None, []
+          built, assigned, ran = collections.Counter(), collections.Counter(), collections.Counter()
           for d in folders:
               try:
                   spec = (d / "shard").read_text().strip()
-                  m = re.fullmatch(r"slice:([0-9]+)/([0-9]+)", spec)
+                  m = re.fullmatch(r"([0-9]+)/([0-9]+)", spec)
                   if not m:
-                      raise ValueError(f"shard is {spec!r}, not slice:K/N")
+                      raise ValueError(f"shard is {spec!r}, not K/N")
+                  targets = (d / "targets").read_text().splitlines()
+                  if not targets or len(set(targets)) != len(targets):
+                      raise ValueError(f"its list of {len(targets)} targets is empty or names one twice")
                   suites = json.loads((d / "list.json").read_text())["rust-suites"]
                   found = list(ET.parse(d / "junit.xml").getroot().iter("testcase"))
-                  tests, mine = {}, collections.Counter()
+                  mine = collections.Counter()
                   for binary, suite in suites.items():
                       if suite["status"] != "listed":
                           bad.append(f"{spec}: {binary} is {suite['status']}, not listed")
                       for name, t in suite["testcases"].items():
-                          tests[binary, name] = t["ignored"]
-                          match = t["filter-match"]
                           if t["ignored"]:
                               continue
-                          if match == {"status": "matches"}:
-                              mine[binary, name] += 1
-                          elif match != {"status": "mismatch", "reason": "partition"}:
-                              bad.append(f"{spec}: {binary} {name} is filtered out: {match}")
+                          mine[binary, name] += 1
+                          if t["filter-match"] != {"status": "matches"}:
+                              bad.append(f"{spec}: {binary} {name} is filtered out: {t['filter-match']}")
               except (OSError, ValueError, KeyError, TypeError, AttributeError, ET.ParseError) as e:
                   bad.append(f"report {d}: {e!r}")
                   continue
@@ -232,17 +235,22 @@ jobs:
                   bad.append(f"{spec}: ran {sum(did.values())} tests, assigned {sum(mine.values())};"
                              f" not run {sorted(mine - did)[:5]}; not assigned {sorted(did - mine)[:5]}")
               if listed is None:
-                  listed = tests
-              elif tests != listed:
-                  bad.append(f"{spec}: its list of tests differs from another shard's")
+                  listed = targets
+              elif targets != listed:
+                  bad.append(f"{spec}: its list of targets differs from another shard's")
               shards.append((int(m[1]), int(m[2])))
+              built += collections.Counter(list(suites))
               assigned += mine
               ran += did
               cases += found
           totals = {n for _, n in shards}
           if len(totals) != 1 or sorted(k for k, _ in shards) != list(range(1, max(totals) + 1)):
               bad.append(f"the reports are not of shards 1 to N, each once: {sorted(shards)}")
-          want = collections.Counter(k for k, ignored in (listed or {}).items() if not ignored)
+          every = collections.Counter(listed or [])
+          if built != every:
+              bad.append(f"not each target built by exactly one shard: missing {sorted(every - built)[:5]};"
+                         f" twice or unknown {sorted(built - every)[:5]}")
+          want = collections.Counter(set(assigned))
           if not want:
               bad.append("no test is listed")
           for what, got in (("assigned to", assigned), ("run by", ran)):
@@ -277,7 +285,7 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: ubuntu-latest
-    # A shard links every test program and filled the runner's disk (Issue 2705). The programs are
+    # A shard that linked every test program filled the runner's disk (Issue 2705). The programs are
     # linked without debug tables, most of their size (a panic still names its file and line, a
     # backtrace only its functions), and cargo keeps no incremental files, which no later build here
     # reads. The builds that tests start inherit both. The dependencies in the cache stay valid.
@@ -315,21 +323,67 @@ jobs:
       - name: Suite
         # rustup installs the toolchain of rust-toolchain.toml on the first cargo call. nextest runs
         # each test in a process of its own across all binaries (#642), with the `ci` profile of
-        # .config/nextest.toml, as real-base-shard, for its JUnit report. This shard runs its slice of the
-        # tests; the list, taken with the same slice, names every test and which are this shard's.
+        # .config/nextest.toml, as real-base-shard, for its JUnit report. This shard builds and runs
+        # only its own targets (#2638): `targets` names every target of the tree, as cargo gives them,
+        # and the list, taken with the same arguments, every test of this shard's.
         # The files of an earlier run (target/ is cached) are removed first. Eight tests at once
         # here, not a local run's one per core, as in real-base (#1593).
         env:
           NEXTEST_TEST_THREADS: "8"
-          PARTITION: slice:${{ matrix.shard }}/${{ strategy.job-total }}
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: |
           dir=target/nextest/ci
-          rm -f "$dir/shard" "$dir/list.json" "$dir/junit.xml"
+          mkdir -p "$dir"
+          rm -f "$dir/shard" "$dir/targets" "$dir/list.json" "$dir/junit.xml"
+          # The deal of the targets, the same text in tests-shard and real-base-shard.
+          # approval_mode_pinned_targets is about a sixth of the suite's test time, so the first shard
+          # has it with the library and the binaries only; the others share the rest by name.
+          cargo metadata --locked --no-deps --format-version 1 > "$dir/metadata.json"
+          python3 -I - "$SHARD" "$dir" <<'EOF'
+          import json, sys
+          from pathlib import Path
+          k, n = map(int, sys.argv[1].split("/"))
+          if not 1 <= k <= n or n < 2:
+              sys.exit(f"shard {k} of {n}: the deal needs two shards or more")
+          folder = Path(sys.argv[2])
+          (package,) = json.loads((folder / "metadata.json").read_text())["packages"]
+          names = {"lib": [], "bin": [], "test": []}
+          for target in package["targets"]:
+              if target["kind"] == ["custom-build"]:
+                  continue
+              kind = " ".join(target["kind"])
+              if kind not in names:
+                  sys.exit(f"target {target['name']} is of kind {kind}, which no shard takes")
+              names[kind].append(target["name"])
+          own = package["name"]
+          targets = [own for _ in names["lib"]] + [f"{own}::bin/{b}" for b in names["bin"]]
+          targets += [f"{own}::{t}" for t in names["test"]]
+          (folder / "targets").write_text("".join(f"{t}\n" for t in sorted(targets)))
+          alone = "approval_mode_pinned_targets"
+          rest = sorted(t for t in names["test"] if t != alone)
+          args = ["--lib", "--bins"] if k == 1 else []
+          for t in [t for t in names["test"] if t == alone] if k == 1 else rest[k - 2::n - 1]:
+              args += ["--test", t]
+          if not args:
+              sys.exit(f"shard {k} of {n} has no target")
+          (folder / "args").write_text("".join(f"{a}\n" for a in args))
+          EOF
+          mapfile -t args < "$dir/args"
+          if [ "${SHARD%%/*}" = 1 ]; then
+            # approval_mode_pinned_targets re-runs other targets, each built by its case one after
+            # another behind cargo's lock. The ones that name its words are built here at once; one
+            # that this grep misses is still built by its case.
+            again=()
+            for f in $(grep -lE 'makibad::run|daemon::run|in_mode' tests/*.rs | xargs -r grep -lE 'MODE_ENV|MAKIBA_MERGE_APPROVAL_MODE'); do
+              f=${f#tests/}; again+=(--test "${f%.rs}")
+            done
+            cargo test --locked --no-run "${args[@]}" "${again[@]}"
+          fi
           # A failed test still leaves the list and the shard, so the verdict can name it.
           status=0
-          cargo nextest run --locked --no-fail-fast --profile ci --partition "$PARTITION" || status=$?
-          cargo nextest list --locked --profile ci --partition "$PARTITION" --message-format json > "$dir/list.json"
-          echo "$PARTITION" > "$dir/shard"
+          cargo nextest run --locked --no-fail-fast --profile ci "${args[@]}" || status=$?
+          cargo nextest list --locked --profile ci "${args[@]}" --message-format json > "$dir/list.json"
+          echo "$SHARD" > "$dir/shard"
           exit "$status"
       - name: Free disk space after the suite
         # Also after a failed suite: the next approach to the limit is seen here (Issue 2705).
@@ -348,6 +402,7 @@ jobs:
           name: tests-shard-${{ matrix.shard }}
           path: |
             target/nextest/ci/shard
+            target/nextest/ci/targets
             target/nextest/ci/list.json
             target/nextest/ci/junit.xml
           if-no-files-found: warn
@@ -407,9 +462,10 @@ jobs:
           pattern: real-base-shard-*
           path: shards
       - name: Verdict over the shards
-        # Green only when every needed job succeeded and the shards' reports show each non-ignored
-        # test run by exactly one of them (tests/test_ci_shards.py). The same text in `tests` and
-        # `real-base`; it is here, not in a script, so that the protection of .github/ covers it.
+        # Green only when every needed job succeeded and the shards' reports name the same targets,
+        # each built by exactly one of them, and show each non-ignored test run by exactly one
+        # (tests/test_ci_shards.py). The same text in `tests` and `real-base`; it is here, not in a
+        # script, so that the protection of .github/ covers it.
         if: github.event_name != 'pull_request' || (needs.scope.outputs.test_commit != 'true' && needs.scope.outputs.real_base != 'reach')
         env:
           RESULTS: real-base-shard=${{ needs.real-base-shard.result }}
@@ -427,29 +483,31 @@ jobs:
               if r.partition("=")[2] != "success":
                   bad.append(f"job result {r!r} is not success")
           root = Path(sys.argv[1])
-          folders = sorted({p.parent for n in ("shard", "list.json", "junit.xml") for p in root.rglob(n)})
-          shards, listed, assigned, ran, cases = [], None, collections.Counter(), collections.Counter(), []
+          files = ("shard", "targets", "list.json", "junit.xml")
+          folders = sorted({p.parent for n in files for p in root.rglob(n)})
+          shards, listed, cases = [], None, []
+          built, assigned, ran = collections.Counter(), collections.Counter(), collections.Counter()
           for d in folders:
               try:
                   spec = (d / "shard").read_text().strip()
-                  m = re.fullmatch(r"slice:([0-9]+)/([0-9]+)", spec)
+                  m = re.fullmatch(r"([0-9]+)/([0-9]+)", spec)
                   if not m:
-                      raise ValueError(f"shard is {spec!r}, not slice:K/N")
+                      raise ValueError(f"shard is {spec!r}, not K/N")
+                  targets = (d / "targets").read_text().splitlines()
+                  if not targets or len(set(targets)) != len(targets):
+                      raise ValueError(f"its list of {len(targets)} targets is empty or names one twice")
                   suites = json.loads((d / "list.json").read_text())["rust-suites"]
                   found = list(ET.parse(d / "junit.xml").getroot().iter("testcase"))
-                  tests, mine = {}, collections.Counter()
+                  mine = collections.Counter()
                   for binary, suite in suites.items():
                       if suite["status"] != "listed":
                           bad.append(f"{spec}: {binary} is {suite['status']}, not listed")
                       for name, t in suite["testcases"].items():
-                          tests[binary, name] = t["ignored"]
-                          match = t["filter-match"]
                           if t["ignored"]:
                               continue
-                          if match == {"status": "matches"}:
-                              mine[binary, name] += 1
-                          elif match != {"status": "mismatch", "reason": "partition"}:
-                              bad.append(f"{spec}: {binary} {name} is filtered out: {match}")
+                          mine[binary, name] += 1
+                          if t["filter-match"] != {"status": "matches"}:
+                              bad.append(f"{spec}: {binary} {name} is filtered out: {t['filter-match']}")
               except (OSError, ValueError, KeyError, TypeError, AttributeError, ET.ParseError) as e:
                   bad.append(f"report {d}: {e!r}")
                   continue
@@ -461,17 +519,22 @@ jobs:
                   bad.append(f"{spec}: ran {sum(did.values())} tests, assigned {sum(mine.values())};"
                              f" not run {sorted(mine - did)[:5]}; not assigned {sorted(did - mine)[:5]}")
               if listed is None:
-                  listed = tests
-              elif tests != listed:
-                  bad.append(f"{spec}: its list of tests differs from another shard's")
+                  listed = targets
+              elif targets != listed:
+                  bad.append(f"{spec}: its list of targets differs from another shard's")
               shards.append((int(m[1]), int(m[2])))
+              built += collections.Counter(list(suites))
               assigned += mine
               ran += did
               cases += found
           totals = {n for _, n in shards}
           if len(totals) != 1 or sorted(k for k, _ in shards) != list(range(1, max(totals) + 1)):
               bad.append(f"the reports are not of shards 1 to N, each once: {sorted(shards)}")
-          want = collections.Counter(k for k, ignored in (listed or {}).items() if not ignored)
+          every = collections.Counter(listed or [])
+          if built != every:
+              bad.append(f"not each target built by exactly one shard: missing {sorted(every - built)[:5]};"
+                         f" twice or unknown {sorted(built - every)[:5]}")
+          want = collections.Counter(set(assigned))
           if not want:
               bad.append("no test is listed")
           for what, got in (("assigned to", assigned), ("run by", ran)):
@@ -539,20 +602,66 @@ jobs:
       - name: Free disk space before the build
         run: df -h
       - name: Suite on the real base
-        # This shard's slice of the suite; that the real base ran is judged by `real-base` from the
-        # reports. The files of an earlier run (target/ is cached) are removed first.
+        # This shard's own targets of the suite, as in tests-shard; that the real base ran is judged by
+        # `real-base` from the reports. The files of an earlier run (target/ is cached) are removed
+        # first.
         env:
-          PARTITION: slice:${{ matrix.shard }}/${{ strategy.job-total }}
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: |
           export HC_BIN="$HOME/.makiba-base/bin/hc"
           "$HC_BIN" --version
           dir=target/nextest/ci
-          rm -f "$dir/shard" "$dir/list.json" "$dir/junit.xml"
+          mkdir -p "$dir"
+          rm -f "$dir/shard" "$dir/targets" "$dir/list.json" "$dir/junit.xml"
+          # The deal of the targets, the same text in tests-shard and real-base-shard.
+          # approval_mode_pinned_targets is about a sixth of the suite's test time, so the first shard
+          # has it with the library and the binaries only; the others share the rest by name.
+          cargo metadata --locked --no-deps --format-version 1 > "$dir/metadata.json"
+          python3 -I - "$SHARD" "$dir" <<'EOF'
+          import json, sys
+          from pathlib import Path
+          k, n = map(int, sys.argv[1].split("/"))
+          if not 1 <= k <= n or n < 2:
+              sys.exit(f"shard {k} of {n}: the deal needs two shards or more")
+          folder = Path(sys.argv[2])
+          (package,) = json.loads((folder / "metadata.json").read_text())["packages"]
+          names = {"lib": [], "bin": [], "test": []}
+          for target in package["targets"]:
+              if target["kind"] == ["custom-build"]:
+                  continue
+              kind = " ".join(target["kind"])
+              if kind not in names:
+                  sys.exit(f"target {target['name']} is of kind {kind}, which no shard takes")
+              names[kind].append(target["name"])
+          own = package["name"]
+          targets = [own for _ in names["lib"]] + [f"{own}::bin/{b}" for b in names["bin"]]
+          targets += [f"{own}::{t}" for t in names["test"]]
+          (folder / "targets").write_text("".join(f"{t}\n" for t in sorted(targets)))
+          alone = "approval_mode_pinned_targets"
+          rest = sorted(t for t in names["test"] if t != alone)
+          args = ["--lib", "--bins"] if k == 1 else []
+          for t in [t for t in names["test"] if t == alone] if k == 1 else rest[k - 2::n - 1]:
+              args += ["--test", t]
+          if not args:
+              sys.exit(f"shard {k} of {n} has no target")
+          (folder / "args").write_text("".join(f"{a}\n" for a in args))
+          EOF
+          mapfile -t args < "$dir/args"
+          if [ "${SHARD%%/*}" = 1 ]; then
+            # approval_mode_pinned_targets re-runs other targets, each built by its case one after
+            # another behind cargo's lock. The ones that name its words are built here at once; one
+            # that this grep misses is still built by its case.
+            again=()
+            for f in $(grep -lE 'makibad::run|daemon::run|in_mode' tests/*.rs | xargs -r grep -lE 'MODE_ENV|MAKIBA_MERGE_APPROVAL_MODE'); do
+              f=${f#tests/}; again+=(--test "${f%.rs}")
+            done
+            cargo test --locked --no-run "${args[@]}" "${again[@]}"
+          fi
           # A failed test still leaves the list and the shard, so the verdict can name it.
           status=0
-          MAKIBA_TEST_REAL_BASE=1 cargo nextest run --locked --profile ci --no-fail-fast --partition "$PARTITION" || status=$?
-          cargo nextest list --locked --profile ci --partition "$PARTITION" --message-format json > "$dir/list.json"
-          echo "$PARTITION" > "$dir/shard"
+          MAKIBA_TEST_REAL_BASE=1 cargo nextest run --locked --profile ci --no-fail-fast "${args[@]}" || status=$?
+          cargo nextest list --locked --profile ci "${args[@]}" --message-format json > "$dir/list.json"
+          echo "$SHARD" > "$dir/shard"
           exit "$status"
       - name: Free disk space after the suite
         # As in tests-shard, also after a failed suite.
@@ -571,6 +680,7 @@ jobs:
           name: real-base-shard-${{ matrix.shard }}
           path: |
             target/nextest/ci/shard
+            target/nextest/ci/targets
             target/nextest/ci/list.json
             target/nextest/ci/junit.xml
           if-no-files-found: warn
