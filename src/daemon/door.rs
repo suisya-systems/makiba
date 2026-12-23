@@ -1440,6 +1440,22 @@ impl Door {
                 "{verb} takes no argument {name:?} at this makibad; nothing was done"
             )));
         }
+        // Issue 2734: only `true` acts; absent or false records a rerun as before.
+        if v == Verb::Pr
+            && let Some(asked) = args.get("failed_jobs")
+        {
+            match (asked.as_bool(), args.get("state").and_then(Value::as_str)) {
+                (Some(true), Some("rerun")) => {
+                    return self.rerun_failed_jobs(w, &actor, &args, idem);
+                }
+                (Some(false), _) => {}
+                _ => {
+                    return Err(usage(
+                        "failed_jobs is true or false, and true only with the state for a rerun; nothing was done",
+                    ));
+                }
+            }
+        }
         if v == Verb::Gate {
             return self.gate(w, &actor, &args, idem);
         }
@@ -1464,22 +1480,6 @@ impl Door {
         }
         if v == Verb::Issue {
             return self.issue(w, &actor, &args, idem);
-        }
-        // Issue 2734: only `true` acts; absent or false records a rerun as before.
-        if v == Verb::Pr
-            && let Some(asked) = args.get("failed_jobs")
-        {
-            match (asked.as_bool(), args.get("state").and_then(Value::as_str)) {
-                (Some(true), Some("rerun")) => {
-                    return self.rerun_failed_jobs(w, &actor, &args, idem);
-                }
-                (Some(false), _) => {}
-                _ => {
-                    return Err(usage(
-                        "failed_jobs is true or false, and true only with the state for a rerun; nothing was done",
-                    ));
-                }
-            }
         }
         // Issue 307: the check before CI reads GitHub and git with the lock released, as the gate.
         let mut base_merge = false;
