@@ -1827,7 +1827,7 @@ fn kept_pull_files(gh: &str, record: &Value, offer: &Offer) -> Result<Vec<PullFi
 }
 
 /// Standard base64, as GitHub's contents API gives a file: line breaks skipped, padding taken.
-fn unbase64(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn unbase64(text: &str) -> Option<Vec<u8>> {
     let mut bits = 0u32;
     let mut n = 0;
     let mut bytes = Vec::new();

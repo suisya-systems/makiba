@@ -381,12 +381,10 @@ impl Org {
             self.branch, self.name
         );
         assert!(said.starts_with(&start), "{said}");
-        let end = format!(
-            "); it will not send it again. Look with gh pr list --head {} --state all, open one \
-             only if none is there, and record it with pr opened and this head.",
-            self.branch
-        );
-        assert!(said.ends_with(&end), "{said}");
+        let end = "); it will not send it again. Look with the tool pull (action list, this \
+                   task), open one with it (action open) only if none is there, and record it \
+                   with pr opened and this head.";
+        assert!(said.ends_with(end), "{said}");
     }
 
     /// The heads recorded for the run, in order.

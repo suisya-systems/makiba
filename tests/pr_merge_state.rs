@@ -411,7 +411,7 @@ fn an_unfollowed_pull_request_is_said_so() {
     let body = org.until_passed_notice(repo, &head);
     assert!(body.contains("(not followed)"), "{body:?}");
     assert!(
-        body.contains("gh pr view 5 --repo o/unfollowed --json mergeStateStatus"),
+        body.contains("the tool pull (action view, repo o/unfollowed, pr 5)"),
         "{body:?}"
     );
     // The notice is not built from a state read: the stand-in answers BEHIND, and a read would

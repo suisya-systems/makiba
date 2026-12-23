@@ -278,7 +278,23 @@ fn requirements(r: &mut Report) {
         let brand = run("/usr/sbin/sysctl", &["-n", "machdep.cpu.brand_string"]).ok();
         let lines = mac_sandbox(&r.words, mac_cpu(brand.as_deref()));
         r.state.extend(lines);
+        let config = var("CLAUDE_CONFIG_DIR").or_else(|| Some(var("HOME")?.join(".claude")));
+        let file = config.map(|c| c.join("settings.json"));
+        let env = std::env::var_os(crate::agents::agent_shell::PREFIX);
+        let places = crate::agents::agent_shell::passed_over(env.as_deref(), file.as_slice());
+        let lines = mac_agent_shell(&r.words, &places);
+        r.state.extend(lines);
     }
+}
+
+/// What agents' commands on a Mac do without since they start with no connection to `launchd`
+/// (Issue 2724), and each of `places` where a prefix of the person's own is passed over.
+pub fn mac_agent_shell(words: &Words, places: &[String]) -> Vec<String> {
+    let mut out = vec![words.get("mac_agent_shell")];
+    for place in places {
+        out.push(words.fill("mac_agent_shell_prefix", &[("x", place.clone())]));
+    }
+    out
 }
 
 /// The processor of this Mac by `brand`, what `sysctl` answered (`None`: it did not): the one

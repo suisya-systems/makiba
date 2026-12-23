@@ -1217,20 +1217,25 @@ fn close_line(body: &str) -> bool {
     body.lines().any(|l| re.is_match(l.trim()))
 }
 
+/// Step S-26 for a pull request's body as plain text: what the hook asks of a gh line and the
+/// door's verb `pull` of its own arguments (Issue 2733).
+pub(crate) fn pull_body_rules(body: &str) -> Result<(), Broken> {
+    if close_line(body) {
+        return Ok(());
+    }
+    Err(form(
+        "Closes #N",
+        format!(
+            "a pull request's body holds a line of its own `Closes #N`, or `Part of #N` with what is left ({PR_SKILL})"
+        ),
+    ))
+}
+
 fn pr_rules(t: &GhText) -> Result<(), Broken> {
-    let close = || {
-        form(
-            "Closes #N",
-            format!(
-                "a pull request's body holds a line of its own `Closes #N`, or `Part of #N` with what is left ({PR_SKILL})"
-            ),
-        )
-    };
     match &t.body {
-        Field::Text(b) if close_line(b) => {}
-        Field::Text(_) => return Err(close()),
+        Field::Text(b) => pull_body_rules(b)?,
         Field::Unreadable(why) => return Err(form("--body-file", why.clone())),
-        Field::Absent if t.verb == Verb::PrCreate => return Err(close()),
+        Field::Absent if t.verb == Verb::PrCreate => pull_body_rules("")?,
         Field::Absent => {}
     }
     match &t.title {

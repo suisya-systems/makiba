@@ -644,6 +644,8 @@ pub struct Prepare {
     /// Issue 2050: the machine's strings that pass puts in every write of the list, derived at
     /// makibad's start; `None` until it is told.
     list_machine: std::sync::Mutex<Option<Vec<crate::hooks::private_strings::Known>>>,
+    /// Whether the settings are written for macOS, where they name the agents' shell (Issue 2724).
+    macos: bool,
 }
 
 struct Launch {
@@ -670,7 +672,14 @@ impl Prepare {
             denies,
             list_written: std::sync::Mutex::new(Ok(())),
             list_machine: std::sync::Mutex::new(None),
+            macos: cfg!(target_os = "macos"),
         }
+    }
+
+    /// `macos` in place of this system's own answer, for a test (Issue 2724).
+    pub fn for_macos(mut self, macos: bool) -> Prepare {
+        self.macos = macos;
+        self
     }
 
     /// Issue 2050: the machine's strings makibad's pass writes into the list, as derived at its
@@ -1250,6 +1259,13 @@ impl Prepare {
         agents::deny_private_places(&settings_file).map_err(|e| e.to_string())?;
         agents::deny_door_files(&settings_file, &agents::doors_dir(&placed))
             .map_err(|e| e.to_string())?;
+        // Issue 2724: on macOS every shell command starts through the agents' shell; the launch
+        // step makes its link. For the test agent too: the sandbox's probe reads what is prepared
+        // for it.
+        if self.macos {
+            agents::agent_shell::set(&settings_file, &agents::agent_shell::link())
+                .map_err(|e| e.to_string())?;
+        }
         // Issue 2663: every launch of a program with a limit, whether or not it uses a short root,
         // is closed to what others keep there, and its finished lists are read back.
         if let Some((_, roots)) = &short {
