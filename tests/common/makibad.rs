@@ -22,10 +22,21 @@
 //!   which a worker's sandbox may not make. A test that names a short root itself wins.
 //!
 //! The check lives here, in the tests; `makibad` resolves the folder as before.
+//!
+//! No start through this module uses the share folder of the makiba installed on the machine
+//! (Issue 2759), where `makibad` would write its rules and repoint the links agents' hooks and
+//! commands start through. Installed is `.local/share/makiba` under this user's home by the
+//! password database. Where the database does not answer (macOS, in an agent's command), the home
+//! is `HOME` as it was at the first use. A start that would resolve there, from the test's
+//! environment (in process) or from the command's (the binary), has `MAKIBA_SHARE_DIR` taken away,
+//! then `XDG_DATA_HOME`, and gets a folder of the test process's own if it still leads there.
+//! A folder the test names that is another one stays. A makiba installed elsewhere, by
+//! `MAKIBA_SHARE_DIR` or `XDG_DATA_HOME`, is not recognized.
 
 use makiba::base::Base;
 use makiba::daemon::delivery::Delivery;
-use std::ffi::OsStr;
+use std::ffi::{CStr, OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::AtomicBool;
@@ -99,6 +110,108 @@ extern "C" fn remove_short_root() {
     }
 }
 
+/// The variables `makibad` resolves the share folder from, besides `HOME`.
+const SHARE_ENV: &str = "MAKIBA_SHARE_DIR";
+const DATA_ENV: &str = "XDG_DATA_HOME";
+
+/// The home of this user by the password database, not by `HOME`.
+fn passwd_home() -> Option<PathBuf> {
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: `passwd` is plain data, filled by the call.
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    // SAFETY: the buffer outlives the reading of `pw_dir`, and its length is given.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            &mut pw,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut found,
+        )
+    };
+    if rc != 0 || found.is_null() || pw.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: a found entry has its home folder, a string in `buf`.
+    let dir = unsafe { CStr::from_ptr(pw.pw_dir) };
+    (!dir.to_bytes().is_empty()).then(|| OsStr::from_bytes(dir.to_bytes()).into())
+}
+
+/// The share folder of the installed makiba, asked once.
+fn installed_share() -> &'static Path {
+    static INSTALLED: OnceLock<PathBuf> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        passwd_home()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .unwrap_or_default()
+            .join(".local/share/makiba")
+    })
+}
+
+/// This process's share folder, `<target tmp>/makiba-share-<pid>`.
+fn own_share() -> PathBuf {
+    let base = option_env!("CARGO_TARGET_TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(format!("makiba-share-{}", std::process::id()))
+}
+
+/// Give a start whose variables `var` reads another share folder where it would use the installed
+/// one: the variables to change, each with its new value or `None` to take it away.
+fn apart(var: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, Option<OsString>)> {
+    let read = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let (mut share, mut data, home) = (read(SHARE_ENV), read(DATA_ENV), read("HOME"));
+    // As `makiba::cli::share_dir` resolves it.
+    let installed = |share: &Option<PathBuf>, data: &Option<PathBuf>| {
+        let dir = share.clone().unwrap_or_else(|| {
+            data.clone()
+                .or_else(|| home.as_ref().map(|h| h.join(".local/share")))
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("makiba")
+        });
+        let dir = std::path::absolute(&dir).unwrap_or(dir);
+        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        real(&dir) == real(installed_share())
+    };
+    let own = own_share();
+    let mut changes = Vec::new();
+    // The own folder counts too, so that a `HOME` the test sets after a start is followed.
+    if share.as_ref() == Some(&own) || installed(&share, &data) {
+        if share.take().is_some() {
+            changes.push((SHARE_ENV, None));
+        }
+        if data.is_some() && installed(&share, &data) {
+            data = None;
+            changes.push((DATA_ENV, None));
+        }
+        if installed(&share, &data) {
+            std::fs::create_dir_all(&own).expect("make the test process's share folder");
+            changes.retain(|(name, _)| *name != SHARE_ENV);
+            changes.push((SHARE_ENV, Some(own.into_os_string())));
+        }
+    }
+    changes
+}
+
+/// `apart`, for this process's environment, where a daemon in process reads it.
+fn keep_process_apart() {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _held = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    for (name, value) in apart(|name| std::env::var_os(name)) {
+        if std::env::var_os(name) == value {
+            continue;
+        }
+        // SAFETY: as in `use_knowledge`: the caller holds its environment lock.
+        unsafe {
+            match value {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+}
+
 /// Holds `MAKIBA_KNOWLEDGE_DIR` on a folder of the test's own until dropped, then puts back the
 /// process's folder. One at a time: hold the lock that serializes the test's environment.
 #[must_use = "the folder is the knowledge folder only while this is held"]
@@ -142,7 +255,7 @@ impl Drop for Knowledge {
 }
 
 /// Panic with `MISSING` unless `MAKIBA_KNOWLEDGE_DIR` is the folder this module set: the held
-/// one, or else the process's.
+/// one, or else the process's. Then keep the share folder apart from the installed one.
 pub fn check_env() {
     let process = process_knowledge();
     let want = ACTIVE
@@ -154,6 +267,7 @@ pub fn check_env() {
         Some(v) if !v.is_empty() && Path::new(&v) == want => {}
         _ => panic!("{MISSING}"),
     }
+    keep_process_apart();
 }
 
 /// `makiba::daemon::run` with the knowledge folder checked first.
@@ -202,7 +316,10 @@ pub fn up(root: &Path) -> Makibad {
 
 /// A command that starts `makibad`. It runs only through `spawn`, `output` or `status`, each of
 /// which checks the knowledge variable first.
-pub struct Makibad(Command);
+pub struct Makibad(Command, /* its environment was cleared */ bool);
+
+/// Put on a command while `with` runs, to see that the closure cleared its environment.
+const NOT_CLEARED: &str = "MAKIBA_TEST_NOT_CLEARED";
 
 impl Makibad {
     fn new(root: &Path, verb: &str) -> Makibad {
@@ -210,7 +327,7 @@ impl Makibad {
         c.arg(verb)
             .env(KNOWLEDGE_ENV, knowledge(root))
             .env_remove(MODE_ENV);
-        Makibad(c)
+        Makibad(c, false)
     }
 
     pub fn arg<S: AsRef<OsStr>>(&mut self, a: S) -> &mut Self {
@@ -250,6 +367,7 @@ impl Makibad {
     /// Clears everything, the knowledge variable too: set it again before the command runs.
     pub fn env_clear(&mut self) -> &mut Self {
         self.0.env_clear();
+        self.1 = true;
         self
     }
 
@@ -275,7 +393,10 @@ impl Makibad {
 
     /// For a test's own helper that sets up a `Command` (environment, folders); not for running it.
     pub fn with(&mut self, f: impl FnOnce(&mut Command)) -> &mut Self {
+        self.0.env(NOT_CLEARED, "1");
         f(&mut self.0);
+        self.1 |= !self.0.get_envs().any(|(k, _)| k == NOT_CLEARED);
+        self.0.env_remove(NOT_CLEARED);
         self
     }
 
@@ -290,10 +411,21 @@ impl Makibad {
         }
     }
 
-    /// `check`, then the process's short root where the test named none: here, so that an
-    /// `env_clear` does not lose it.
+    /// `check`, then the share folder kept apart from the installed one, then the process's short
+    /// root where the test named none: here, so that an `env_clear` does not lose it.
     fn ready(&mut self) -> &mut Command {
         self.check();
+        let changes = apart(|name| match self.0.get_envs().find(|(k, _)| *k == name) {
+            Some((_, v)) => v.map(OsStr::to_os_string),
+            None if self.1 => None,
+            None => std::env::var_os(name),
+        });
+        for (name, value) in changes {
+            match value {
+                Some(v) => self.0.env(name, v),
+                None => self.0.env_remove(name),
+            };
+        }
         if !self.0.get_envs().any(|(k, _)| k == SHORT_TMP_ENV) {
             self.0.env(SHORT_TMP_ENV, short_tmp_root());
         }
