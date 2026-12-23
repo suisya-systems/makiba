@@ -183,6 +183,7 @@ The move is right when all three say `same`, except that the tokens of the last 
 Do not run `makiba up` on the new machine with the trial's data. Delete the files and the trial's folder, on the new machine:
 
 ```sh
+cd "$HOME"
 rm -rf "$HOME/makiba-move"
 rm -rf "$HOME/makiba-trial"
 ```
@@ -190,15 +191,18 @@ rm -rf "$HOME/makiba-trial"
 and on the old machine, before it runs again:
 
 ```sh
+cd "$HOME"
 rm -rf "$HOME/makiba-move"
 makiba up
 ```
+
+The `cd` matters: your shell stands in `makiba-move` after the steps above, and programs started from a deleted folder can fail.
 
 Then resume your ranges (`makiba range resume <id>`). The trial ends here.
 
 ## 5. Start on the new machine
 
-1. Delete the folder `makiba-move` on both machines (`rm -rf "$HOME/makiba-move"`). An agent's file tools are not denied a copy they are not told of.
+1. Delete the folder `makiba-move` on both machines (`cd "$HOME" && rm -rf "$HOME/makiba-move"`). An agent's file tools are not denied a copy they are not told of.
 2. **Never run `makiba up` on the old machine again.** Nothing stops you: two makibas would act on the same repositories. Remove the old approval line from `.github/acceptance-approvers` when you are sure.
 3. Put the knowledge folder, the goal ledgers and the secretary's memory in their places.
 4. Run `makiba up`.
