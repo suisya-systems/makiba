@@ -41,10 +41,11 @@ What was seen to work, in separate runs, with a throwaway private Python reposit
 - With still later code, the secretary read the log of a failed job and of a passed one and searched in a log, and a repository that is not registered was refused.
 - The secretary had a pull request's failed jobs rerun, and the notice of the new result came back with an excerpt of the log. It corrected a pull request's body, and the text stayed after a later push. The notice of a failed CI held the failed step and the line of the cause.
 - That code was installed with cargo over an earlier build, and makiba was started again with `makiba down --secretary --stop-base` and `makiba up`.
+- A whole landing, with makiba built from 41f0fb4c (before this release, not the release itself): `makibad` asked for the merge, the person approved it with `makiba merge approve`, `makibad` landed it by squash, the Issue closed and the task completed.
 
 Not tried on a Mac:
 
-- The landing of a pull request, a review by the Claude reader in such a run, and sleep and wake.
+- A review by the Claude reader in such a run, and sleep and wake.
 - Opening a pull request by the secretary is not confirmed: the one call, made in the same turn as the push, was refused by GitHub. `makibad` usually opens it itself, and did then.
 - The install line, and the update from 0.8.0 to this release.
 

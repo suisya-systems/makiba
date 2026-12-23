@@ -1,6 +1,6 @@
 # Start on your own repository
 
-This page takes you from nothing to makiba working on a GitHub repository of yours: install, first launch, preparing the repository, its goals, your first request, and what you will be asked. It is written for makiba 0.8.0. Words in angle brackets are yours to fill in: `<OWNER/NAME>` is your repository, `<slug>` the short name makiba gives it.
+This page takes you from nothing to makiba working on a GitHub repository of yours: install, first launch, preparing the repository, its goals, your first request, and what you will be asked. It is written for makiba 0.8.1. Words in angle brackets are yours to fill in: `<OWNER/NAME>` is your repository, `<slug>` the short name makiba gives it.
 
 Type every command in your own login shell, not inside Claude Code: `makiba up`, `makiba down` and `makiba base upgrade` refuse to run when a `CLAUDE*` variable or a base terminal's `HC_*` variable is set.
 
@@ -13,7 +13,7 @@ Type every command in your own login shell, not inside Claude Code: `makiba up`,
 
 `makiba up` checks the rest of what makiba needs on this machine and prints one list of what is missing, each with the line that installs or mends it here. For `gh` on Debian and Ubuntu, whose own packages are too old to log in, that line adds GitHub's apt repository and its signing key to this machine; `gh` older than 2.87 is listed with the same line.
 
-Some `gh` refuse to print the log of a CI job, because it holds colour codes: `the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway`. This was seen with `gh` 2.108.0 on a Mac on 2026-12-23; `gh` 2.96.0 on Linux read the same log. Releases of makiba newer than 0.8.0 read the log with both. With such a `gh`, makiba 0.8.0 says in its notice of a failed CI that the job's log could not be read, and does not land a change whose acceptance check failed on your signed approval.
+Some `gh` refuse to print the log of a CI job, because it holds colour codes: `the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway`. This was seen with `gh` 2.108.0 on a Mac on 2026-12-23; `gh` 2.96.0 on Linux read the same log. makiba 0.8.1 or newer reads the log with both. With such a `gh`, makiba 0.8.0 says in its notice of a failed CI that the job's log could not be read, and does not land a change whose acceptance check failed on your signed approval.
 
 `makiba up` also needs `XDG_RUNTIME_DIR`, a folder only you can read, for its sockets. macOS sets none, and some Linux logins set none. Where it is not set, `makiba up` asks once whether to make `~/.makiba-run` and add these two lines to your login profile (`~/.zprofile` for zsh); after a yes, open a new terminal and run `makiba up` again. To do it yourself, add them:
 
@@ -24,7 +24,7 @@ mkdir -p -m 700 "$XDG_RUNTIME_DIR"
 
 ### On a Mac, before section 2
 
-These steps were written from documentation and from makiba's code; section 10 says what has been tried on a Mac. On a Mac this page needs makiba 0.8.0 or newer: the releases before it do not hold the work for macOS. Only 0.8.0 or newer has a second reader there (section 5), says in `makiba up` and `makiba doctor` that the Command Line Tools or Homebrew are missing, and has git's own hook refuse a worker's commit that skips the hooks.
+These steps were written from documentation and from makiba's code; section 10 says what has been tried on a Mac. On a Mac this page needs makiba 0.8.1 or newer: in 0.8.0 the secretary's GitHub steps fail there, and the releases before it do not hold the work for macOS. Only 0.8.0 or newer has a second reader there (section 5), says in `makiba up` and `makiba doctor` that the Command Line Tools or Homebrew are missing, and has git's own hook refuse a worker's commit that skips the hooks.
 
 1. Work in a terminal on the Mac itself, not over SSH: Claude Code keeps its login in your login keychain, which an SSH session may not be able to use.
 2. Install Apple's Command Line Tools, and wait until their installer has finished: `xcode-select --install`. Until then `git` and `python3` in `/usr/bin` only start that installer, and the install line below needs `python3` for the base.
@@ -36,9 +36,8 @@ These steps were written from documentation and from makiba's code; section 10 s
    ```
 
 5. Keep your repositories and makiba's folders on the Mac's own disk. The agents are denied `/Volumes`, where macOS mounts other disks, so they cannot work on a repository there (read from the code, not tried).
-6. With makiba 0.8.0, start it with `SSH_CONNECTION=local makiba up` instead of `makiba up` in section 3. Typed on the desktop, a plain `makiba up` of 0.8.0 stops at "does not carry the environment", although nothing is wrong with your set-up (Issue 2737). Releases newer than 0.8.0 do not need the variable. It makes the base start as it does over SSH. By the base's release notes, the agents' terminals may then end when you quit the terminal application, so leave that open; nobody has tried this yet.
-7. Know what the agents' commands cannot do on a Mac. In a makiba newer than 0.8.0 they have no connection to `launchd`, so that they cannot start a job outside their sandbox. The price is that some programs fail in them: `ssh`, git over ssh, and programs that ask the system for the account, such as Python's `pwd` and node's `os.userInfo()`. This also holds for what you type after `!` in the secretary's session; your own terminal is not changed. If you set `CLAUDE_CODE_SHELL_PREFIX` for Claude Code yourself, the agents do not use it, and `makiba doctor` says so; where your organization's managed settings set it, the agents do not start.
-8. For a Python repository, install pytest for yourself with `python3 -m pip install --user pytest`. In a makiba newer than 0.8.0 the workers may read what Apple's `python3` installs that way (the `lib` and `bin` folders in `~/Library/Python/<version>`), and `makibad` judges a declared test before a push with the same pytest.
+6. Know what the agents' commands cannot do on a Mac. In makiba 0.8.1 or newer they have no connection to `launchd`, so that they cannot start a job outside their sandbox. The price is that some programs fail in them: `ssh`, git over ssh, and programs that ask the system for the account, such as Python's `pwd` and node's `os.userInfo()`. This also holds for what you type after `!` in the secretary's session; your own terminal is not changed. If you set `CLAUDE_CODE_SHELL_PREFIX` for Claude Code yourself, the agents do not use it, and `makiba doctor` says so; where your organization's managed settings set it, the agents do not start.
+7. For a Python repository, install pytest for yourself with `python3 -m pip install --user pytest`. In makiba 0.8.1 or newer the workers may read what Apple's `python3` installs that way (the `lib` and `bin` folders in `~/Library/Python/<version>`), and `makibad` judges a declared test before a push with the same pytest.
 
 ## 2. Install makiba and its base
 
@@ -269,7 +268,8 @@ This page has not yet been followed from its start to a landed change on any Mac
 
 - the sandbox of the second reader, and one review by the real reader with a token (no landing);
 - what the sandbox of a worker, of the secretary and of the curator refuses there ([scripts/probes/README.md](../scripts/probes/README.md));
-- `makiba up` of the release 0.8.0: refused when typed on the desktop, and started with `SSH_CONNECTION=local` before it (Issue 2737).
+- `makiba up` of the release 0.8.0: refused when typed on the desktop, and started with `SSH_CONNECTION=local` before it (Issue 2737);
+- the landing of a pull request in a throwaway private repository, with makiba built from 41f0fb4c, before the release 0.8.1 and not that release: `makibad` asked for the merge, the person approved it with `makiba merge approve`, `makibad` landed it by squash, the Issue closed and the task completed (Issue 2534).
 
 There the GitHub CLI cannot check GitHub's certificate inside the sandbox of an agent (`x509: OSStatus -26276`), while makibad, which runs outside it, can. So the secretary reads and writes Issues and pull requests, reruns failed jobs and reads the log of a CI job through makibad. On Apple silicon this was not tried.
 
@@ -283,6 +283,7 @@ There the GitHub CLI cannot check GitHub's certificate inside the sandbox of an 
 - the base for `macos-aarch64` on a real Mac;
 - the second reader in its sandbox;
 - a signed-in agent in its sandbox;
+- a task from request to landing;
 - the screen in herdr-app.
 
-**Untried on both:** the install line of section 2 on a Mac, `makiba up` on the desktop without that variable in a release that does not need it, `makiba down`, a task from request to landing, and the screen.
+**Untried on both:** the install line of section 2 on a Mac, `makiba up` on the desktop with a release of 0.8.1 or newer, `makiba down`, and the screen.
