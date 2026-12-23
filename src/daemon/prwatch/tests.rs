@@ -3417,3 +3417,236 @@ fn the_end_of_a_wait_is_judged_again_only_once_released() {
     register(&w, "fix_pushed", "t10", "o/p", 16, &head).unwrap();
     assert!(released(&w), "the same head recorded again");
 }
+
+/// Issue 2689: the place of a pull request under a merge hold, read from the ledger alone. What
+/// makibad then tells is in `tests/queue_merge_hold_2689.rs`.
+mod merge_holds {
+    use super::*;
+
+    struct Scene {
+        _dir: tempfile::TempDir,
+        w: StateWriter,
+        repos: PathBuf,
+    }
+
+    impl Scene {
+        /// Pull requests 4 (task `u`) and 5 (task `t`), CI passed, neither judged yet.
+        fn new() -> Scene {
+            let dir = tempfile::tempdir().unwrap();
+            let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+            let repos = dir.path().join("repos");
+            std::fs::create_dir_all(repos.join("p/.git")).unwrap();
+            let s = Scene {
+                _dir: dir,
+                w,
+                repos,
+            };
+            for (task, pr) in [("u", 4), ("t", 5)] {
+                s.w.upsert_run(&crate::db::writer::RunUpsert {
+                    task_id: task,
+                    project_slug: "p",
+                    status: Some("review"),
+                    ..Default::default()
+                })
+                .unwrap();
+                register(&s.w, "pr_opened", task, "o/r", pr, &head(pr)).unwrap();
+                s.event(task, "ci_completed", json!({"status": "passed"}));
+            }
+            s
+        }
+
+        fn event(&self, task: &str, kind: &str, mut payload: Value) -> i64 {
+            let pr = if task == "u" { 4 } else { 5 };
+            payload["repo"] = json!("o/r");
+            payload["pr"] = json!(pr);
+            payload["head_oid"] = json!(head(pr));
+            write_event(&self.w, kind, "makibad", Some(task), &payload).unwrap()
+        }
+
+        fn ready(&self, task: &str) -> i64 {
+            self.event(task, "queue_readiness", json!({"verdict": "ready"}))
+        }
+
+        fn hold(&self, task: &str) {
+            self.event(task, "merge_held", json!({"keep": true, "reason": "wait"}));
+        }
+
+        fn lift(&self, task: &str) {
+            self.event(task, "merge_hold_lifted", json!({}));
+        }
+
+        /// A merge request of the pull request goes on: it is taken as in the merge queue.
+        fn queue(&self, task: &str) {
+            let at = head(if task == "u" { 4 } else { 5 });
+            self.event(task, "merge_attempted", json!({"head": at}));
+        }
+
+        fn candidate(&self, task: &str) -> ReadyCand {
+            ready_candidates(self.w.conn(), &self.repos, Some(task))
+                .unwrap()
+                .remove(0)
+        }
+
+        fn peers(&self, task: &str) -> Vec<i64> {
+            self.candidate(task).peers.iter().map(|p| p.pr).collect()
+        }
+
+        /// Whether pull request 4 still counts as told ready: for its reader, and for makibad's
+        /// own merge request.
+        fn counts(&self) -> (bool, bool) {
+            let asks = crate::daemon::auto_merge::waiting(self.w.conn(), "o/r", 4, &head(4), None);
+            (self.candidate("u").ready.is_some(), asks.unwrap().is_some())
+        }
+    }
+
+    fn head(pr: i64) -> String {
+        pr.to_string().repeat(40)
+    }
+
+    #[test]
+    fn the_order_follows_the_merge_holds() {
+        let s = Scene::new();
+        s.ready("u");
+        s.ready("t");
+        assert_eq!((s.peers("u"), s.peers("t")), (vec![], vec![4]), "no hold");
+        s.hold("u");
+        assert_eq!((s.peers("u"), s.peers("t")), (vec![5], vec![]), "4 held");
+        s.hold("t");
+        assert_eq!((s.peers("u"), s.peers("t")), (vec![], vec![]), "both held");
+        s.lift("u");
+        assert_eq!((s.peers("u"), s.peers("t")), (vec![], vec![4]), "5 held");
+        s.lift("t");
+        assert_eq!((s.peers("u"), s.peers("t")), (vec![], vec![4]), "both over");
+    }
+
+    /// A hold recorded before Issue 1556 (no `keep`) ends with the next head recorded, with no
+    /// lift event; the same head recorded again keeps its `ready` record, but not its place.
+    #[test]
+    fn the_end_of_an_old_hold_with_no_lift_is_its_end_too() {
+        let s = Scene::new();
+        s.ready("u");
+        let old = json!({"head": head(4), "reason": "wait"});
+        s.event("u", "merge_held", old);
+        s.ready("t");
+        assert_eq!((s.peers("u"), s.peers("t")), (vec![5], vec![]), "4 held");
+        register(&s.w, "fix_pushed", "u", "o/r", 4, &head(4)).unwrap();
+        assert_eq!((s.peers("u"), s.peers("t")), (vec![5], vec![]), "over");
+    }
+
+    /// Only the first head recorded after an old hold ends it: the same head recorded once more
+    /// is no end of a hold, and moves nothing.
+    #[test]
+    fn a_head_recorded_after_an_old_hold_ended_moves_nothing() {
+        let old = || json!({"head": head(4), "reason": "wait"});
+        let again = |s: &Scene| register(&s.w, "fix_pushed", "u", "o/r", 4, &head(4)).unwrap();
+        let first = |s: &Scene, case: &str| {
+            s.ready("u");
+            s.ready("t");
+            again(s);
+            assert_eq!((s.peers("u"), s.peers("t")), (vec![], vec![4]), "{case}");
+            assert!(s.candidate("u").ready.is_some(), "{case}");
+        };
+
+        let s = Scene::new();
+        s.event("u", "merge_held", old());
+        again(&s);
+        first(&s, "ended by a head");
+
+        let s = Scene::new();
+        s.event("u", "merge_held", old());
+        s.lift("u");
+        first(&s, "ended by a lift");
+
+        let s = Scene::new();
+        s.event("u", "merge_held", old());
+        s.hold("u");
+        s.lift("u");
+        first(&s, "replaced by a kept hold, then lifted");
+    }
+
+    /// A pull request the person is asked to merge by hand can land, so its hold (`merge hand`)
+    /// keeps its place.
+    #[test]
+    fn a_hold_with_a_hand_merge_request_keeps_its_place() {
+        let s = Scene::new();
+        s.ready("u");
+        s.ready("t");
+        s.hold("u");
+        let at = head(4);
+        let h = crate::daemon::belt::HandMerge {
+            task: "u",
+            repo: "o/r",
+            pr: 4,
+            head: &at,
+            cause: "told",
+            reason: "the person merges it",
+            gate_event: None,
+            after_prs: &[],
+            detail: None,
+        };
+        crate::daemon::belt::hand_merge(&s.w, &h, json!({})).unwrap();
+        assert_eq!((s.peers("u"), s.peers("t")), (vec![], vec![4]));
+    }
+
+    /// A head told ready and held while another was told ready is judged again as a first
+    /// judgement; its new record counts, also while it is still held, so it is judged once.
+    #[test]
+    fn a_ready_record_from_before_another_ones_counts_no_more() {
+        let s = Scene::new();
+        s.ready("u");
+        s.hold("u");
+        assert_eq!(s.counts(), (true, false), "held, nothing told since");
+        s.ready("t");
+        assert_eq!(s.counts(), (false, false), "held, another told since");
+        s.lift("u");
+        assert_eq!(s.counts(), (false, false), "lifted, not judged again yet");
+        s.ready("u");
+        assert_eq!(s.counts(), (true, true), "judged again");
+
+        s.hold("u");
+        assert_eq!(s.counts(), (true, false), "held again, judged since");
+        s.lift("u");
+        assert_eq!(s.counts(), (true, true), "nothing told during that hold");
+    }
+
+    /// One told ready during the hold overtakes the held one's record in the queue too, and one
+    /// told ready with no hold does not.
+    #[test]
+    fn a_queued_one_told_ready_during_the_hold_overtakes_too() {
+        let s = Scene::new();
+        s.ready("u");
+        s.hold("u");
+        s.ready("t");
+        s.queue("t");
+        assert_eq!(s.peers("u"), [5]);
+        assert_eq!(s.counts(), (false, false), "held");
+        s.lift("u");
+        assert_eq!(s.counts(), (false, false), "lifted, not judged again yet");
+        s.ready("u");
+        assert_eq!(s.counts(), (true, true), "judged again");
+
+        let s = Scene::new();
+        s.ready("u");
+        s.ready("t");
+        s.queue("t");
+        assert_eq!(s.peers("u"), [5]);
+        assert_eq!(s.counts(), (true, true), "no hold: 5 was read against 4");
+        s.hold("t");
+        assert_eq!(s.counts(), (true, true), "a hold of the queued one");
+    }
+
+    /// Two that were both held go in the order their holds ended, and the later one is judged
+    /// again even when it was told ready last.
+    #[test]
+    fn the_later_end_of_two_holds_is_judged_again() {
+        let s = Scene::new();
+        s.ready("t");
+        s.ready("u");
+        s.hold("t");
+        s.hold("u");
+        s.lift("t");
+        s.lift("u");
+        assert_eq!((s.peers("u"), s.peers("t")), (vec![5], vec![]));
+        assert_eq!(s.counts(), (false, false));
+    }
+}
