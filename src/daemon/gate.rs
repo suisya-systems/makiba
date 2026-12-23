@@ -1924,13 +1924,11 @@ impl Ci {
     /// The log of the Actions job `id` (Issue 591), read as prwatch reads a failed job's log
     /// (Issue 327) but whole: a log longer than `LOG_KEEP` is refused, never read in part.
     pub fn job_log(&mut self, repo: &str, id: i64) -> Result<String, Reject> {
-        let path = format!("repos/{repo}/actions/jobs/{id}/logs");
-        let what = format!("cannot read {path} from GitHub");
+        let what = format!("cannot read repos/{repo}/actions/jobs/{id}/logs from GitHub");
         let program = self.program.clone();
         let read = with_tries(|| {
             let never = AtomicBool::new(false);
-            let args = ["api", &path, "--hostname", "github.com"];
-            match gh::run_gh_tail(&program, &args, &never, LOG_KEEP) {
+            match gh::job_log_tail(&program, repo, id, &never, LOG_KEEP) {
                 Ok(r) => Try::Done(Ok(r)),
                 Err(e) => match gh_failure(&program, e) {
                     (why, true) => Try::Again(format!("{what}: {why}")),

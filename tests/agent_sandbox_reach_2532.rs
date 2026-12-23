@@ -728,7 +728,8 @@ fn a_late_act_that_only_its_own_sandbox_makes_fail_is_held() {
     }
     // The acts got the same environment everywhere, with nothing of the sandbox's own.
     assert!(!host.root.join("sandbox-variables").exists());
-    // The control's settings are the worker's but for the sandbox.
+    // The control's settings are the worker's but for the sandbox and, on macOS, the program every
+    // command starts through (Issue 2724), which the control's commands do without.
     let settings = |run: &str| -> serde_json::Value {
         serde_json::from_str(host.seen(run)["settings"].as_str().unwrap()).unwrap()
     };
@@ -736,6 +737,19 @@ fn a_late_act_that_only_its_own_sandbox_makes_fail_is_held() {
     assert_eq!(control["sandbox"]["enabled"], false);
     control["sandbox"]["enabled"] = worker["sandbox"]["enabled"].clone();
     control["env"]["MAKIBA_READ_SCOPE"] = worker["env"]["MAKIBA_READ_SCOPE"].clone();
+    let prefix = "CLAUDE_CODE_SHELL_PREFIX";
+    assert_eq!(
+        worker["env"].get(prefix).is_some(),
+        cfg!(target_os = "macos")
+    );
+    assert_eq!(control["env"].get(prefix), None);
+    if let Some(named) = worker["env"].get(prefix) {
+        assert!(
+            named.as_str().unwrap().ends_with("/makiba-agent-shell"),
+            "{named}"
+        );
+        control["env"][prefix] = named.clone();
+    }
     assert_eq!(control, worker);
 }
 

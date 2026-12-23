@@ -30,6 +30,11 @@ impl Drop for EndAll {
 fn queue(w: &StateWriter, root: &Path, task: &str, resume: Option<&str>) -> std::path::PathBuf {
     let work = root.join(task);
     std::fs::create_dir_all(&work).unwrap();
+    // As `Prepare` leaves a launch at `settings_ready`: with its settings file, which on macOS the
+    // launch writes the agents' shell into (Issue 2724).
+    let settings = root.join("state/settings");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(settings.join(format!("{task}.json")), "{}").unwrap();
     w.upsert_run(&RunUpsert {
         task_id: task,
         project_slug: "p",
@@ -76,6 +81,8 @@ fn a_resume_is_given_the_fixed_line_and_a_first_launch_its_brief() {
     unsafe {
         let path = std::env::var("PATH").unwrap_or_default();
         std::env::set_var("PATH", format!("{}:{path}", bin.display()));
+        // The launch links the agents' shell in the share folder: never the installed one.
+        std::env::set_var("MAKIBA_SHARE_DIR", root.join("share"));
     }
 
     let dir = root.join("state");
@@ -98,6 +105,10 @@ fn a_resume_is_given_the_fixed_line_and_a_first_launch_its_brief() {
     let (r, f) = (args(&resumed), args(&fresh));
     stop.store(true, Ordering::SeqCst);
     thread.join().unwrap().unwrap();
+
+    // The link was made in this test's own share folder, on the system that has one.
+    let shell = root.join("share").join(makiba::agents::agent_shell::NAME);
+    assert_eq!(shell.is_symlink(), cfg!(target_os = "macos"));
 
     let after = |a: &[String], flag: &str| {
         a.iter()

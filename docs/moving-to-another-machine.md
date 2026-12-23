@@ -22,6 +22,23 @@ Type every command in your own login shell, the one you type `makiba up` in, on 
 | The variables you set where you type `makiba up` | set them again |
 | `~/makiba-workers`, `~/makiba-docs` | left behind; copy a document you still want by hand |
 
+## A trial, without moving
+
+You can try the move and go on with the old machine. A trial is steps 2 to 4, with these differences:
+
+- On the new machine, `move in` and everything that reads the moved history work in a state folder of the trial's own, `MAKIBA_STATE_DIR="$HOME/makiba-trial"` in front of each command (step 4 shows how). A makiba that already runs there keeps its own ledger and goes on.
+- Of step 1, only install makiba, of the same version as on the old machine or a newer one, and only if it is not there yet. Set the same time zone, or expect the days of the usage to differ. Do not make an approval key: it is not kept in the state folder.
+- Do not copy the knowledge folder, the goal ledgers or the secretary's memory, and never run `makiba up` with the trial's folder.
+- At the end, **delete the copies and the trial's folder** (end of step 4). Each holds every message of your organization. The rules of a makiba that runs on the new machine do not name them, so its agents are not denied them: do not leave them there longer than the trial takes.
+
+## How long the old machine stops, and the disk
+
+The old machine is stopped from `makiba down` in step 3: in a trial, until you run `makiba up` there again, which you can do as soon as the files are copied and deleted there; in a real move, for good, and nothing works until the new one is up.
+
+No stop time is promised. In a rehearsal on Linux with a made-up ledger of 578 MB, `move out` took 7 s, `move in` 4 s and `holder-cost` 85 s. `makiba down`, `makiba up` and the copy between machines were not timed, and nothing was timed on a Mac.
+
+Count on the disk for about twice the ledger on each machine: on the old one the ledger and `moved.db`, on the new one `moved.db` and the `state.db` made from it. `ls -lh ~/.local/state/makiba/state.db*` shows the ledger's size.
+
 ## 1. Prepare the new machine
 
 1. Install makiba and its base ([installing.md](installing.md)), of the same version as on the old machine or a newer one. Log in to `gh` and Claude Code. Set the same time zone as on the old machine: the days of the usage are cut in the machine's own zone.
@@ -46,9 +63,11 @@ makiba move out "$HOME/makiba-move/moved.db"
 The folder must be on a disk of the machine, and not one an agent may write (a temporary folder is one).
 
 - A run: land it, or close it (`makiba close <task_id>`, with `--abandon` if it did not land). A failed or parked run is open too.
-- An active range: `makiba range pause <id>`. You resume it on the new machine.
+- An active range: `makiba range pause <id>`. You resume it on the machine that goes on.
 
 ## 3. Move out
+
+On the old machine:
 
 ```sh
 makiba down --secretary --stop-base
@@ -61,33 +80,129 @@ makiba move out "$HOME/makiba-move/moved.db"
 
 It prints how many events, runs, launches, pending entries, model calls and tokens the copy holds, and the settings whose value names an absolute path. Keep that text.
 
-**The file holds every message of your organization.** Carry it in a way you would carry a password file, for instance with `scp` between your own two machines, and copy the folders of the table above the same way.
+**The file holds every message of your organization.** Carry it in a way you would carry a password file.
+
+### The numbers to compare
+
+Still on the old machine, choose a period before the move, and get the first and the last event id in it. This reads `state.db` without writing to it:
+
+```sh
+FROM=2026-11-01 TO=2026-12-01 python3 - <<'EOF'
+import os, pathlib, sqlite3
+home = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+state = os.environ.get("MAKIBA_STATE_DIR") or os.path.join(home, "makiba")
+db = sqlite3.connect(pathlib.Path(state, "state.db").resolve().as_uri() + "?mode=ro", uri=True)
+period = (os.environ["FROM"], os.environ["TO"])
+first, last = db.execute("SELECT min(id), max(id) FROM events WHERE occurred_at >= ? AND occurred_at < ?", period).fetchone()
+print(f"FROM={period[0]} TO={period[1]} FIRST={first} LAST={last}")
+EOF
+```
+
+It prints one line. Run that line, and type it again on the new machine: both are asked about the same ids. The new ledger's newest event is the move itself, which the old one does not have, so "up to the newest" would not be the same span. If it says `None`, the period holds no event: choose another.
+
+Then write the three sets of numbers into files:
+
+```sh
+ledger_makiba() { makiba "$@"; }
+cd "$HOME/makiba-move"
+ledger_makiba metrics --from "$FROM" --to "$TO" > metrics.txt
+ledger_makiba holder-cost --from "$FIRST" --to "$LAST" > holder-cost.txt
+ledger_makiba status --json --usage-from "$FROM" --usage-to "$TO" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["usage"], indent=1, sort_keys=True))' > usage.txt
+wc -l metrics.txt holder-cost.txt usage.txt
+```
+
+None of these needs makibad. `status --json` ends with exit status 1 while no makibad runs; that is expected, and only its `usage` is kept. **A file of 0 lines means its command failed**: the message is above it, and there is nothing to compare until it is mended.
+
+### Copy to the new machine
+
+On the new machine, make the folders the files are copied into:
+
+```sh
+mkdir -m 700 "$HOME/makiba-move" "$HOME/makiba-move/old"
+```
+
+Then, on the old machine, for instance with `scp` between your own two machines (put your login and the new machine's name in the first line):
+
+```sh
+NEW=user@new-machine
+scp "$HOME/makiba-move/moved.db" "$NEW:makiba-move/"
+scp "$HOME/makiba-move/metrics.txt" "$HOME/makiba-move/holder-cost.txt" "$HOME/makiba-move/usage.txt" "$NEW:makiba-move/old/"
+```
+
+Copy the folders of the table above the same way (not in a trial).
 
 ## 4. Move in
 
-On the new machine:
+On the new machine, in a real move:
 
 ```sh
 makiba move in "$HOME/makiba-move/moved.db"
 ```
 
-It checks the file, compares its counts with those `move out` wrote into it, and puts it in place as `state.db` in one step, so a move cut short leaves nothing that `makiba up` takes for a ledger; run it again. It prints the same counts, and the folder of the secretary's memory. It refuses a file that was cut short, changed or used since, one of a newer makiba, and a machine that already has a `state.db`. For the last, if that ledger holds nothing you need, stop makiba, move the state folder aside and run it again. Two histories are never merged.
-
-Then compare the two machines, for a period before the move. None of these needs makibad:
+In a trial, with the trial's own state folder instead:
 
 ```sh
-makiba metrics --from 2026-11-01 --to 2026-12-01
-makiba holder-cost --from <first event id> --to <last event id>
-makiba status --usage-from 2026-11-01 --usage-to 2026-12-01
+MAKIBA_STATE_DIR="$HOME/makiba-trial" makiba move in "$HOME/makiba-move/moved.db"
 ```
 
-The output is the same, except that the tokens of the last sessions can be more on the new machine: `move out` read them to their end.
+It checks the file, compares its counts with those `move out` wrote into it, and puts it in place as `state.db` in one step, so a move cut short leaves nothing that `makiba up` takes for a ledger; run it again. It prints the same counts, and the folder of the secretary's memory. It refuses a file that was cut short, changed or used since, one of a newer makiba, and a state folder that already has a `state.db`. Two histories are never merged.
 
-**For a trial, stop here**: do not run `makiba up` on the new machine, and go on with the old one. Before the real move, move the trial's state folder on the new machine aside.
+For the last refusal, its advice is to stop makiba and move the state folder aside if that ledger holds nothing you need. **Do not follow it on a machine whose makiba is to go on**: it would take that makiba's ledger away. For a trial, use `MAKIBA_STATE_DIR` as above. A real move onto such a machine gives up the history it has there.
+
+Then compare. Run the `FROM=... LAST=...` line from step 3, and write the same three files here. In a real move:
+
+```sh
+ledger_makiba() { makiba "$@"; }
+```
+
+In a trial:
+
+```sh
+ledger_makiba() { MAKIBA_STATE_DIR="$HOME/makiba-trial" makiba "$@"; }
+```
+
+Then, in both:
+
+```sh
+cd "$HOME/makiba-move"
+ledger_makiba metrics --from "$FROM" --to "$TO" > metrics.txt
+ledger_makiba holder-cost --from "$FIRST" --to "$LAST" > holder-cost.txt
+ledger_makiba status --json --usage-from "$FROM" --usage-to "$TO" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["usage"], indent=1, sort_keys=True))' > usage.txt
+for f in metrics.txt holder-cost.txt usage.txt; do
+  if [ ! -s "$f" ] || [ ! -s "old/$f" ]; then echo "$f: NOT COMPARED, one side is empty"
+  elif diff "old/$f" "$f"; then echo "$f: same"
+  else echo "$f: DIFFERS"
+  fi
+done
+```
+
+The move is right when all three say `same`, except that the tokens of the last sessions can be more on the new machine: `move out` read them to their end.
+
+### The end of a trial
+
+Do not run `makiba up` on the new machine with the trial's data. Delete the files and the trial's folder, on the new machine:
+
+```sh
+cd "$HOME"
+rm -rf "$HOME/makiba-move"
+rm -rf "$HOME/makiba-trial"
+```
+
+and on the old machine, before it runs again:
+
+```sh
+cd "$HOME"
+rm -rf "$HOME/makiba-move"
+makiba up
+```
+
+The `cd` matters: your shell stands in `makiba-move` after the steps above, and programs started from a deleted folder can fail.
+
+Then resume your ranges (`makiba range resume <id>`). The trial ends here.
 
 ## 5. Start on the new machine
 
-1. Delete `moved.db` on both machines. An agent's file tools are not denied a copy they are not told of.
+1. Delete the folder `makiba-move` on both machines (`cd "$HOME" && rm -rf "$HOME/makiba-move"`). An agent's file tools are not denied a copy they are not told of.
 2. **Never run `makiba up` on the old machine again.** Nothing stops you: two makibas would act on the same repositories. Remove the old approval line from `.github/acceptance-approvers` when you are sure.
 3. Put the knowledge folder, the goal ledgers and the secretary's memory in their places.
 4. Run `makiba up`.

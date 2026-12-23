@@ -22,8 +22,35 @@ pub const ALWAYS: &[&str] = &[
     "bin",
 ];
 
-/// The tool groups: each the `TOOLS` entries of one ecosystem, reopened for a project whose files
-/// show it (`recognise`). With `ALWAYS` they are exactly `TOOLS`.
+/// Where macOS keeps what `pip install --user` installs with a framework build of Python, such as
+/// Apple's (Issue 2744): a folder per version, as `.local/lib` holds one elsewhere (CPython's
+/// `site.py`). Reopened as each version's `bin` and `lib` alone (`read_scope::MANAGERS`).
+pub const MAC_PYTHON: &str = "Library/Python";
+
+/// The entries of the group `python` on macOS (`macos`) or elsewhere.
+pub const fn python(macos: bool) -> &'static [&'static str] {
+    if macos {
+        &[
+            ".pyenv",
+            ".cache/pip",
+            ".cache/uv",
+            ".local/share/uv",
+            ".local/lib",
+            MAC_PYTHON,
+        ]
+    } else {
+        &[
+            ".pyenv",
+            ".cache/pip",
+            ".cache/uv",
+            ".local/share/uv",
+            ".local/lib",
+        ]
+    }
+}
+
+/// The tool groups: each the `TOOLS` entries of one ecosystem on this system, reopened for a
+/// project whose files show it (`recognise`). With `ALWAYS` they are exactly `TOOLS`.
 pub const GROUPS: &[(&str, &[&str])] = &[
     (
         "rust",
@@ -54,16 +81,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     ("pnpm", &[".local/share/pnpm", ".cache/pnpm"]),
     ("yarn", &[".yarn/berry", ".yarn/bin", ".cache/yarn"]),
     ("bun", &[".bun/bin", ".bun/install"]),
-    (
-        "python",
-        &[
-            ".pyenv",
-            ".cache/pip",
-            ".cache/uv",
-            ".local/share/uv",
-            ".local/lib",
-        ],
-    ),
+    ("python", python(cfg!(target_os = "macos"))),
     ("go", &["go", "sdk", ".cache/go-build"]),
     ("deno", &[".cache/deno"]),
     ("pre-commit", &[".cache/pre-commit"]),
@@ -71,7 +89,52 @@ pub const GROUPS: &[(&str, &[&str])] = &[
 
 /// The entries of the group `name`, or `None` when no group has that name.
 pub fn paths_of(name: &str) -> Option<&'static [&'static str]> {
+    paths_on(name, cfg!(target_os = "macos"))
+}
+
+/// `paths_of`, on macOS (`macos`) or elsewhere.
+pub fn paths_on(name: &str, macos: bool) -> Option<&'static [&'static str]> {
+    if name == "python" {
+        return Some(python(macos));
+    }
     GROUPS.iter().find(|(g, _)| *g == name).map(|(_, p)| *p)
+}
+
+/// The hosts the packages of the group `name` usually come from (Issue 2745). None for a group
+/// with no package host of its own (`pre-commit`, whose hooks come mostly from GitHub, never
+/// listed).
+pub fn package_hosts(name: &str) -> &'static [&'static str] {
+    match name {
+        "rust" => &["index.crates.io", "static.crates.io"],
+        "node" | "pnpm" | "bun" => &["registry.npmjs.org"],
+        "yarn" => &["registry.yarnpkg.com"],
+        "python" => &["pypi.org", "files.pythonhosted.org"],
+        "go" => &["proxy.golang.org", "sum.golang.org"],
+        "deno" => &["jsr.io", "deno.land", "registry.npmjs.org"],
+        _ => &[],
+    }
+}
+
+/// The groups of `shown` for which the list `listed` holds no usual package host, neither by its
+/// name nor by a `*.` entry over it, each with its hosts, in the order of [`GROUPS`]. `node` is
+/// left out beside a package manager of its own, whose host is where the packages come from.
+pub fn without_package_hosts(
+    shown: &[&str],
+    listed: &[String],
+) -> Vec<(&'static str, &'static [&'static str])> {
+    let manager = ["pnpm", "yarn", "bun"].iter().any(|g| shown.contains(g));
+    let serves = |host: &str| {
+        listed.iter().any(|l| match l.strip_prefix('*') {
+            Some(domain) => host.ends_with(domain),
+            None => l == host,
+        })
+    };
+    GROUPS
+        .iter()
+        .map(|(g, _)| (*g, package_hosts(g)))
+        .filter(|(g, _)| shown.contains(g) && !(manager && *g == "node"))
+        .filter(|(_, hosts)| !hosts.is_empty() && !hosts.iter().any(|h| serves(h)))
+        .collect()
 }
 
 /// A home-relative entry as a list spells it: `~/<entry>`.

@@ -161,8 +161,8 @@ pub(super) fn withheld<'a>(
     verb: &str,
     args: &'a Value,
 ) -> Cow<'a, Value> {
-    // Issue 2723: every text of an `issue` call, the names of its arguments too.
-    if verb == Verb::Issue.as_str() {
+    // Issues 2723, 2733: every text of an `issue` or `pull` call, the names of its arguments too.
+    if [Verb::Issue.as_str(), Verb::Pull.as_str()].contains(&verb) {
         return match private_issue(w, state, args) {
             Some(_) => Cow::Owned(json!({"withheld": true})),
             None => Cow::Borrowed(args),
@@ -255,8 +255,8 @@ fn holds_private(what: &str, text: &str, list: &[private_strings::Known]) -> Opt
     ))
 }
 
-/// Why an `issue` call is refused before anything is recorded or sent (Issue 2723, step S-28), when
-/// it is: a text of its arguments holds a string of `known_strings`. As in the hook `merge-gate`,
+/// Why an `issue` or `pull` call is refused before anything is recorded or sent (Issues 2723, 2733,
+/// step S-28), when it is: a text of its arguments holds a string of `known_strings`. As in the hook `merge-gate`,
 /// the project's own name is not left out.
 pub(super) fn private_issue(w: &StateWriter, state: &Path, args: &Value) -> Option<DoorError> {
     let list = match known_strings(w, state) {

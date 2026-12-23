@@ -996,6 +996,13 @@ fn branch_pr(dir: &Path, j: &Job, base: &str, sent: &str) -> Option<BranchPr> {
     }
 }
 
+/// The `owner/name` a pull request of a branch pushed from the project's clone `dir` may be opened
+/// in: the one `project_url` names, and only where that clone pushes there (Issue 2733: asked by
+/// the verb `pull`).
+pub(super) fn opens_in(dir: &Path, project_url: Option<&str>) -> Option<String> {
+    destination::repo_pushed_to(dir, project_url)
+}
+
 /// Issue 1575: an attempt to open a pull request, as `pr_open_attempted` holds it.
 #[derive(Clone)]
 struct Attempt {
@@ -1229,13 +1236,12 @@ fn finish_open(w: &StateWriter, a: &Attempt, opened: &Opened) -> Result<()> {
             let body = format!(
                 "The branch {} of {} is pushed to origin at {}. makibad did not open or record \
                  its pull request, or cannot tell that it did ({}); it will not send it again. \
-                 Look with gh pr list --head {} --state all, open one only if none is there, and \
-                 record it with pr opened and this head.",
+                 Look with the tool pull (action list, this task), open one with it (action open) \
+                 only if none is there, and record it with pr opened and this head.",
                 a.branch,
                 a.task,
                 a.head,
-                why.replace('\n', " "),
-                a.branch
+                why.replace('\n', " ")
             );
             super::door::notice_asking(w, AGENT_SECRETARY, &a.task, &body, "record_pr", "pr")?;
         }

@@ -180,6 +180,8 @@ pub const TOOLS: &[&str] = &[
     ".cache/uv",
     ".local/share/uv",
     ".pyenv",
+    #[cfg(target_os = "macos")]
+    MAC_PYTHON,
     ".gitconfig",
     ".config/git/config",
     ".config/git/ignore",
@@ -284,7 +286,7 @@ pub struct Reach {
 /// what is left out and closed.
 pub fn tool_reach(home: &Path) -> Reach {
     let home = resolve(home);
-    let locs = locations(&home);
+    let locs = locations(&home, cfg!(target_os = "macos"));
     let mut out = Places::default();
     for t in TOOLS {
         out.top(&home, &spelled(t), &locs);
@@ -368,6 +370,8 @@ const MANAGERS: &[(&str, &[(&str, Kind)])] = &[
             ("versions/*/share", Kind::Tree),
         ],
     ),
+    // On macOS alone (`locations`).
+    (MAC_PYTHON, &[("*/bin", Kind::Bin), ("*/lib", Kind::Tree)]),
     ("go", &[("bin", Kind::Bin), ("pkg", Kind::Tree)]),
     // A Go toolchain reads its own `src` and `pkg`: each version stays whole.
     ("sdk", &[("*", Kind::Tree)]),
@@ -512,10 +516,13 @@ struct Loc {
 }
 
 /// Every tool location present under `home` (resolved): the managers' folders, their bin parts
-/// and `BINS`.
-fn locations(home: &Path) -> Vec<Loc> {
+/// and `BINS`. `MAC_PYTHON` is one on macOS (`macos`) alone.
+fn locations(home: &Path, macos: bool) -> Vec<Loc> {
     let mut locs = vec![];
     for (i, (entry, parts)) in MANAGERS.iter().enumerate() {
+        if *entry == MAC_PYTHON && !macos {
+            continue;
+        }
         let s = spelled(entry);
         let Some(real) = present(home, &s) else {
             continue;
@@ -617,10 +624,10 @@ impl Places {
                 .find(|l| l.spelling != s && l.real == r && want(l.kind))
                 .map(|l| l.kind)
         };
-        let own = MANAGERS
+        let own = locs
             .iter()
-            .position(|(e, _)| spelled(e) == s)
-            .map(Kind::Manager);
+            .find(|l| l.spelling == s && matches!(l.kind, Kind::Manager(_)))
+            .map(|l| l.kind);
         let kind = own
             .or_else(|| other(|k| matches!(k, Kind::Manager(_))))
             .or_else(|| other(|k| k == Kind::Bin))
@@ -636,24 +643,35 @@ impl Places {
         self.as_kind(home, s, r, kind, locs);
     }
 
-    /// A manager's part: found, then of the kind its table gives it, never dispatched again.
-    fn part(&mut self, home: &Path, s: &str, kind: Kind, locs: &[Loc]) {
-        if let Some(r) = self.find(home, s) {
-            self.as_kind(home, s, r, kind, locs);
+    /// A manager's part: found, then of the kind its table gives it, never dispatched again. With
+    /// `at`, one that a link leads anywhere but there is left out.
+    fn part(&mut self, home: &Path, s: &str, at: Option<PathBuf>, kind: Kind, locs: &[Loc]) {
+        let Some(r) = self.find(home, s) else {
+            return;
+        };
+        if at.is_some_and(|at| at != r) {
+            let why = "a link leads it out of its own place".to_string();
+            self.left.push((s.to_string(), why));
+            return;
         }
+        self.as_kind(home, s, r, kind, locs);
     }
 
     fn as_kind(&mut self, home: &Path, s: &str, r: PathBuf, kind: Kind, locs: &[Loc]) {
         match kind {
             Kind::Manager(i) => {
-                for (pattern, kind) in MANAGERS[i].1 {
+                let (entry, parts) = MANAGERS[i];
+                for (pattern, kind) in parts {
                     let Concrete(spellings, left, closed) = concrete(home, s, pattern);
                     self.left.extend(left);
                     for c in closed {
                         self.close(c);
                     }
                     for sp in spellings {
-                        self.part(home, &sp, *kind, locs);
+                        // Issue 2744: beside this one lies the rest of `~/Library`.
+                        let at = (entry == MAC_PYTHON)
+                            .then(|| home.join(format!("{entry}{}", &sp[s.len()..])));
+                        self.part(home, &sp, at, *kind, locs);
                     }
                 }
             }
@@ -758,7 +776,7 @@ impl Places {
 /// location's narrowing.
 pub fn places(home: &Path, spelling: &str) -> (Vec<PathBuf>, Vec<(String, String)>) {
     let home = resolve(home);
-    let locs = locations(&home);
+    let locs = locations(&home, cfg!(target_os = "macos"));
     let mut out = Places::default();
     out.top(&home, spelling, &locs);
     (out.kept, out.left)
@@ -766,7 +784,9 @@ pub fn places(home: &Path, spelling: &str) -> (Vec<PathBuf>, Vec<(String, String
 
 // Issue 1996: the tool groups and their recognition, in a module of their own that the person's
 // `makiba setup` reaches without the daemon.
-pub use super::tool_groups::{ALWAYS, GROUPS, READS_KEY, paths_of, recognise, spelled};
+pub use super::tool_groups::{
+    ALWAYS, GROUPS, MAC_PYTHON, READS_KEY, paths_of, paths_on, recognise, spelled,
+};
 
 /// File names that can hold a credential (Issue 1996): no path that is or holds a part of this
 /// name enters a read list.
@@ -927,17 +947,22 @@ pub fn reads(
 
 /// A worker launch's reach (Issue 2100): what `reads` reopens and leaves out, and what it closes.
 pub fn worker_reach(home: &Path, groups: &[&str], listed: &[String]) -> Reach {
+    worker_reach_on(home, groups, listed, cfg!(target_os = "macos"))
+}
+
+/// `worker_reach`, with the places of macOS (`macos`) or of another system (Issue 2744).
+pub fn worker_reach_on(home: &Path, groups: &[&str], listed: &[String], macos: bool) -> Reach {
     let home = resolve(home);
     let mut spellings: Vec<String> = ALWAYS.iter().map(|e| spelled(e)).collect();
     let mut left = Vec::new();
     for g in groups {
-        match paths_of(g) {
+        match paths_on(g, macos) {
             Some(entries) => spellings.extend(entries.iter().map(|e| spelled(e))),
             None => left.push((g.to_string(), "no tool group has this name".to_string())),
         }
     }
     spellings.extend(listed.iter().cloned());
-    let locs = locations(&home);
+    let locs = locations(&home, macos);
     let mut out = Places {
         left,
         ..Places::default()
