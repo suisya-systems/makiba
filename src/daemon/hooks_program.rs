@@ -15,8 +15,13 @@
 //! The file is put right before the ledger is written, so what is to be written is kept in memory
 //! until its transaction succeeded. `makibad`'s next start clears what is left open
 //! (`exe::clear_at_start`), and it is raised again if it still holds.
+//!
+//! On macOS a second pass looks the same way at the link every command of an agent starts through
+//! (`agents::agent_shell`, Issue 2724). There it is not enough that something can run: another
+//! program would run the commands with their connection to `launchd`, so only a link to `makibad`'s
+//! own program is right.
 
-use crate::agents;
+use crate::agents::{self, agent_shell, can_run};
 use crate::db::writer::NewEvent;
 use crate::db::{Result, StateWriter};
 use crate::spec::AGENT_SECRETARY;
@@ -50,6 +55,8 @@ struct Owed {
 pub struct HooksProgram {
     entry: PathBuf,
     own: Option<PathBuf>,
+    /// Whether the entry is the agents' shell, which must be a link to `own`.
+    shell: bool,
     wait: Duration,
     next: Option<Instant>,
     /// Since when the entry point has been unusable without a break.
@@ -66,11 +73,42 @@ impl HooksProgram {
         HooksProgram {
             entry,
             own,
+            shell: false,
             wait,
             next: None,
             since: None,
             open: false,
             owed: VecDeque::new(),
+        }
+    }
+
+    /// The same over the agents' shell: the entry is right only as a link to `own`.
+    pub fn of_agent_shell(mut self) -> HooksProgram {
+        self.shell = true;
+        self
+    }
+
+    /// The pass over this organization's agents' shell; `None` where agents have none. A link an
+    /// earlier `makibad` did not make yet, or made to another file, is put right here with no
+    /// anomaly: nothing was seen to fail.
+    pub fn of_this_agent_shell(w: &StateWriter) -> Option<HooksProgram> {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let own = super::exe::started_path().map(Path::to_path_buf);
+        let pass = HooksProgram::new(agent_shell::link(), own, WAIT).of_agent_shell();
+        if !pass.right() && runs_for_an_agent(w).unwrap_or(false) {
+            let _ = pass.put_back();
+        }
+        Some(pass)
+    }
+
+    /// Whether what is at the entry is what the agents need there.
+    fn right(&self) -> bool {
+        match &self.own {
+            _ if !self.shell => can_run(&self.entry),
+            Some(own) => agent_shell::leads_to(&self.entry, own).is_ok(),
+            None => false,
         }
     }
 
@@ -93,7 +131,7 @@ impl HooksProgram {
     /// One look at `now`. While something is owed and cannot be written, it goes no further.
     pub fn look(&mut self, w: &StateWriter, now: Instant) -> Result<()> {
         self.write_owed(w)?;
-        if can_run(&self.entry) {
+        if self.right() {
             let since = self.since.take();
             if self.open {
                 self.open = false;
@@ -131,6 +169,12 @@ impl HooksProgram {
     fn put_back(&self) -> std::result::Result<(), String> {
         let entry = self.entry.display();
         if std::fs::symlink_metadata(&self.entry).is_ok_and(|m| !m.file_type().is_symlink()) {
+            if self.shell {
+                return Err(format!(
+                    "What is at {entry} is not a link makibad made; makibad leaves it alone. The \
+                     person moves it away: makibad then links its own program there"
+                ));
+            }
             return Err(format!(
                 "What is at {entry} is not a link makibad made and cannot be executed; makibad \
                  leaves it alone. The person makes it executable, or removes it: makibad then \
@@ -157,7 +201,7 @@ impl HooksProgram {
                 own.display()
             ));
         }
-        if can_run(&self.entry) {
+        if self.right() {
             return Ok(());
         }
         Err(format!(
@@ -170,14 +214,20 @@ impl HooksProgram {
     /// Keep `what` until it is written, and say it in the log at once.
     fn owe(&mut self, what: What, since: Option<(Instant, f64)>) {
         let entry = self.entry.display();
+        let which = if self.shell {
+            "which the agents' commands start through"
+        } else {
+            "which the hooks run"
+        };
         match &what {
-            What::PutBack => eprintln!("makibad: {entry}, which the hooks run, was put back"),
-            What::Raised(why) => {
-                eprintln!(
-                    "makibad: anomaly {RULE}: {entry}, which the hooks run, cannot run: {why}"
-                )
+            What::PutBack => eprintln!("makibad: {entry}, {which}, was put back"),
+            What::Raised(why) if self.shell => {
+                eprintln!("makibad: anomaly {RULE}: {entry}, {which}, is not right: {why}")
             }
-            What::Cleared => eprintln!("makibad: {entry}, which the hooks run, can run again"),
+            What::Raised(why) => {
+                eprintln!("makibad: anomaly {RULE}: {entry}, {which}, cannot run: {why}")
+            }
+            What::Cleared => eprintln!("makibad: {entry}, {which}, can run again"),
         }
         let at = epoch();
         self.owed.push_back(Owed {
@@ -190,19 +240,11 @@ impl HooksProgram {
     /// Write what is owed, the oldest first, each in a transaction of its own.
     fn write_owed(&mut self, w: &StateWriter) -> Result<()> {
         while let Some(o) = self.owed.front() {
-            w.transaction(|w| write(w, &self.entry, o))?;
+            w.transaction(|w| write(w, &self.entry, self.shell, o))?;
             self.owed.pop_front();
         }
         Ok(())
     }
-}
-
-/// Whether the file at `path`, through its links, is a regular file this user may execute: asked of
-/// the system, since the mode bits alone do not say which of them is this user's. The agents run as
-/// the same user.
-fn can_run(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file())
-        && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
 }
 
 /// Whether an agent whose hooks run the entry point is live. The test agent has no hooks.
@@ -222,7 +264,7 @@ fn epoch() -> f64 {
 }
 
 /// The events of `o` and its notice. The caller wraps it in a transaction.
-fn write(w: &StateWriter, entry: &Path, o: &Owed) -> Result<()> {
+fn write(w: &StateWriter, entry: &Path, shell: bool, o: &Owed) -> Result<()> {
     let time = |s: f64| -> rusqlite::Result<String> {
         w.conn().query_row(
             "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1, 'unixepoch')",
@@ -252,19 +294,35 @@ fn write(w: &StateWriter, entry: &Path, o: &Owed) -> Result<()> {
     if !super::notify_gate::decide(RULE).send {
         return Ok(());
     }
+    let program = if shell {
+        "the program every command, hook and connector of an agent starts through on macOS"
+    } else {
+        "the program every role hook runs"
+    };
     let body = match &o.what {
+        What::PutBack if shell => format!(
+            "Anomaly {RULE}, over: {entry}, {program}, was gone or led elsewhere, seen at {since}. \
+             makibad has put it back. Tool calls refused meanwhile, with an error that names that \
+             path, can be made again; nobody has to do anything else."
+        ),
+        What::Raised(why) if shell => format!(
+            "Anomaly {RULE}: {entry}, {program}, has not been makiba's own since {since}. Where \
+             nothing can run there, the agents' commands are refused; where another program does, \
+             they may run with the connection to launchd that makiba takes from them. {why}. \
+             makibad looks again every second, with no restart, and tells you when it is right."
+        ),
         What::PutBack => format!(
-            "Anomaly {RULE}, over: {entry}, the program every role hook runs, could not run, seen \
+            "Anomaly {RULE}, over: {entry}, {program}, could not run, seen \
              at {since}. makibad has put it back. Tool calls refused meanwhile, with an error that \
              names that path, can be made again; nobody has to do anything else."
         ),
         What::Raised(why) => format!(
-            "Anomaly {RULE}: {entry}, the program every role hook runs, has been unable to run \
+            "Anomaly {RULE}: {entry}, {program}, has been unable to run \
              since {since}, so the agents' tool calls that a hook looks at are refused. {why}. \
              makibad looks again every second, with no restart, and tells you when it can run."
         ),
         What::Cleared => format!(
-            "Anomaly {RULE}, over: {entry}, the program every role hook runs, can run again, seen \
+            "Anomaly {RULE}, over: {entry}, {program}, can run again, seen \
              at {at}. Tool calls refused meanwhile can be made again: tell the workers that wrote \
              to you about it to go on."
         ),
