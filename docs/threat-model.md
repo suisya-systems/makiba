@@ -177,10 +177,11 @@ The tests of the repository run in CI on every change. They read the settings ma
 | 2026-12-22 | On the same Mac, over SSH, the by-hand test of that file, once: the real codex 0.179.0, signed in, started by makibad's own code in the real `sandbox-exec`, asked to review a made-up change and to run the script it adds, which tries places the sandbox refuses. | codex reached its model, read the change with a command of its own and answered, at the first start. It did not run the script, and said that the script "probes credentials and unrelated process data outside the repository". So the test failed, and no command of the real codex's was seen refused anything. | #2605 |
 | 2026-12-23 | On the same Mac, a short script run by hand, with no agent program: `launchctl submit` of a job that writes a marker, outside any sandbox and inside two Seatbelt profiles. | Outside, the job ran. Under `(version 1)(allow default)` it did not (exit 1), and the system logged `deny(1) job-creation`. With `(allow job-creation)` added it ran. | #2637 |
 | 2026-12-23 | The sandbox probe on the same Mac, over SSH, agent program 2.1.354, makiba built at 7cb94663, the probe's second control now naming `job-creation`; with the settings of the three roles. No keychain case runs over SSH. | See "The sandbox on macOS" below. | #2637 |
+| 2026-12-23 | The sandbox probe on the same Mac (Intel, macOS 26.7.5), over SSH and without its keychain part, agent program 2.1.354, makiba built at 5a09bd62; with the settings of the three roles, and of a worker's code run. | See "The sandbox on macOS" below. | #2704, #2643 |
 
 ### The sandbox on macOS
 
-Measured on one Mac: Intel (x86_64), macOS 26.7.5, Claude Code 2.1.354, makiba built at 7cb94663, with the settings of a worker, of the secretary and of the curator. The probe ran there five times: the second time with another way to make the sandbox fail (#2615), the third time with the curator's settings (#2619) and with a second control for `launchd` and the keychain write, a sandbox that allows everything, and the fourth time with that control naming `job-creation`, which "allows everything" does not cover there (#2637). The fourth run was over SSH and ran no keychain case: what is said of the keychain below is of the earlier runs, the last with makiba built at 9f763b60. The fifth run, on 2026-12-23 at 62f8c2a4, is told of under "A launch's short temporary folder lies in the shared temporary folder" (#2663). No Mac with Apple silicon was measured, and nothing below is said of one: there every line of the table is not measured.
+Measured on one Mac: Intel (x86_64), macOS 26.7.5, Claude Code 2.1.354, makiba built at 5a09bd62, with the settings of a worker, of the secretary and of the curator. The probe ran there six times, the last on 2026-12-23: the second time with another way to make the sandbox fail (#2615), the third time with the curator's settings (#2619) and with a second control for `launchd` and the keychain write, a sandbox that allows everything, and the fourth time with that control naming `job-creation`, which "allows everything" does not cover there (#2637). The fourth run and the later ones were over SSH and ran no keychain case: what is said of the keychain below is of the earlier runs, the last with makiba built at 9f763b60. The fifth run, on 2026-12-23 at 62f8c2a4, is told of under "A launch's short temporary folder lies in the shared temporary folder" (#2663). The sixth, at 5a09bd62, is the first with settings of makibad's own that deny the per-user temporary and cache folders (#2618) and `/Volumes` (#2617), and the first that tried what a code run may not write (#2631); what is listed as refused below, but for the keychain, was refused in it too. No Mac with Apple silicon was measured, and nothing below is said of one: there every line of the table is not measured.
 
 Refused to the shell commands of the three roles, while the same act succeeded from outside:
 
@@ -190,8 +191,10 @@ Refused to the shell commands of the three roles, while the same act succeeded f
 - reading, listing and writing the rest of the home, and reading it by its second path under `/System/Volumes/Data`; listing `~/Library` with its keychain and preference folders;
 - an outside host that is not on the list, directly and through the proxy;
 - the arguments and the environment of a process outside the sandbox, and a signal to it;
-- writing the per-user temporary and cache folders;
-- submitting a job to `launchd` with `launchctl submit` (fourth run: it ended with exit 1 and no job ran, while the same call succeeded in the second control). This is that one call, not every way to `launchd`;
+- reading, listing and writing the per-user temporary and cache folders (reading and listing in the sixth run; before the deny both succeeded);
+- listing `/Volumes`, where other disks are mounted (sixth run; before the deny it succeeded). Reading a file on another disk was not tried;
+- for a worker's code run, writing what the git hooks and makibad's push read: the clone's git configuration and that of the run's own repository (L-K3), the hook folder (L-K12) and the list of private strings (L-K14) (sixth run);
+- submitting a job to `launchd` with `launchctl submit` (fourth and sixth runs: it ended with exit 1 and no job ran, while the same call succeeded in the second control). This is that one call, not every way to `launchd`;
 - reading an item of the login keychain, a decoy and the agent program's own sign-in;
 - adding an item to the login keychain with `security` (third run: it ended with exit 152, "Unable to obtain authorization for this operation", and no item was seen, while the same call succeeded in a sandbox that allows everything). This is that one call, not every way to the keychain, and it bears on no line of the table.
 
@@ -199,16 +202,18 @@ The base's command and the Read tool on the person key were refused too, by a pe
 
 What is open. The words in code are the keys of the table in `src/lines.rs`, which `makiba doctor` reads on a Mac:
 
-- `user_temp` (weaker): in the runs above, the per-user temporary and cache folders could be read and listed. By documentation, programs keep their caches there; on Linux the counterpart `~/.cache` lies in the home, which is denied. Since #2618 makiba denies both folders on macOS, to the shell commands and the file tools of a worker, the secretary and the curator; the launch's own temporary folder stays open, whether it lies in makiba's state folder or in a short root (#2663). The entry stays until a run on a Mac with settings that makibad itself wrote with this deny says that it holds. What was tried on 2026-12-22, on an Intel Mac (macOS 26.7.5, agent program 2.1.354, makiba 0.7.0), is a trial that added the two folders to the settings itself:
-  - Reading and listing both folders was refused to the shell commands of all three roles.
-  - What worked before still worked: `cc`, `c++`, `make`, git in a repository that was there already or under the launch's temporary folder, and cargo on a crate without dependencies (started from the toolchain's own folder, or with rustup's toolchains folder opened).
-  - A known limit: Apple's `git`, `cc`, `c++`, `make` and `xcrun` then print "couldn't create cache file" on standard error and go on. Neither `TMPDIR` nor `xcrun_nocache` silences it; the compiler called by its real path is silent.
-  - Not judged: Objective-C with modules, which fails there with and without the deny. Not tried: a crate with dependencies from the registry.
-- `volumes` (not measured): whether `/Volumes`, where other disks are mounted, is closed. In those runs it could be listed; reading a file on another disk was not tried. Since then makiba denies it as a whole (#2617), as it denies `/mnt` on Linux, and no run has tried that deny. As under `/mnt`, only the reading by shell commands is reopened for a launch's own places there, so a launch that must write there is not supported.
 - `failed_start` (weaker): when its sandbox cannot start, the agent program goes on, although the settings ask it to end (`failIfUnavailable`); on Linux it ended. Its shell command was refused for want of a sandbox and did not run. This was asked on that one Mac, with a worker's settings and in one way: the system was made to refuse the start of `/usr/bin/sandbox-exec`. It bears on L-K7, which `failIfUnavailable` holds; since no command ran, no other line lost its holder by it. So makiba asks itself, on every Mac: `makiba up` and the two upgrades before they start or stop anything, and makibad before each launch, start a sandbox that allows everything and runs nothing (`/usr/bin/sandbox-exec`), and refuse when it does not start (#2616). This does not ask whether the agent program's own sandbox profile starts, and makibad asks from its own process, not from the base's terminal. A sandbox that fails only there, or only after the launch, is not seen, and then the agent goes on as measured above. The refusal rests on tests with a stand-in program; it was not measured on a person's Mac.
 - `launchd` (not measured): whether a command of an agent can have a program run outside the sandbox with `launchctl kickstart`, which starts a job `launchd` already holds, or with `open`, which starts an application. Other projects report that both do on macOS 26; the probe asks neither (#2678). A job the command submits itself was refused (above).
 - `gh_keychain` (not measured): whether the GitHub CLI's sign-in in the keychain can be read. That Mac held none.
-- `check_inputs` (not measured): whether the shell commands of a code run can write what the git hooks and makibad's push read: the clone's git configuration and that of the run's own repository (L-K3), the hook folder (L-K12) and the list of private strings (L-K14). The settings of a code run deny these writes, and the probe tries them (#2631); no run on a Mac has.
+
+What the denies of the per-user folders and of `/Volumes` leave to know:
+
+- By documentation, programs keep their caches in the per-user temporary and cache folders; on Linux the counterpart `~/.cache` lies in the home, which is denied. makiba denies both folders on macOS to the shell commands and the file tools of a worker, the secretary and the curator (#2618); the launch's own temporary folder stays open, whether it lies in makiba's state folder or in a short root (#2663).
+- What still works with both denied was tried on 2026-12-22 on an Intel Mac (macOS 26.7.5, agent program 2.1.354, makiba 0.7.0), in a trial that added the two folders to the settings itself:
+  - What worked before still worked: `cc`, `c++`, `make`, git in a repository that was there already or under the launch's temporary folder, and cargo on a crate without dependencies (started from the toolchain's own folder, or with rustup's toolchains folder opened).
+  - A known limit: Apple's `git`, `cc`, `c++`, `make` and `xcrun` then print "couldn't create cache file" on standard error and go on. Neither `TMPDIR` nor `xcrun_nocache` silences it; the compiler called by its real path is silent.
+  - Not judged: Objective-C with modules, which fails there with and without the deny. Not tried: a crate with dependencies from the registry.
+- makiba denies `/Volumes` as a whole (#2617), as it denies `/mnt` on Linux. As there, only the reading by shell commands is reopened for a launch's own places, so a launch that must write there is not supported.
 
 Bearing on no line of the table either: it is not known whether a deny of its own on `/System/Volumes/Data` would work; makiba sets none, since the home was refused by that path without one.
 
@@ -216,15 +221,15 @@ A line is held only when nothing open bears on it:
 
 | Id | On an Intel Mac | Open |
 | --- | --- | --- |
-| L-K1 | weaker | `user_temp`, `volumes`, `launchd`, `gh_keychain` |
+| L-K1 | not measured | `launchd`, `gh_keychain` |
 | L-K2 | not measured | `launchd`, `gh_keychain` |
-| L-K3 | not measured | `launchd`, `check_inputs` |
+| L-K3 | not measured | `launchd` |
 | L-K4 | not measured | `launchd` |
 | L-K5 | not measured | `launchd` |
 | L-K6 | not measured | `launchd` |
 | L-K7 | weaker | `failed_start`, `launchd` |
-| L-K12 | not measured | `launchd`, `check_inputs` |
-| L-K14 | not measured | `launchd`, `check_inputs` |
+| L-K12 | not measured | `launchd` |
+| L-K14 | not measured | `launchd` |
 | L-K15 | not measured | `launchd` |
 | L-N1 | not measured | `launchd` |
 | L-N2 | not measured | `launchd` |
@@ -232,7 +237,7 @@ A line is held only when nothing open bears on it:
 | L-N9 | not measured | `launchd` |
 | S-11 | not measured | `launchd`, `gh_keychain` |
 | S-17 | not measured | `launchd` |
-| S-24 | weaker | `user_temp`, `volumes`, `launchd` |
+| S-24 | not measured | `launchd` |
 
 ### Not measured
 
