@@ -1380,7 +1380,7 @@ type Refusal = (ErrorKind, String);
 /// wrote or GitHub held cannot move the cursor, clear the screen or reorder what the person reads
 /// before the question. Only what reaches the terminal is escaped: the text the approval's sum and
 /// signature bind is the stored one.
-fn terminal_safe(s: &str) -> String {
+pub(crate) fn terminal_safe(s: &str) -> String {
     s.chars()
         .map(|c| {
             // Unicode 15's format characters (Cf), with the line and paragraph separators and
