@@ -12,6 +12,9 @@
 //!   `https://<host>/<path>`; `Cargo.lock` `source` lines of crates.io or of a `git+https://`
 //!   host; a `rust-toolchain(.toml)`. Anything else, the lockfiles it does not read, and fetches
 //!   no file shows (web fonts at build time) are questions for the person, never a host.
+//! - Issue 2747: `uv.lock`, `poetry.lock`, `Pipfile.lock` and requirements files, each in a strict
+//!   form ([`python`]), show at most that packages come from PyPI; the hosts are then those of
+//!   `tool_groups::package_hosts`, never one a file names. `pyproject.toml` is not read.
 //! - Readiness (Issue 1438), read only: the default branch's rulesets and protection (the reader
 //!   of `required_checks`), the workflow files, `.github/acceptance-check` and the goal ledger,
 //!   each with what makiba does without it. A read that fails is a question, never "none";
@@ -52,6 +55,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
 use std::sync::atomic::AtomicBool;
 
+mod python;
+
 /// A refusal or failure: its kind and message.
 pub type Failure = (ErrorKind, String);
 
@@ -62,13 +67,16 @@ const UNREAD_LOCKFILES: &[&str] = &[
     "bun.lock",
     "bun.lockb",
     "Gemfile.lock",
-    "poetry.lock",
-    "uv.lock",
-    "Pipfile.lock",
     "go.sum",
     "composer.lock",
-    "requirements.txt",
 ];
+
+/// The Python lockfiles [`python`] reads.
+const PYTHON_LOCKFILES: [&str; 3] = ["uv.lock", "poetry.lock", "Pipfile.lock"];
+
+/// Configurations that may name another index for a requirements file beside or below them; they
+/// are not read.
+const PYTHON_CONFIGS: [&str; 2] = ["uv.toml", "pip.conf"];
 
 /// The `source` values of `Cargo.lock` that name crates.io.
 const CRATES_IO_SOURCES: &[&str] = &[
@@ -95,6 +103,7 @@ fn source_words(s: &Value) -> String {
         }
         "crates" => format!("crates.io, named in {path}"),
         "git" => format!("a git source in {path}"),
+        "pypi" => format!("packages from PyPI, as {path} shows"),
         _ => format!("rustup downloads the toolchain {path} pins"),
     }
 }
@@ -250,6 +259,31 @@ fn cargo_lock(path: &str, text: &str, hosts: &mut Hosts) {
                     shown(rest)
                 ),
             ),
+        }
+    }
+}
+
+/// The Python file `name` at `path`: PyPI's hosts, from the table of package hosts, where it
+/// shows them, and its questions.
+fn python_file(name: &str, path: &str, text: &str, hosts: &mut Hosts) {
+    let read = match name {
+        "uv.lock" => python::uv_lock(text),
+        "poetry.lock" => python::poetry_lock(text),
+        "Pipfile.lock" => python::pipfile_lock(text),
+        _ => python::requirements(text),
+    };
+    for why in read.questions {
+        hosts.ask_of(
+            path,
+            format!(
+                "{path}: {}; which hosts does its install reach?",
+                shown(&why)
+            ),
+        );
+    }
+    if read.pypi {
+        for h in crate::agents::tool_groups::package_hosts("python") {
+            hosts.add(h, source("pypi", path));
         }
     }
 }
@@ -763,6 +797,18 @@ fn read_github(
             .find(|e| e["type"] == json!("blob") && e["path"] == json!(SIGNERS_FILE))
             .map(|e| text(e, "sha").to_string()),
     };
+    // The folder of a path, with its `/`; empty at the root.
+    let folder = |p: &str| p[..p.len() - file_name(p).len()].to_string();
+    let locked: BTreeSet<String> = files
+        .iter()
+        .filter(|p| PYTHON_LOCKFILES.contains(&file_name(p)))
+        .map(|p| folder(p))
+        .collect();
+    let configs: Vec<&str> = files
+        .iter()
+        .copied()
+        .filter(|p| PYTHON_CONFIGS.contains(&file_name(p)))
+        .collect();
     for p in files {
         let name = file_name(p);
         let pp = shown(p);
@@ -779,8 +825,32 @@ fn read_github(
             hosts.add("static.rust-lang.org", source("rustup", &pp));
             continue;
         }
+        if name == "pyproject.toml" {
+            // Only a lockfile beside it says where this project's packages come from.
+            if !locked.contains(&folder(p)) {
+                hosts.ask_of(
+                    &pp,
+                    format!(
+                        "{pp}: makiba does not read this file; does its install use another index than PyPI? which hosts does it need?"
+                    ),
+                );
+            }
+            continue;
+        }
+        let requirements = name.starts_with("requirements") && name.ends_with(".txt");
+        if requirements && let Some(config) = configs.iter().find(|c| p.starts_with(&folder(c))) {
+            hosts.ask_of(
+                &pp,
+                format!(
+                    "{pp}: {} may name another index, and makiba does not read it; which hosts does its install reach?",
+                    shown(config)
+                ),
+            );
+            continue;
+        }
         let npm = name == "package-lock.json" || name == "npm-shrinkwrap.json";
-        if !npm && name != "Cargo.lock" {
+        let python = requirements || PYTHON_LOCKFILES.contains(&name);
+        if !npm && !python && name != "Cargo.lock" {
             continue;
         }
         let content = format!(
@@ -810,6 +880,8 @@ fn read_github(
         };
         if npm {
             npm_lock(&pp, &text, &mut hosts);
+        } else if python {
+            python_file(name, &pp, &text, &mut hosts);
         } else {
             cargo_lock(&pp, &text, &mut hosts);
         }
