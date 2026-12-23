@@ -4,15 +4,16 @@
 //! launch's own place there is reopened for reading.
 //!
 //! The first test judges both systems' answers wherever it runs; the others judge the running
-//! system. What Claude Code's sandbox makes of the lists on macOS is not shown here: no run on a
-//! Mac has tried this deny, which the last test holds the table of the lines to.
+//! system. What Claude Code's sandbox makes of the lists on macOS is not shown here: a run of the
+//! probe on one Intel Mac was refused the list of `/Volumes` (Issue 2643), and the last test holds
+//! the table of the lines and the threat model to that.
 //!
 //! Paths under the mount root are only named: nothing is made or read there.
 // source-scan: yes
 
 use makiba::agents::read_scope::{self, MOUNT_ROOT, Reach, mount_root};
 use makiba::agents::{PRIVATE_PLACES, deny_private_places};
-use makiba::lines::{L_K1, MAC_GAPS, OnMac, S_24};
+use makiba::lines::MAC_GAPS;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -138,18 +139,18 @@ fn a_launchs_own_place_under_the_mount_root_is_reopened_and_nothing_else_there()
 }
 
 #[test]
-fn whether_the_deny_holds_on_a_mac_is_said_to_be_not_measured() {
-    let gap = MAC_GAPS
-        .iter()
-        .find(|g| g.key == "volumes")
-        .expect("no gap volumes");
-    assert_eq!(gap.state, OnMac::NotMeasured);
-    assert_eq!(gap.lines, [L_K1, S_24]);
+fn the_list_of_the_mount_root_is_said_to_be_refused_on_the_measured_mac() {
+    assert!(MAC_GAPS.iter().all(|g| g.key != "volumes"));
     let doc = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/threat-model.md");
     let doc = std::fs::read_to_string(doc).unwrap();
+    let (_, refused) = doc
+        .split_once("\nRefused to the shell commands of the three roles")
+        .expect("the threat model lists what was refused on that Mac");
+    let refused = refused.split("\nWhat is open.").next().unwrap();
     assert!(
-        doc.lines()
-            .any(|l| l.starts_with("- `volumes` (not measured): ") && l.contains("`/Volumes`")),
-        "docs/threat-model.md does not say that `volumes` is not measured"
+        refused
+            .lines()
+            .any(|l| l.starts_with("- listing `/Volumes`")),
+        "docs/threat-model.md does not list `/Volumes` among what was refused"
     );
 }
