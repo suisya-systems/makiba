@@ -368,13 +368,15 @@ jobs:
               sys.exit(f"shard {k} of {n} has no target")
           (folder / "args").write_text("".join(f"{a}\n" for a in args))
           EOF
-          mapfile -t args < "$dir/args"
+          # No mapfile: the macos job tests this text with bash 3.2, which has none.
+          args=()
+          while IFS= read -r a; do args+=("$a"); done < "$dir/args"
           if [ "${SHARD%%/*}" = 1 ]; then
             # approval_mode_pinned_targets re-runs other targets, each built by its case one after
             # another behind cargo's lock. The ones that name its words are built here at once; one
             # that this grep misses is still built by its case.
             again=()
-            for f in $(grep -lE 'makibad::run|daemon::run|in_mode' tests/*.rs | xargs -r grep -lE 'MODE_ENV|MAKIBA_MERGE_APPROVAL_MODE'); do
+            for f in $(grep -lE 'makibad::run|daemon::run|in_mode' tests/*.rs | xargs grep -lE 'MODE_ENV|MAKIBA_MERGE_APPROVAL_MODE'); do
               f=${f#tests/}; again+=(--test "${f%.rs}")
             done
             cargo test --locked --no-run "${args[@]}" "${again[@]}"
@@ -646,13 +648,15 @@ jobs:
               sys.exit(f"shard {k} of {n} has no target")
           (folder / "args").write_text("".join(f"{a}\n" for a in args))
           EOF
-          mapfile -t args < "$dir/args"
+          # No mapfile: the macos job tests this text with bash 3.2, which has none.
+          args=()
+          while IFS= read -r a; do args+=("$a"); done < "$dir/args"
           if [ "${SHARD%%/*}" = 1 ]; then
             # approval_mode_pinned_targets re-runs other targets, each built by its case one after
             # another behind cargo's lock. The ones that name its words are built here at once; one
             # that this grep misses is still built by its case.
             again=()
-            for f in $(grep -lE 'makibad::run|daemon::run|in_mode' tests/*.rs | xargs -r grep -lE 'MODE_ENV|MAKIBA_MERGE_APPROVAL_MODE'); do
+            for f in $(grep -lE 'makibad::run|daemon::run|in_mode' tests/*.rs | xargs grep -lE 'MODE_ENV|MAKIBA_MERGE_APPROVAL_MODE'); do
               f=${f#tests/}; again+=(--test "${f%.rs}")
             done
             cargo test --locked --no-run "${args[@]}" "${again[@]}"
