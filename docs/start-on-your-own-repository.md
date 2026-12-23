@@ -35,6 +35,7 @@ These steps were written from documentation and from makiba's code; section 10 s
 
 5. Keep your repositories and makiba's folders on the Mac's own disk. The agents are denied `/Volumes`, where macOS mounts other disks, so they cannot work on a repository there (read from the code, not tried).
 6. With makiba 0.8.0, start it with `SSH_CONNECTION=local makiba up` instead of `makiba up` in section 3. Typed on the desktop, a plain `makiba up` of 0.8.0 stops at "does not carry the environment", although nothing is wrong with your set-up (Issue 2737). Releases newer than 0.8.0 do not need the variable. It makes the base start as it does over SSH. By the base's release notes, the agents' terminals may then end when you quit the terminal application, so leave that open; nobody has tried this yet.
+7. Know what the agents' commands cannot do on a Mac. In a makiba newer than 0.8.0 they have no connection to `launchd`, so that they cannot start a job outside their sandbox. The price is that some programs fail in them: `ssh`, git over ssh, and programs that ask the system for the account, such as Python's `pwd` and node's `os.userInfo()`. This also holds for what you type after `!` in the secretary's session; your own terminal is not changed. If you set `CLAUDE_CODE_SHELL_PREFIX` for Claude Code yourself, the agents do not use it, and `makiba doctor` says so; where your organization's managed settings set it, the agents do not start.
 
 ## 2. Install makiba and its base
 

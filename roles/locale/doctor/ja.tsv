@@ -37,6 +37,8 @@ mac_gap_loaded_job	エージェントのコマンドが、launchd に登録済�
 mac_gap_application	エージェントのコマンドが、open でアプリケーションを起動できるかどうか。試した 1 回は、アプリケーションの実行ファイルが見つからないという理由で失敗しました。ほかのアプリケーションは試していません。
 mac_gap_gh_keychain	キーチェーンにある GitHub CLI のログイン情報を、エージェントが読めるかどうか。
 mac_gap_other_cpu	この Mac のプロセッサでの動作すべて。Intel ではないか、種類を読み取れませんでした。
+mac_agent_shell	Mac では、エージェントのコマンドは launchd に接続できません。そのため、コマンドの中で失敗するプログラムがあります: ssh、ssh を使う git、アカウント情報をシステムに問い合わせるプログラム（確認したのは Python の pwd、node の os.userInfo()、HOME がないときの os.homedir()。ほかは試していません）。窓口の画面で ! に続けて入力したコマンドも同じです。あなた自身のターミナルは変わりません。
+mac_agent_shell_prefix	{x} にあるあなたの CLAUDE_CODE_SHELL_PREFIX は、エージェントには使われません。makiba は自分のプログラムを通してコマンドを起動します。
 runtime	XDG_RUNTIME_DIR が設定されていないため、makibad が起動できません。
 runtime_open	XDG_RUNTIME_DIR が、あなただけが読めるフォルダではありません: {x}
 runtime.fix	次のページの 1 のとおりに設定してください: {url}
