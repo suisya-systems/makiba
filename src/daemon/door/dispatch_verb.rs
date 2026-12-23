@@ -161,8 +161,12 @@ pub(super) fn withheld<'a>(
     verb: &str,
     args: &'a Value,
 ) -> Cow<'a, Value> {
-    // Issues 2723, 2733: every text of an `issue` or `pull` call, the names of its arguments too.
-    if [Verb::Issue.as_str(), Verb::Pull.as_str()].contains(&verb) {
+    // Issues 2723, 2733, 2763: every text of an `issue`, `pull` or `job_log` call, the names of its
+    // arguments too.
+    if [Verb::Issue, Verb::Pull, Verb::JobLog]
+        .iter()
+        .any(|v| v.as_str() == verb)
+    {
         return match private_issue(w, state, args) {
             Some(_) => Cow::Owned(json!({"withheld": true})),
             None => Cow::Borrowed(args),
