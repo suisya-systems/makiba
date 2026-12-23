@@ -124,11 +124,12 @@ fn home() -> PathBuf {
 }
 
 /// A stand-in program at `path`: it appends its arguments (one per line, then a line `--`) to
-/// `<path>.args`, answers `login status` with `login`, and else runs `body`.
+/// `<path>.args`, answers `login status` with `login` and `mcp list` with no server (Issue 2656),
+/// and else runs `body`.
 fn stand_in(path: &Path, login: i32, body: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" -- >> \"$0.args\"\nif [ \"$1\" = login ]; then exit {login}; fi\n{body}\n"
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" -- >> \"$0.args\"\nif [ \"$1\" = login ]; then exit {login}; fi\nif [ \"$1\" = mcp ]; then echo '[]'; exit 0; fi\n{body}\n"
     );
     common::exe::write(path, script);
 }
@@ -339,13 +340,23 @@ fn a_reader_installed_inside_a_private_place_is_given_only_its_file() {
     let v = o.review(&other, &same, &boundary);
     assert_eq!(v["verdict"], "passed", "{v}");
     assert_eq!(v["reader"], "codex", "{v}");
+    // It is started to name its tool servers (Issue 2656), then once to read.
     let started = reader_calls(&boundary);
-    assert_eq!(started.len(), 1, "{started:?}");
+    let to = |act: &str| {
+        let is = |a: &&Vec<String>| {
+            let i = a.iter().position(|x| x == "--").unwrap();
+            a.get(i + 2).is_some_and(|x| x == act)
+        };
+        started.iter().filter(is).count()
+    };
+    assert_eq!((to("mcp"), to("exec")), (1, 1), "{started:?}");
+    assert_eq!(started.len(), 2, "{started:?}");
     let docker = home().join(".docker");
-    assert_eq!(
-        binds_under(&started[0], &docker),
-        BTreeSet::from([other.clone()]),
-        "{:?}",
-        started[0]
-    );
+    for argv in &started {
+        assert_eq!(
+            binds_under(argv, &docker),
+            BTreeSet::from([other.clone()]),
+            "{argv:?}"
+        );
+    }
 }
