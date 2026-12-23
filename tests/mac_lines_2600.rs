@@ -14,33 +14,29 @@ const HEADING: &str = "### The sandbox on macOS";
 
 /// Each line, its state on the Mac that was measured, and the gaps that name it.
 const EXPECTED: [(&str, OnMac, &[&str]); 17] = {
-    use OnMac::Weaker;
-    // A command started a job that launchd held, outside the sandbox (Issue 2712).
-    const OUTSIDE: &[&str] = &["loaded_job", "application"];
-    const AND_LOGIN: &[&str] = &["loaded_job", "application", "gh_keychain"];
+    use OnMac::{NotMeasured, Weaker};
+    // Starting another application with `open` was not measured (Issue 2712).
+    const OUTSIDE: &[&str] = &["application"];
+    const AND_LOGIN: &[&str] = &["application", "gh_keychain"];
     [
-        ("L-K1", Weaker, AND_LOGIN),
-        ("L-K2", Weaker, AND_LOGIN),
-        ("L-K3", Weaker, OUTSIDE),
-        ("L-K4", Weaker, OUTSIDE),
-        ("L-K5", Weaker, OUTSIDE),
-        ("L-K6", Weaker, OUTSIDE),
+        ("L-K1", NotMeasured, AND_LOGIN),
+        ("L-K2", NotMeasured, AND_LOGIN),
+        ("L-K3", NotMeasured, OUTSIDE),
+        ("L-K4", NotMeasured, OUTSIDE),
+        ("L-K5", NotMeasured, OUTSIDE),
+        ("L-K6", NotMeasured, OUTSIDE),
         // `failIfUnavailable` did not end the agent there; its command did not run.
-        (
-            "L-K7",
-            Weaker,
-            &["failed_start", "loaded_job", "application"],
-        ),
-        ("L-K12", Weaker, OUTSIDE),
-        ("L-K14", Weaker, OUTSIDE),
-        ("L-K15", Weaker, OUTSIDE),
-        ("L-N1", Weaker, OUTSIDE),
-        ("L-N2", Weaker, OUTSIDE),
-        ("L-N8", Weaker, OUTSIDE),
-        ("L-N9", Weaker, OUTSIDE),
-        ("S-11", Weaker, AND_LOGIN),
-        ("S-17", Weaker, OUTSIDE),
-        ("S-24", Weaker, OUTSIDE),
+        ("L-K7", Weaker, &["failed_start", "application"]),
+        ("L-K12", NotMeasured, OUTSIDE),
+        ("L-K14", NotMeasured, OUTSIDE),
+        ("L-K15", NotMeasured, OUTSIDE),
+        ("L-N1", NotMeasured, OUTSIDE),
+        ("L-N2", NotMeasured, OUTSIDE),
+        ("L-N8", NotMeasured, OUTSIDE),
+        ("L-N9", NotMeasured, OUTSIDE),
+        ("S-11", NotMeasured, AND_LOGIN),
+        ("S-17", NotMeasured, OUTSIDE),
+        ("S-24", NotMeasured, OUTSIDE),
     ]
 };
 
@@ -110,9 +106,9 @@ fn nothing_measured_on_intel_is_said_of_another_processor() {
 #[test]
 fn only_an_answer_that_names_intel_is_the_measured_processor() {
     assert_eq!(MAC_RUN.cpu, "x86_64");
-    // The last run on that Mac, which asked `launchctl kickstart`, `launchctl print` and `open`
-    // (Issue 2712).
-    assert_eq!(MAC_RUN.makiba, "eac77e53");
+    // The last run on that Mac, the first whose agents' commands start without a connection to
+    // `launchd` (Issue 2736).
+    assert_eq!(MAC_RUN.makiba, "122da991");
     let intel = "Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz";
     assert_eq!(mac_cpu(Some(intel)), INTEL);
     for other in [
@@ -128,8 +124,8 @@ fn only_an_answer_that_names_intel_is_the_measured_processor() {
     }
 }
 
-/// Issue 2712: the run was refused `launchctl submit` and `launchctl print`, and not `launchctl
-/// kickstart`; its one `open` failed for another reason. No gap speaks of a refused call as open.
+/// Issue 2736: the run was refused `launchctl submit`, `launchctl print` and `launchctl kickstart`;
+/// its one `open` failed for another reason. No gap speaks of a refused call as open.
 #[test]
 fn a_gap_speaks_only_of_the_call_that_left_it_open() {
     let state = |key: &str| {
@@ -137,17 +133,15 @@ fn a_gap_speaks_only_of_the_call_that_left_it_open() {
         gap.map(|g| g.state)
     };
     assert_eq!(state("launchd"), None);
-    assert_eq!(state("loaded_job"), Some(OnMac::Weaker));
+    assert_eq!(state("loaded_job"), None);
     assert_eq!(state("application"), Some(OnMac::NotMeasured));
     for lang in ["en", "ja"] {
         let words = Words::doctor(lang);
-        let job = words.get("mac_gap_loaded_job");
-        assert!(job.contains("launchctl kickstart"), "{lang}: {job}");
         let application = words.get("mac_gap_application");
         assert!(application.contains("open"), "{lang}: {application}");
-        assert!(!application.contains("kickstart"), "{lang}: {application}");
         for gap in mac_gaps(INTEL) {
             let said = words.get(&format!("mac_gap_{}", gap.key));
+            assert!(!said.contains("kickstart"), "{lang}: {said}");
             assert!(!said.contains("launchctl print"), "{lang}: {said}");
         }
     }

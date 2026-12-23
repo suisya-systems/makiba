@@ -64,12 +64,12 @@ fn each_exception_is_needed_and_says_why() {
 fn what_the_hooks_and_the_push_read_is_open_by_other_programs_alone_on_the_measured_mac() {
     let intel = Some(lines::MAC_RUN.cpu);
     for id in [lines::L_K3, lines::L_K12, lines::L_K14] {
-        assert_eq!(on_mac(id, intel), Some(OnMac::Weaker), "{id}");
+        assert_eq!(on_mac(id, intel), Some(OnMac::NotMeasured), "{id}");
         let open: Vec<&str> = mac_gaps(intel)
             .iter()
             .filter(|g| g.lines.contains(&id))
             .map(|g| g.key)
             .collect();
-        assert_eq!(open, ["loaded_job", "application"], "{id}");
+        assert_eq!(open, ["application"], "{id}");
     }
 }

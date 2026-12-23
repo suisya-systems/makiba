@@ -397,6 +397,9 @@ impl Host {
             )
             .env("HOME", &self.home)
             .env("USER", "some-person")
+            // Apple's python3 writes its bytecode cache into whatever HOME it is given, before the
+            // probe's first line (Issue 2697).
+            .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("PROBE_ROOT", &self.root)
             // The shared temporary folder, and a limit that only a short root in it is under.
             .env("PROBE_TMP", self.root.join("s"))
