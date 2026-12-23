@@ -46,6 +46,14 @@ fn header(line: &str) -> Option<&str> {
     plain.then_some(name)
 }
 
+/// Whether a TOML line sets the key `source`, or a key below it, in whatever spelling.
+fn sets_source(line: &str) -> bool {
+    line.split_once('=').is_some_and(|(key, _)| {
+        let first = key.split('.').next().unwrap_or(key).trim();
+        first.trim_matches(['"', '\'']) == "source" || first.contains('\\')
+    })
+}
+
 /// The value of `{ <key> = "<value>" }`.
 fn inline<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.strip_prefix("{ ")?
@@ -62,6 +70,8 @@ pub(super) fn uv_lock(text: &str) -> Shown {
     let mut headed = false;
     // The `source` lines of the package being read, None outside one.
     let mut package: Option<usize> = None;
+    // The table being read is that package's own, not one below it.
+    let mut own = false;
     let unsourced = |n: Option<usize>| n.is_some_and(|n| n != 1);
     for line in text.lines() {
         if line.trim_start().starts_with('[') {
@@ -69,7 +79,8 @@ pub(super) fn uv_lock(text: &str) -> Shown {
                 return refused(format!("makiba does not read the line {line:?}"));
             };
             headed = true;
-            if line.trim() == "[[package]]" {
+            own = line.trim() == "[[package]]";
+            if own {
                 if unsourced(package) {
                     break;
                 }
@@ -85,11 +96,18 @@ pub(super) fn uv_lock(text: &str) -> Shown {
         if !headed && line == "version = 1" {
             versioned = true;
         }
-        let Some(source) = line.strip_prefix("source = ") else {
+        if !sets_source(line) {
             continue;
-        };
+        }
         let Some(n) = package.as_mut() else {
             return refused("it names a source outside a package".into());
+        };
+        // A key of a table below the package (an extra named `source`) is not its source.
+        if !own {
+            continue;
+        }
+        let Some(source) = line.strip_prefix("source = ") else {
+            return refused(format!("makiba does not read the line {line:?}"));
         };
         *n += 1;
         if inline(source, "registry") == Some(INDEX) {
@@ -163,7 +181,7 @@ pub(super) fn poetry_lock(text: &str) -> Shown {
             };
             continue;
         }
-        if line.starts_with("source = ") {
+        if sets_source(line) {
             return refused("it names a source in a form makiba does not read".into());
         }
         if at == At::Metadata
@@ -312,4 +330,45 @@ pub(super) fn requirements(text: &str) -> Shown {
         shown.pypi = true;
     }
     shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_written_in_another_spelling_is_never_passed_over() {
+        for source in [
+            r#"source={type="legacy",url="https://example.com/simple"}"#,
+            r#"  source = { type = "legacy" }"#,
+            r#""source" = { type = "legacy" }"#,
+            r#"source.type = "legacy""#,
+        ] {
+            let lock = format!(
+                "[[package]]\nname = \"a\"\n{source}\n[metadata]\nlock-version = \"2.1\"\n"
+            );
+            let read = poetry_lock(&lock);
+            assert!(!read.pypi && !read.questions.is_empty(), "{source}");
+            let lock = format!(
+                "version = 1\n[[package]]\nsource = {{ registry = \"{INDEX}\" }}\n{source}\n"
+            );
+            let read = uv_lock(&lock);
+            assert!(!read.pypi && !read.questions.is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn only_the_packages_own_table_gives_its_uv_source() {
+        let registry = format!("source = {{ registry = \"{INDEX}\" }}");
+        let lock =
+            format!("version = 1\n[[package]]\nname = \"a\"\n[package.metadata]\n{registry}\n");
+        let read = uv_lock(&lock);
+        assert!(!read.pypi && !read.questions.is_empty());
+        // An extra named `source` is not the package's source.
+        let lock = format!(
+            "version = 1\n[[package]]\n{registry}\n[package.optional-dependencies]\nsource = []\n"
+        );
+        let read = uv_lock(&lock);
+        assert!(read.pypi && read.questions.is_empty());
+    }
 }
