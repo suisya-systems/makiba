@@ -288,7 +288,21 @@ pub(super) fn pipfile_lock(text: &str) -> Shown {
 pub(super) fn requirements(text: &str) -> Shown {
     const NAME: &str = "[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?";
     const VERSION: &str = r"(?:===|==|!=|~=|>=|<=|>|<) *[A-Za-z0-9.*+!_-]+";
-    const ARCHIVES: [&str; 5] = [".whl", ".tar.gz", ".tar.bz2", ".tgz", ".zip"];
+    // What pip takes for an archive file (`pip/_internal/utils/filetypes.py`).
+    const ARCHIVES: [&str; 12] = [
+        ".zip",
+        ".whl",
+        ".tar.bz2",
+        ".tbz",
+        ".tar.xz",
+        ".txz",
+        ".tlz",
+        ".tar.lz",
+        ".tar.lzma",
+        ".tar.gz",
+        ".tgz",
+        ".tar",
+    ];
     let form = format!(
         r"^(?P<name>{NAME})(?:\[{NAME}(?: *, *{NAME})*\])?(?: *{VERSION}(?: *, *{VERSION})*)?(?P<marker> *;[^#]*?)?(?:\s+--hash=sha256:[0-9a-f]{{64}})*(?:\s+#.*)?$"
     );
@@ -354,6 +368,23 @@ mod tests {
             );
             let read = uv_lock(&lock);
             assert!(!read.pypi && !read.questions.is_empty(), "{source}");
+        }
+    }
+
+    /// Every archive ending pip installs from a file (`pip/_internal/utils/filetypes.py`).
+    #[test]
+    fn an_archive_name_is_not_a_package_name() {
+        for ending in [
+            "zip", "whl", "tar.bz2", "tbz", "tar.xz", "txz", "tlz", "tar.lz", "tar.lzma", "tar.gz",
+            "tgz", "tar",
+        ] {
+            for line in [
+                format!("a-1.0.{ending}"),
+                format!("A-1.0.{}", ending.to_uppercase()),
+            ] {
+                let read = requirements(&line);
+                assert!(!read.pypi && !read.questions.is_empty(), "{line}");
+            }
         }
     }
 
