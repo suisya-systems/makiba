@@ -150,7 +150,7 @@ pub fn environment_in(buffer: &[u8]) -> io::Result<Variables> {
 }
 
 /// The words that hold a `=`, cut at the first one.
-fn variables<'a>(words: impl IntoIterator<Item = &'a [u8]>) -> Variables {
+pub(super) fn variables<'a>(words: impl IntoIterator<Item = &'a [u8]>) -> Variables {
     words
         .into_iter()
         .filter_map(|w| {

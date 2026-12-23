@@ -647,7 +647,10 @@ fn run(action: &str, file: &Path) -> Result<String, Failure> {
     if let Some(v) = crate::up::agent_variable() {
         return Err((
             ErrorKind::Denied,
-            format!("{v} is set: run `makiba move` from the person's login shell"),
+            crate::up::agent_refusal(
+                "makiba move",
+                format!("{v} is set: run `makiba move` from the person's login shell"),
+            ),
         ));
     }
     let dir = daemon::state_dir();

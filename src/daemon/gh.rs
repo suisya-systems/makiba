@@ -24,7 +24,7 @@ pub(crate) fn program() -> String {
 /// The most of a failed call's stdout that is kept (the response body, Issue 430).
 const KEPT_STDOUT: usize = 16 * 1024;
 /// The most of a call's stderr that is kept (its error line, Issue 430).
-const KEPT_STDERR: usize = 4 * 1024;
+pub(crate) const KEPT_STDERR: usize = 4 * 1024;
 
 pub enum GhError {
     /// The program is not there: nothing will change by waiting.

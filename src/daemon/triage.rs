@@ -1097,7 +1097,7 @@ fn stall_notice(stalls: &mut [Value]) -> Option<String> {
         out.push(format!("+{} more at a later scan.", n - STALLS_TOLD_MAX));
     }
     out.push(
-        "File each as an Issue labelled triage with the skill makiba:issue (a followup, Triage: now, gh issue create --label triage), with the time above as its evidence, unless an open Issue labelled triage already names it."
+        "File each as an Issue labelled triage with the skill makiba:issue (a followup, Triage: now, label triage), with the time above as its evidence, unless an open Issue labelled triage already names it."
             .into(),
     );
     Some(out.join("\n"))

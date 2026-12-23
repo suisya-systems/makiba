@@ -142,6 +142,7 @@ If it differs:
 | What you see | Meaning | Do |
 | --- | --- | --- |
 | `makiba: denied: <VAR> is set: this shell is inside an agent...` | an agent or a terminal of the base owns this shell | open a plain login shell; do not unset the variable by hand |
+| `makiba: denied: CLAUDE_CODE_OAUTH_TOKEN is set in this shell...` | that variable is the only sign of an agent: a shell where you exported it yourself | unset it, or open a new terminal without it |
 | `makiba: unavailable: Claude Code version ... is below the lowest supported version` or `... is refused: <reason>` | precondition 3 | stop; the owner decides |
 | `cannot start the base: ... set HC_BIN to the hc program` | `hc` not on PATH | set `HC_BIN` |
 | `cannot start the base: ... hc server start failed: ...` | the core did not start | read the text; run `hcs ls` to see if a core of this session exists |

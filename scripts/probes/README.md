@@ -196,6 +196,16 @@ It needs `makiba` (built at this commit, or a release that holds it), `claude`, 
 
 It stands beside `door-and-base-reach.sh` and `shell-mode-reach.sh` because those measure a whole launch on the real base with a real model, and need `hc`, a login, GNU `sed` and `/proc`; this one measures the settings and the sandbox alone, on both systems. It does not measure the auto permission mode, the person's own settings beside the secretary's, or a launch through the real base.
 
+## What a core started by launchd shows `macos-core-environment.py` (Issue 2737)
+
+On a Mac's desktop the base starts its core through a launchd job. The core's process then shows launchd's environment, not the one it was handed, and `makiba up` of 0.8.0 refused it. The script shows this, asks the base what the core's programs get, and runs `makiba up --no-secretary` as a whole. It needs `hc`, `makiba` and `python3` (3.9 or later), and no sign-in: `gh` and `claude` are stand-ins it makes. Over SSH or in the Mac's own terminal:
+
+`python3 macos-core-environment.py --unmended <makiba 0.8.0> --mended <a makiba with the mend>`
+
+- It drops every `SSH_*` variable, so the base takes its launchd way over SSH too; one core, the control `reader`, is started with `SSH_CONNECTION=local` on purpose. Every core, folder and session is its own and removed at the end. It prints names and verdicts, never a value of a variable.
+- The last line, `DECIDES:`, says what the run shows. Exit 0: every wanted line was seen; 1: one was not; 2: the run proves nothing.
+- Run on 2026-12-23 over SSH on an Intel Mac (macOS 26.7.5) with makiba 0.8.0 alone, exit 0: `way` was `LAUNCHD`, `own` `HIDDEN`, `exec` `CARRIED` and `bare-exec` `LACKS`; makiba 0.8.0 refused the core it had started itself. Not run on Apple silicon.
+
 ## TODO(confirm)
 
 Lines that use an `hc` or Claude Code feature not shown in paddock's measured scripts or `hc --help`, each marked `TODO(confirm)` in the source:

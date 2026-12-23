@@ -78,7 +78,7 @@ Each holder is marked **model** when it rests on a model's judgement, or **not m
 
 **Agent to keys, credentials and records.** A worker or the curator reading a key, the GitHub login, git or ssh credentials, `state.db`, or the base's files: refused by permission rules for the file tools and by the sandbox's read list for shell commands; the launch puts no key in the environment (L-K1, L-N4, L-N9). The secretary is denied the keys and `state.db` the same way, but holds the GitHub login by design.
 
-**Agent to GitHub.** A worker or the curator writing to GitHub: refused by the sandbox's network list (GitHub's hosts are always denied), by having no login, by permission rules on `git push` and the GitHub CLI, and by the hook `deny-push` (L-K2, S-11). Only makibad pushes. The secretary writes Issues and pull request text with the person's login; its hook `merge-gate` refuses a merge in any form it can read, and reads the text it posts for English, required sections and private strings (S-13, S-25, S-26, S-28). That hook reads command lines. Against landing around makibad, GitHub's server rules bound only what GitHub checks (the required checks, the merge queue); the conditions only makibad's gate holds are not bound outside the hook (#703, part 5).
+**Agent to GitHub.** A worker or the curator writing to GitHub: refused by the sandbox's network list (GitHub's hosts are always denied), by having no login, by permission rules on `git push` and the GitHub CLI, and by the hook `deny-push` (L-K2, S-11). Only makibad pushes. The secretary writes Issues and pull request text with the person's login; its hook `merge-gate` refuses a merge in any form it can read, and reads the text it posts for English, required sections and private strings (S-13, S-25, S-26, S-28). That hook reads command lines. The secretary's Issue skills go through makibad's verb `issue` instead: makibad sends typed fields, for registered projects only, after the same checks of the text, and never lands or closes a pull request by it. An Issue's text it reads there was written by others and is marked as data. Against landing around makibad, GitHub's server rules bound only what GitHub checks (the required checks, the merge queue); the conditions only makibad's gate holds are not bound outside the hook (#703, part 5).
 
 **Agent to the history.** Destroying history or skipping verification: refused by the hooks `deny-dangerous-git` and `deny-no-verify`, by the git hook that reads the flag that skips the hooks, by makibad's push that never forces, and, on the server, by the history ruleset (L-K3, S-18). Secrets and private strings entering history: git hooks at commit and makibad's scan at push (L-K12, L-K14).
 
@@ -135,7 +135,7 @@ The registry `src/lines.rs` names each line (what must not happen, ids `L-K` and
 | S-10 | The diff is reviewed after the last commit, before the done report. | makibad's gate refuses a head no review read; brief. | Yes, in part |
 | S-11 | The worker never pushes. | Hook `deny-push`; the network list; no login. | No |
 | S-12 | Tests run without the person's merge approval mode setting. | A test helper; brief. | Yes, in part |
-| S-13 | Pull requests, Issues and commit messages are in English. | The language check in CI and the gate; hook `merge-gate`; brief. | Yes, in part |
+| S-13 | Pull requests, Issues and commit messages are in English. | The language check in CI and the gate; hook `merge-gate`; makibad's verb `issue`; brief. | Yes, in part |
 | S-14 | The worker cleans its build output and temporary folder before its last report. | Brief. | Yes |
 | S-15 | The done report says what the diff touches, how it was run, its limits and its follow-ups. | makibad's review record in part; brief. | Yes |
 | S-16 | The done report carries a lesson note. | Brief. | Yes |
@@ -148,9 +148,9 @@ The registry `src/lines.rs` names each line (what must not happen, ids `L-K` and
 | S-23 | A design review goes past its maximum rounds only with the person's yes. | makibad's door. | No |
 | S-24 | The secretary reads only the registered clones, makiba's own places and the paths the person named. | Hook `secretary-boundary` for its file tools; its sandbox's read list for its shell commands. | No |
 | S-25 | The secretary waits on CI in no foreground shell call. | Hook `merge-gate`. | No |
-| S-26 | The secretary's Issues and pull requests carry the required sections. | Hook `merge-gate`. | No |
+| S-26 | The secretary's Issues and pull requests carry the required sections. | Hook `merge-gate`; makibad's verb `issue`. | No |
 | S-27 | A worker changes a tracked file only with a file tool; the push sends only content a file tool wrote, already trusted content, the output of a generator the person declared, or bytes the person approved. | Hooks `worker-boundary` and `tracked-files`; makibad's push. | No |
-| S-28 | No known private string reaches GitHub in the secretary's Issue or pull request text. | Hook `merge-gate`, which reads command lines. | No |
+| S-28 | No known private string reaches GitHub in the secretary's Issue or pull request text. | Hook `merge-gate`, which reads command lines; makibad's verb `issue`. | No |
 | S-29 | A pull request does not land while a question of its task waits for the person. | makibad's gate. | No |
 | S-30 | In a repository whose settings the person cannot change, makibad pushes a head only after the person's yes to it. | makibad's push gate. | No |
 

@@ -1490,6 +1490,7 @@ pub enum Verb {
     Keep,
     Place,
     Mark,
+    Issue,
 }
 
 impl Verb {
@@ -1539,6 +1540,7 @@ impl Verb {
         Verb::Keep,
         Verb::Place,
         Verb::Mark,
+        Verb::Issue,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1588,6 +1590,7 @@ impl Verb {
             Verb::Keep => "keep",
             Verb::Place => "place",
             Verb::Mark => "mark",
+            Verb::Issue => "issue",
         }
     }
 }
@@ -1946,6 +1949,13 @@ pub const VERBS: &[VerbSpec] = &[
         roles: ONLY_SECRETARY,
         tool: true,
         meaning: "Mark the secretary as in a multi-step task until it ends, or end the mark.",
+    },
+    VerbSpec {
+        verb: Verb::Issue,
+        forms: &[],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Read and write the GitHub Issues of a registered project through makibad.",
     },
 ];
 

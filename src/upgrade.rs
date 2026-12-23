@@ -255,7 +255,10 @@ fn hold(handed: bool) -> Result<Held, Failure> {
     if let Some(v) = crate::up::agent_variable() {
         return Err((
             ErrorKind::Denied,
-            format!("{v} is set: run `makiba upgrade` from the person's login shell"),
+            crate::up::agent_refusal(
+                "makiba upgrade",
+                format!("{v} is set: run `makiba upgrade` from the person's login shell"),
+            ),
         ));
     }
     let file = std::env::current_exe()
@@ -546,7 +549,8 @@ fn run(release: Option<&str>, request: Option<&Request>, held: &Held) -> Result<
 fn preflight() -> Result<(), Failure> {
     let unavailable = |m: String| (ErrorKind::Unavailable, m);
     if let Some(v) = crate::up::agent_variable() {
-        return Err((ErrorKind::Denied, format!("{v} is set")));
+        let words = crate::up::agent_refusal("makiba upgrade", format!("{v} is set"));
+        return Err((ErrorKind::Denied, words));
     }
     crate::up::check_claude()?;
     crate::up::check_git()?;
