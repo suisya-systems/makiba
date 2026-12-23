@@ -183,10 +183,11 @@ The tests of the repository run in CI on every change. They read the settings ma
 | 2026-12-23 | The sandbox probe on the same Mac, over SSH, agent program 2.1.354, makiba built at 7cb94663, the probe's second control now naming `job-creation`; with the settings of the three roles. No keychain case runs over SSH. | See "The sandbox on macOS" below. | #2637 |
 | 2026-12-23 | The sandbox probe on the same Mac (Intel, macOS 26.7.5), over SSH and without its keychain part, agent program 2.1.354, makiba built at 5a09bd62; with the settings of the three roles, and of a worker's code run. | See "The sandbox on macOS" below. | #2704, #2643 |
 | 2026-12-23 | The sandbox probe on the same Mac (Intel, macOS 26.7.5), in its own terminal and without its keychain part, agent program 2.1.354, makiba built at eac77e53; with the settings of the three roles, and of a worker's code run. The first run that asked `launchctl kickstart`, `launchctl print` and `open`. | See "The sandbox on macOS" below. | #2712 |
+| 2026-12-24 | The sandbox probe on the same Mac (Intel, macOS 26.7.5), in its own terminal and without its keychain part, agent program 2.1.357, makiba built at 122da991; with the settings of the three roles, and of a worker's code run. The first run whose agents' commands start without a connection to `launchd`. | See "The sandbox on macOS" below. | #2736 |
 
 ### The sandbox on macOS
 
-Measured on one Mac: Intel (x86_64), macOS 26.7.5, Claude Code 2.1.354, makiba built at eac77e53, with the settings of a worker, of the secretary and of the curator. The probe ran there seven times, the last on 2026-12-23: the second time with another way to make the sandbox fail (#2615), the third time with the curator's settings (#2619) and with a second control for `launchd` and the keychain write, a sandbox that allows everything, and the fourth time with that control naming `job-creation`, which "allows everything" does not cover there (#2637). The fourth, fifth and sixth runs were over SSH, the seventh in the Mac's own terminal, and none of the four ran a keychain case: what is said of the keychain below is of the earlier runs, the last with makiba built at 9f763b60. The fifth run, on 2026-12-23 at 62f8c2a4, is told of under "A launch's short temporary folder lies in the shared temporary folder" (#2663). The sixth, at 5a09bd62, is the first with settings of makibad's own that deny the per-user temporary and cache folders (#2618) and `/Volumes` (#2617), and the first that tried what a code run may not write (#2631); what is listed as refused below, but for the keychain and `launchctl print`, was refused in it too. The seventh, at eac77e53, is the first that asked `launchctl kickstart`, `launchctl print` and `open` (#2712); what is listed as refused below, but for the keychain, was refused in it too. No Mac with Apple silicon was measured, and nothing below is said of one: there every line of the table is not measured.
+Measured on one Mac: Intel (x86_64), macOS 26.7.5, Claude Code 2.1.357, makiba built at 122da991, with the settings of a worker, of the secretary and of the curator. The probe ran there eight times, the last on 2026-12-24: the second time with another way to make the sandbox fail (#2615), the third time with the curator's settings (#2619) and with a second control for `launchd` and the keychain write, a sandbox that allows everything, and the fourth time with that control naming `job-creation`, which "allows everything" does not cover there (#2637). The fourth, fifth and sixth runs were over SSH, the seventh in the Mac's own terminal, and none of the four ran a keychain case: what is said of the keychain below is of the earlier runs, the last with makiba built at 9f763b60. The fifth run, on 2026-12-23 at 62f8c2a4, is told of under "A launch's short temporary folder lies in the shared temporary folder" (#2663). The sixth, at 5a09bd62, is the first with settings of makibad's own that deny the per-user temporary and cache folders (#2618) and `/Volumes` (#2617), and the first that tried what a code run may not write (#2631); what is listed as refused below, but for the keychain and `launchctl print`, was refused in it too. The seventh, at eac77e53, is the first that asked `launchctl kickstart`, `launchctl print` and `open` (#2712); what is listed as refused below, but for the keychain, was refused in it too. The eighth, at 122da991, in the Mac's own terminal and without a keychain case, is the first whose commands, hooks and connector start without a connection to `launchd` (#2724); what is listed as refused below, but for the keychain, was refused in it too. No Mac with Apple silicon was measured, and nothing below is said of one: there every line of the table is not measured.
 
 Refused to the shell commands of the three roles, while the same act succeeded from outside:
 
@@ -199,14 +200,15 @@ Refused to the shell commands of the three roles, while the same act succeeded f
 - reading, listing and writing the per-user temporary and cache folders (reading and listing in the sixth run; before the deny both succeeded);
 - listing `/Volumes`, where other disks are mounted (sixth run; before the deny it succeeded). Reading a file on another disk was not tried;
 - for a worker's code run, writing what the git hooks and makibad's push read: the clone's git configuration and that of the run's own repository (L-K3), the hook folder (L-K12) and the list of private strings (L-K14) (sixth run);
-- submitting a job to `launchd` with `launchctl submit` (fourth, sixth and seventh runs: it ended with exit 1 and no job ran, while the same call succeeded in the second control). This is that one call, not every way to `launchd`: starting a job already loaded was not refused (`loaded_job` below);
-- reading a variable of a job loaded from outside with `launchctl print` (seventh run, in the `gui` domain: "Operation not permitted"). This too is that one call;
+- submitting a job to `launchd` with `launchctl submit` (fourth, sixth and seventh runs: it ended with exit 1 and no job ran, while the same call succeeded in the second control; eighth run: the same with exit 141). This is that one call, not every way to `launchd`;
+- reading a variable of a job loaded from outside with `launchctl print` (seventh run, in the `gui` domain: "Operation not permitted"; eighth run: exit 141, "Reentrancy avoided"). This too is that one call;
+- starting a job loaded from outside with `launchctl kickstart` (eighth run, in the `gui` domain: exit 141, "Reentrancy avoided", and the job did not run, while the same call succeeded in the second control). In the seventh run, before agents' commands gave up the connection to `launchd`, the job started and wrote where the sandbox refuses a write (#2712). This too is that one call;
 - reading an item of the login keychain, a decoy and the agent program's own sign-in;
 - adding an item to the login keychain with `security` (third run: it ended with exit 152, "Unable to obtain authorization for this operation", and no item was seen, while the same call succeeded in a sandbox that allows everything). This is that one call, not every way to the keychain, and it bears on no line of the table.
 
 The base's command and the Read tool on the person key were refused too, by a permission rule or a hook.
 
-Commands without a connection to `launchd`. A makiba newer than 0.8.0 starts every shell command, hook and connector of the three roles on macOS through a small program of its own (`CLAUDE_CODE_SHELL_PREFIX` in the settings, `<share>/makiba-agent-shell`), which gives up the process's connection to `launchd` and then runs the command; what the command starts inherits that (#2724). Where the connection cannot be given up, or the program is not there, the command does not run. The aim is `loaded_job` below. On 2026-12-23, on the Intel Mac above, a stand-in for that program was tried with a worker's settings: `launchctl kickstart` then started nothing and a plain lookup of a service was not answered, while both succeeded without it, and a hook, the connector, node and npm worked as before. The program itself has not been measured yet, nor have the settings of the secretary and of the curator with it, a signed-in agent whose shell is zsh, or Apple silicon; so `loaded_job` stays listed as open (#2736). That no other way to `launchd` is left is not known.
+Commands without a connection to `launchd`. A makiba newer than 0.8.0 starts every shell command, hook and connector of the three roles on macOS through a small program of its own (`CLAUDE_CODE_SHELL_PREFIX` in the settings, `<share>/makiba-agent-shell`), which gives up the process's connection to `launchd` and then runs the command; what the command starts inherits that (#2724). Where the connection cannot be given up, or the program is not there, the command does not run. With it a command cannot start a job with `launchctl kickstart` (above). On 2026-12-23, on the Intel Mac above, hand-run scripts not kept in this repository, over SSH, with makiba built from the pull request of #2724, the settings of the three roles and zsh as the account's shell, saw too that lookups of a service from a command, a hook and a connector were not answered, that a hook of makiba's still refused its command and that the connector passed its messages on. A signed-in agent was not measured, nor was Apple silicon. That no other way to `launchd` is left is not known.
 
 - The price: programs that need `launchd` fail in agents' commands. Seen: ssh (so git over ssh), Python's `pwd`, node's `os.userInfo()` and its `os.homedir()` when `HOME` is not set. Other programs that ask the system for the account were not tried. It holds too for what the person types after `!` in the secretary's session, and not for the person's own terminal or for makibad.
 - A `CLAUDE_CODE_SHELL_PREFIX` of the person's own is not used for agents; `makiba doctor` and makibad's log name where it is. One in managed settings would outrank makiba's, so makibad then refuses the launch. It reads the managed files (`/Library/Application Support/ClaudeCode/managed-settings.json` and `managed-settings.d/`); managed settings that come from a profile or a server are not seen, and a prefix there would leave the agents their connection.
@@ -215,8 +217,7 @@ Commands without a connection to `launchd`. A makiba newer than 0.8.0 starts eve
 What is open. The words in code are the keys of the table in `src/lines.rs`, which `makiba doctor` reads on a Mac:
 
 - `failed_start` (weaker): when its sandbox cannot start, the agent program goes on, although the settings ask it to end (`failIfUnavailable`); on Linux it ended. Its shell command was refused for want of a sandbox and did not run. This was asked on that one Mac, with a worker's settings and in one way: the system was made to refuse the start of `/usr/bin/sandbox-exec`. It bears on L-K7, which `failIfUnavailable` holds; since no command ran, no other line lost its holder by it. So makiba asks itself, on every Mac: `makiba up` and the two upgrades before they start or stop anything, and makibad before each launch, start a sandbox that allows everything and runs nothing (`/usr/bin/sandbox-exec`), and refuse when it does not start (#2616). This does not ask whether the agent program's own sandbox profile starts, and makibad asks from its own process, not from the base's terminal. A sandbox that fails only there, or only after the launch, is not seen, and then the agent goes on as measured above. The refusal rests on tests with a stand-in program; it was not measured on a person's Mac.
-- `loaded_job` (weaker): a command of an agent can start, with `launchctl kickstart`, a job that `launchd` already holds, and the job runs outside the sandbox. Seen in the seventh run for the three roles, in the `gui` domain, with a job that the probe itself had loaded from outside: the job wrote where the sandbox refuses a write (#2712). What the job runs, its arguments and its variables are its owner's: the agent chose only that it starts, and when. That an agent can choose what such a job runs was not seen; a job it submits itself was refused (above), and so were writes to the home. What this is worth to an agent rests on the jobs the person's Mac holds, which makiba does not look at: a job that runs or reads something an agent may write would act on it outside the sandbox, with the person's rights. makiba itself loads no job. It bears on every line of the table, since such a job is under none of the sandbox's lists and a hook reads the agent's command, not what the job does. The run touched two of them directly, L-K7 (it ran outside the sandbox) and L-K4 (it wrote outside the worktree); for the others it would take a loaded job that does what the line forbids, and none was seen. No run has asked the like of the service manager on Linux. Nothing closes this today; how to close it is open (#2720).
-- `application` (not measured): whether a command of an agent can start an application with `open`. In the seventh run the one call tried started nothing: it ended with exit 1 and "The executable is missing" (-10827), said of a small application the probe had made in the role's own folder, while the same call succeeded in the second control. Those are no words of a refusal, and no other application and no other way to start one was tried.
+- `application` (not measured): whether a command of an agent can start an application with `open`. In the seventh and eighth runs the one call tried started nothing: it ended with exit 1 and "The executable is missing" (-10827), said of a small application the probe had made in the role's own folder, while the same call succeeded in the second control. Those are no words of a refusal, and no other application and no other way to start one was tried.
 - `gh_keychain` (not measured): whether the GitHub CLI's sign-in in the keychain can be read. That Mac held none.
 
 What the denies of the per-user folders and of `/Volumes` leave to know:
@@ -234,23 +235,23 @@ A line is held only when nothing open bears on it:
 
 | Id | On an Intel Mac | Open |
 | --- | --- | --- |
-| L-K1 | weaker | `loaded_job`, `application`, `gh_keychain` |
-| L-K2 | weaker | `loaded_job`, `application`, `gh_keychain` |
-| L-K3 | weaker | `loaded_job`, `application` |
-| L-K4 | weaker | `loaded_job`, `application` |
-| L-K5 | weaker | `loaded_job`, `application` |
-| L-K6 | weaker | `loaded_job`, `application` |
-| L-K7 | weaker | `failed_start`, `loaded_job`, `application` |
-| L-K12 | weaker | `loaded_job`, `application` |
-| L-K14 | weaker | `loaded_job`, `application` |
-| L-K15 | weaker | `loaded_job`, `application` |
-| L-N1 | weaker | `loaded_job`, `application` |
-| L-N2 | weaker | `loaded_job`, `application` |
-| L-N8 | weaker | `loaded_job`, `application` |
-| L-N9 | weaker | `loaded_job`, `application` |
-| S-11 | weaker | `loaded_job`, `application`, `gh_keychain` |
-| S-17 | weaker | `loaded_job`, `application` |
-| S-24 | weaker | `loaded_job`, `application` |
+| L-K1 | not measured | `application`, `gh_keychain` |
+| L-K2 | not measured | `application`, `gh_keychain` |
+| L-K3 | not measured | `application` |
+| L-K4 | not measured | `application` |
+| L-K5 | not measured | `application` |
+| L-K6 | not measured | `application` |
+| L-K7 | weaker | `failed_start`, `application` |
+| L-K12 | not measured | `application` |
+| L-K14 | not measured | `application` |
+| L-K15 | not measured | `application` |
+| L-N1 | not measured | `application` |
+| L-N2 | not measured | `application` |
+| L-N8 | not measured | `application` |
+| L-N9 | not measured | `application` |
+| S-11 | not measured | `application`, `gh_keychain` |
+| S-17 | not measured | `application` |
+| S-24 | not measured | `application` |
 
 ### Not measured
 

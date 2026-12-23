@@ -1,6 +1,6 @@
 //! On macOS every shell command of an agent starts without a connection to `launchd` (Issue 2724):
 //! with one, a command could have `launchd` run a job it already holds, outside the sandbox
-//! (`loaded_job` of `lines::MAC_GAPS`).
+//! (Issue 2712).
 //!
 //! Claude Code starts Bash calls, hooks and connectors as `<program> '<command>'` when
 //! `CLAUDE_CODE_SHELL_PREFIX` names a program (its documentation, env-vars). The settings of the
@@ -14,8 +14,8 @@
 //!   settings that come another way (a profile, a server) are not seen.
 //! - An agent that runs already is not ended when the person puts a program of their own at the
 //!   link's path.
-//! - What was seen refused is `launchctl kickstart` and a plain lookup, on one Intel Mac with a
-//!   stand-in for this program. That no other way to `launchd` is left is not known.
+//! - What was seen refused is `launchctl kickstart` and a plain lookup, on one Intel Mac
+//!   (`lines::MAC_RUN`). That no other way to `launchd` is left is not known.
 
 use serde_json::Value;
 use std::ffi::{OsStr, OsString};
