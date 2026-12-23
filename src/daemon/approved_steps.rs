@@ -39,7 +39,7 @@
 //! listed in the `rerun` record (outcome `other_pr` when nothing was rerun), and the secretary is
 //! told when no run of A's own pull request was rerun. Runs of other events are rerun as before.
 
-use super::gh::{error_text, rerun_failed_jobs, run_gh, run_gh_tail};
+use super::gh::{error_text, job_log_tail, rerun_failed_jobs, run_gh};
 use crate::db::Result;
 use crate::db::writer::{StateWriter, write_event};
 use crate::spec::AGENT_SECRETARY;
@@ -698,18 +698,8 @@ fn read_owner(gh: &Gh, github: &str, run: i64) -> std::result::Result<Option<i64
     let Some(id) = job["id"].as_i64() else {
         return Ok(None);
     };
-    let (raw, cut) = run_gh_tail(
-        &gh.program,
-        &[
-            "api",
-            &format!("repos/{github}/actions/jobs/{id}/logs"),
-            "--hostname",
-            "github.com",
-        ],
-        &gh.cancel,
-        LOG_KEEP,
-    )
-    .map_err(error_text)?;
+    let (raw, cut) =
+        job_log_tail(&gh.program, github, id, &gh.cancel, LOG_KEEP).map_err(error_text)?;
     let log = String::from_utf8_lossy(&raw);
     Ok(approval_step_pr(&log, cut, &window))
 }

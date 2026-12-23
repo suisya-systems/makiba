@@ -145,6 +145,39 @@ pub(crate) fn run_gh_tail(
     run_kept(gh, args, None, cancel, GH_TIMEOUT, "gh", Some(keep))
 }
 
+/// The option a `gh` names when it refuses to print an answer that holds terminal escape sequences
+/// (seen with gh 2.108.0, Issue 2746); an older one does not know it.
+const ALLOW_ESCAPES: &str = "--allow-escape-sequences";
+
+/// The log of the GitHub Actions job `id` of `repo`, only its last `keep` bytes, and whether
+/// anything before them was dropped: the one place makibad asks for a job's log (Issue 2746).
+///
+/// A log nearly always holds colour codes, which some `gh` refuse to print. It is asked for
+/// plainly first, and once more with `ALLOW_ESCAPES` only when the failed call's stderr names that
+/// option, which was not given: so no `gh` gets an option it did not offer itself. Any other
+/// failure, and one of the second call, is the answer. Both calls end within one `GH_TIMEOUT`.
+/// The bytes come as GitHub sent them, escape sequences included: who shows them cleans them.
+pub(crate) fn job_log_tail(
+    gh: &str,
+    repo: &str,
+    id: i64,
+    cancel: &AtomicBool,
+    keep: usize,
+) -> Result<(Vec<u8>, bool), GhError> {
+    let started = Instant::now();
+    let path = format!("repos/{repo}/actions/jobs/{id}/logs");
+    let mut args = vec!["api", path.as_str(), "--hostname", "github.com"];
+    let first = run_kept(gh, &args, None, cancel, GH_TIMEOUT, "gh", Some(keep));
+    match first {
+        Err(GhError::Failed(f)) if f.exit.is_some() && f.stderr.contains(ALLOW_ESCAPES) => {
+            args.push(ALLOW_ESCAPES);
+            let left = GH_TIMEOUT.saturating_sub(started.elapsed());
+            run_kept(gh, &args, None, cancel, left, "gh", Some(keep))
+        }
+        other => other,
+    }
+}
+
 /// Read `pipe` to its end, keeping all of it, or only its last `keep` bytes, so that memory
 /// holds at most twice `keep` at any time; and whether anything was dropped.
 fn read_kept(pipe: &mut impl Read, keep: Option<usize>) -> (Vec<u8>, bool) {
