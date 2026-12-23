@@ -2120,8 +2120,10 @@ pub const SANDBOX_NOT_HOLDING: &[(Id, &str)] = &[
     ),
 ];
 
-/// The Mac on which `scripts/probes/agent-sandbox-reach.py` ran, last for a worker, the secretary
-/// and the curator: [`MAC_GAPS`] rests on it. It says nothing of another processor.
+/// The Mac on which `scripts/probes/agent-sandbox-reach.py` ran for a worker, the secretary and the
+/// curator, and the run of it that [`MAC_GAPS`] rests on. It says nothing of another processor. That
+/// run was over SSH and ran no keychain case: those answers are of the run with makiba at 9f763b60.
+/// A later run there, at 62f8c2a4 (Issue 2663), had the control without `job-creation`.
 pub struct MacRun {
     pub cpu: &'static str,
     pub macos: &'static str,
@@ -2134,7 +2136,7 @@ pub const MAC_RUN: MacRun = MacRun {
     cpu: "x86_64",
     macos: "26.7.5",
     claude: "2.1.354",
-    makiba: "9f763b60",
+    makiba: "7cb94663",
 };
 
 /// Whether a line that the sandbox holds on Linux holds on macOS.
@@ -2178,6 +2180,8 @@ pub const MAC_GAPS: &[MacGap] = &[
         state: OnMac::Weaker,
         lines: &[L_K7],
     },
+    // `launchctl submit` was refused there (Issue 2637). Not asked, and reported by others to reach
+    // outside on macOS 26: `launchctl kickstart` of a job launchd already holds, and `open` (#2678).
     MacGap {
         key: "launchd",
         state: OnMac::NotMeasured,
