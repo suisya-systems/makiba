@@ -288,7 +288,7 @@ fn infra_notice(d: &Done, infra: &InfraEnd) -> String {
     };
     let what_to_do = match &infra.kind {
         InfraKind::Second(_) => {
-            " You can rerun the failed jobs by hand (`gh run rerun <run> --failed`, or the Actions page) when runners are free: makibad notices a rerun and watches the head again."
+            " When runners are free, have makibad rerun the failed jobs (mcp__makiba__pr with `state` `rerun` and `failed_jobs` true), or rerun them by hand on the Actions page: makibad watches the head again either way."
         }
         _ => "",
     };

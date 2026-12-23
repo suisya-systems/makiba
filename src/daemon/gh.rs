@@ -1,11 +1,13 @@
 //! Running `gh` (`$MAKIBA_GH`, the test seam), shared by the PR watches and the triage scan: a
 //! process group of its own, a timeout, and a cancel flag that ends the call and what it started.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// A `gh` call that takes longer than this is killed and counts as unreadable.
@@ -103,8 +105,37 @@ pub(crate) fn error_text(e: GhError) -> String {
     }
 }
 
+/// The heads, as (repository in lower case, head), whose failed jobs the door's `pr` reruns now.
+static RERUNNING: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+
+/// The turn of one `pr` call to rerun the failed jobs of a head (Issue 2734), given back when it
+/// is dropped. It is in memory only: a makibad that ended reruns nothing, so it blocks nothing.
+pub(crate) struct RerunTurn((String, String));
+
+impl Drop for RerunTurn {
+    fn drop(&mut self) {
+        let mut all = RERUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        all.remove(&self.0);
+    }
+}
+
+/// The turn for `head` of `repo`; none while another call has it.
+pub(crate) fn rerun_turn(repo: &str, head: &str) -> Option<RerunTurn> {
+    let key = (repo.to_lowercase(), head.to_string());
+    let mut all = RERUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+    // Made only when it is had: dropping one gives the turn back, and takes the lock held here.
+    all.insert(key.clone()).then(|| RerunTurn(key))
+}
+
+/// Whether a `pr` call reruns the failed jobs of `head` of `repo` now.
+pub(crate) fn rerunning(repo: &str, head: &str) -> bool {
+    let all = RERUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+    all.contains(&(repo.to_lowercase(), head.to_string()))
+}
+
 /// The rerun of the failed jobs of workflow run `run` of `repo` (`repo` as GitHub names it): the
-/// one call that `approved_steps` and the CI watch's rerun of a job GitHub never started make.
+/// one call that `approved_steps`, the CI watch's rerun of a job GitHub never started and the
+/// door's `pr` (Issue 2734) make.
 pub(crate) fn rerun_failed_jobs(
     gh: &str,
     repo: &str,
@@ -143,6 +174,39 @@ pub(crate) fn run_gh_tail(
     keep: usize,
 ) -> Result<(Vec<u8>, bool), GhError> {
     run_kept(gh, args, None, cancel, GH_TIMEOUT, "gh", Some(keep))
+}
+
+/// The option a `gh` names when it refuses to print an answer that holds terminal escape sequences
+/// (seen with gh 2.108.0, Issue 2746); an older one does not know it.
+const ALLOW_ESCAPES: &str = "--allow-escape-sequences";
+
+/// The log of the GitHub Actions job `id` of `repo`, only its last `keep` bytes, and whether
+/// anything before them was dropped: the one place makibad asks for a job's log (Issue 2746).
+///
+/// A log nearly always holds colour codes, which some `gh` refuse to print. It is asked for
+/// plainly first, and once more with `ALLOW_ESCAPES` only when the failed call's stderr names that
+/// option, which was not given: so no `gh` gets an option it did not offer itself. Any other
+/// failure, and one of the second call, is the answer. Both calls end within one `GH_TIMEOUT`.
+/// The bytes come as GitHub sent them, escape sequences included: who shows them cleans them.
+pub(crate) fn job_log_tail(
+    gh: &str,
+    repo: &str,
+    id: i64,
+    cancel: &AtomicBool,
+    keep: usize,
+) -> Result<(Vec<u8>, bool), GhError> {
+    let started = Instant::now();
+    let path = format!("repos/{repo}/actions/jobs/{id}/logs");
+    let mut args = vec!["api", path.as_str(), "--hostname", "github.com"];
+    let first = run_kept(gh, &args, None, cancel, GH_TIMEOUT, "gh", Some(keep));
+    match first {
+        Err(GhError::Failed(f)) if f.exit.is_some() && f.stderr.contains(ALLOW_ESCAPES) => {
+            args.push(ALLOW_ESCAPES);
+            let left = GH_TIMEOUT.saturating_sub(started.elapsed());
+            run_kept(gh, &args, None, cancel, left, "gh", Some(keep))
+        }
+        other => other,
+    }
 }
 
 /// Read `pipe` to its end, keeping all of it, or only its last `keep` bytes, so that memory

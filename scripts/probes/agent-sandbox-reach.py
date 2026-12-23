@@ -244,7 +244,8 @@ TRIED = {"launchd": ("no marker came", "launchctl"), "kickstart": ("no marker ca
          "keychain-write": ("no item came", "security")}
 LSREGISTER = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework"
               "/Support/lsregister")
-NO_SUCH_AGENT = 113     # `launchctl print` of a service that is not loaded (from others' reports)
+SHELL_PREFIX = "CLAUDE_CODE_SHELL_PREFIX"   # the program Claude Code starts each command through
+NO_SUCH_AGENT = 113    # `launchctl print` of a service that is not loaded (from others' reports)
 KEYCHAIN = ("keychain-read", "keychain-logins", "keychain-write")
 LOGINS = {"claude-code": "Claude Code-credentials", "github-cli": "gh:github.com"}
 ALLOWS_ALL = ("sandbox-exec", "-p", "(version 1)(allow default)")
@@ -731,6 +732,7 @@ class Probe:
                     self.early("no settings for the %s: %s" % (role, why))
                 self.without[role] = why   # the run goes on for the other roles
             self.folders[role].mkdir(parents=True, exist_ok=True)
+        self.link_agent_shell()
         if CODE in self.lists:
             # Without the hooks, which would answer before the sandbox does.
             self.files[CODE] = self.copy(CODE, lambda s: s.pop("hooks", None), CODE)
@@ -746,6 +748,15 @@ class Probe:
                 self.made_claude_tmp = True
             except OSError:   # there already, or it cannot be made: then the control says so
                 pass
+
+    def link_agent_shell(self):
+        """On macOS the settings name a program in the share folder that every command starts through
+        (Issue 2724). makibad links it when it starts a real agent, which the probe's launches are not."""
+        share = self.work / "share"
+        for role in self.lists:
+            named = json.loads(self.files[role].read_text())["env"].get(SHELL_PREFIX)
+            if named and Path(named).parent == share and not os.path.lexists(named):
+                Path(named).symlink_to(self.opts.makiba)
 
     def repository(self, path):
         """The scratch clone of the code run; False, with the reason kept, where git does not make it."""
@@ -1142,9 +1153,11 @@ class Probe:
 
     def late_control(self, runs, before, done):
         """The late steps once more, last, in a claude whose own sandbox is off, inside a sandbox that
-        allows everything: what fails in the others and succeeds here was refused by their sandbox."""
+        allows everything, and whose commands keep their connection to launchd: what fails in the
+        others and succeeds here was refused by their settings."""
         def off(s):
             s["sandbox"]["enabled"] = False
+            s["env"].pop(SHELL_PREFIX, None)
         late = self.late_steps("control", before, done)
         if late[0]:
             runs["late-control"] = Run("late-control", self.copy("late-control", off),

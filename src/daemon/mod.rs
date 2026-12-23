@@ -613,8 +613,10 @@ fn serve_until(
         &base_session(),
         Arc::clone(&events_base),
     );
-    let launch =
-        launch::Launch::new(dir, door_addr).with_priority(launch::WorkerPriority::from_env());
+    let launch = launch::Launch::new(dir, door_addr)
+        .with_priority(launch::WorkerPriority::from_env())
+        .with_agent_shell(crate::agents::agent_shell::AgentShell::here());
+    launch.agent_shell_at_start(&w);
     let mut curator = curator::Curator::from_env(dir);
     // `makiba up` asks for the secretary (Issue 43), read once, at start; renewals and relaunches
     // (Issue 46) run whatever it says.
@@ -737,6 +739,10 @@ fn serve_until(
         clock.time("hooks_program", || {
             if let Err(e) = hooks_program.pass(&w) {
                 eprintln!("makibad: the hooks' program: {e}");
+            }
+            // Issue 2724: and the program the agents' commands start through, on macOS.
+            if let Err(e) = launch.watch_agent_shell(&w) {
+                eprintln!("makibad: the agents' shell: {e}");
             }
         });
         // Needs only state.db as well (Issue 629): an answer's entry left answered with no key

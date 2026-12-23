@@ -3,6 +3,12 @@ use makiba::cli::{Command, Makiba};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // Started by an agent's Claude Code, by the name of a link (Issue 2724). Before the arguments
+    // are read as text: a command need not be UTF-8.
+    let mut given = std::env::args_os();
+    if makiba::agents::agent_shell::called(given.next().as_deref()) {
+        return makiba::agents::agent_shell::main(&given.collect::<Vec<_>>());
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Not the person's verbs: started by makiba itself and by Claude Code (spec section 14).
     match args.first().map(String::as_str) {
