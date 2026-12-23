@@ -34,6 +34,7 @@ These steps were written from documentation and from makiba's code; section 10 s
    ```
 
 5. Keep your repositories and makiba's folders on the Mac's own disk. The agents are denied `/Volumes`, where macOS mounts other disks, so they cannot work on a repository there (read from the code, not tried).
+6. With makiba 0.8.0, start it with `SSH_CONNECTION=local makiba up` instead of `makiba up` in section 3. Typed on the desktop, a plain `makiba up` of 0.8.0 stops at "does not carry the environment", although nothing is wrong with your set-up (Issue 2737). Releases newer than 0.8.0 do not need the variable. It makes the base start as it does over SSH. By the base's release notes, the agents' terminals may then end when you quit the terminal application, so leave that open; nobody has tried this yet.
 
 ## 2. Install makiba and its base
 
@@ -258,10 +259,11 @@ When something seems wrong, run `makiba doctor`. It says, in your language, what
 
 This page has not yet been followed from its start to a landed change on any Mac. What was seen on one processor is not said of the other.
 
-**Intel**, one Mac with macOS 26.7.5, single parts by hand, with scripts and with code newer than 0.7.0, not with a release:
+**Intel**, one Mac with macOS 26.7.5, single parts by hand, with scripts and with code newer than 0.7.0, not with a release where none is named:
 
 - the sandbox of the second reader, and one review by the real reader with a token (no landing);
-- what the sandbox of a worker, of the secretary and of the curator refuses there ([scripts/probes/README.md](../scripts/probes/README.md)).
+- what the sandbox of a worker, of the secretary and of the curator refuses there ([scripts/probes/README.md](../scripts/probes/README.md));
+- `makiba up` of the release 0.8.0: refused when typed on the desktop, and started with `SSH_CONNECTION=local` before it (Issue 2737).
 
 **Apple silicon**, only GitHub's virtual `macos-15` runner, never a real Mac. makiba's CI job there installs the base for `macos-aarch64` with its installer and runs makiba's tests on it; the tests that cannot pass there yet are in [macos-left-out.txt](macos-left-out.txt). The release workflow builds the `macos-aarch64` archive on the same kind of runner and starts the program once before it is packed. That shows nothing of an install by this page, of a signed-in agent or of a review.
 
@@ -275,4 +277,4 @@ This page has not yet been followed from its start to a landed change on any Mac
 - a signed-in agent in its sandbox;
 - the screen in herdr-app.
 
-**Untried on both:** the install line of section 2 on a Mac, `makiba up` and `makiba down`, a task from request to landing, and the screen.
+**Untried on both:** the install line of section 2 on a Mac, `makiba up` on the desktop without that variable in a release that does not need it, `makiba down`, a task from request to landing, and the screen.
