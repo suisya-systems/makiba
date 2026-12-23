@@ -233,17 +233,7 @@ pub fn only_approvable_acceptance(
             if name.and_then(Value::as_str) != Some(ACCEPTANCE_JOB) {
                 return false;
             }
-            match super::gh::run_gh_tail(
-                gh,
-                &[
-                    "api",
-                    &format!("repos/{repo}/actions/jobs/{id}/logs"),
-                    "--hostname",
-                    "github.com",
-                ],
-                cancel,
-                LOG_KEEP,
-            ) {
+            match super::gh::job_log_tail(gh, repo, id, cancel, LOG_KEEP) {
                 Ok((raw, false)) => String::from_utf8(raw)
                     .is_ok_and(|log| super::gate::acceptance_records(&log).is_ok()),
                 _ => false,
@@ -282,8 +272,8 @@ fn progress_line(text: &str) -> bool {
 /// Issue 1948: the checker's lines of a failed GitHub Actions job `acceptance` among `entries`
 /// whose log holds the line `acceptance-check: not approvable` (the first such job, in the order
 /// of `entries`; one before it whose log cannot be read or holds no such line is passed over):
-/// in log order, each written as `acceptance-check: <text>` and cut at `CHECK_LINE_CHARS`,
-/// without the success-path lines (`progress_line`). Past `CHECK_LINES`, the first ones, how many
+/// in log order, each written as `acceptance-check: <text>` (`plain`) and cut at
+/// `CHECK_LINE_CHARS`, without the success-path lines (`progress_line`). Past `CHECK_LINES`, the first ones, how many
 /// more, and the `not approvable` line last. A log read only in its last `LOG_KEEP` bytes says so
 /// first. `None`: no such job, or none whose log could be read and holds that line.
 pub fn not_approvable_lines(
@@ -304,18 +294,7 @@ pub fn not_approvable_lines(
         })
         .filter_map(|e| e.get("id").and_then(Value::as_i64))
         .find_map(|id| {
-            let (raw, cut) = super::gh::run_gh_tail(
-                gh,
-                &[
-                    "api",
-                    &format!("repos/{repo}/actions/jobs/{id}/logs"),
-                    "--hostname",
-                    "github.com",
-                ],
-                cancel,
-                LOG_KEEP,
-            )
-            .ok()?;
+            let (raw, cut) = super::gh::job_log_tail(gh, repo, id, cancel, LOG_KEEP).ok()?;
             log_lines_not_approvable(&String::from_utf8_lossy(&raw), cut)
         })
 }
@@ -329,7 +308,7 @@ fn log_lines_not_approvable(log: &str, cut: bool) -> Option<Vec<String>> {
     let mut kept: Vec<String> = texts
         .into_iter()
         .filter(|t| *t != "not approvable" && !progress_line(t))
-        .map(|t| clip(&format!("acceptance-check: {t}"), CHECK_LINE_CHARS))
+        .map(|t| clip(&format!("acceptance-check: {}", plain(t)), CHECK_LINE_CHARS))
         .collect();
     if kept.len() >= CHECK_LINES {
         let more = kept.len() - (CHECK_LINES - 1);
@@ -436,17 +415,7 @@ fn job_part(
         },
         Err(e) => return unreadable(e),
     };
-    let (raw, cut) = match super::gh::run_gh_tail(
-        gh,
-        &[
-            "api",
-            &format!("repos/{repo}/actions/jobs/{id}/logs"),
-            "--hostname",
-            "github.com",
-        ],
-        cancel,
-        LOG_KEEP,
-    ) {
+    let (raw, cut) = match super::gh::job_log_tail(gh, repo, id, cancel, LOG_KEEP) {
         Ok(read) => read,
         Err(e) => return unreadable(e),
     };
@@ -523,13 +492,22 @@ pub(super) fn failed_window(
     )
 }
 
-/// A log's lines, each with its time in milliseconds (a line without a timestamp has the one
-/// before it): the timestamp, ANSI sequences, a byte order mark and control characters other
-/// than tab removed, `##[group]` dropped from the start, each cut at `LINE_CHARS` characters. A
-/// log whose start was cut loses its first, partial, line.
-pub(super) fn log_lines(text: &str, cut: bool) -> Vec<(Option<i64>, String)> {
+/// `text` of a log as it may be shown: without ANSI sequences, byte order marks and control
+/// characters other than tab.
+fn plain(text: &str) -> String {
     static ANSI: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let ansi = ANSI.get_or_init(|| regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
+    ANSI.get_or_init(|| regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap())
+        .replace_all(text, "")
+        .chars()
+        .filter(|c| *c == '\t' || !(c.is_control() || *c == '\u{feff}'))
+        .collect()
+}
+
+/// A log's lines, each with its time in milliseconds (a line without a timestamp has the one
+/// before it): the timestamp and what `plain` removes left out, `##[group]` dropped from the
+/// start, each cut at `LINE_CHARS` characters. A log whose start was cut loses its first, partial,
+/// line.
+pub(super) fn log_lines(text: &str, cut: bool) -> Vec<(Option<i64>, String)> {
     let mut last = None;
     text.lines()
         .skip(usize::from(cut))
@@ -543,11 +521,7 @@ pub(super) fn log_lines(text: &str, cut: bool) -> Vec<(Option<i64>, String)> {
             if time.is_some() {
                 last = time;
             }
-            let clean: String = ansi
-                .replace_all(rest, "")
-                .chars()
-                .filter(|c| *c == '\t' || !(c.is_control() || *c == '\u{feff}'))
-                .collect();
+            let clean = plain(rest);
             let clean = clean.strip_prefix("##[group]").unwrap_or(&clean);
             // A checker line is read whole (`checker_verdict` needs its end); `select` cuts it
             // to `LINE_CHARS` for the notice.

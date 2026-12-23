@@ -567,6 +567,9 @@ fn a_running_makibad_puts_a_removed_entry_point_back() {
     let w = StateWriter::open(&db).unwrap();
     let entry = dir.join("share/makiba");
     symlink(MAKIBA, &entry).unwrap();
+    // On macOS makibad watches the agents' shell under the same rule (Issue 2724). It is right from
+    // the start, so that what is written of the rule is the hooks' entry point's alone.
+    symlink(MAKIBA, dir.join("share").join(agents::agent_shell::NAME)).unwrap();
 
     let log = dir.join("makibad.err");
     let mut c = makibad::daemon(&dir);

@@ -1,5 +1,6 @@
-# The tests that cannot pass on macOS yet (Issue 2530). The `macos` job of .github/workflows/ci.yml
-# runs them, and a failure of one of them does not turn the job red; any other failure does. A test
+# The tests that cannot pass on macOS yet (Issue 2530). `macos-shard` and `macos-py` of
+# .github/workflows/ci.yml run them, and `macos` judges: a failure of one of them does not turn that
+# job red; any other failure does. A test
 # here that passes is named in the job's notices: take it off.
 #
 # A header names the Issue that takes the tests under it off, and why they fail:

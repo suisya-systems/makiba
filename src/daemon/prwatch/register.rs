@@ -149,76 +149,96 @@ pub fn rerun(
     head: &str,
 ) -> Result<std::result::Result<Registered, RerunRefused>> {
     w.transaction(|w| {
-        let c = w.conn();
-        let recorded: bool = c.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pr_watches
-               WHERE lower(repo) = lower(?1) AND pr = ?2 AND head_oid = ?3)",
+        let row = match rerun_row(w.conn(), repo, pr, head)? {
+            Ok(row) if row.status == "watching" => return Ok(Ok(row)),
+            Ok(row) => row,
+            Err(e) => return Ok(Err(e)),
+        };
+        Ok(Ok(take_up(w, row.watch_id, task, repo, pr, head, None)?))
+    })
+}
+
+/// The row a rerun of `head` is watched on, as it stands, or why none is: the checks of `rerun`,
+/// which the door asks too before it reruns the failed jobs itself (Issue 2734).
+pub(in crate::daemon) fn rerun_row(
+    c: &Connection,
+    repo: &str,
+    pr: i64,
+    head: &str,
+) -> Result<std::result::Result<Registered, RerunRefused>> {
+    let recorded: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pr_watches
+           WHERE lower(repo) = lower(?1) AND pr = ?2 AND head_oid = ?3)",
+        params![repo, pr, head],
+        |r| r.get(0),
+    )?;
+    if !recorded {
+        return Ok(Err(RerunRefused::NotRecorded));
+    }
+    // The head recorded last; `register` keeps one row of a head whatever the case of the
+    // repository (Issue 584), and the newest is the one it took up.
+    let current_head: Option<String> = c
+        .query_row(
+            "SELECT json_extract(payload_json, '$.head_oid')
+             FROM events
+             WHERE kind IN ('pr_opened', 'fix_pushed')
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![repo, pr],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    if current_head.as_deref() != Some(head) {
+        return Ok(Err(RerunRefused::NotCurrent(
+            current_head.unwrap_or_default(),
+        )));
+    }
+    let existing: Option<(i64, String)> = c
+        .query_row(
+            "SELECT id, status FROM pr_watches
+             WHERE lower(repo) = lower(?1) AND pr = ?2 AND head_oid = ?3
+             ORDER BY id DESC LIMIT 1",
+            params![repo, pr, head],
+            |r| r.try_into(),
+        )
+        .optional()?;
+    let Some((watch_id, status)) = existing else {
+        return Ok(Err(RerunRefused::NotRecorded));
+    };
+    if status == "watching" {
+        return Ok(Ok(Registered { watch_id, status }));
+    }
+    let newest: Option<String> = c
+        .query_row(
+            "SELECT json_extract(payload_json, '$.status') FROM events
+             WHERE kind = 'ci_completed'
+               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2
+               AND json_extract(payload_json, '$.head_oid') = ?3
+             ORDER BY id DESC LIMIT 1",
             params![repo, pr, head],
             |r| r.get(0),
-        )?;
-        if !recorded {
-            return Ok(Err(RerunRefused::NotRecorded));
-        }
-        // The head recorded last; `register` keeps one row of a head whatever the case of the
-        // repository (Issue 584), and the newest is the one it took up.
-        let current_head: Option<String> = c
-            .query_row(
-                "SELECT json_extract(payload_json, '$.head_oid')
-                 FROM events
-                 WHERE kind IN ('pr_opened', 'fix_pushed')
-                   AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-                   AND json_extract(payload_json, '$.pr') = ?2
-                 ORDER BY id DESC LIMIT 1",
-                params![repo, pr],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        if current_head.as_deref() != Some(head) {
-            return Ok(Err(RerunRefused::NotCurrent(
-                current_head.unwrap_or_default(),
-            )));
-        }
-        let existing: Option<(i64, String)> = c
-            .query_row(
-                "SELECT id, status FROM pr_watches
-                 WHERE lower(repo) = lower(?1) AND pr = ?2 AND head_oid = ?3
-                 ORDER BY id DESC LIMIT 1",
-                params![repo, pr, head],
-                |r| r.try_into(),
-            )
-            .optional()?;
-        let Some((id, status)) = existing else {
-            return Ok(Err(RerunRefused::NotRecorded));
-        };
-        if status == "watching" {
-            return Ok(Ok(Registered {
-                watch_id: id,
-                status,
-            }));
-        }
-        let newest: Option<String> = c
-            .query_row(
-                "SELECT json_extract(payload_json, '$.status') FROM events
-                 WHERE kind = 'ci_completed'
-                   AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-                   AND json_extract(payload_json, '$.pr') = ?2
-                   AND json_extract(payload_json, '$.head_oid') = ?3
-                 ORDER BY id DESC LIMIT 1",
-                params![repo, pr, head],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        if newest.as_deref() == Some("passed") {
-            return Ok(Err(RerunRefused::Passed));
-        }
-        if status == "superseded" {
-            // The head recorded last always has its row taken up; kept for a row edited by hand.
-            return Ok(Err(RerunRefused::NotCurrent(head.to_string())));
-        }
-        Ok(Ok(take_up(w, id, task, repo, pr, head, None)?))
-    })
+        )
+        .optional()?
+        .flatten();
+    if newest.as_deref() == Some("passed") {
+        return Ok(Err(RerunRefused::Passed));
+    }
+    if status == "superseded" {
+        // The head recorded last always has its row taken up; kept for a row edited by hand.
+        return Ok(Err(RerunRefused::NotCurrent(head.to_string())));
+    }
+    Ok(Ok(Registered { watch_id, status }))
+}
+
+/// Whether the attempt scout reads `head` of the pull request now, so that a newer attempt of its
+/// runs is seen without any record (Issue 2734).
+pub(in crate::daemon) fn scouted(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
+    Ok(scout_candidates(c)?
+        .iter()
+        .any(|s| s.pr == pr && s.head == head && s.repo.eq_ignore_ascii_case(repo)))
 }
 
 /// The take-up of `pr rerun` and of a newer attempt seen (Issue 427), in the caller's
