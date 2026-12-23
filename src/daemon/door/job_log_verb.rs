@@ -8,8 +8,9 @@
 //!   one on, or those that hold some words. What is cut is said.
 //! - The log is text from outside: it stands under `from_github`, without escape sequences and
 //!   control characters, and invisible characters are written out.
-//! - The log is kept nowhere: each call reads it again, and the record of a call holds only its
-//!   arguments and numbers.
+//! - The log is kept nowhere: each call reads it again. The record of a call holds its arguments
+//!   and, of an answer, only numbers; of a refusal, its words: what gh said, or the job's status,
+//!   conclusion and end as GitHub names them, never a line of the log or a name.
 //! - The door's lock is held during no call of gh.
 
 use super::issue_verb::{DATA, status, target};
@@ -206,6 +207,23 @@ fn job(program: &str, repo: &str, n: i64, never: &AtomicBool) -> Result<Value, D
     Ok(v)
 }
 
+/// The refusal of a `from` after the last line, which says so when the lines are not the whole log.
+fn past_the_end(n: i64, repo: &str, from: usize, lines: usize, start_missing: bool) -> DoorError {
+    let (what, hint) = if start_missing {
+        (
+            "what was read of the log",
+            "only the last 4 MiB of this log were read, and the lines are counted from there: its start is missing",
+        )
+    } else {
+        ("the log", "")
+    };
+    refuse(
+        ErrorKind::NotFound,
+        format!("{what} of job {n} of {repo} has {lines} lines: none from {from} on"),
+        hint,
+    )
+}
+
 fn read(ask: &Ask, repo: &str) -> Response {
     let since = Instant::now();
     let (program, never) = (gh::program(), AtomicBool::new(false));
@@ -245,14 +263,7 @@ fn read(ask: &Ask, repo: &str) -> Response {
     if let Some(from) = ask.from
         && from > rows.len()
     {
-        return Err(refuse(
-            ErrorKind::NotFound,
-            format!(
-                "the log of job {n} of {repo} has {} lines: none from {from} on",
-                rows.len()
-            ),
-            "",
-        ));
+        return Err(past_the_end(n, repo, from, rows.len(), start_missing));
     }
 
     let mut answer = json!({
@@ -344,5 +355,27 @@ impl Part {
             }
             self.lines.push((i + 1, line));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_from_past_the_end_says_when_the_start_of_the_log_is_missing() {
+        let whole = past_the_end(5, "o/r", 9, 8, false);
+        assert_eq!(
+            whole.message,
+            "the log of job 5 of o/r has 8 lines: none from 9 on"
+        );
+        assert_eq!(whole.hint, "");
+        let tail = past_the_end(5, "o/r", 9, 8, true);
+        assert_eq!(tail.kind, ErrorKind::NotFound);
+        assert!(
+            tail.message.starts_with("what was read of the log"),
+            "{tail:?}"
+        );
+        assert!(tail.hint.contains("its start is missing"), "{tail:?}");
     }
 }
