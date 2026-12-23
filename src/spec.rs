@@ -157,6 +157,8 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "merge_request_unanswered",
     "acceptance_approved",
     "acceptance_step",
+    "ci_rerun_asked",
+    "ci_rerun_answered",
     "stop_passed",
     "stop_pass_used",
     "run_parked",

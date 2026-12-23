@@ -56,10 +56,10 @@ mod suite_grant;
 mod tools;
 
 use super::{
-    admit, ahead, auto_merge, auto_refused, belt, call, curator, delivery, design_approval,
-    dispatch, exe, gate, gh, language, main_checks, park, person_key, prepare, project, prompts,
-    prwatch, push, push_gate, read_extend, required_checks, review, run_repo, secretary, settings,
-    setup, suite, transfer, triage,
+    admit, ahead, approved_steps, auto_merge, auto_refused, belt, call, curator, delivery,
+    design_approval, dispatch, exe, gate, gh, language, main_checks, park, person_key, prepare,
+    project, prompts, prwatch, push, push_gate, read_extend, required_checks, review, run_repo,
+    secretary, settings, setup, suite, transfer, triage,
 };
 use config_verb::*;
 pub(crate) use dispatch_verb::*;
@@ -1444,6 +1444,22 @@ impl Door {
             return Err(usage(format!(
                 "{verb} takes no argument {name:?} at this makibad; nothing was done"
             )));
+        }
+        // Issue 2734: only `true` acts; absent or false records a rerun as before.
+        if v == Verb::Pr
+            && let Some(asked) = args.get("failed_jobs")
+        {
+            match (asked.as_bool(), args.get("state").and_then(Value::as_str)) {
+                (Some(true), Some("rerun")) => {
+                    return self.rerun_failed_jobs(w, &actor, &args, idem);
+                }
+                (Some(false), _) => {}
+                _ => {
+                    return Err(usage(
+                        "failed_jobs is true or false, and true only with the state for a rerun; nothing was done",
+                    ));
+                }
+            }
         }
         if v == Verb::Gate {
             return self.gate(w, &actor, &args, idem);

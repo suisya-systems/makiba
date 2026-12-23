@@ -1,11 +1,13 @@
 //! Running `gh` (`$MAKIBA_GH`, the test seam), shared by the PR watches and the triage scan: a
 //! process group of its own, a timeout, and a cancel flag that ends the call and what it started.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// A `gh` call that takes longer than this is killed and counts as unreadable.
@@ -103,8 +105,37 @@ pub(crate) fn error_text(e: GhError) -> String {
     }
 }
 
+/// The heads, as (repository in lower case, head), whose failed jobs the door's `pr` reruns now.
+static RERUNNING: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+
+/// The turn of one `pr` call to rerun the failed jobs of a head (Issue 2734), given back when it
+/// is dropped. It is in memory only: a makibad that ended reruns nothing, so it blocks nothing.
+pub(crate) struct RerunTurn((String, String));
+
+impl Drop for RerunTurn {
+    fn drop(&mut self) {
+        let mut all = RERUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        all.remove(&self.0);
+    }
+}
+
+/// The turn for `head` of `repo`; none while another call has it.
+pub(crate) fn rerun_turn(repo: &str, head: &str) -> Option<RerunTurn> {
+    let key = (repo.to_lowercase(), head.to_string());
+    let mut all = RERUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+    // Made only when it is had: dropping one gives the turn back, and takes the lock held here.
+    all.insert(key.clone()).then(|| RerunTurn(key))
+}
+
+/// Whether a `pr` call reruns the failed jobs of `head` of `repo` now.
+pub(crate) fn rerunning(repo: &str, head: &str) -> bool {
+    let all = RERUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+    all.contains(&(repo.to_lowercase(), head.to_string()))
+}
+
 /// The rerun of the failed jobs of workflow run `run` of `repo` (`repo` as GitHub names it): the
-/// one call that `approved_steps` and the CI watch's rerun of a job GitHub never started make.
+/// one call that `approved_steps`, the CI watch's rerun of a job GitHub never started and the
+/// door's `pr` (Issue 2734) make.
 pub(crate) fn rerun_failed_jobs(
     gh: &str,
     repo: &str,
