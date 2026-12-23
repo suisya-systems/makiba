@@ -269,7 +269,8 @@ This page has not yet been followed from its start to a landed change on any Mac
 - the sandbox of the second reader, and one review by the real reader with a token (no landing);
 - what the sandbox of a worker, of the secretary and of the curator refuses there ([scripts/probes/README.md](../scripts/probes/README.md));
 - `makiba up` of the release 0.8.0: refused when typed on the desktop, and started with `SSH_CONNECTION=local` before it (Issue 2737);
-- the landing of a pull request in a throwaway private repository, with makiba built from 41f0fb4c, before the release 0.8.1 and not that release: `makibad` asked for the merge, the person approved it with `makiba merge approve`, `makibad` landed it by squash, the Issue closed and the task completed (Issue 2534).
+- the landing of a pull request in a throwaway private repository, with makiba built from 41f0fb4c, before the release 0.8.1 and not that release: `makibad` asked for the merge, the person approved it with `makiba merge approve`, `makibad` landed it by squash, the Issue closed and the task completed (Issue 2534);
+- the install line of section 2 with the published 0.8.1, over an earlier build of makiba, then `makiba down --secretary` and `makiba up`: it installed 0.8.1 and herdr-core 0.1.22, and the running tasks were suspended and resumed.
 
 There the GitHub CLI cannot check GitHub's certificate inside the sandbox of an agent (`x509: OSStatus -26276`), while makibad, which runs outside it, can. So the secretary reads and writes Issues and pull requests, reruns failed jobs and reads the log of a CI job through makibad. On Apple silicon this was not tried.
 
@@ -286,4 +287,4 @@ There the GitHub CLI cannot check GitHub's certificate inside the sandbox of an 
 - a task from request to landing;
 - the screen in herdr-app.
 
-**Untried on both:** the install line of section 2 on a Mac, `makiba up` on the desktop with a release of 0.8.1 or newer, `makiba down`, and the screen.
+**Untried on both:** a first install on a Mac that never held makiba, `makiba up` on the desktop with a release of 0.8.1 or newer, `makiba down` and `makiba up` as section 9 gives them, and the screen.
