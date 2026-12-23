@@ -41,8 +41,9 @@ const INSTALL: Duration = Duration::from_secs(300);
 const PREFLIGHT: Duration = Duration::from_secs(60);
 /// How long the command waits for the run's result.
 const WAIT: Duration = Duration::from_secs(600);
-/// How long the command waits for the run to write that it started.
-const START: Duration = Duration::from_secs(30);
+/// How long the command waits for the run to write that it started before it says that it still
+/// waits.
+const QUIET: Duration = Duration::from_secs(30);
 /// How old a result is before a later run removes it: far past `WAIT`.
 const KEPT: Duration = Duration::from_secs(3600);
 
@@ -709,14 +710,23 @@ fn wait(answer: &Value) -> Result<(), Failure> {
     let (record, bin, log) = (path("record")?, path("bin")?, path("log")?);
     let read = || -> Option<Value> { serde_json::from_slice(&fs::read(&record).ok()?).ok() };
     let started = Instant::now();
+    let mut told = false;
     loop {
         let mut result = read();
-        // Read again after the lock was seen free: the run may have written its end between.
-        if result.as_ref().is_some_and(|r| r["state"] == "running") && ended(&bin) {
+        // The run holds the lock from before it starts until it ends (`makibad` hands it over), and
+        // writes its first result before it changes anything. So only a free lock says that a run
+        // without an end will write no more, however long it has been (Issue 2716). Read again
+        // after the lock was seen free: the run may have written between.
+        if result.as_ref().is_none_or(|r| r["state"] == "running") && ended(&bin) {
             result = read();
-            if result.as_ref().is_some_and(|r| r["state"] == "running") {
+            let why = match &result {
+                None => Some("did not start"),
+                Some(r) if r["state"] == "running" => Some("ended without a result"),
+                Some(_) => None,
+            };
+            if let Some(why) = why {
                 return Err(unavailable(format!(
-                    "the upgrade ended without a result; see {}",
+                    "the upgrade {why}; see {}",
                     log.display()
                 )));
             }
@@ -734,18 +744,24 @@ fn wait(answer: &Value) -> Result<(), Failure> {
                     .unwrap_or(ErrorKind::Unavailable);
                 return Err((kind, r["line"].as_str().unwrap_or_default().to_string()));
             }
-            None if started.elapsed() >= START => {
-                return Err(unavailable(format!(
-                    "the upgrade did not start; see {}",
+            // On standard output: a failure's line stays the first on standard error.
+            None if !told && started.elapsed() >= QUIET => {
+                told = true;
+                say(&format!(
+                    "makiba: the upgrade has not started yet and is still waited for; see {}",
                     log.display()
-                )));
+                ));
             }
             _ => {}
         }
         if started.elapsed() >= WAIT {
+            let s = WAIT.as_secs();
+            let so_far = match result {
+                Some(_) => format!("did not end in {s} s and may still run"),
+                None => format!("has not started in {s} s and may still start"),
+            };
             return Err(unavailable(format!(
-                "the upgrade did not end in {} s and may still run; see {}",
-                WAIT.as_secs(),
+                "the upgrade {so_far}; see {}",
                 log.display()
             )));
         }
