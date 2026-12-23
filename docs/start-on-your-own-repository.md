@@ -13,6 +13,8 @@ Type every command in your own login shell, not inside Claude Code: `makiba up`,
 
 `makiba up` checks the rest of what makiba needs on this machine and prints one list of what is missing, each with the line that installs or mends it here. For `gh` on Debian and Ubuntu, whose own packages are too old to log in, that line adds GitHub's apt repository and its signing key to this machine; `gh` older than 2.87 is listed with the same line.
 
+Some `gh` refuse to print the log of a CI job, because it holds colour codes: `the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway`. This was seen with `gh` 2.108.0 on a Mac on 2026-12-23; `gh` 2.96.0 on Linux read the same log. Releases of makiba newer than 0.8.0 read the log with both. With such a `gh`, makiba 0.8.0 says in its notice of a failed CI that the job's log could not be read, and does not land a change whose acceptance check failed on your signed approval.
+
 `makiba up` also needs `XDG_RUNTIME_DIR`, a folder only you can read, for its sockets. macOS sets none, and some Linux logins set none. Where it is not set, `makiba up` asks once whether to make `~/.makiba-run` and add these two lines to your login profile (`~/.zprofile` for zsh); after a yes, open a new terminal and run `makiba up` again. To do it yourself, add them:
 
 ```sh
