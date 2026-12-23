@@ -42,6 +42,8 @@ const UNKNOWN: &str = "it is not known whether GitHub wrote it: it may have been
 const LOOK: &str =
     "look with action list or view before you ask again; makibad does not send it again itself";
 
+const WITHHELD: &str = "the rest of the answer held a string private to the person's machine and was not kept: read again without this idem";
+
 /// What a call asks, read from its arguments.
 enum Act {
     Open {
@@ -142,14 +144,16 @@ impl Door {
             Ok(Next::Send(write)) => write,
             Ok(Next::Answer(v)) => {
                 let r = Ok(v);
-                if !record(&w, actor, verb, args, idem, &r) {
+                let kept = self.kept(&w, &r, &target.repo);
+                if !record(&w, actor, verb, args, idem, &kept) {
                     return Err(internal("the request could not be recorded"));
                 }
                 return r;
             }
             Err(e) => {
                 let r = Err(e);
-                let _ = record(&w, actor, verb, args, idem, &r);
+                let kept = self.kept(&w, &r, &target.repo);
+                let _ = record(&w, actor, verb, args, idem, &kept);
                 return r;
             }
         };
@@ -160,9 +164,36 @@ impl Door {
         drop(w);
         let r = write.send(&self.state, id, &target.repo);
         let w = self.writer();
-        finish_command(&w, id, &r);
+        finish_command(&w, id, &self.kept(&w, &r, &target.repo));
         drop(turn);
         r
+    }
+
+    /// The answer as its record keeps it: what GitHub or gh said is left out of one that holds a
+    /// private string. The caller gets it whole; the same `idem` again gets what is kept, which
+    /// still says what the call came to.
+    fn kept(&self, w: &StateWriter, r: &Response, repo: &str) -> Response {
+        if keeps_answer(w, &self.state, &line(r), repo) {
+            return r.clone();
+        }
+        match r {
+            Ok(v) => {
+                let mut few = json!({"withheld": WITHHELD});
+                for name in ["repo", "number", "comment_id", "body_sha", "complete"] {
+                    if let Some(is) = v.get(name) {
+                        few[name] = is.clone();
+                    }
+                }
+                Ok(few)
+            }
+            Err(e) => {
+                let came_to = [UNKNOWN, "nothing was sent", "nothing was written"]
+                    .into_iter()
+                    .find(|s| e.message.contains(s))
+                    .unwrap_or("the call failed");
+                Err(refuse(e.kind, format!("{came_to}; {WITHHELD}"), LOOK))
+            }
+        }
     }
 
     /// The turn of an edit, waited for within the time of the reads.

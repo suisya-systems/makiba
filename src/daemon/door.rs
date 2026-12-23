@@ -1310,6 +1310,9 @@ impl Door {
                 "",
             ));
             let kept = withheld(&w, &self.state, verb, &args);
+            // Issue 2723: the record of an `issue` call keeps no private string in its token.
+            let idem = idem
+                .filter(|i| v != Verb::Issue || private_token(&w, &self.state, Some(i)).is_none());
             let _ = record(&w, &actor, verb, &kept, idem, &r);
             return r;
         }
@@ -1323,6 +1326,7 @@ impl Door {
         // Issue 2723: so is a text for GitHub.
         if v == Verb::Issue
             && let Some(refusal) = private_issue(&w, &self.state, &args)
+                .or_else(|| private_token(&w, &self.state, idem))
         {
             return Err(refusal);
         }

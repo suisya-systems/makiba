@@ -289,6 +289,29 @@ pub(super) fn private_issue(w: &StateWriter, state: &Path, args: &Value) -> Opti
     })
 }
 
+/// `private_issue` for the token of an `issue` call, which its record holds beside the arguments.
+pub(super) fn private_token(
+    w: &StateWriter,
+    state: &Path,
+    idem: Option<&str>,
+) -> Option<DoorError> {
+    private_issue(w, state, &json!({"idem": idem?}))
+}
+
+/// Whether the record of an `issue` call may hold its answer `v` as it is: no string of
+/// `known_strings` is in it, but for the name of `repo`, the repository the call names itself.
+pub(super) fn keeps_answer(w: &StateWriter, state: &Path, v: &Value, repo: &str) -> bool {
+    let Ok(mut list) = known_strings(w, state) else {
+        return false;
+    };
+    list.retain(|k| {
+        k.kind != private_strings::Kind::PrivateRepo || !k.value.eq_ignore_ascii_case(repo)
+    });
+    let mut text = String::new();
+    strings(v, &mut text);
+    private_strings::first(text.as_bytes(), &list).is_none()
+}
+
 /// Every string in `v`, its objects' keys too, one after another on lines of their own.
 fn strings(v: &Value, out: &mut String) {
     let mut add = |s: &str| {
