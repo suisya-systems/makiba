@@ -176,7 +176,12 @@ fn apart(
         });
         let dir = from.map(|f| f.join(&dir)).unwrap_or(dir);
         let dir = std::path::absolute(&dir).unwrap_or(dir);
-        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        // Links are followed as far as the folder exists: it may not be made yet.
+        let real = |p: &Path| {
+            p.ancestors()
+                .find_map(|a| Some(a.canonicalize().ok()?.join(p.strip_prefix(a).ok()?)))
+                .unwrap_or_else(|| p.to_path_buf())
+        };
         real(&dir) == real(installed_share())
     };
     let own = own_share();

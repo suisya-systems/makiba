@@ -153,6 +153,17 @@ fn a_started_makibad_never_uses_the_installed_share_folder() {
     c.env(SHARE, ".local/share/makiba").current_dir(&home);
     assert_ne!(given(&mut c, false), installed, "a relative name");
 
+    // A HOME that is a link to the person's, also where the folder is not there yet.
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&home, &alias).unwrap();
+    let mut c = makibad::up(&root);
+    c.env_remove(SHARE).env("HOME", &alias);
+    assert_ne!(
+        given(&mut c, false),
+        alias.join(".local/share/makiba"),
+        "a linked HOME"
+    );
+
     // Cleared, the command does not have the process's MAKIBA_SHARE_DIR.
     let knowledge = makibad::knowledge(&root);
     let mut c = makibad::up(&root);
