@@ -936,7 +936,8 @@ fn plain_comment(t: &GhText) -> Result<(), Broken> {
     }
 }
 
-type Broken = (crate::lines::Id, String, String);
+/// A broken rule: its step, what in the text breaks it, and why.
+pub(crate) type Broken = (crate::lines::Id, String, String);
 
 fn form(key: &str, why: impl Into<String>) -> Broken {
     (FORM, key.to_string(), why.into())
@@ -977,7 +978,18 @@ fn check_text(t: &GhText) -> Result<(), Broken> {
     }
     language(t)?;
     if let (Verb::IssueCreate, Field::Text(body)) = (t.verb, &t.body) {
-        dependencies_exist(body, t.repo.as_deref())?;
+        let gh = crate::daemon::gh::program();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        dependencies_exist(
+            body,
+            t.repo.as_deref(),
+            "the hook",
+            READS_CAP,
+            |path, left| {
+                let args = ["api", path, "--jq", ".number"];
+                crate::daemon::gh::run_gh_for(&gh, &args, &cancel, left).map(|_| ())
+            },
+        )?;
     }
     Ok(())
 }
@@ -1078,6 +1090,16 @@ fn issue_rules(t: &GhText) -> Result<(), Broken> {
             return Err(form("--title", "an Issue is created with --title"));
         }
     }
+    issue_body_rules(body, &t.labels, t.repo.as_deref())
+}
+
+/// Step S-26 for an Issue's body as plain text, with its labels and its repository: what the hook
+/// asks of a gh line and the door's verb `issue` of its own arguments (Issue 2723).
+pub(crate) fn issue_body_rules(
+    body: &str,
+    labels: &[String],
+    repo: Option<&str>,
+) -> Result<(), Broken> {
     let kind = kind(body)?;
     let clauses = goals::clause_lines(body);
     if clauses.len() != 1 || goals::named_clause(body).is_none() {
@@ -1111,11 +1133,8 @@ fn issue_rules(t: &GhText) -> Result<(), Broken> {
         .collect();
     if kind == "followup" {
         let follows = lines_starting(body, "follow-up of");
-        let named = crate::daemon::belt::local_refs_on_lines(
-            body,
-            "follow-up of",
-            t.repo.as_deref().unwrap_or(""),
-        );
+        let named =
+            crate::daemon::belt::local_refs_on_lines(body, "follow-up of", repo.unwrap_or(""));
         if follows.len() != 1 || named.len() != 1 {
             return Err(form(
                 "Follow-up of",
@@ -1145,7 +1164,7 @@ fn issue_rules(t: &GhText) -> Result<(), Broken> {
                 ),
             ));
         }
-        if !t.labels.iter().any(|l| l.eq_ignore_ascii_case("backlog")) {
+        if !labels.iter().any(|l| l.eq_ignore_ascii_case("backlog")) {
             return Err(form(
                 "--label backlog",
                 format!(
@@ -1181,7 +1200,7 @@ fn issue_rules(t: &GhText) -> Result<(), Broken> {
             ),
         ));
     }
-    if (!deps.home.is_empty() || !deps.cross.is_empty()) && t.repo.is_none() {
+    if (!deps.home.is_empty() || !deps.cross.is_empty()) && repo.is_none() {
         return Err(form(
             "--repo",
             format!(
@@ -1276,16 +1295,29 @@ fn artifact_language(repo: Option<&str>) -> String {
 }
 
 fn language(t: &GhText) -> Result<(), Broken> {
-    let fields = [("title", &t.title), ("body", &t.body)];
-    let found = fields.iter().find_map(|(what, f)| match f {
-        Field::Text(s) => first_cjk(s).map(|(n, c)| (*what, n, c)),
-        _ => None,
-    });
+    let fields: Vec<(&str, &str)> = [("title", &t.title), ("body", &t.body)]
+        .into_iter()
+        .filter_map(|(what, f)| match f {
+            Field::Text(s) => Some((what, s.as_str())),
+            _ => None,
+        })
+        .collect();
+    english(&fields, || artifact_language(t.repo.as_deref()))
+}
+
+/// Step S-13 for plain texts, each with what it is called: English, unless the project's artifact
+/// language, asked only when one is not, is another.
+pub(crate) fn english(
+    fields: &[(&str, &str)],
+    artifact_language: impl FnOnce() -> String,
+) -> Result<(), Broken> {
+    let found = fields
+        .iter()
+        .find_map(|(what, s)| first_cjk(s).map(|(n, c)| (*what, n, c)));
     let Some((what, n, c)) = found else {
         return Ok(());
     };
-    let lang = artifact_language(t.repo.as_deref());
-    if lang != "en" {
+    if artifact_language() != "en" {
         return Ok(());
     }
     Err((
@@ -1298,25 +1330,31 @@ fn language(t: &GhText) -> Result<(), Broken> {
     ))
 }
 
-/// Each number of the body's dependency line exists on GitHub.
-fn dependencies_exist(body: &str, repo: Option<&str>) -> Result<(), Broken> {
+/// Each number of the body's dependency line exists on GitHub. `read` asks for one path of the REST
+/// API within a time, `cap` is the time of all the reads, and `who` is what a refusal calls the
+/// reader.
+pub(crate) fn dependencies_exist(
+    body: &str,
+    repo: Option<&str>,
+    who: &str,
+    cap: Duration,
+    mut read: impl FnMut(&str, Duration) -> Result<(), crate::daemon::gh::GhError>,
+) -> Result<(), Broken> {
     let deps = refs::dependency_lines(body);
     let mut wanted: Vec<(String, i64)> = Vec::new();
     if let Some(r) = repo {
         wanted.extend(deps.home.iter().map(|n| (r.to_string(), *n)));
     }
     wanted.extend(deps.cross.iter().map(|(r, n)| (r.to_lowercase(), *n)));
-    let gh = crate::daemon::gh::program();
-    let cancel = std::sync::atomic::AtomicBool::new(false);
     let started = Instant::now();
     for (r, n) in wanted {
         let shown = format!("{r}#{n}");
-        let left = READS_CAP.saturating_sub(started.elapsed()).min(READ_CAP);
+        let left = cap.saturating_sub(started.elapsed()).min(READ_CAP);
         let unread = |why: &str| {
             form(
                 "Depends on",
                 format!(
-                    "the hook cannot read whether {shown} exists ({why}); a dependency number must be read before the Issue is created ({ISSUE_SKILL} step 3)"
+                    "{who} cannot read whether {shown} exists ({why}); a dependency number must be read before the Issue is created ({ISSUE_SKILL} step 3)"
                 ),
             )
         };
@@ -1324,8 +1362,7 @@ fn dependencies_exist(body: &str, repo: Option<&str>) -> Result<(), Broken> {
             return Err(unread("the reads took too long"));
         }
         let path = format!("repos/{r}/issues/{n}");
-        match crate::daemon::gh::run_gh_for(&gh, &["api", &path, "--jq", ".number"], &cancel, left)
-        {
+        match read(&path, left) {
             Ok(_) => {}
             Err(crate::daemon::gh::GhError::Failed(f))
                 if f.stderr.contains("HTTP 404") || f.message.contains("HTTP 404") =>

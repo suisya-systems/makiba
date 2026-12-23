@@ -161,6 +161,13 @@ pub(super) fn withheld<'a>(
     verb: &str,
     args: &'a Value,
 ) -> Cow<'a, Value> {
+    // Issue 2723: every text of an `issue` call, the names of its arguments too.
+    if verb == Verb::Issue.as_str() {
+        return match private_issue(w, state, args) {
+            Some(_) => Cow::Owned(json!({"withheld": true})),
+            None => Cow::Borrowed(args),
+        };
+    }
     // No run comes of a refused caller's act, so no repository's name is left out of the list.
     if ![Verb::Dispatch.as_str(), Verb::Range.as_str()].contains(&verb)
         || private_brief(w, state, args, false).is_none()
@@ -201,30 +208,43 @@ pub(super) fn private_brief(
     if briefs.is_empty() {
         return None;
     }
-    let hooks = super::prepare::Places::from_env(state)
-        .settings
-        .with_file_name("git-hooks");
-    let list = match private_strings::read(&hooks).or_else(|_| private_repos::list_now(w)) {
+    let list = match known_strings(w, state) {
         Ok(list) => list,
-        Err(why) => {
-            return Some(refuse(
-                ErrorKind::Internal,
-                format!(
-                    "the list of known private strings cannot be read or derived ({why}); nothing was recorded"
-                ),
-                "",
-            ));
-        }
+        Err(e) => return Some(e),
     };
     let list = if run {
         private_repos::without_own(list, w.conn(), dispatch_project(args))
     } else {
         list
     };
-    let (what, kind, line) = briefs.iter().find_map(|(what, text)| {
-        let (kind, line) = private_strings::first(text.as_bytes(), &list)?;
-        Some((what, kind, line))
-    })?;
+    briefs
+        .iter()
+        .find_map(|(what, text)| holds_private(what, text, &list))
+}
+
+/// Every string makibad knows to be private to the person's machine: the push's list, from the
+/// hooks folder, or without that file the one made here.
+fn known_strings(w: &StateWriter, state: &Path) -> Result<Vec<private_strings::Known>, DoorError> {
+    let hooks = super::prepare::Places::from_env(state)
+        .settings
+        .with_file_name("git-hooks");
+    private_strings::read(&hooks)
+        .or_else(|_| private_repos::list_now(w))
+        .map_err(|why| {
+            refuse(
+                ErrorKind::Internal,
+                format!(
+                    "the list of known private strings cannot be read or derived ({why}); nothing was recorded"
+                ),
+                "",
+            )
+        })
+}
+
+/// The refusal of `text` (called `what`) when it holds a string of `list`: its kind and line, never
+/// its value.
+fn holds_private(what: &str, text: &str, list: &[private_strings::Known]) -> Option<DoorError> {
+    let (kind, line) = private_strings::first(text.as_bytes(), list)?;
     Some(refuse(
         ErrorKind::Conflict,
         format!(
@@ -233,6 +253,40 @@ pub(super) fn private_brief(
         ),
         "write <home> (or ~ for a path under it), example.com, another project and the like in its place",
     ))
+}
+
+/// Why an `issue` call is refused before anything is recorded or sent (Issue 2723, step S-28), when
+/// it is: a text of its arguments holds a string of `known_strings`. As in the hook `merge-gate`,
+/// the project's own name is not left out.
+pub(super) fn private_issue(w: &StateWriter, state: &Path, args: &Value) -> Option<DoorError> {
+    let list = match known_strings(w, state) {
+        Ok(list) => list,
+        Err(e) => return Some(e),
+    };
+    // `repo` says where the call goes, not what is written there: it may be a private repository.
+    let no_repos: Vec<private_strings::Known> = list
+        .iter()
+        .filter(|k| k.kind != private_strings::Kind::PrivateRepo)
+        .cloned()
+        .collect();
+    // Arguments of another shape are refused later, but may be recorded with that refusal.
+    let Some(named) = args.as_object() else {
+        let mut text = String::new();
+        strings(args, &mut text);
+        return holds_private("the call", &text, &list);
+    };
+    // Each argument by itself, so that the refusal names it and its line; its own name too, which
+    // can hold anything where the verb does not take it.
+    named.iter().find_map(|(name, v)| {
+        let (what, list) = match name.as_str() {
+            "title" | "body" | "labels" | "words" => (format!("the {name}"), &list),
+            "repo" => ("the repo".to_string(), &no_repos),
+            _ => ("an argument".to_string(), &list),
+        };
+        let mut text = String::new();
+        strings(v, &mut text);
+        holds_private(&what, &text, list).or_else(|| holds_private("an argument", name, list))
+    })
 }
 
 /// Every string in `v`, its objects' keys too, one after another on lines of their own.
