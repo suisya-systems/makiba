@@ -59,7 +59,7 @@ For a pull request it follows, `makibad` judges whether the head is ready for th
 
 ## A rerun of failed jobs
 
-When a check failed for a cause outside the change (a flaky test), run `gh run rerun <run> --failed`. A new commit is `pushed`.
+When a check failed for a cause outside the change (a flaky test), call mcp__makiba__pr with `state` `rerun` and `failed_jobs` true, and the `repo`, `pr`, `head` and `task` of the CI notice: `makibad` reruns the failed jobs of that head once and watches it again. It refuses, with nothing rerun, any head but the newest recorded one, and a head with a run still going. When the answer says it may have been rerun, wait for the CI notice; ask again only when none comes. A new commit is `pushed`.
 
 ## makibad's own merge request
 

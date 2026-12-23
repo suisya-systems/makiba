@@ -49,12 +49,13 @@ pub(super) fn tool(v: Verb) -> Value {
             &["id"],
         ),
         Verb::Pr => (
-            "Record that a pull request was opened or a fix pushed, and have makibad watch the CI of that head. A new head replaces the watch of the older one. rerun: accepted, and the same as makibad's own watch of a rerun of the failed jobs, which it sees by itself; a new commit is pushed.",
+            "Record that a pull request was opened or a fix pushed, and have makibad watch the CI of that head. A new head replaces the watch of the older one. rerun: accepted, and the same as makibad's own watch of a rerun of the failed jobs, which it sees by itself; a new commit is pushed. rerun with failed_jobs true: makibad itself reruns the failed jobs of the newest recorded head, once for each failed run, and watches the head again. Refused, with nothing rerun: another head, an unrecorded pull request, a head whose CI is watched or passed, or one with a run still going. Each run's outcome is called, refused, not_known or not_sent; when the answer says it may have been rerun, wait for the CI notice, and ask again only when none comes.",
             Map::from_iter([
                 (
                     "state".into(),
                     json!({"type": "string", "enum": ["opened", "pushed", "rerun"]}),
                 ),
+                ("failed_jobs".into(), json!({"type": "boolean"})),
                 ("repo".into(), text.clone()),
                 ("pr".into(), json!({"type": "integer"})),
                 ("head".into(), text.clone()),

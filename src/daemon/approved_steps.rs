@@ -97,6 +97,7 @@ struct Run {
     failed: bool,
     conclusion: String,
     event: String,
+    head: String,
 }
 
 impl Run {
@@ -471,8 +472,10 @@ impl ApprovedSteps {
     }
 
     /// The read of the head's runs, when a call for `a` may start now.
+    /// None is made while the door's `pr` reruns the head's failed jobs (Issue 2734): the approval
+    /// came after that call took its turn, and a list read now may not show its reruns.
     fn read_runs_of(&mut self, a: &Approval) {
-        if self.ready(a.id) {
+        if self.ready(a.id) && !super::gh::rerunning(&a.repo, &a.head) {
             let (gh, ep) = (self.gh.clone(), runs_ep(a));
             self.spawn(a.id, move || Answer::Runs(read_runs(&gh, &ep)));
         }
@@ -634,10 +637,11 @@ fn comments_ep(a: &Approval) -> String {
 }
 
 fn runs_ep(a: &Approval) -> String {
-    format!(
-        "repos/{}/actions/runs?head_sha={}&per_page=100",
-        a.github, a.head
-    )
+    head_runs_ep(&a.github, &a.head)
+}
+
+fn head_runs_ep(repo: &str, head: &str) -> String {
+    format!("repos/{repo}/actions/runs?head_sha={head}&per_page=100")
 }
 
 /// The tries' key of the read of a run's pull request (Issue 2371).
@@ -872,6 +876,44 @@ fn post(gh: &Gh, ep: &str, body: &str) -> std::result::Result<(), String> {
     .map(|_| ())
 }
 
+/// A completed, failed run of a head, for the door's `pr` (Issue 2734).
+pub(super) struct FailedRun {
+    pub(super) id: i64,
+    pub(super) attempt: i64,
+}
+
+/// Every completed, failed run of `head`, by its id; or the ids of the runs still going, when
+/// there are any. A run by hand (`workflow_dispatch`) and one of another head are left out.
+pub(super) fn failed_runs(
+    repo: &str,
+    head: &str,
+) -> std::result::Result<std::result::Result<Vec<FailedRun>, Vec<i64>>, String> {
+    let gh = Gh {
+        program: super::gh::program(),
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+    let mut runs = read_runs(&gh, &head_runs_ep(repo, head))?;
+    runs.retain(|r| r.head == head && r.event != "workflow_dispatch");
+    runs.sort_by_key(|r| r.id);
+    let going: Vec<i64> = runs.iter().filter(|r| !r.completed).map(|r| r.id).collect();
+    if !going.is_empty() {
+        return Ok(Err(going));
+    }
+    let failed = runs.iter().filter(|r| r.failed).map(|r| FailedRun {
+        id: r.id,
+        attempt: r.attempt,
+    });
+    Ok(Ok(failed.collect()))
+}
+
+/// Whether an approval of `head` of the pull request is not yet ended, so that this pass reruns
+/// its failed jobs itself.
+pub(super) fn awaits(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
+    Ok(open(c, 0, newest(c)?)?
+        .iter()
+        .any(|a| a.pr == pr && a.head == head && a.repo.eq_ignore_ascii_case(repo)))
+}
+
 fn read_runs(gh: &Gh, ep: &str) -> std::result::Result<Vec<Run>, String> {
     let out = call(
         gh,
@@ -880,7 +922,7 @@ fn read_runs(gh: &Gh, ep: &str) -> std::result::Result<Vec<Run>, String> {
             "--paginate",
             ep,
             "--jq",
-            ".workflow_runs[] | {id, run_attempt, status, conclusion, event}",
+            ".workflow_runs[] | {id, run_attempt, status, conclusion, event, head_sha}",
             "--hostname",
             "github.com",
         ],
@@ -899,6 +941,7 @@ fn read_runs(gh: &Gh, ep: &str) -> std::result::Result<Vec<Run>, String> {
                 failed: completed && !NOT_FAILED.contains(&conclusion.as_str()),
                 conclusion,
                 event: v["event"].as_str().unwrap_or("").to_string(),
+                head: v["head_sha"].as_str().unwrap_or("").to_string(),
             })
         })
         .collect()
