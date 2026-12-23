@@ -41,6 +41,7 @@ mod config_verb;
 mod dispatch_verb;
 mod entrances;
 mod gate_ledger;
+mod issue_verb;
 mod messages;
 mod notes;
 mod prompt_answer;
@@ -1173,6 +1174,8 @@ pub struct Door {
     review_waits: Vec<std::time::Duration>,
     /// The tasks whose review runs now: one at a time per task.
     reviewing: Mutex<std::collections::HashSet<String>>,
+    /// The turn of an edit of an Issue: one at a time (Issue 2723). Never taken while `w` is held.
+    issue_edits: Mutex<()>,
     /// The entries an answer could not reopen, for the tick to reopen (Issue 629).
     reopens: Reopens,
 }
@@ -1193,6 +1196,7 @@ impl Door {
             review: super::review::Programs::from_env(),
             review_waits: super::review::RETRY_WAITS.to_vec(),
             reviewing: Mutex::new(Default::default()),
+            issue_edits: Mutex::new(()),
             reopens,
         }
     }
@@ -1306,6 +1310,9 @@ impl Door {
                 "",
             ));
             let kept = withheld(&w, &self.state, verb, &args);
+            // Issue 2723: the record of an `issue` call keeps no private string in its token.
+            let idem = idem
+                .filter(|i| v != Verb::Issue || private_token(&w, &self.state, Some(i)).is_none());
             let _ = record(&w, &actor, verb, &kept, idem, &r);
             return r;
         }
@@ -1313,6 +1320,13 @@ impl Door {
         // refused before anything is recorded, since the command's record would hold it.
         if matches!(v, Verb::Dispatch | Verb::Range)
             && let Some(refusal) = private_brief(&w, &self.state, &args, true)
+        {
+            return Err(refusal);
+        }
+        // Issue 2723: so is a text for GitHub.
+        if v == Verb::Issue
+            && let Some(refusal) = private_issue(&w, &self.state, &args)
+                .or_else(|| private_token(&w, &self.state, idem))
         {
             return Err(refusal);
         }
@@ -1447,6 +1461,9 @@ impl Door {
         }
         if v == Verb::Place {
             return self.place(w, &actor, &args, idem);
+        }
+        if v == Verb::Issue {
+            return self.issue(w, &actor, &args, idem);
         }
         // Issue 307: the check before CI reads GitHub and git with the lock released, as the gate.
         let mut base_merge = false;
@@ -1834,29 +1851,34 @@ impl Door {
                 }
             })
             .and_then(|id| after(w, id));
-        let done = w.write(|| match status_of(&r) {
-            None => w
-                .conn()
-                .execute("DELETE FROM commands WHERE id = ?1", [id])
-                .map(|_| ()),
-            Some(status) => w
-                .conn()
-                .execute(
-                    "UPDATE commands SET status = ?1, result_json = ?2, error_kind = ?3,
-                       finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?4",
-                    params![
-                        status,
-                        line(&r).to_string(),
-                        r.as_ref().err().map(|e| e.kind.as_str()),
-                        id
-                    ],
-                )
-                .map(|_| ()),
-        });
-        if let Err(e) = done {
-            eprintln!("makibad: cannot finish command {id}: {e}");
-        }
+        finish_command(w, id, &r);
         Some(r)
+    }
+}
+
+/// End a request recorded as `accepted` before its act with what the act came to.
+fn finish_command(w: &StateWriter, id: i64, r: &Response) {
+    let done = w.write(|| match status_of(r) {
+        None => w
+            .conn()
+            .execute("DELETE FROM commands WHERE id = ?1", [id])
+            .map(|_| ()),
+        Some(status) => w
+            .conn()
+            .execute(
+                "UPDATE commands SET status = ?1, result_json = ?2, error_kind = ?3,
+                   finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?4",
+                params![
+                    status,
+                    line(r).to_string(),
+                    r.as_ref().err().map(|e| e.kind.as_str()),
+                    id
+                ],
+            )
+            .map(|_| ()),
+    });
+    if let Err(e) = done {
+        eprintln!("makibad: cannot finish command {id}: {e}");
     }
 }
 
@@ -2427,6 +2449,8 @@ fn run(
         // Issue 2461: it takes the tracked-files check's lock before the door's: `handle` calls
         // `place`.
         Verb::Place => Err(internal("place is handled by the door's handle")),
+        // Its calls of gh hold no lock (Issue 2723): `handle` calls `issue`.
+        Verb::Issue => Err(internal("issue is handled by the door's handle")),
         Verb::Close => close(w, actor, role, args),
         Verb::Show => show(w, actor, args),
         Verb::Inbox => {

@@ -75,6 +75,7 @@ fn expected(role: Role) -> BTreeSet<String> {
             "admit",
             "rebuild",
             "mark",
+            "issue",
         ],
         Role::Worker => &[
             "report", "send", "show", "inbox", "review", "suite", "keep", "place",

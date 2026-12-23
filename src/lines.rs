@@ -1693,6 +1693,11 @@ pub const ENTRIES: &[Entry] = &[
                     "non_english_titles_and_bodies_are_refused_unless_the_project_says_otherwise",
                 ),
             },
+            // Issue 2723: the door's verb `issue` asks the same of its texts.
+            Holder::Test {
+                file: "tests/issue_verb_2723.rs",
+                func: Some("a_text_that_is_not_english_is_refused_unless_the_project_says_so"),
+            },
             Holder::Open(None),
         ],
     },
@@ -1923,6 +1928,10 @@ pub const ENTRIES: &[Entry] = &[
                     "pull_request_bodies_without_their_close_line_are_refused_and_with_it_pass",
                 ),
             },
+            Holder::Test {
+                file: "tests/issue_verb_2723.rs",
+                func: Some("what_breaks_a_rule_is_refused_and_nothing_is_written"),
+            },
         ],
     },
     Entry {
@@ -2028,6 +2037,10 @@ pub const ENTRIES: &[Entry] = &[
             Holder::Test {
                 file: "tests/merge_gate_redact_2082.rs",
                 func: Some("an_unreadable_list_withholds_the_words_and_the_refusal_stands"),
+            },
+            Holder::Test {
+                file: "tests/issue_verb_2723.rs",
+                func: Some("a_known_private_string_is_neither_sent_nor_recorded"),
             },
         ],
     },
