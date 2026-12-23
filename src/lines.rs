@@ -2123,7 +2123,8 @@ pub const SANDBOX_NOT_HOLDING: &[(Id, &str)] = &[
 /// The Mac on which `scripts/probes/agent-sandbox-reach.py` ran for a worker, the secretary and the
 /// curator, and the run of it that [`MAC_GAPS`] rests on. It says nothing of another processor. That
 /// run was over SSH and ran no keychain case: those answers are of the run with makiba at 9f763b60.
-/// A later run there, at 62f8c2a4 (Issue 2663), had the control without `job-creation`.
+/// The run named here is the first there whose settings deny the per-user temporary and cache folders and
+/// `/Volumes`, and the first that tried what the git hooks and the push read (Issue 2704).
 pub struct MacRun {
     pub cpu: &'static str,
     pub macos: &'static str,
@@ -2136,7 +2137,7 @@ pub const MAC_RUN: MacRun = MacRun {
     cpu: "x86_64",
     macos: "26.7.5",
     claude: "2.1.354",
-    makiba: "7cb94663",
+    makiba: "5a09bd62",
 };
 
 /// Whether a line that the sandbox holds on Linux holds on macOS.
@@ -2159,19 +2160,6 @@ pub struct MacGap {
 
 /// What [`MAC_RUN`] left open. A gap leaves this list once a run on a Mac answers it as held.
 pub const MAC_GAPS: &[MacGap] = &[
-    // The cache folder's Linux counterpart, ~/.cache, lies in the home, which is denied there.
-    MacGap {
-        key: "user_temp",
-        state: OnMac::Weaker,
-        lines: &[L_K1, S_24],
-    },
-    // An agent could list it in MAC_RUN. It is denied since (Issue 2617), as /mnt is on Linux, and
-    // no run has tried that deny.
-    MacGap {
-        key: "volumes",
-        state: OnMac::NotMeasured,
-        lines: &[L_K1, S_24],
-    },
     // `failIfUnavailable`, a holder of L-K7, ended the agent on Linux and did not there. The agent's
     // command did not run, so no other line lost its holder by it. makiba starts no agent where no
     // sandbox starts (`agents::SandboxTrial`, Issue 2616); one that stops starting later stays open.
@@ -2186,12 +2174,6 @@ pub const MAC_GAPS: &[MacGap] = &[
         key: "launchd",
         state: OnMac::NotMeasured,
         lines: SANDBOXED,
-    },
-    // The probe tries these writes (Issue 2631); no run on a Mac has answered them.
-    MacGap {
-        key: "check_inputs",
-        state: OnMac::NotMeasured,
-        lines: &[L_K3, L_K12, L_K14],
     },
     MacGap {
         key: "gh_keychain",

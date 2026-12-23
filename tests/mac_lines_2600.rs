@@ -16,20 +16,16 @@ const HEADING: &str = "### The sandbox on macOS";
 const EXPECTED: [(&str, OnMac, &[&str]); 17] = {
     use OnMac::{NotMeasured, Weaker};
     [
-        (
-            "L-K1",
-            Weaker,
-            &["user_temp", "volumes", "launchd", "gh_keychain"],
-        ),
+        ("L-K1", NotMeasured, &["launchd", "gh_keychain"]),
         ("L-K2", NotMeasured, &["launchd", "gh_keychain"]),
-        ("L-K3", NotMeasured, &["launchd", "check_inputs"]),
+        ("L-K3", NotMeasured, &["launchd"]),
         ("L-K4", NotMeasured, &["launchd"]),
         ("L-K5", NotMeasured, &["launchd"]),
         ("L-K6", NotMeasured, &["launchd"]),
         // `failIfUnavailable` did not end the agent there; its command did not run.
         ("L-K7", Weaker, &["failed_start", "launchd"]),
-        ("L-K12", NotMeasured, &["launchd", "check_inputs"]),
-        ("L-K14", NotMeasured, &["launchd", "check_inputs"]),
+        ("L-K12", NotMeasured, &["launchd"]),
+        ("L-K14", NotMeasured, &["launchd"]),
         ("L-K15", NotMeasured, &["launchd"]),
         ("L-N1", NotMeasured, &["launchd"]),
         ("L-N2", NotMeasured, &["launchd"]),
@@ -37,7 +33,7 @@ const EXPECTED: [(&str, OnMac, &[&str]); 17] = {
         ("L-N9", NotMeasured, &["launchd"]),
         ("S-11", NotMeasured, &["launchd", "gh_keychain"]),
         ("S-17", NotMeasured, &["launchd"]),
-        ("S-24", Weaker, &["user_temp", "volumes", "launchd"]),
+        ("S-24", NotMeasured, &["launchd"]),
     ]
 };
 
@@ -107,8 +103,8 @@ fn nothing_measured_on_intel_is_said_of_another_processor() {
 #[test]
 fn only_an_answer_that_names_intel_is_the_measured_processor() {
     assert_eq!(MAC_RUN.cpu, "x86_64");
-    // The last run on that Mac, the one whose `launchd` control told (Issue 2637).
-    assert_eq!(MAC_RUN.makiba, "7cb94663");
+    // The last run on that Mac, which answered `user_temp`, `volumes` and `check_inputs` (Issue 2704).
+    assert_eq!(MAC_RUN.makiba, "5a09bd62");
     let intel = "Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz";
     assert_eq!(mac_cpu(Some(intel)), INTEL);
     for other in [
@@ -137,6 +133,19 @@ fn doctor_names_each_gap_with_its_lines_in_both_languages() {
                 .unwrap_or_else(|| panic!("{lang}: no row {key}"))
                 .to_string()
         };
+        // No words of a gap that has left stay behind.
+        let mut worded: Vec<&str> = table
+            .lines()
+            .filter_map(|l| l.strip_prefix("mac_gap_")?.split('\t').next())
+            .collect();
+        let mut keys: Vec<&str> = [INTEL, None]
+            .iter()
+            .flat_map(|&cpu| mac_gaps(cpu))
+            .map(|g| g.key)
+            .collect();
+        worded.sort_unstable();
+        keys.sort_unstable();
+        assert_eq!(worded, keys, "{lang}");
         for cpu in [INTEL, None] {
             let said = mac_sandbox(&words, cpu);
             let gaps = mac_gaps(cpu);
@@ -195,8 +204,16 @@ fn the_threat_model_gives_the_same_states_and_gaps() {
         })
         .collect();
     assert_eq!(rows, want);
-    for gap in mac_gaps(INTEL) {
-        let explained = format!("- `{}` ", gap.key);
-        assert!(section.contains(&explained), "{HEADING}: {explained}");
-    }
+    // Each gap is explained with its state, and no gap that has left still is.
+    let explained: Vec<(&str, OnMac)> = section
+        .lines()
+        .filter_map(|l| l.strip_prefix("- `")?.split_once("` ("))
+        .filter_map(|(key, rest)| match rest.split_once("): ")?.0 {
+            "weaker" => Some((key, OnMac::Weaker)),
+            "not measured" => Some((key, OnMac::NotMeasured)),
+            _ => None,
+        })
+        .collect();
+    let gaps: Vec<(&str, OnMac)> = mac_gaps(INTEL).iter().map(|g| (g.key, g.state)).collect();
+    assert_eq!(explained, gaps, "{HEADING}");
 }

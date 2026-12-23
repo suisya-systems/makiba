@@ -42,8 +42,8 @@ pub const MOUNT_ROOT: &str = mount_root(cfg!(target_os = "macos"));
 
 /// Where macOS (`macos`) or Linux mounts other disks. Linux: `/mnt` (WSL mounts Windows drives
 /// there, and `/mnt/wslg/distro` shows the whole distribution again). macOS: `/Volumes` (Issue
-/// 2617), which an agent could list on the one Mac measured before it was denied; whether the deny
-/// holds there was not measured (`lines::MAC_GAPS`, `volumes`).
+/// 2617), which an agent could list on one Intel Mac before it was denied, and could not with the
+/// deny (`lines::MAC_RUN`); reading a file on another disk there was not tried.
 pub const fn mount_root(macos: bool) -> &'static str {
     if macos { "/Volumes" } else { "/mnt" }
 }
