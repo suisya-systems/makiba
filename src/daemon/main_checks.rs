@@ -987,7 +987,9 @@ fn notice(tip: &Tip, lines: &[Line], landed: &HashMap<String, String>) -> String
     }
     let any = |f: fn(&Line) -> bool| lines.iter().any(f);
     if any(|l| matches!(l, Line::Red { .. })) {
-        out.push_str("\nFile an Issue for a red check, or have it fixed.");
+        out.push_str(
+            "\nRead a red check's log with the tool job_log (repo, and job: the number after /job/ in its link): it tells whether the failure is known or new. File an Issue for a red check, or have it fixed.",
+        );
     }
     if any(|l| matches!(l, Line::NotStarted { .. })) {
         out.push_str(

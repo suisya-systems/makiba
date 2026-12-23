@@ -3,7 +3,7 @@
 use super::*;
 
 /// How much of a job's log is read: its last 4 MiB.
-const LOG_KEEP: usize = 4 << 20;
+pub(in crate::daemon) const LOG_KEEP: usize = 4 << 20;
 /// How many failed Actions jobs a notice reads the log of.
 const MAX_JOBS: usize = 2;
 /// A log line is cut at this many characters.
@@ -34,7 +34,7 @@ const URL_CHARS: usize = 200;
 const NAMES: usize = 3;
 
 /// `s` cut at `n` characters, with `…` in place of what was cut.
-pub(super) fn clip(s: &str, n: usize) -> String {
+pub(in crate::daemon) fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         return s.to_string();
     }
@@ -442,7 +442,7 @@ fn job_part(
 /// lines whose time is from a failed step's start (its second) to the second after its end; when
 /// GitHub names no failed step with its times, or none of its lines is in the log read, the
 /// whole log.
-pub(super) fn failed_window(
+pub(in crate::daemon) fn failed_window(
     steps: &[Value],
     lines: &[(Option<i64>, String)],
 ) -> (String, Vec<usize>) {
@@ -494,7 +494,7 @@ pub(super) fn failed_window(
 
 /// `text` of a log as it may be shown: without ANSI sequences, byte order marks and control
 /// characters other than tab.
-fn plain(text: &str) -> String {
+pub(in crate::daemon) fn plain(text: &str) -> String {
     static ANSI: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     ANSI.get_or_init(|| regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap())
         .replace_all(text, "")
@@ -508,6 +508,24 @@ fn plain(text: &str) -> String {
 /// start, each cut at `LINE_CHARS` characters. A log whose start was cut loses its first, partial,
 /// line.
 pub(super) fn log_lines(text: &str, cut: bool) -> Vec<(Option<i64>, String)> {
+    // A checker line is read whole (`checker_verdict` needs its end); `select` cuts it to
+    // `LINE_CHARS` for the notice.
+    rows_cut_at(text, cut, |line| {
+        if line.starts_with("acceptance-check: ") {
+            CHECKER_LINE_MAX
+        } else {
+            LINE_CHARS
+        }
+    })
+}
+
+/// `log_lines` with each line whole (Issue 2763).
+pub(in crate::daemon) fn log_rows(text: &str, cut: bool) -> Vec<(Option<i64>, String)> {
+    rows_cut_at(text, cut, |_| usize::MAX)
+}
+
+/// The lines of `log_lines`, each cut at the characters `max` gives for it.
+fn rows_cut_at(text: &str, cut: bool, max: impl Fn(&str) -> usize) -> Vec<(Option<i64>, String)> {
     let mut last = None;
     text.lines()
         .skip(usize::from(cut))
@@ -523,13 +541,7 @@ pub(super) fn log_lines(text: &str, cut: bool) -> Vec<(Option<i64>, String)> {
             }
             let clean = plain(rest);
             let clean = clean.strip_prefix("##[group]").unwrap_or(&clean);
-            // A checker line is read whole (`checker_verdict` needs its end); `select` cuts it
-            // to `LINE_CHARS` for the notice.
-            let max = if clean.starts_with("acceptance-check: ") {
-                CHECKER_LINE_MAX
-            } else {
-                LINE_CHARS
-            };
+            let max = max(clean);
             (last, clean.trim_end().chars().take(max).collect())
         })
         .collect()

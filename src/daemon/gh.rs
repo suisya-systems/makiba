@@ -195,14 +195,26 @@ pub(crate) fn job_log_tail(
     cancel: &AtomicBool,
     keep: usize,
 ) -> Result<(Vec<u8>, bool), GhError> {
+    job_log_tail_within(gh, repo, id, cancel, keep, GH_TIMEOUT)
+}
+
+/// `job_log_tail` whose calls end within `time`: a read someone waits for (Issue 2763).
+pub(crate) fn job_log_tail_within(
+    gh: &str,
+    repo: &str,
+    id: i64,
+    cancel: &AtomicBool,
+    keep: usize,
+    time: Duration,
+) -> Result<(Vec<u8>, bool), GhError> {
     let started = Instant::now();
     let path = format!("repos/{repo}/actions/jobs/{id}/logs");
     let mut args = vec!["api", path.as_str(), "--hostname", "github.com"];
-    let first = run_kept(gh, &args, None, cancel, GH_TIMEOUT, "gh", Some(keep));
+    let first = run_kept(gh, &args, None, cancel, time, "gh", Some(keep));
     match first {
         Err(GhError::Failed(f)) if f.exit.is_some() && f.stderr.contains(ALLOW_ESCAPES) => {
             args.push(ALLOW_ESCAPES);
-            let left = GH_TIMEOUT.saturating_sub(started.elapsed());
+            let left = time.saturating_sub(started.elapsed());
             run_kept(gh, &args, None, cancel, left, "gh", Some(keep))
         }
         other => other,

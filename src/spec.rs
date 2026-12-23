@@ -1494,6 +1494,7 @@ pub enum Verb {
     Mark,
     Issue,
     Pull,
+    JobLog,
 }
 
 impl Verb {
@@ -1545,6 +1546,7 @@ impl Verb {
         Verb::Mark,
         Verb::Issue,
         Verb::Pull,
+        Verb::JobLog,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1596,6 +1598,7 @@ impl Verb {
             Verb::Mark => "mark",
             Verb::Issue => "issue",
             Verb::Pull => "pull",
+            Verb::JobLog => "job_log",
         }
     }
 }
@@ -1968,6 +1971,13 @@ pub const VERBS: &[VerbSpec] = &[
         roles: ONLY_SECRETARY,
         tool: true,
         meaning: "List, read, open and correct the pull requests of a registered project through makibad.",
+    },
+    VerbSpec {
+        verb: Verb::JobLog,
+        forms: &[],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "Read the log of a CI job of a registered project through makibad.",
     },
 ];
 

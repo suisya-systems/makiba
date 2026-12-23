@@ -42,6 +42,7 @@ mod dispatch_verb;
 mod entrances;
 mod gate_ledger;
 mod issue_verb;
+mod job_log_verb;
 mod messages;
 mod notes;
 mod prompt_answer;
@@ -1312,10 +1313,10 @@ impl Door {
                 "",
             ));
             let kept = withheld(&w, &self.state, verb, &args);
-            // Issues 2723, 2733: the record of an `issue` or `pull` call keeps no private string in
-            // its token.
+            // Issues 2723, 2733, 2763: the record of an `issue`, `pull` or `job_log` call keeps no
+            // private string in its token.
             let idem = idem.filter(|i| {
-                !matches!(v, Verb::Issue | Verb::Pull)
+                !matches!(v, Verb::Issue | Verb::Pull | Verb::JobLog)
                     || private_token(&w, &self.state, Some(i)).is_none()
             });
             let _ = record(&w, &actor, verb, &kept, idem, &r);
@@ -1328,8 +1329,8 @@ impl Door {
         {
             return Err(refusal);
         }
-        // Issues 2723, 2733: so is a text for GitHub.
-        if matches!(v, Verb::Issue | Verb::Pull)
+        // Issues 2723, 2733: so is a text for GitHub. Issue 2763: and the words of a search.
+        if matches!(v, Verb::Issue | Verb::Pull | Verb::JobLog)
             && let Some(refusal) = private_issue(&w, &self.state, &args)
                 .or_else(|| private_token(&w, &self.state, idem))
         {
@@ -1488,6 +1489,9 @@ impl Door {
         }
         if v == Verb::Pull {
             return self.pull(w, &actor, &args, idem);
+        }
+        if v == Verb::JobLog {
+            return self.job_log(w, &actor, &args, idem);
         }
         // Issue 307: the check before CI reads GitHub and git with the lock released, as the gate.
         let mut base_merge = false;
@@ -2477,6 +2481,8 @@ fn run(
         Verb::Issue => Err(internal("issue is handled by the door's handle")),
         // So do those of `pull` (Issue 2733).
         Verb::Pull => Err(internal("pull is handled by the door's handle")),
+        // And those of `job_log` (Issue 2763).
+        Verb::JobLog => Err(internal("job_log is handled by the door's handle")),
         Verb::Close => close(w, actor, role, args),
         Verb::Show => show(w, actor, args),
         Verb::Inbox => {
