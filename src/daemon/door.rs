@@ -2661,7 +2661,8 @@ fn admit_upgrade(w: &StateWriter, args: &Value, idem: Option<&str>) -> Result<Up
 }
 
 /// Start the admitted run in a session of its own, so that nothing that ends `makibad`, or the
-/// program that asked, ends it. A thread waits for it while this `makibad` lives.
+/// program that asked, ends it. A thread waits for it while this `makibad` lives, and writes how
+/// it ended to the log: a run that dies early leaves no other trace (Issue 2718).
 fn start_upgrade(state: &Path, u: Upgrade) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
     let log = std::fs::OpenOptions::new()
@@ -2677,6 +2678,7 @@ fn start_upgrade(state: &Path, u: Upgrade) -> std::io::Result<()> {
     if let Some(v) = &u.version {
         cmd.args(["--version", v]);
     }
+    let mut ends = log.try_clone()?;
     cmd.env_remove(super::secretary::SECRETARY_ENV)
         .stdin(std::process::Stdio::from(u.lock))
         .stdout(log.try_clone()?)
@@ -2691,7 +2693,14 @@ fn start_upgrade(state: &Path, u: Upgrade) -> std::io::Result<()> {
         });
     }
     let mut child = cmd.spawn()?;
-    std::thread::spawn(move || child.wait());
+    std::thread::spawn(move || {
+        if let Ok(status) = child.wait() {
+            let _ = std::io::Write::write_all(
+                &mut ends,
+                format!("makibad: the upgrade run ended: {status}\n").as_bytes(),
+            );
+        }
+    });
     Ok(())
 }
 
