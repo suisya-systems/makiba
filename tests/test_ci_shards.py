@@ -8,6 +8,10 @@ green only when every needed job succeeded, the reports are of shards 1 to N onc
 same targets, each target is built by exactly one of them, and every non-ignored test is run by
 exactly one of them; `real-base` also reads there that the real base ran.
 
+`macos-shard` deals its targets the same way, but for the files its first shard has alone, and
+`macos` has the same step `Verdict over the shards` (Issue 2728). Both are held to it here; the rest
+of the macOS jobs is in tests/test_ci_macos.py.
+
 The verdict step is taken from the file and run with bash and python3 on made-up reports, and the
 suite steps are run with a stand-in cargo. Nothing here fixes the number of shards: it is read from
 the matrix.
@@ -37,6 +41,8 @@ VERDICTS = {"tests": ("tests-shard", "tests-py"), "real-base": ("real-base-shard
 SHARDED = {"tests-shard": ("tests", "ci"), "real-base-shard": ("real-base", "ci")}
 SHARD = "${{ matrix.shard }}/${{ strategy.job-total }}"
 PINNED = "approval_mode_pinned_targets"
+# The jobs that deal the targets, each with the files its first shard has alone.
+ALONE = {"tests-shard": [PINNED], "real-base-shard": [PINNED], "macos-shard": ["agent_sandbox_reach_2532", PINNED]}
 EVENTS_TEST = ("makiba::real_base_wire", "events_subscribe_sends_a_snapshot_then_notices_and_heartbeats")
 
 
@@ -136,10 +142,16 @@ TREE_NAMES = sorted(
 )
 
 
+def tree_of(name):
+    """The tree with every file the first shard of job name has alone, and its targets' names."""
+    more = [t for t in ALONE[name] if t != PINNED]
+    return [*TREE, *map(target, more)], sorted(TREE_NAMES + [f"makiba::{t}" for t in more])
+
+
 def run_suite(tmp_path, name, shard, tree, status=0):
     """The suite step of job name as shard `shard`; cargo answers `metadata` with tree. Returns the
     result, the folder of the report and every other call of cargo, as its arguments."""
-    made = tmp_path / "target" / "nextest" / SHARDED[name][1]
+    made = tmp_path / "target" / "nextest" / "ci"
     metadata = {"packages": [{"name": "makiba", "targets": tree}]}
     (tmp_path / "answer.json").write_text(json.dumps(metadata))
     (tmp_path / "log").write_text("")
@@ -178,27 +190,28 @@ def taken(call):
     return names
 
 
-@pytest.mark.parametrize("name", sorted(SHARDED))
+@pytest.mark.parametrize("name", sorted(ALONE))
 @pytest.mark.parametrize("n", [2, 3, 8, 9])
 def test_every_target_is_dealt_to_exactly_one_shard(tmp_path, name, n):
+    tree, tree_names = tree_of(name)
     dealt = collections.Counter()
     for k in range(1, n + 1):
-        r, made, calls = run_suite(tmp_path, name, f"{k}/{n}", TREE)
+        r, made, calls = run_suite(tmp_path, name, f"{k}/{n}", tree)
         assert r.returncode == 0, r.stdout + r.stderr
-        assert (made / "targets").read_text().splitlines() == TREE_NAMES
+        assert (made / "targets").read_text().splitlines() == tree_names
         (run,) = [c for c in calls if c[:2] == ["nextest", "run"]]
         (listed,) = [c for c in calls if c[:2] == ["nextest", "list"]]
         assert taken(run) == taken(listed)
         dealt += collections.Counter(taken(run))
         if k == 1:
-            assert sorted(taken(run)) == sorted(t for t in TREE_NAMES if "::t" not in t)
+            assert sorted(taken(run)) == sorted(t for t in tree_names if "::t" not in t)
         else:
             assert "--lib" not in run and "--bins" not in run
             assert abs(len(taken(run)) - 20 / (n - 1)) < 1
-    assert dealt == collections.Counter(TREE_NAMES)
+    assert dealt == collections.Counter(tree_names)
 
 
-@pytest.mark.parametrize("name", sorted(SHARDED))
+@pytest.mark.parametrize("name", sorted(ALONE))
 def test_the_first_shard_alone_builds_what_the_pinned_file_runs_again(tmp_path, name):
     (tmp_path / "tests").mkdir()
     for file, text in (
@@ -218,7 +231,7 @@ def test_the_first_shard_alone_builds_what_the_pinned_file_runs_again(tmp_path, 
     assert r.returncode == 0 and [c[0] for c in calls] == ["nextest", "nextest"], calls
 
 
-@pytest.mark.parametrize("name", sorted(SHARDED))
+@pytest.mark.parametrize("name", sorted(ALONE))
 @pytest.mark.parametrize(
     "shard,tree",
     [
@@ -235,12 +248,36 @@ def test_a_deal_that_would_leave_a_target_out_is_red(tmp_path, name, shard, tree
     assert not (made / "shard").exists()
 
 
-def test_the_two_jobs_deal_with_one_text():
-    def deal(name):
-        run = suite_of(name)["run"]
-        return run[run.index("dir=target/nextest/ci\n") : run.index("# A failed test still leaves")]
+def deal(name):
+    run = suite_of(name)["run"]
+    return run[run.index("dir=target/nextest/ci\n") : run.index("# A failed test still leaves")]
 
+
+def test_the_two_jobs_deal_with_one_text():
     assert deal("tests-shard") == deal("real-base-shard")
+
+
+def test_the_macos_job_deals_with_the_same_text_but_for_the_files_alone():
+    def code(name):
+        """The deal without its comments."""
+        return "".join(f"{line}\n" for line in deal(name).splitlines() if not line.lstrip().startswith("#"))
+
+    linux, macos = code("real-base-shard"), code("macos-shard")
+    for old, new in (
+        (f'alone = "{PINNED}"\n', f'alone = ("{ALONE["macos-shard"][0]}", "{PINNED}")\n'),
+        ("if t != alone)", "if t not in alone)"),
+        ("if t == alone]", "if t in alone]"),
+    ):
+        assert linux.count(old) == 1, old
+        linux = linux.replace(old, new)
+    assert macos == linux
+
+
+def test_each_file_a_first_shard_has_alone_is_in_the_tree():
+    """A renamed file would go to another shard and make it the longest, with nothing red."""
+    for files in ALONE.values():
+        for file in files:
+            assert (ROOT / "tests" / f"{file}.rs").is_file(), file
 
 
 def test_the_ci_profile_writes_the_report_the_shards_upload():
@@ -302,6 +339,10 @@ def test_a_verdict_is_passed_every_needed_result_and_always_runs(name):
 
 def test_the_two_verdicts_are_one_text():
     assert named("tests", "Verdict over the shards")["run"] == named("real-base", "Verdict over the shards")["run"]
+
+
+def test_the_macos_verdict_over_the_shards_is_the_same_text():
+    assert named("macos", "Verdict over the shards")["run"] == named("tests", "Verdict over the shards")["run"]
 
 
 # The verdict step, run on made-up reports.

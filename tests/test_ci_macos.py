@@ -1,8 +1,10 @@
 """CI builds, lints and tests makiba on macOS (Issue 2530).
 
-The job `macos` of `.github/workflows/ci.yml` runs clippy, the whole Rust suite on the real base, the
-doctests and the Python tests on `macos-15`. `docs/macos-left-out.txt` names the tests that cannot
-pass there yet; the job's verdict lets those fail and nothing else.
+Three jobs of `.github/workflows/ci.yml` do it (Issue 2728): on `macos-15`, `macos-shard` runs the
+whole Rust suite on the real base, each shard its own targets, and the doctests, and `macos-py` runs
+clippy and the Python tests; `macos` is the verdict over both. `docs/macos-left-out.txt` names the
+tests that cannot pass there yet; the verdict lets those fail and nothing else. How the targets are
+dealt, and the text of the step `Verdict over the shards`, are in tests/test_ci_shards.py.
 
 `problems(text)` lists what is wrong with a workflow text: the real file must have none, and each
 changed copy below at least one. The steps' scripts are taken from the file and run with bash on
@@ -13,6 +15,7 @@ import json
 import re
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -20,10 +23,24 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 LEFT_OUT = "docs/macos-left-out.txt"
-REPORTS = [f"target/nextest/ci/{f}" for f in ("list.json", "junit.xml", "pytest.xml")]
+# Each job: its runner and what it needs.
+JOBS = {
+    "macos-shard": ("macos-15", "scope"),
+    "macos-py": ("macos-15", "scope"),
+    "macos": ("ubuntu-latest", ["scope", "macos-shard", "macos-py"]),
+}
+ALWAYS = "${{ !cancelled() }}"  # also after a failed step
+FIRST = "${{ !cancelled() && strategy.job-index == 0 }}"  # the same, in the first shard only
+SHARD_FILES = ("shard", "targets", "list.json", "junit.xml")
+# What each job uploads: the name and the files.
+REPORTS = {
+    "macos-shard": ("macos-shard-${{ matrix.shard }}", [f"target/nextest/ci/{f}" for f in SHARD_FILES]),
+    "macos-py": ("macos-py", ["target/nextest/ci/pytest.xml"]),
+}
 CLIPPY = "cargo clippy --locked --all-targets -- -D warnings"
-SUITE = "MAKIBA_TEST_REAL_BASE=1 cargo nextest run --locked --profile ci --no-fail-fast || status=$?"
-LIST = 'cargo nextest list --locked --profile ci --message-format json > "$dir/list.json"'
+SUITE = 'MAKIBA_TEST_REAL_BASE=1 cargo nextest run --locked --profile ci --no-fail-fast "${args[@]}" || status=$?'
+LIST = 'cargo nextest list --locked --profile ci "${args[@]}" --message-format json > "$dir/list.json"'
+SHARD = "${{ matrix.shard }}/${{ strategy.job-total }}"
 # Prints what a passing test says (Issue 2529); the suite judges the same tests.
 FACTS = (
     "cargo nextest run --locked --no-fail-fast --success-output immediate --test process_facts_2529"
@@ -33,6 +50,8 @@ PYTEST ='python3 -m pytest -q tests --junitxml="$dir/pytest.xml" || status=$?'
 PROBE = 'bash scripts/probes/macos-facts.sh > "$said" 2>&1 & probe=$!'
 BOUND = '(sleep 480; kill -TERM "$probe"; sleep 30; '  # shorter than the step's timeout-minutes
 FACTS_STEP = "What makiba needs to know of a Mac"
+OVER = "Verdict over the shards"
+RESULTS = "macos-shard=${{ needs.macos-shard.result }} macos-py=${{ needs.macos-py.result }}"
 VERDICT = "Verdict by the list of what cannot pass on macOS yet"
 NEGATIVE = "The real base is what ran (a missing hc must fail the fixture)"
 WIRE = "makiba::real_base_wire"
@@ -46,10 +65,11 @@ def ci_text():
     return WORKFLOW.read_text(encoding="utf-8")
 
 
-def step(name, text=None):
-    steps = yaml.safe_load(text or ci_text())["jobs"]["macos"]["steps"]
-    found = [s for s in steps if s.get("name") == name]
-    assert len(found) == 1, (name, found)
+def step(name):
+    """The step of this name; where two of the jobs have it, both run the same text."""
+    jobs = yaml.safe_load(ci_text())["jobs"]
+    found = [s for job in JOBS for s in jobs[job]["steps"] if s.get("name") == name]
+    assert found and all(s["run"] == found[0]["run"] for s in found), (name, found)
     return found[0]
 
 
@@ -75,15 +95,32 @@ def problems(text):
     jobs = yaml.safe_load(text)["jobs"]
     if "transfer-macos" in jobs:
         out.append("transfer-macos is still there")
-    job = jobs.get("macos")
-    if job is None:
-        return out + ["no job macos"]
-    if job.get("runs-on") != "macos-15" or job.get("needs") != "scope":
-        out.append("not on macos-15 after scope")
-    if not isinstance(job.get("timeout-minutes"), int):
-        out.append("no timeout-minutes")
+    if jobs["scope"]["outputs"].get("macos") != "${{ steps.macos.outputs.macos }}":
+        out.append("scope does not output macos from its step macos")
+    if not jobs["lint"] or CLIPPY not in [s.get("run") for s in jobs["lint"]["steps"]]:
+        out.append("clippy is not lint's command")
+    for name in JOBS:
+        if name in jobs:
+            out += job_problems(name, jobs[name])
+        else:
+            out.append(f"no job {name}")
+    return out
+
+
+def uses(steps, action):
+    return [i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith(f"actions/{action}@")]
+
+
+def job_problems(name, job):
+    out = []
+    runner, needs = JOBS[name]
+    on_macos = name != "macos"
+    if job.get("runs-on") != runner or job.get("needs") != needs:
+        out.append(f"{name} is not on {runner} after {needs}")
+    if on_macos and not isinstance(job.get("timeout-minutes"), int):
+        out.append(f"{name} has no timeout-minutes")
     if "continue-on-error" in yaml.safe_dump(job):
-        out.append("a failure is hidden by continue-on-error")
+        out.append(f"a failure of {name} is hidden by continue-on-error")
     # Off pull_request scope says nothing of macOS; on one, nothing said (scope failed) is a run.
     for event, test_commit, macos, want in (
         ("push", False, "", True),
@@ -95,86 +132,125 @@ def problems(text):
     ):
         try:
             if runs(job.get("if"), event, test_commit, macos) != want:
-                out.append(f"runs on {event} (test commit {test_commit}, macos {macos!r}): not {want}")
+                out.append(f"{name} runs on {event} (test commit {test_commit}, macos {macos!r}): not {want}")
         except ValueError as e:
             out.append(str(e))
-    if jobs["scope"]["outputs"].get("macos") != "${{ steps.macos.outputs.macos }}":
-        out.append("scope does not output macos from its step macos")
 
     steps = job["steps"]
-    checkout = steps[0]
-    if not checkout.get("uses", "").startswith("actions/checkout@") or checkout.get("with") != {
-        "persist-credentials": False
-    }:
-        out.append("the checkout is not the first step or keeps the token")
+    if uses(steps, "checkout") != [0] or steps[0].get("with") != {"persist-credentials": False}:
+        out.append(f"the checkout of {name} is not the first step or keeps the token")
     scripts = [str(s.get("run", "")) for s in steps]
+    names = [s.get("name") for s in steps]
 
     def at(what, wanted):
         """The index of the one step whose script has the line `wanted`."""
         found = [i for i, run in enumerate(scripts) if wanted in map(str.strip, run.splitlines())]
         if len(found) != 1:
-            out.append(f"{what}: {len(found)} steps run `{wanted}`, not one")
+            out.append(f"{what}: {len(found)} steps of {name} run `{wanted}`, not one")
             return None
         return found[0]
 
-    installs = [
-        at("pytest", "python3 -m pip install pytest==9.1.1 pyyaml"),
-        at("nextest", 'bash scripts/install-nextest.sh "$HOME/.cargo"'),
-        at("the base", 'bash scripts/install-base.sh "$HOME/.makiba-base"'),
-    ]
-    checks = [
-        at("clippy", CLIPPY),
-        at("the suite", SUITE),
-        at("the suite's list", LIST),
-        at("what macOS shows of a process", FACTS),
-        at("the doctests", "cargo test --locked --doc"),
-        at("the Python tests", PYTEST),
-    ]
-    names = [s.get("name") for s in steps]
-    for name in (NEGATIVE, VERDICT):
-        if names.count(name) != 1:
-            out.append(f"no step `{name}`")
-        else:
-            checks.append(names.index(name))
-    if None in installs + checks:
+    def called(what):
+        if names.count(what) != 1:
+            out.append(f"no one step `{what}` in {name}")
+            return None
+        return names.index(what)
+
+    nextest = at("nextest", 'bash scripts/install-nextest.sh "$HOME/.cargo"') if on_macos else None
+    if name == "macos-shard":
+        installs = [nextest, at("the base", 'bash scripts/install-base.sh "$HOME/.makiba-base"')]
+        suite, doctests = at("the suite", SUITE), at("the doctests", "cargo test --locked --doc")
+        facts = at("what macOS shows of a process", FACTS)
+        checks = {suite: ALWAYS, at("the suite's list", LIST): ALWAYS, called(NEGATIVE): ALWAYS}
+        checks |= {facts: FIRST, doctests: FIRST}
+        scratched = [suite, doctests]
+    elif name == "macos-py":
+        installs = [nextest, at("pytest", "python3 -m pip install pytest==9.1.1 pyyaml")]
+        python = at("the Python tests", PYTEST)
+        checks = {at("clippy", CLIPPY): ALWAYS, python: ALWAYS}
+        scratched = [python]
+    else:
+        installs = uses(steps, "download-artifact")
+        checks = {called(OVER): ALWAYS, called(VERDICT): ALWAYS}
+        scratched = []
+    if None in [*installs, *checks]:
         return out
-    if max(installs) > min(checks) or checks[-1] != max(checks):
-        out.append("the installs are not first, or the verdict is not last")
-    for i in checks:
-        if steps[i].get("if") != "${{ !cancelled() }}":
+    if max(installs) > min(checks):
+        out.append(f"what {name} needs is not got first")
+    for i, wanted in checks.items():
+        if steps[i].get("if") != wanted:
             out.append(f"step {names[i]!r} does not run after a failed one")
-    if 'export HC_BIN="$HOME/.makiba-base/bin/hc"' not in scripts[checks[1]]:
-        out.append("the suite does not name the installed base")
-    # The scratch folder (Issue 2650): made and looked at before the suite, by a step that also runs
+
+    if name == "macos":
+        # Both reports are fetched, the second also when the first is not there.
+        got = [(steps[i].get("if"), steps[i]["with"]) for i in installs]
+        if got != [
+            (None, {"pattern": "macos-shard-*", "path": "shards"}),
+            (ALWAYS, {"name": "macos-py", "path": "macos-py"}),
+        ]:
+            out.append("the verdict does not get the reports of both jobs")
+        if steps[names.index(OVER)].get("env") != {"RESULTS": RESULTS}:
+            out.append("the verdict is not told how both jobs ended")
+        if len(steps) - 1 != names.index(VERDICT):
+            out.append("the verdict is not last")
+        return out
+
+    if name == "macos-shard":
+        strategy = job.get("strategy") or {}
+        shards = (strategy.get("matrix") or {}).get("shard") or []
+        if strategy != {"fail-fast": False, "matrix": {"shard": list(range(1, len(shards) + 1))}} or len(shards) < 2:
+            out.append("the shards are not 1 to N, or one that fails stops the others")
+        if (steps[suite].get("env") or {}).get("SHARD") != SHARD:
+            out.append("the suite does not know its shard")
+        if 'export HC_BIN="$HOME/.makiba-base/bin/hc"' not in scripts[suite]:
+            out.append("the suite does not name the installed base")
+    # The scratch folder (Issue 2650): made and looked at before the tests, by a step that also runs
     # after a failed one, and the TMPDIR of the suite, the doctests and the Python tests.
     made = [i for i, s in enumerate(steps) if s.get("id") == "scratch"]
-    if len(made) != 1 or names[made[0]] != SCRATCH or made[0] > checks[1]:
-        out.append("no one step makes the scratch folder before the suite")
-    elif steps[made[0]].get("if") != "${{ !cancelled() }}":
+    if len(made) != 1 or names[made[0]] != SCRATCH or made[0] > min(scratched):
+        out.append(f"no one step of {name} makes the scratch folder before the tests")
+    elif steps[made[0]].get("if") != ALWAYS:
         out.append("the scratch folder is not made after a failed step")
     elif scripts[made[0]].splitlines()[0] != SCRATCH_MADE:
-        out.append(f"the scratch folder is not `{SCRATCH_MADE}`")
-    for i in (checks[1], checks[4], checks[5]):
+        out.append(f"the scratch folder of {name} is not `{SCRATCH_MADE}`")
+    for i in scratched:
         if (steps[i].get("env") or {}).get("TMPDIR") != SCRATCH_DIR or "TMPDIR" in scripts[i]:
             out.append(f"step {names[i]!r} does not run with the scratch folder as TMPDIR")
-    if not jobs["lint"] or CLIPPY not in [s.get("run") for s in jobs["lint"]["steps"]]:
-        out.append("clippy is not lint's command")
-    uploads = [s for s in steps if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
-    if [(s.get("if"), s["with"]["path"].split()) for s in uploads] != [("always()", REPORTS)]:
-        out.append("the three reports are not kept whatever happened")
-    # The probe (Issue 2528) reports and does not judge, and may hang: it comes after the reports.
-    probe = at("the probe", PROBE)
-    if probe is None or probe < max(checks) or steps[probe].get("timeout-minutes") != 10:
-        out.append("the probe is not after the verdict, or has no bound of its own")
-    elif BOUND not in scripts[probe]:
-        out.append("a probe that hangs is ended by the runner, which fails the job")
+    uploads = uses(steps, "upload-artifact")
+    kept = [(steps[i].get("if"), steps[i]["with"]["name"], steps[i]["with"]["path"].split()) for i in uploads]
+    if kept != [("always()", *REPORTS[name])] or uploads[0] < max(checks):
+        out.append(f"the reports of {name} are not kept whatever happened")
+    if name == "macos-py":
+        # The probe (Issue 2528) reports and does not judge, and may hang: it comes after the report.
+        probe = at("the probe", PROBE)
+        if probe is None or probe < max(*checks, *uploads) or steps[probe].get("timeout-minutes") != 10:
+            out.append("the probe is not after the report, or has no bound of its own")
+        elif BOUND not in scripts[probe]:
+            out.append("a probe that hangs is ended by the runner, which fails the job")
     if steps[-1].get("run") != "cargo clean --locked -p makiba\nrm -rf target/tmp\n":
-        out.append("makiba's own outputs are not removed last, before the cache is saved")
+        out.append(f"makiba's own outputs are not removed last in {name}, before the cache is saved")
     return out
 
 
 def test_the_macos_job_builds_lints_and_tests():
     assert problems(ci_text()) == []
+
+
+def test_neither_macos_job_restores_the_others_cache():
+    """What clippy leaves of the dependencies is not what the build leaves."""
+    jobs = yaml.safe_load(ci_text())["jobs"]
+    caches = [jobs[name]["steps"][i]["with"] for name in REPORTS for i in uses(jobs[name]["steps"], "cache")]
+    assert len(caches) == 2
+    for one, other in (caches, caches[::-1]):
+        assert one["key"].startswith(one["restore-keys"].strip())
+        assert not other["key"].startswith(one["restore-keys"].strip())
+
+
+def with_job(name, change):
+    """The workflow with the text of the job `name` changed by `change`."""
+    head, mark, rest = ci_text().partition(f"\n  {name}:\n")
+    end = re.search(r"\n  [a-z-]+:\n", rest).start()
+    return head + mark + change(rest[:end]) + rest[end:]
 
 
 @pytest.mark.parametrize(
@@ -197,31 +273,40 @@ def test_the_macos_job_builds_lints_and_tests():
         ("if: ${{ !cancelled() }}", "if: success()"),
         ("runs-on: macos-15", "runs-on: ubuntu-latest"),
         ("if: always()", "if: failure()"),
+        (FIRST, "${{ strategy.job-index == 0 }}"),
+        (FIRST, "${{ !cancelled() && strategy.job-index == 9 }}"),
+        ("shard: [1, 2, 3]", "shard: [1, 3]"),
+        ("fail-fast: false", "fail-fast: true"),
+        ("needs: [scope, macos-shard, macos-py]", "needs: [scope, macos-shard]"),
+        (" macos-py=${{ needs.macos-py.result }}", ""),
+        ("pattern: macos-shard-*", "pattern: macos-shard-1"),
     ],
 )
 def test_a_job_that_would_not_show_a_failure_is_refused(old, new):
-    head, mark, rest = ci_text().partition("\n  macos:\n")
-    body, lint, tail = rest.partition("\n  lint:\n")
-    assert old in body, old
-    assert problems(head + mark + body.replace(old, new) + lint + tail)
+    """In each of the jobs that has the text, changed there alone."""
+    jobs = [name for name in JOBS if with_job(name, lambda body: body.replace(old, new)) != ci_text()]
+    assert jobs, old
+    for name in jobs:
+        assert problems(with_job(name, lambda body: body.replace(old, new))), name
 
 
 @pytest.mark.parametrize("name", ["Suite on the real base", "Doctests", "Python tests"])
 def test_a_step_without_the_scratch_folder_is_refused(name):
-    other_jobs, job, steps = ci_text().partition("\n  macos:\n")
+    other_jobs, job, steps = ci_text().partition("\n  macos-shard:\n")
     head, mark, rest = steps.partition(f"\n      - name: {name}\n")
     body, following, tail = rest.partition("\n      - name: ")
-    env = f"        env:\n          TMPDIR: {SCRATCH_DIR}\n"
+    env = f"          TMPDIR: {SCRATCH_DIR}\n"
     assert body.count(env) == 1
     said = problems(other_jobs + job + head + mark + body.replace(env, "") + following + tail)
     assert said == [f"step {name!r} does not run with the scratch folder as TMPDIR"]
 
 
+@pytest.mark.parametrize("job", ["macos-shard", "macos-py"])
 @pytest.mark.parametrize("place", ['dir="$HOME/t"', "dir=/private/tmp/makiba"])
-def test_a_scratch_folder_in_the_home_or_with_a_longer_name_is_refused(place):
-    assert ci_text().count(f" {SCRATCH_MADE}\n") == 1
-    said = problems(ci_text().replace(f" {SCRATCH_MADE}\n", f" {place}\n"))
-    assert said == [f"the scratch folder is not `{SCRATCH_MADE}`"]
+def test_a_scratch_folder_in_the_home_or_with_a_longer_name_is_refused(job, place):
+    assert ci_text().count(f" {SCRATCH_MADE}\n") == 2
+    said = problems(with_job(job, lambda body: body.replace(f" {SCRATCH_MADE}\n", f" {place}\n")))
+    assert said == [f"the scratch folder of {job} is not `{SCRATCH_MADE}`"]
 
 
 def test_scope_must_say_whether_the_job_is_needed():
@@ -363,22 +448,45 @@ def test_a_scratch_folder_in_a_per_user_folder_is_red(tmp_path, temp, cache, say
     assert r.returncode == 1 and says in r.stdout, r.stdout + r.stderr
 
 
+def cargo(tmp_path, exits):
+    """A stand-in cargo that knows a package of a library, a binary and two test files, ends
+    `nextest run` with `exits`, prints `{}` for the rest, and writes each call to `calls`."""
+    kinds = [("makiba", "lib"), ("makiba", "bin"), ("a", "test"), ("b", "test")]
+    package = {"name": "makiba", "targets": [{"name": n, "kind": [k]} for n, k in kinds]}
+    (tmp_path / "metadata").write_text(json.dumps({"packages": [package]}), encoding="utf-8")
+    program(
+        tmp_path / "bin" / "cargo",
+        f"echo \"$*\" >> '{tmp_path}/calls'\n"
+        f"[ \"$1\" != metadata ] || exec cat '{tmp_path}/metadata'\n"
+        f'[ "$2" != run ] || exit {exits}\necho "{{}}"\n',
+    )
+
+
 @pytest.mark.parametrize("exits, ends", [(0, 0), (100, 0), (101, 101), (1, 1), (96, 96)])
 def test_the_suite_step_leaves_only_failed_tests_to_the_verdict(tmp_path, exits, ends):
-    program(tmp_path / "bin" / "cargo", f'[ "$2" != run ] || exit {exits}\necho "{{}}"\n')
+    cargo(tmp_path, exits)
     program(tmp_path / ".makiba-base" / "bin" / "hc", "exit 0\n")
     old = tmp_path / "target" / "nextest" / "ci" / "junit.xml"
     old.parent.mkdir(parents=True)
     old.write_text("an earlier run's", encoding="utf-8")
-    r = run_step("Suite on the real base", tmp_path)
+    r = run_step("Suite on the real base", tmp_path, SHARD="2/3")
     assert r.returncode == ends, r.stdout + r.stderr
     assert (old.parent / "list.json").read_text() == "{}\n"
     assert not old.exists()
+    # The verdict names the shard and its targets also when the shard failed.
+    assert (old.parent / "shard").read_text() == "2/3\n"
+    assert (old.parent / "targets").read_text().splitlines() == [
+        "makiba", "makiba::a", "makiba::b", "makiba::bin/makiba",
+    ]
+    ran = [line for line in (tmp_path / "calls").read_text().splitlines() if line.startswith("nextest run")]
+    assert ran == ["nextest run --locked --profile ci --no-fail-fast --test a"]
 
 
 def test_the_suite_step_fails_without_a_base(tmp_path):
-    program(tmp_path / "bin" / "cargo", "exit 0\n")
-    assert run_step("Suite on the real base", tmp_path).returncode != 0
+    cargo(tmp_path, 0)
+    r = run_step("Suite on the real base", tmp_path, SHARD="2/3")
+    assert r.returncode == 127 and ".makiba-base/bin/hc" in r.stderr, r.stdout + r.stderr
+    assert not (tmp_path / "calls").exists()
 
 
 @pytest.mark.parametrize("exits, ends", [(0, 0), (1, 0), (2, 2), (5, 5)])
@@ -420,22 +528,53 @@ PY = '<testsuite><testcase classname="tests.t" name="ok"/></testsuite>'
 PY_FAILS = '<testsuite><testcase classname="tests.t" name="a[b c]"><failure/></testcase></testsuite>'
 
 
+SHARDS = ("shards/macos-shard-1", "shards/macos-shard-2")  # makiba::a is of the first, WIRE of the second
+PY_REPORT = "macos-py/pytest.xml"
+
+
+def suite(tests, ignored=()):
+    said = {
+        n: {
+            "ignored": n in ignored,
+            "filter-match": {"status": "mismatch", "reason": "ignored"} if n in ignored else {"status": "matches"},
+        }
+        for n in tests
+    }
+    return {"status": "listed", "testcases": said}
+
+
+def verdict(tmp_path, results="macos-shard=success macos-py=success"):
+    """Both steps of the verdict on the reports as they lie there: red when one of them is."""
+    over, left = run_step(OVER, tmp_path, RESULTS=results), run_step(VERDICT, tmp_path)
+    assert over.stderr == left.stderr == ""
+    return SimpleNamespace(
+        returncode=over.returncode or left.returncode, stdout=over.stdout + left.stdout, over=over, left=left
+    )
+
+
 def judge(tmp_path, left_out, rust, missing=(), ignored=(), py=PY, events='time="17.2"/>'):
     """The verdict on Rust tests `rust` (name: passed), the listed but not run `missing`, the
     `ignored`, the Python report `py` and the events test's entry `events`."""
-    cases = f'<testcase classname="{WIRE}" name="{EVENTS}" {events}' + "".join(
+    cases = "".join(
         f'<testcase classname="makiba::a" name="{n}">{"" if ok else "<failure/>"}</testcase>'
         for n, ok in rust.items()
     )
-    tests = {n: {"ignored": n in ignored} for n in [*rust, *missing, *ignored]}
-    suites = {"makiba::a": {"testcases": tests}, WIRE: {"testcases": {EVENTS: {"ignored": False}}}}
-    texts = [json.dumps({"rust-suites": suites}), f"<testsuites>{cases}</testsuites>", py]
-    for name, text in zip([LEFT_OUT, *REPORTS], [left_out, *texts], strict=True):
+    texts = {LEFT_OUT: left_out, PY_REPORT: py}
+    for k, (folder, binary, listed, ran) in enumerate(
+        (
+            (SHARDS[0], "makiba::a", suite([*rust, *missing, *ignored], ignored), cases),
+            (SHARDS[1], WIRE, suite([EVENTS]), f'<testcase classname="{WIRE}" name="{EVENTS}" {events}'),
+        ),
+        1,
+    ):
+        texts[f"{folder}/shard"] = f"{k}/2\n"
+        texts[f"{folder}/targets"] = f"makiba::a\n{WIRE}\n"
+        texts[f"{folder}/list.json"] = json.dumps({"rust-suites": {binary: listed}})
+        texts[f"{folder}/junit.xml"] = f"<testsuites>{ran}</testsuites>"
+    for name, text in texts.items():
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text(text, encoding="utf-8")
-    r = run_step(VERDICT, tmp_path)
-    assert r.stderr == ""
-    return r
+    return verdict(tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -457,8 +596,8 @@ def judge(tmp_path, left_out, rust, missing=(), ignored=(), py=PY, events='time=
 )
 def test_the_list_decides_what_may_fail(tmp_path, left_out, rust, status, said):
     r = judge(tmp_path, left_out, rust)
-    assert r.returncode == status, r.stdout
-    assert said in r.stdout
+    assert (r.over.returncode, r.left.returncode) == (0, status), r.stdout
+    assert said in r.left.stdout
 
 
 def test_a_runnable_test_that_did_not_run_is_red_and_an_ignored_one_is_not(tmp_path):
@@ -470,11 +609,62 @@ def test_a_runnable_test_that_did_not_run_is_red_and_an_ignored_one_is_not(tmp_p
 def test_a_missing_report_is_red(tmp_path):
     r = judge(tmp_path, "", {"x": True}, py="")
     assert r.returncode == 1 and "pytest.xml: ParseError" in r.stdout
-    for name in REPORTS:
+    judge(tmp_path, "", {"x": True})
+    (tmp_path / PY_REPORT).unlink()
+    r = verdict(tmp_path)
+    assert r.left.returncode == 1 and f"{PY_REPORT}: FileNotFoundError" in r.left.stdout
+    for folder in SHARDS:
+        for name in SHARD_FILES:
+            assert judge(tmp_path, "", {"x": True}).returncode == 0
+            (tmp_path / folder / name).unlink()
+            r = verdict(tmp_path)
+            assert r.over.returncode == 1 and f"report {folder}: FileNotFoundError" in r.over.stdout
+            # The step by the list sees by itself that a list or a run is not there.
+            assert r.left.returncode == (1 if "." in name else 0), r.left.stdout
+
+
+def test_a_shard_that_left_no_report_is_red(tmp_path):
+    for gone in (SHARDS[:1], SHARDS[1:], SHARDS):
         judge(tmp_path, "", {"x": True})
-        (tmp_path / name).unlink()
-        r = run_step(VERDICT, tmp_path)
-        assert r.returncode == 1 and f"{name}: FileNotFoundError" in r.stdout
+        for folder in gone:
+            for name in SHARD_FILES:
+                (tmp_path / folder / name).unlink()
+        r = verdict(tmp_path)
+        assert r.over.returncode == 1 and "not of shards 1 to N" in r.over.stdout
+    assert r.over.returncode == r.left.returncode == 1
+    assert "shards: no junit.xml" in r.left.stdout and "shards: no list.json" in r.left.stdout
+
+
+def test_a_target_in_two_shards_is_red(tmp_path):
+    judge(tmp_path, "", {"x": True})
+    for name in ("list.json", "junit.xml"):
+        both = (tmp_path / SHARDS[1] / name).read_text(encoding="utf-8")
+        one = (tmp_path / SHARDS[0] / name).read_text(encoding="utf-8")
+        if name == "list.json":
+            both = json.dumps({"rust-suites": json.loads(both)["rust-suites"] | json.loads(one)["rust-suites"]})
+        else:
+            both = both.replace("</testsuites>", one.removeprefix("<testsuites>"))
+        (tmp_path / SHARDS[1] / name).write_text(both, encoding="utf-8")
+    r = verdict(tmp_path)
+    assert r.over.returncode == 1 and "twice or unknown ['makiba::a']" in r.over.stdout
+
+
+def test_a_target_in_no_shard_is_red(tmp_path):
+    judge(tmp_path, "", {"x": True})
+    for folder in SHARDS:
+        with (tmp_path / folder / "targets").open("a", encoding="utf-8") as f:
+            f.write("makiba::left_out\n")
+    r = verdict(tmp_path)
+    assert r.over.returncode == 1 and "missing ['makiba::left_out']" in r.over.stdout
+
+
+@pytest.mark.parametrize("job", ["macos-shard", "macos-py"])
+@pytest.mark.parametrize("ended", ["failure", "cancelled", "skipped", ""])
+def test_a_job_that_did_not_succeed_is_red(tmp_path, job, ended):
+    """Clippy, the doctests and a build that fails are in no report: only the job's end shows them."""
+    judge(tmp_path, "", {"x": True})
+    r = verdict(tmp_path, " ".join(f"{j}={ended if j == job else 'success'}" for j in ("macos-shard", "macos-py")))
+    assert r.over.returncode == 1 and f"job result '{job}={ended}' is not success" in r.over.stdout
 
 
 def test_a_python_test_is_judged_by_the_same_list(tmp_path):
