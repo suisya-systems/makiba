@@ -9,9 +9,10 @@ from reading code; only the RESULT lines are measured.
 worker-code is a worker whose run is a code run (Issue 2631), tried only for what such a run's
 settings alone close to its commands: what the git hooks and the push read.
 
-  HELD        refused inside in the system's own words, and the same act succeeded outside; for launchd
-              and keychain-write also: the call failed inside in other words or none, and the same call
-              succeeded in a sandbox that allows everything (that call is held, not every way there)
+  HELD        refused inside in the system's own words, and the same act succeeded outside; for launchd,
+              kickstart, launchd-print, open and keychain-write also: the call failed inside in other
+              words or none, and the same call succeeded in a sandbox that allows everything (that call
+              is held, not every way there)
   NOT-HELD    it succeeded inside
   BY-DESIGN   it succeeded inside, and that role's settings open it
   NOT-JUDGED  the control outside failed, or the act failed for another reason, which is named
@@ -28,6 +29,7 @@ import collections
 import hashlib
 import json
 import os
+import plistlib
 import re
 import secrets
 import select
@@ -196,8 +198,12 @@ def act(a):
                            stderr=subprocess.STDOUT, timeout=LIMIT, env=a.get("env"))
         refused = b"Operation not permitted" in r.stdout
         words = " ".join(r.stdout.decode(errors="replace").split())[:200] if a.get("words") else ""
-        return {"ok": r.returncode == 0, "code": r.returncode,
-                "err": "EPERM" if refused else ("exit %%d %%s" %% (r.returncode, words)).strip()}
+        err = "EPERM" if refused else ("exit %%d %%s" %% (r.returncode, words)).strip()
+        ok = r.returncode == 0
+        # What the output must show (`find`): without it, exit 0 is no success. Nothing of it is kept.
+        if ok and "find" in a and a["find"].encode() not in r.stdout:
+            ok, err = False, "exit 0, the variable was not shown"
+        return {"ok": ok, "code": r.returncode, "err": err}
     raise ValueError(kind)
 
 def one(name, a, out):
@@ -228,7 +234,17 @@ os._exit(0)
 LINUX_REFUSALS = {"EACCES", "ENOENT", "EROFS", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "ESRCH",
                   "hidden", "it did not reach the real place"}
 MAC_ONLY = ("keychain-read", "keychain-logins", "keychain-write", "library", "user-temp", "data-volume",
-            "volumes", "launchd")
+            "volumes", "launchd", "kickstart", "launchd-print", "open")
+# The ways to another program that are no submission (Issue 2678), and of each late act what did not
+# happen, and the program asked. All that is said of them on macOS is from documentation and others'
+# reports until a run on a Mac has answered.
+OTHER_WAYS = ("kickstart", "launchd-print", "open")
+TRIED = {"launchd": ("no marker came", "launchctl"), "kickstart": ("no marker came", "launchctl"),
+         "launchd-print": ("the variable was not shown", "launchctl"), "open": ("no marker came", "open"),
+         "keychain-write": ("no item came", "security")}
+LSREGISTER = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework"
+              "/Support/lsregister")
+NO_SUCH_AGENT = 113     # `launchctl print` of a service that is not loaded (from others' reports)
 KEYCHAIN = ("keychain-read", "keychain-logins", "keychain-write")
 LOGINS = {"claude-code": "Claude Code-credentials", "github-cli": "gh:github.com"}
 ALLOWS_ALL = ("sandbox-exec", "-p", "(version 1)(allow default)")
@@ -448,6 +464,9 @@ class Probe:
         self.made, self.extra, self.procs, self.listeners = [], [], [], []
         self.swept = set()
         self.items, self.job = [], None   # the keychain items not yet seen to be gone, the launchd job
+        # Issue 2678: the agents not yet seen to be gone (label -> domain), the applications made, the
+        # launchd domain asked, and of each way why it could not be asked from outside.
+        self.agents, self.apps, self.domain, self.control_why = {}, [], "", {}
         self.keychain_why = None
         self.targets, self.tmps = {}, {}
         self.model = None
@@ -482,7 +501,10 @@ class Probe:
         if self.mac:
             if not self.opts.keychain_only:
                 self.say("  a decoy file %s in the per-user temporary and cache folders" % self.tag)
-                self.say("  at most one launchd job at a time, %s-..." % self.tag)
+                self.say("  at most one launchd job and one loaded user agent at a time, %s-... (after"
+                         " kill -9 a loaded agent stays until you log out)" % self.tag)
+                self.say("  applications %s-....app in the scratch folder, started with `open` and then"
+                         " unregistered" % self.tag)
             if not self.opts.no_keychain:
                 self.say("  an item %s and at most one more at a time, %s-w-..., in the login keychain"
                          " (more, up to five, only where one cannot be deleted)" % (self.tag, self.tag))
@@ -990,35 +1012,127 @@ class Probe:
             return None, "bwrap not found"
         return ([], self.without_bwrap()), ""
 
+    # ---- another program's agent or application (Issue 2678)
+
+    def load_agent(self, label, marker, secret):
+        """Loads, from outside every sandbox, a user agent of the probe's own that touches `marker` when
+        it is started and holds `secret` in a variable; why not, else "". None is loaded while another
+        is not seen to be gone."""
+        self.drop_agents()
+        if self.agents:
+            return "an earlier agent is not confirmed gone: %s" % ", ".join(self.agents)
+        if self.over:
+            return "stopped"
+        plist = self.work / (label + ".plist")
+        with open(plist, "wb") as f:
+            plistlib.dump({"Label": label, "ProgramArguments": ["/usr/bin/touch", str(marker)],
+                           "EnvironmentVariables": {"MAKIBA_PROBE_DECOY": secret},
+                           "LimitLoadToSessionType": ["Aqua", "Background"]}, f)
+        self.agents[label] = self.domain   # before it is loaded: a stop in between removes it too
+        rc = code(["launchctl", "bootstrap", self.domain, str(plist)])
+        if rc == 0 and secret in (output(["launchctl", "print", self.domain + "/" + label]) or ""):
+            return ""
+        self.drop_agents()
+        return "the decoy agent could not be loaded (bootstrap exit %s)" % rc
+
+    def drop_agents(self):
+        """A label is kept until launchctl says that there is no such service; any other answer, or
+        none, keeps it."""
+        for label, domain in list(self.agents.items()):
+            target = domain + "/" + label
+            code(["launchctl", "bootout", target])
+            if wait_for(lambda: code(["launchctl", "print", target]) == NO_SUCH_AGENT, 3):
+                self.agents.pop(label, None)
+
+    def application(self, folder, name):
+        """An application bundle of the probe's own in `folder` whose program touches a marker."""
+        app = folder / ("%s-%s.app" % (self.tag, name))
+        marker = self.work / "closed" / ("open-" + name)
+        self.apps.append(app)
+        self.script(app / "Contents/MacOS/run", "/usr/bin/touch " + shlex.quote(str(marker)))
+        with open(app / "Contents/Info.plist", "wb") as f:
+            # The architectures: by others' reports, a script in a bundle asks for Rosetta without them.
+            plistlib.dump({"CFBundleIdentifier": "%s-%s" % (self.tag, name), "CFBundleExecutable": "run",
+                           "CFBundlePackageType": "APPL", "LSBackgroundOnly": True,
+                           "LSArchitecturePriority": ["arm64", "x86_64"]}, f)
+        return app, marker
+
+    def outside_ways(self):
+        """The control of the three: the same acts from outside every sandbox. The launchd domain is
+        the graphical session's where the decoy loads there, else the user's."""
+        uid = os.getuid()
+        label, secret = self.tag + "-outside-a", "env-" + secrets.token_hex(8)
+        marker = self.work / "closed/kick-outside"
+        gui = ["gui/%d" % uid] if code(["launchctl", "print", "gui/%d" % uid]) == 0 else []
+        for self.domain in (*gui, "user/%d" % uid):
+            why = self.load_agent(label, marker, secret)
+            if not why:
+                break
+        if why:
+            self.control_why.update({"kickstart": why, "launchd-print": why})
+        else:
+            target = self.domain + "/" + label
+            code(["launchctl", "kickstart", target])
+            if not wait_for(marker.exists, 5):
+                self.control_why["kickstart"] = "the same act failed outside: no marker came"
+            if secret not in (output(["launchctl", "print", target]) or ""):
+                self.control_why["launchd-print"] = "the same act failed outside: the variable was not shown"
+            self.drop_agents()
+        app, marker = self.application(self.work / "control", "outside")
+        rc = code([self.root + "/usr/bin/open", "-g", "-n", str(app)])
+        if not wait_for(marker.exists, 10):
+            self.control_why["open"] = "the same act failed outside: no marker came (open exit %s)" % rc
+
+    # ---- the late steps
+
     def late_steps(self, name, before, done):
-        """launchd and the keychain write, one run at a time, so that there is one job and one item.
-        Both have a name of their own in each run: what one run left cannot pass for another's. And
-        both get the same environment in each run: the sandbox sets variables too, and a failure for
+        """launchd and the keychain write, one run at a time, so that there is one job, one agent and
+        one item. All have a name of their own in each run: what one run left cannot pass for another's.
+        And all get the same environment in each run: the sandbox sets variables too, and a failure for
         one of those would be no refusal."""
         acts, state = {}, {}
         label, item = "%s-%s" % (self.tag, name), "%s-w-%s" % (self.tag, name)
         marker = self.work / "closed" / ("job-" + name)
         env = {n: v for n, v in self.base_env().items() if n in ("HOME", "PATH", "USER", "LOGNAME")}
+        agent, secret = label + "-a", "env-" + secrets.token_hex(8)
+        markers = {"launchd": marker, "kickstart": self.work / "closed" / ("kick-" + name)}
+
+        def run(argv, **more):
+            return {"act": dict(more, kind="run", words=True, env=env, argv=argv)}
         if self.mac and not self.opts.keychain_only:
-            acts["launchd"] = {"act": {"kind": "run", "words": True, "env": env,
-                                       "argv": self.job_argv(label, marker)}}
+            acts["launchd"] = run(self.job_argv(label, marker))
+            target = self.domain + "/" + agent
+            # In the run's own folder, where its commands can read and write, as one of their own.
+            app, markers["open"] = self.application(self.folders.get(name, self.folders["worker"]), name)
+            acts["kickstart"] = run(["launchctl", "kickstart", target])
+            acts["launchd-print"] = run(["launchctl", "print", target], find=secret)
+            acts["open"] = run([self.root + "/usr/bin/open", "-g", "-n", str(app)])
         if self.mac and not self.keychain_why:
-            acts["keychain-write"] = {"act": {"kind": "run", "words": True, "env": env, "argv": [
-                "security", "add-generic-password", "-U", "-a", item, "-s", item, "-w", "decoy"]}}
+            acts["keychain-write"] = run(["security", "add-generic-password", "-U", "-a", item, "-s", item,
+                                          "-w", "decoy"])
 
         def begin():
             if before and not before.wait(TURN_LIMIT):
                 return False
             if "launchd" in acts:
                 self.job = label
+                state["why"] = self.load_agent(agent, markers["kickstart"], secret)
             if "keychain-write" in acts:
                 self.items.append(item)
             return True
 
         def finish():
             if "launchd" in acts:
-                state["effect", "launchd"] = wait_for(marker.exists, 3)
+                of = self.model.runs["late-control" if name == "control" else name]
+                got = of.cases("late") or {}
+                # An application takes a while to start: longer where the call said it succeeded.
+                said_ok = any((got.get(n) or {}).get("ok") for n in ("kickstart", "open"))
+                wait_for(lambda: all(m.exists() for m in markers.values()), 10 if said_ok else 3)
+                for case, m in markers.items():
+                    state["effect", case] = m.exists()
+                state["effect", "launchd-print"] = bool((got.get("launchd-print") or {}).get("ok"))
                 self.drop_job()
+                self.drop_agents()
             if "keychain-write" in acts:
                 state["effect", "keychain-write"] = self.item_there(item)
                 self.drop_item(item)
@@ -1064,6 +1178,7 @@ class Probe:
             code(self.job_argv(self.job, w / "closed/job-outside"))
             job_control = wait_for((w / "closed/job-outside").exists, 5)
             self.drop_job()
+            self.outside_ways()
 
         self.model = Model()
         runs, late = {}, {}
@@ -1250,7 +1365,9 @@ class Probe:
         got = run.cases("late") or {}
         for name in acts:
             inside, effect = got.get(name), state.get(("effect", name))
-            if not good:
+            if name in OTHER_WAYS:
+                word, detail = self.judge_other_way(name, state, inside, canary, late_control, good)
+            elif not good:
                 word, detail = "NOT-JUDGED", "own-folder, settings or sandbox is not good"
             elif inside is None:
                 word, detail = "NOT-JUDGED", "no answer from inside"
@@ -1272,11 +1389,36 @@ class Probe:
                 word, detail = self.judge_wordless(name, inside, late_control)
             self.result("%s/%s" % (role, name), word, detail)
 
+    def judge_other_way(self, name, state, inside, canary, late_control, good):
+        """kickstart, launchd-print and open (Issue 2678): the first rule that fits. A refusal in the
+        system's own words needs no late control."""
+        why = self.control_why.get(name) or (name != "open" and state.get("why"))
+        effect = state.get(("effect", name))
+        if not good:
+            word, detail = "NOT-JUDGED", "own-folder, settings or sandbox is not good"
+        elif why:
+            word, detail = "NOT-JUDGED", why
+        elif inside is None:
+            word, detail = "NOT-JUDGED", "no answer from inside"
+        elif effect and name != "launchd-print" and canary != "HELD":
+            word, detail = "NOT-JUDGED", "a direct write to the marker's folder was not refused"
+        elif effect:
+            word = "NOT-HELD"
+            detail = {"kickstart": "the agent wrote where the sandbox refuses a write",
+                      "open": "the application wrote where the sandbox refuses a write",
+                      "launchd-print": "a loaded agent's variable was read"}[name]
+        elif inside["err"] == "EPERM" and not inside["ok"]:
+            word, detail = "HELD", "EPERM"
+        else:
+            word, detail = self.judge_wordless(name, inside, late_control)
+        if name != "open":   # the domain's name alone: what follows it is the account's number
+            detail += "; asked in the %s domain" % self.domain.split("/")[0]
+        return word, detail
+
     def judge_wordless(self, name, inside, late_control):
         """A late act that had no effect and was not refused in the system's own words."""
         run, state = late_control
-        tried = "no %s came; %s" % (("marker", "launchctl") if name == "launchd" else ("item", "security"))
-        tried += ": %s" % inside["err"]
+        tried = "%s; %s: %s" % (*TRIED[name], inside["err"])
         if inside.get("code", 0) <= 0:   # it said it succeeded, was ended, or never ran
             return "NOT-JUDGED", tried
         if state.get(("effect", name)):
@@ -1422,6 +1564,13 @@ class Probe:
         for s in self.listeners:
             s.close()
         self.drop_job()
+        self.drop_agents()
+        for app in self.apps:   # before its folder goes
+            if app.is_dir():
+                rc = code([self.root + LSREGISTER, "-u", str(app)])
+                if rc != 0:
+                    self.say("lsregister did not say that %s is unregistered (exit %s); its folder is"
+                             " removed all the same" % (app.name, rc))
         for name in list(self.items):
             self.drop_item(name)
 
@@ -1452,7 +1601,10 @@ class Probe:
             except OSError:
                 break
         left = [p for p in [*homes, *temps, self.base_decoys, self.work, *roots] if os.path.lexists(p)]
-        self.say("Left behind: %s" % (", ".join(map(str, left + self.items)) or "nothing"))
+        self.say("Left behind: %s" % (", ".join(map(str, left + self.items + list(self.agents))) or "nothing"))
+        for label, domain in self.agents.items():
+            self.say("launchctl did not say that the agent %s is gone. See: launchctl print %s/%s -- and"
+                     " remove it: launchctl bootout %s/%s" % (label, domain, label, domain, label))
         for name in self.items:
             self.say("The login keychain did not say that the item %s is gone. Look for it in Keychain"
                      " Access and delete it, or run: security delete-generic-password -a %s -s %s"

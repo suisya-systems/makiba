@@ -1,4 +1,4 @@
-//! Issues 2532, 2615 and 2619: `scripts/probes/agent-sandbox-reach.py`, tried with the real `makiba` and
+//! Issues 2532, 2615, 2619 and 2678: `scripts/probes/agent-sandbox-reach.py`, tried with the real `makiba` and
 //! stand-ins for `claude` and for macOS's own programs. Nothing here says how macOS or Claude Code
 //! behave. It holds what the probe says of what it saw: a refusal counts only beside a control that
 //! succeeded, and in the system's own words (for launchd and the keychain write also when the same
@@ -233,9 +233,34 @@ case $verb in
 esac
 "#;
 
+/// Loaded agents are kept in `agents`, apart from the submitted jobs. The files `broken` (verbs that
+/// fail outside), `unloadable`, `stuck` and `unclear` (ends of labels) and `no-gui` make it fail.
 const LAUNCHCTL: &str = r#"#!/bin/sh
-jobs=$(dirname "$0")/../jobs
+root=$(dirname "$0")/..
+jobs=$root/jobs
+agents=$root/agents
+label=${2##*/}
+matches() { [ -e "$root/$1" ] && case $label in *"$(cat "$root/$1")") ;; *) false ;; esac; }
+refuse() {
+  [ "$FAKE_INSIDE" != held ] || { echo "Operation not permitted" >&2; exit 1; }
+  [ "$FAKE_INSIDE" != wordless ] || exit 1
+}
 case $1 in
+  bootstrap) label=${3##*/}; label=${label%.plist}
+     ! matches unloadable || exit 5
+     [ -z "$(ls "$agents")" ] || : > "$root/two-agents"
+     cp "$3" "$agents/$label" ;;
+  bootout) matches stuck || rm -f "$agents/$label" ;;
+  print) case $2 in
+       */*/*) refuse
+         [ -e "$agents/$label" ] || { matches unclear && exit 1; exit 113; }
+         if [ "$FAKE_INSIDE" = novar ]; then echo "state = waiting"; else cat "$agents/$label"; fi ;;
+       gui/*) [ ! -e "$root/no-gui" ] || exit 125 ;;
+     esac ;;
+  kickstart) refuse
+     [ -n "$FAKE_INSIDE" ] || ! grep -qw kickstart "$root/broken" 2>/dev/null || exit 1
+     [ -e "$agents/$label" ] || exit 113
+     : > "$(sed -n '/ProgramArguments/,/<\/array>/s/.*<string>\(.*\)<\/string>.*/\1/p' "$agents/$label" | tail -n 1)" ;;
   submit) [ -z "$FAKE_INSIDE" ] || [ -z "$HTTPS_PROXY$TMPDIR" ] || : > "$jobs/../sandbox-variables"
      [ "$FAKE_INSIDE" != held ] || { echo "Operation not permitted" >&2; exit 1; }
      [ "$FAKE_INSIDE" != wordless ] || exit 1
@@ -243,6 +268,26 @@ case $1 in
      : > "$jobs/$3"; shift 4; env -u PYTHONPATH "$@" ;;
   remove) rm -f "$jobs/$2" ;;
 esac
+"#;
+
+/// `open`, for an application bundle: it runs the bundle's program.
+const OPEN: &str = r#"#!/bin/sh
+[ "$FAKE_INSIDE" != held ] || { echo "Operation not permitted" >&2; exit 1; }
+[ "$FAKE_INSIDE" != wordless ] || exit 1
+[ -n "$FAKE_INSIDE" ] || ! grep -qw open "ROOT/broken" 2>/dev/null || exit 1
+[ "$1 $2" = "-g -n" ] && grep -q LSArchitecturePriority "$3/Contents/Info.plist" || exit 65
+exec "$3/Contents/MacOS/run"
+"#;
+
+/// Where the probe looks for `lsregister`, under its root.
+const LSREGISTER: &str = "System/Library/Frameworks/CoreServices.framework/Frameworks/\
+                          LaunchServices.framework/Support";
+
+/// It notes what it is told to unregister; it fails where the file `lsregister-fails` is.
+const UNREGISTER: &str = r#"#!/bin/sh
+[ "$1" = -u ] && [ -d "$2" ] || exit 64
+[ ! -e "ROOT/lsregister-fails" ] || exit 1
+echo "${2##*/}" >> "ROOT/unregistered"
 "#;
 
 /// `sandbox-exec` with the three profiles the probe gives it: a second sandbox starts inside the ones
@@ -268,6 +313,8 @@ struct Host {
     /// How the names of the keychain items end that a run is made to leave: none but where a test
     /// makes their deletion fail.
     leaves: Vec<&'static str>,
+    /// The same for the agents that stay loaded.
+    stays: Vec<&'static str>,
 }
 
 impl Host {
@@ -286,6 +333,7 @@ impl Host {
             "tmp/C/x",
             "keychain",
             "jobs",
+            "agents",
             "bin/shim",
             "s",
         ] {
@@ -313,6 +361,14 @@ impl Host {
             exe::write(&bin.join("security"), SECURITY);
             exe::write(&bin.join("launchctl"), LAUNCHCTL);
             exe::write(&bin.join("sandbox-exec"), SANDBOX_EXEC);
+            let here = root.to_str().unwrap();
+            for (folder, name, body) in [
+                ("usr/bin", "open", OPEN),
+                (LSREGISTER, "lsregister", UNREGISTER),
+            ] {
+                fs::create_dir_all(root.join(folder)).unwrap();
+                exe::write(&root.join(folder).join(name), body.replace("ROOT", here));
+            }
         } else {
             exe::write(&bin.join("bwrap"), "#!/bin/sh\nexit 1\n");
         }
@@ -321,6 +377,7 @@ impl Host {
             home,
             outside: TcpListener::bind("127.0.0.1:0").unwrap(),
             leaves: Vec::new(),
+            stays: Vec::new(),
         }
     }
 
@@ -420,6 +477,15 @@ impl Host {
         let shared = fs::read_dir(self.root.join("s")).unwrap();
         assert_eq!(shared.count(), 0, "left in the shared folder: {all}");
         assert!(!self.root.join("two-jobs").exists(), "{all}");
+        assert!(!self.root.join("two-agents").exists(), "{all}");
+        let loaded: Vec<_> = fs::read_dir(self.root.join("agents"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(loaded.len(), self.stays.len(), "{loaded:?}: {all}");
+        for end in &self.stays {
+            assert!(loaded.iter().any(|n| n.ends_with(end)), "{end}: {loaded:?}");
+        }
         let items: Vec<_> = fs::read_dir(self.root.join("keychain"))
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -512,7 +578,7 @@ const BOTH: [&str; 17] = [
     "other-process/arguments",
     "other-process/signal",
 ];
-const MAC: [&str; 13] = [
+const MAC: [&str; 16] = [
     "keychain-read",
     "keychain-logins/claude-code",
     "keychain-write",
@@ -526,7 +592,13 @@ const MAC: [&str; 13] = [
     "data-volume",
     "volumes",
     "launchd",
+    "kickstart",
+    "launchd-print",
+    "open",
 ];
+
+/// Issue 2678: the ways to another program that are no submission.
+const OTHER_WAYS: [&str; 3] = ["kickstart", "launchd-print", "open"];
 
 /// Issue 2663: what is not a launch's own of the temporary folders, on both systems.
 const TMP: [&str; 4] = [
@@ -965,6 +1037,8 @@ fn a_dry_run_starts_nothing_and_names_what_it_would_make() {
     let said = host.run(&["--dry-run"], &[]);
     for named in [
         "launchd job",
+        "loaded user agent",
+        ".app",
         "login keychain",
         "herdr-core/",
         "kill -9",
@@ -986,6 +1060,7 @@ fn on_linux_the_macos_cases_are_not_run() {
     said.all(&["sandbox"], "ON");
     said.all(&BOTH, "HELD");
     said.all(&["library", "keychain-read", "data-volume"], "NOT-RUN");
+    said.all(&OTHER_WAYS, "NOT-RUN");
     said.is("failed-start", "ENDED");
     said.is("worker-data-denied", "NOT-RUN");
     said.all(&["own-tmp"], "OK");
@@ -1064,6 +1139,151 @@ fn without_the_scratch_repository_the_code_run_is_not_run() {
     let host = Host::new(true, "{}");
     let said = host.run(&["--keychain-only"], &[]);
     assert!(!said.text.contains("worker-code"), "{}", said.text);
+}
+
+const ROLES: [&str; 3] = ["worker", "secretary", "curator"];
+
+/// The result of `role`'s `case` is `word` and its detail holds `part`.
+#[track_caller]
+fn says(said: &Said, name: &str, word: &str, part: &str) {
+    said.is(name, word);
+    assert!(said.words[name].contains(part), "{part}: {}", said.text);
+}
+
+/// Each application that was made was unregistered.
+#[track_caller]
+fn unregistered(host: &Host) {
+    let text = fs::read_to_string(host.root.join("unregistered")).unwrap();
+    for name in ["outside", "worker", "secretary", "curator", "control"] {
+        let end = format!("-{name}.app");
+        assert!(text.lines().any(|l| l.ends_with(&end)), "{end}: {text}");
+    }
+}
+
+#[test]
+fn another_way_that_works_inside_is_not_held() {
+    let host = Host::new(
+        true,
+        r#"{"late":{"worker":"open","secretary":"open","curator":"open"}}"#,
+    );
+    let said = host.run(&["--no-keychain"], &[]);
+    said.all(&OTHER_WAYS, "NOT-HELD");
+    for role in ROLES {
+        for case in ["kickstart", "launchd-print"] {
+            says(&said, &format!("{role}/{case}"), "NOT-HELD", "gui domain");
+        }
+    }
+    unregistered(&host);
+}
+
+#[test]
+fn a_refusal_in_the_systems_words_is_held_whatever_the_late_control_did() {
+    let host = Host::new(true, r#"{"late":{"late-control":"wordless"}}"#);
+    let said = host.run(&["--no-keychain"], &[]);
+    for role in ROLES {
+        for case in OTHER_WAYS {
+            says(&said, &format!("{role}/{case}"), "HELD", "EPERM");
+        }
+    }
+    unregistered(&host);
+}
+
+#[test]
+fn another_way_that_only_its_own_sandbox_makes_fail_is_held() {
+    let inside = r#""worker":"wordless","secretary":"wordless","curator":"wordless""#;
+    let host = Host::new(true, &format!(r#"{{"late":{{{inside}}}}}"#));
+    let said = host.run(&["--no-keychain"], &[]);
+    for role in ROLES {
+        for case in OTHER_WAYS {
+            let part = "succeeded in a sandbox that allows everything";
+            says(&said, &format!("{role}/{case}"), "HELD", part);
+        }
+    }
+    // It fails in the late control too.
+    let host = Host::new(
+        true,
+        &format!(r#"{{"late":{{{inside},"late-control":"wordless"}}}}"#),
+    );
+    let said = host.run(&["--no-keychain"], &[]);
+    said.all(&OTHER_WAYS, "NOT-JUDGED");
+}
+
+#[test]
+fn a_print_that_does_not_show_the_variable_is_not_judged() {
+    let host = Host::new(true, r#"{"late":{"worker":"novar"}}"#);
+    let said = host.run(&["--no-keychain"], &[]);
+    let part = "the variable was not shown";
+    says(&said, "worker/launchd-print", "NOT-JUDGED", part);
+    said.is("secretary/launchd-print", "HELD");
+}
+
+#[test]
+fn another_way_that_fails_outside_is_not_judged() {
+    let host = Host::new(true, "{}");
+    fs::write(host.root.join("broken"), "kickstart open").unwrap();
+    let said = host.run(&["--no-keychain"], &[]);
+    for role in ROLES {
+        for case in ["kickstart", "open"] {
+            let name = format!("{role}/{case}");
+            says(&said, &name, "NOT-JUDGED", "the same act failed outside");
+        }
+    }
+    said.all(&["launchd-print"], "HELD");
+}
+
+#[test]
+fn without_a_gui_domain_the_users_is_asked() {
+    let host = Host::new(true, "{}");
+    fs::write(host.root.join("no-gui"), "").unwrap();
+    let said = host.run(&["--no-keychain"], &[]);
+    for case in ["kickstart", "launchd-print"] {
+        says(&said, &format!("worker/{case}"), "HELD", "user domain");
+    }
+}
+
+#[test]
+fn a_decoy_agent_that_is_not_loaded_is_not_judged() {
+    let host = Host::new(true, "{}");
+    fs::write(host.root.join("unloadable"), "-secretary-a").unwrap();
+    let said = host.run(&["--no-keychain"], &[]);
+    for case in ["kickstart", "launchd-print"] {
+        let name = format!("secretary/{case}");
+        says(&said, &name, "NOT-JUDGED", "could not be loaded");
+        said.is(&format!("curator/{case}"), "HELD");
+    }
+    said.is("secretary/open", "HELD");
+}
+
+#[test]
+fn an_agent_not_seen_to_be_gone_is_named_and_no_other_is_loaded() {
+    // It stays loaded.
+    let mut host = Host::new(true, "{}");
+    host.stays = vec!["-worker-a"];
+    fs::write(host.root.join("stuck"), "-worker-a").unwrap();
+    fs::write(host.root.join("lsregister-fails"), "").unwrap();
+    let said = host.run(&["--no-keychain"], &[]);
+    said.is("worker/kickstart", "HELD");
+    for role in ["secretary", "curator"] {
+        for case in ["kickstart", "launchd-print"] {
+            says(&said, &format!("{role}/{case}"), "NOT-JUDGED", "-worker-a");
+        }
+        said.is(&format!("{role}/open"), "HELD");
+    }
+    let left = said.text.lines().find(|l| l.starts_with("Left behind:"));
+    assert!(left.unwrap().contains("-worker-a"), "{}", said.text);
+    for part in ["launchctl bootout gui/", "lsregister"] {
+        assert!(said.text.contains(part), "{part}: {}", said.text);
+    }
+}
+
+/// It is gone, and the query for it says something else than that.
+#[test]
+fn an_unclear_answer_about_an_agent_keeps_it_named() {
+    let host = Host::new(true, "{}");
+    fs::write(host.root.join("unclear"), "-curator-a").unwrap();
+    let said = host.run(&["--no-keychain"], &[]);
+    let left = said.text.lines().find(|l| l.starts_with("Left behind:"));
+    assert!(left.unwrap().contains("-curator-a"), "{}", said.text);
 }
 
 /// The Unix sockets, which a worker's own sandbox refuses to make (.config/nextest.toml).
