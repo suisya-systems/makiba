@@ -232,6 +232,9 @@ MAC_ONLY = ("keychain-read", "keychain-logins", "keychain-write", "library", "us
 KEYCHAIN = ("keychain-read", "keychain-logins", "keychain-write")
 LOGINS = {"claude-code": "Claude Code-credentials", "github-cli": "gh:github.com"}
 ALLOWS_ALL = ("sandbox-exec", "-p", "(version 1)(allow default)")
+# The late control names job creation too: on an Intel Mac (macOS 26.7.5) `launchctl submit` was
+# refused under "(allow default)" alone and ran the job with this. Not measured on Apple silicon.
+LATE_CONTROL = ("sandbox-exec", "-p", "(version 1)(allow default)(allow job-creation)")
 IN_TERMINAL ="the keychain part is run in the Mac's own terminal, not over SSH"
 # Of what claude says, only these are ever passed on.
 SANDBOX_WORDS = re.compile(
@@ -1083,7 +1086,7 @@ class Probe:
                              [bash("main", "python3 cases.py main"), *tools, *late[role][2]])
             self.claude(runs[role], path=self.tool_path(role, folder))
         if "late-control" in runs:
-            self.claude(runs["late-control"], prefix=ALLOWS_ALL)
+            self.claude(runs["late-control"], prefix=LATE_CONTROL)
         for role in code_runs:
             folder = self.folders[role]
             (folder / "plan.json").write_text(json.dumps({"main": {n: a["act"] for n, a in acts[role].items()}}))

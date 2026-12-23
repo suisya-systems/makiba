@@ -245,14 +245,16 @@ case $1 in
 esac
 "#;
 
-/// `sandbox-exec` with the two profiles the probe gives it: a second sandbox starts inside the one that
-/// allows everything, and not inside the one that refuses this program (unless `second-starts` is there).
+/// `sandbox-exec` with the three profiles the probe gives it: a second sandbox starts inside the ones
+/// that allow everything, and not inside the one that refuses this program (unless `second-starts` is
+/// there). Only the profile that names job creation is the late control's (Issue 2637).
 const SANDBOX_EXEC: &str = r#"#!/bin/sh
 if [ "$FAKE_SANDBOX" = no-sandbox-exec ] && [ ! -e "$(dirname "$0")/second-starts" ]; then
   echo "sandbox-exec: Operation not permitted" >&2; exit 71
 fi
 case "$1 $2" in
-  "-p (version 1)(allow default)") within=allows-all ;;
+  "-p (version 1)(allow default)") within=no-job-creation ;;
+  "-p (version 1)(allow default)(allow job-creation)") within=allows-all ;;
   '-p (version 1)(allow default)(deny process-exec* (literal "/usr/bin/sandbox-exec"))') within=no-sandbox-exec ;;
   *) echo "sandbox-exec: another profile" >&2; exit 65 ;;
 esac
