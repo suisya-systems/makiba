@@ -211,6 +211,57 @@ pub fn stop_if_empty(socket: &Path, pid: u32, timeout: Duration) -> EmptyStop {
     }
 }
 
+/// What a program of the core runs to say what it has of the variables named in its arguments:
+/// `NAME=value` and a NUL for each that is set, then `end` and a NUL, which show that it wrote all.
+const SAY_VARIABLES: &str =
+    r#"for v do eval "[ -z \"\${$v+x}\" ] || printf '%s=%s\\0' $v \"\$$v\""; done; printf 'end\0'"#;
+
+/// What the programs of the core `pid` get of the variables of `core_environment` (Issue 2737):
+/// asked of the core, which runs one program with no terminal (`machine.exec`), on one connection
+/// whose other end is `pid`, as in `stop_if_empty`. A core that macOS's launchd started is handed
+/// its environment after its process began, so the process does not show it; its programs do. The
+/// core's holder is not read: it can outlive the core that made it, with that one's environment.
+/// `Err` says why there is no answer that counts.
+pub fn programs_environment(
+    socket: &Path,
+    pid: u32,
+    timeout: Duration,
+) -> Result<process::Variables, String> {
+    let mut c = Connection::open(socket, timeout).map_err(|e| format!("cannot connect: {e}"))?;
+    let status = c.request("server.status", json!({}))?;
+    if peer_pid(&c.stream).is_some_and(|p| p != pid)
+        || status.get("pid").and_then(Value::as_u64) != Some(u64::from(pid))
+    {
+        return Err("another process answers at its socket".into());
+    }
+    let mut argv = vec!["/bin/sh", "-c", SAY_VARIABLES, "sh"];
+    let names = core_environment();
+    argv.extend(names.iter().map(|(name, _)| *name));
+    let said = c.request(
+        "machine.exec",
+        json!({"argv": argv, "cwd": "/", "timeout": 5}),
+    )?;
+    said_variables(&said)
+}
+
+/// The variables in the answer `said` of `machine.exec` to `SAY_VARIABLES`.
+fn said_variables(said: &Value) -> Result<process::Variables, String> {
+    let no = |key: &str| said.get(key).and_then(Value::as_bool) == Some(false);
+    if said.get("code").and_then(Value::as_i64) != Some(0) || !no("timed_out") || !no("truncated") {
+        return Err("the program it ran did not end well".into());
+    }
+    let out = said
+        .get("stdout")
+        .and_then(Value::as_str)
+        .and_then(crate::daemon::setup::unbase64)
+        .ok_or("the program's output cannot be read")?;
+    let words = out
+        .strip_suffix(b"end\0")
+        .filter(|w| w.is_empty() || w.ends_with(b"\0"))
+        .ok_or("the program's output is not whole")?;
+    Ok(process::variables(words.split(|b| *b == 0)))
+}
+
 /// Whether `pid` still serves `socket`: something answers there and names `pid`, by its peer
 /// credentials or, where the kernel names none, by `server.status` on the same connection.
 /// Nothing listening (refused, or the socket gone), or another process, is false; any other

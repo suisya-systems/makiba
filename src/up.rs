@@ -16,8 +16,9 @@
 //! Issue 382) stops `up` too, before a run is resumed or `makibad` started; the message names the
 //! server's file and its version, and the core is left running. So does a core, found
 //! running or started meanwhile by another client, that does not carry the environment the base's
-//! start gives the core (Issue 1236). Where the system shows nothing of that environment, which
-//! macOS is reported to do and nobody measured, `up` says so and goes on (Issue 2529).
+//! start gives the core (Issue 1236): by what its process shows, or else by what the core's
+//! programs get, since a core that macOS's launchd started does not show it (Issue 2737). Where
+//! the system shows nothing and the core does not answer, `up` says so and goes on (Issue 2529).
 
 use crate::agents::version;
 use crate::base::{self, BaseError};
@@ -541,7 +542,9 @@ fn core_environment(
 ) -> Result<Option<String>, Failure> {
     let timeout = Duration::from_secs(10);
     let found = base::core_environment_of(session, timeout);
-    let base::CoreEnvironment::Lacks { pid, gaps } = &found else {
+    let (base::CoreEnvironment::Lacks { pid, gaps }
+    | base::CoreEnvironment::Unanswered { pid, gaps, .. }) = &found
+    else {
         return judged(session, found, None);
     };
     let (pid, gaps) = (*pid, gaps.clone());
@@ -591,8 +594,9 @@ fn core_environment(
 
 /// What `up` does with the core's environment as found: goes on when it is carried; goes on and
 /// prints the line given, that it was not checked, when no process is named or the system showed
-/// nothing of it (Issue 2529); and refuses it otherwise (Issue 1236). `more` is said after the
-/// refusal of a core that lacks it (Issue 1259).
+/// nothing of it (Issue 2529); and refuses it otherwise (Issue 1236), saying so where the core did
+/// not tell what its programs get (Issue 2737). `more` is said after the refusal of a core that
+/// lacks it (Issue 1259).
 pub fn judged(
     session: &str,
     found: base::CoreEnvironment,
@@ -602,6 +606,11 @@ pub fn judged(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "makiba".into());
     let stopped = "`up` stopped there: no run was resumed and makibad was not started";
+    let lacks = |pid: u32, gaps: &[String], more: Option<String>| {
+        let more = more.map(|m| format!("{m} ")).unwrap_or_default();
+        let text = base::lacks_environment(session, pid, gaps, &exe);
+        Err((ErrorKind::Unavailable, format!("{text} {more}{stopped}")))
+    };
     match found {
         base::CoreEnvironment::Carried => Ok(None),
         base::CoreEnvironment::NoPid => Ok(Some(format!(
@@ -612,15 +621,11 @@ pub fn judged(
         base::CoreEnvironment::Withheld { pid } => {
             Ok(Some(base::environment_withheld(session, pid)))
         }
-        base::CoreEnvironment::Lacks { pid, gaps } => {
-            let more = more.map(|m| format!("{m} ")).unwrap_or_default();
-            Err((
-                ErrorKind::Unavailable,
-                format!(
-                    "{} {more}{stopped}",
-                    base::lacks_environment(session, pid, &gaps, &exe)
-                ),
-            ))
+        base::CoreEnvironment::Lacks { pid, gaps } => lacks(pid, &gaps, more),
+        base::CoreEnvironment::Unanswered { pid, gaps, why } => {
+            let told = [Some(base::programs_not_told(&why)), more];
+            let told: Vec<String> = told.into_iter().flatten().collect();
+            lacks(pid, &gaps, Some(told.join(" ")))
         }
         base::CoreEnvironment::Unreadable { pid, error } => {
             let run = crate::shell::word(&exe);
