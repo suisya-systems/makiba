@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub mod agent_shell;
 pub mod claude_code;
 pub mod codex;
 pub mod fake;
@@ -108,7 +109,9 @@ fn role_files(role: Role) -> Option<(&'static str, &'static str)> {
 const NEW_REPOSITORY_ON_MACOS: &str = "- On macOS: A new repository is made under `$TMPDIR`, \
     not in your worktree: in the worktree `git init` and `git clone` fail, because the sandbox \
     keeps a repository's hooks and config read-only, on purpose. `git init` and `git clone` under \
-    `$TMPDIR` work.\n";
+    `$TMPDIR` work. Your commands have no connection to launchd: `ssh`, git over ssh and programs \
+    that ask the system for the account (Python's `pwd`) fail there. Report what you needed them \
+    for; do not look for another way.\n";
 
 /// The rules of `role` as they are placed on macOS (`macos`) or elsewhere.
 pub fn rules_for(role: Role, macos: bool) -> Option<Cow<'static, str>> {
@@ -530,6 +533,14 @@ fn hold_for_repoint(share: &Path) -> io::Result<Option<std::fs::File>> {
 #[cfg(not(target_os = "macos"))]
 fn hold_for_repoint(_share: &Path) -> io::Result<Option<std::fs::File>> {
     Ok(None)
+}
+
+/// Whether the file at `path`, through its links, is a regular file this user may execute: asked of
+/// the system, since the mode bits alone do not say which of them is this user's. The agents run as
+/// the same user.
+pub(crate) fn can_run(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file())
+        && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
 }
 
 /// `name` as `PATH` finds it, as `makiba up` runs it, made absolute: the agent starts in its

@@ -45,8 +45,11 @@
 //! terminal was started (Issue 1634, `agents::rules_version`).
 //!
 //! On macOS every launch first asks whether a sandbox starts (Issue 2616, `agents::SandboxTrial`),
-//! and fails with the reason when none does.
+//! and fails with the reason when none does. It also fails when its agent's shell commands could not
+//! be started without a connection to `launchd` (Issue 2724, `agents::agent_shell`).
 
+use super::hooks_program::HooksProgram;
+use crate::agents::agent_shell::{self, AgentShell};
 use crate::agents::{self, Agent, AgentLaunch, DoorAccess, Role};
 use crate::base::Terminal;
 use crate::base::{Base, LaunchSpec};
@@ -205,6 +208,12 @@ pub struct Launch {
     /// Asked before each launch (Issue 2616); `None` where the agent program ends an agent whose
     /// sandbox cannot start.
     sandbox: Option<agents::SandboxTrial>,
+    /// The program each launch's shell commands start through (Issue 2724); `None` where they start
+    /// as they are, and until `makibad` hands it in.
+    agent_shell: Option<AgentShell>,
+    /// The watch over that program's link: one for the launches and for `makibad`'s own look, since
+    /// it keeps what it could not write yet.
+    shell_watch: Option<Mutex<HooksProgram>>,
     /// Launches this process started whose record is not written yet, by spawn id.
     pending: Mutex<BTreeMap<String, Pending>>,
     /// Launches this process failed after the base refused them, by spawn id, with when they
@@ -271,6 +280,8 @@ impl Launch {
             door,
             priority: WorkerPriority::default(),
             sandbox: agents::SandboxTrial::here(),
+            agent_shell: None,
+            shell_watch: None,
             pending: Mutex::new(BTreeMap::new()),
             failed: Mutex::new(BTreeMap::new()),
         }
@@ -286,6 +297,64 @@ impl Launch {
     pub fn with_sandbox(mut self, trial: agents::SandboxTrial) -> Launch {
         self.sandbox = Some(trial);
         self
+    }
+
+    /// The program the agents' shell commands start through (Issue 2724).
+    pub fn with_agent_shell(mut self, shell: Option<AgentShell>) -> Launch {
+        self.shell_watch = shell
+            .as_ref()
+            .map(|s| Mutex::new(HooksProgram::of_shell(s)));
+        self.agent_shell = shell;
+        self
+    }
+
+    /// `f` of the watch over the agents' shell; nothing where agents have none.
+    fn shell_watch(&self, f: impl FnOnce(&mut HooksProgram) -> Result<()>) -> Result<()> {
+        match &self.shell_watch {
+            Some(watch) => f(&mut watch.lock().unwrap_or_else(|e| e.into_inner())),
+            None => Ok(()),
+        }
+    }
+
+    /// `HooksProgram::at_start` for the agents' shell, once, at `makibad`'s start.
+    pub fn agent_shell_at_start(&self, w: &StateWriter) {
+        let _ = self.shell_watch(|watch| {
+            watch.at_start(w);
+            Ok(())
+        });
+    }
+
+    /// `makibad`'s regular look at the agents' shell.
+    pub fn watch_agent_shell(&self, w: &StateWriter) -> Result<()> {
+        self.shell_watch(|watch| watch.pass(w))
+    }
+
+    /// The agents' shell of a launch of `agent`. The test agent runs no command through its
+    /// settings, and its tests leave the share folder at its default.
+    fn agent_shell(&self, agent: &dyn Agent) -> Option<&AgentShell> {
+        self.agent_shell.as_ref().filter(|_| agent.name() != "fake")
+    }
+
+    /// Say in the log where a prefix of the person's own is, which `shell` takes the place of.
+    fn say_passed_over(row: &Row, role: Role, shell: &AgentShell) {
+        let project = Path::new(&row.worktree).join(".claude");
+        let mut files = vec![
+            project.join("settings.local.json"),
+            project.join("settings.json"),
+        ];
+        if role == Role::Secretary {
+            let config = claude_config().or_else(|| Some(home()?.join(".claude")));
+            files.extend(config.map(|c| c.join("settings.json")));
+        }
+        let env = std::env::var_os(agent_shell::PREFIX);
+        for place in agent_shell::passed_over(env.as_deref(), &files) {
+            eprintln!(
+                "makibad: {}: {} in {place} is passed over: on macOS its commands start through {}",
+                row.name(),
+                agent_shell::PREFIX,
+                shell.link().display()
+            );
+        }
     }
 
     /// One pass: launches every launch at `settings_ready`. Returns the task ids launched.
@@ -536,6 +605,10 @@ impl Launch {
             crate::cli::share_dir().display().to_string(),
         )]);
         let mut unset: Vec<String> = unset().map(str::to_string).collect();
+        // Only the settings name the agents' shell (Issue 2724), not what the terminal inherits.
+        if self.agent_shell(agent).is_some() {
+            unset.push(agent_shell::PREFIX.to_string());
+        }
         // The secretary's conversation-language hook (Issue 1018) reads the setting from this
         // organization's state.db: the folder this process uses, absolute, since the terminal
         // inherits the base's environment and its own working folder.
@@ -709,6 +782,23 @@ impl Launch {
             if let Err(e) = denied {
                 return Outcome::Down(format!("the secretary's settings: {e}"));
             }
+        }
+        // Issue 2724: here, so that a launch prepared by an older `makibad` is held too.
+        if let Some(shell) = self.agent_shell(&*agent) {
+            let settings =
+                settings_file(&self.settings, row.task.as_deref(), &row.role, &row.spawn);
+            // A wrong link that agents alive now may have used is put right by the watch, which
+            // writes it down; `ready` alone would leave no trace of it.
+            if let Err(e) = self.shell_watch(|watch| watch.look(w, std::time::Instant::now())) {
+                eprintln!("makibad: {}: the agents' shell: {e}", row.name());
+                return Outcome::Later;
+            }
+            if let Err(why) = shell.ready(&settings) {
+                return Outcome::Down(format!(
+                    "the agent's commands cannot be started without a connection to launchd: {why}"
+                ));
+            }
+            Self::say_passed_over(row, agent_role, shell);
         }
         let token = match super::door::issue_key(w, role, &row.name(), row.run_id, Some(&row.spawn))
         {
