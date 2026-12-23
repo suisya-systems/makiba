@@ -22,7 +22,7 @@ Install and update: see [installing.md](../installing.md). The steps for updatin
 
 ### macOS
 
-Read what is measured before you rely on it. It was measured on one Intel Mac (macOS 26.7.5), with code newer than 0.8.0 and not with this release. Nothing was measured on a Mac with Apple silicon, and nothing below is said of one.
+Read what is measured before you rely on it. It was measured on one Intel Mac (macOS 26.7.5), with code newer than 0.8.0, and not with this release except where it is named. Nothing was measured on a Mac with Apple silicon, and nothing below is said of one.
 
 What changes on a Mac:
 
@@ -41,12 +41,14 @@ What was seen to work, in separate runs, with a throwaway private Python reposit
 - With still later code, the secretary read the log of a failed job and of a passed one and searched in a log, and a repository that is not registered was refused.
 - The secretary had a pull request's failed jobs rerun, and the notice of the new result came back with an excerpt of the log. It corrected a pull request's body, and the text stayed after a later push. The notice of a failed CI held the failed step and the line of the cause.
 - That code was installed with cargo over an earlier build, and makiba was started again with `makiba down --secretary --stop-base` and `makiba up`.
+- A whole landing, with makiba built from 41f0fb4c (before this release, not the release itself): `makibad` asked for the merge, the person approved it with `makiba merge approve`, `makibad` landed it by squash, the Issue closed and the task completed.
+- With the published 0.8.1, the install line of [installing.md](../installing.md) with `--with-base`, over a build of `main` from between 0.8.0 and 0.8.1, then `makiba down --secretary` and `makiba up`: each ended with exit 0, `makiba --version` said 0.8.1, the base was herdr-core 0.1.22, and four running tasks were suspended and resumed.
 
 Not tried on a Mac:
 
-- The landing of a pull request, a review by the Claude reader in such a run, and sleep and wake.
+- A review by the Claude reader in such a run, and sleep and wake.
 - Opening a pull request by the secretary is not confirmed: the one call, made in the same turn as the push, was refused by GitHub. `makibad` usually opens it itself, and did then.
-- The install line, and the update from 0.8.0 to this release.
+- A first install on a Mac that never held makiba, and the update from the release 0.8.0 to this release.
 
 What stays open there (the whole table is in [threat-model.md](../threat-model.md), and `makiba doctor` prints it):
 
@@ -69,7 +71,7 @@ What stays open there (the whole table is in [threat-model.md](../threat-model.m
 
 ## Updating
 
-What was checked, from the code between 0.7.0, 0.8.0 and this release (no update was run). It holds from 0.8.0 and from 0.7.0:
+What was checked, from the code between 0.7.0, 0.8.0 and this release (no update from either release was run). It holds from 0.8.0 and from 0.7.0:
 
 - **Stored data.** The schema stays at 16: nothing is migrated.
 - **Settings.** No setting of yours was added, renamed or removed.

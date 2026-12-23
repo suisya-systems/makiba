@@ -14,7 +14,7 @@ curl -fsSL -o install.sh https://github.com/suisya-systems/makiba/releases/lates
 
 It installs the latest release as `~/.local/bin/makiba` and prints the version it installed. `--with-base` also installs the herdr-core version which that release pins, as `~/.local/bin/herdr-core` and `~/.local/bin/hc`; you name no version. Each download's sha256 is checked, and neither program is placed if a check fails. Without `--with-base` only makiba is installed. `--prefix DIR` installs in `DIR/bin` instead. If `~/.local/bin` is not in your `PATH`, it says so.
 
-On macOS, makiba needs 0.8.0 or newer: the releases before it do not hold the work for macOS. Install Apple's Command Line Tools first (`xcode-select --install`): the base's installer needs `python3`, and without them the one in `/usr/bin` only starts their installer. The programs are not notarized by Apple. Download them with the line above, not with a browser: a browser marks a download as quarantined, and macOS may then refuse to start it, while `curl` is expected to set no such mark. None of this has been tried on a Mac; [section 10 of the start page](start-on-your-own-repository.md#10-what-was-tried-on-a-mac) lists what has.
+On macOS, makiba needs 0.8.1 or newer: in 0.8.0 the secretary's GitHub steps fail there, and the releases before it do not hold the work for macOS. Install Apple's Command Line Tools first (`xcode-select --install`): the base's installer needs `python3`, and without them the one in `/usr/bin` only starts their installer. The programs are not notarized by Apple. Download them with the line above, not with a browser: a browser marks a download as quarantined, and macOS may then refuse to start it, while `curl` is expected to set no such mark. The line above, with `--with-base`, has installed the published 0.8.1 on one Intel Mac over an earlier build of makiba; the rest of this paragraph has not been tried. [Section 10 of the start page](start-on-your-own-repository.md#10-what-was-tried-on-a-mac) lists what has.
 
 Next: [Start on your own repository](start-on-your-own-repository.md) takes you to your first request. If makiba already works for you on another machine, [Moving makiba to another machine](moving-to-another-machine.md) brings its history here: read it before the first `makiba up`.
 
@@ -31,7 +31,7 @@ MAKIBA_BASE_PINNED=0.1.22 bash install-base.sh ~/.local
 ### Pin a version
 
 ```sh
-curl -fsSL -o install.sh https://github.com/suisya-systems/makiba/releases/download/v0.8.0/install.sh && sh install.sh --version 0.8.0
+curl -fsSL -o install.sh https://github.com/suisya-systems/makiba/releases/download/v0.8.1/install.sh && sh install.sh --version 0.8.1
 ```
 
 The installer of a release and `--version` of the same number belong together; `--version` refuses a manifest of another version.
@@ -86,12 +86,12 @@ Where your conversation language differs from a project's, makibad sends the tit
 Each release's `manifest.json` lists, per target, the archive's `url` and `sha256`:
 
 ```sh
-curl -fsSL https://github.com/suisya-systems/makiba/releases/download/v0.8.0/manifest.json
-curl -fsSLO https://github.com/suisya-systems/makiba/releases/download/v0.8.0/makiba-0.8.0-linux-x86_64.tar.gz
-sha256sum makiba-0.8.0-linux-x86_64.tar.gz     # on macOS: shasum -a 256
+curl -fsSL https://github.com/suisya-systems/makiba/releases/download/v0.8.1/manifest.json
+curl -fsSLO https://github.com/suisya-systems/makiba/releases/download/v0.8.1/makiba-0.8.1-linux-x86_64.tar.gz
+sha256sum makiba-0.8.1-linux-x86_64.tar.gz     # on macOS: shasum -a 256
 ```
 
-The two hashes must be equal. The archive holds `makiba`, `LICENSE` and `THIRD-PARTY-NOTICES`. To see the installer refuse a changed archive, copy a release to a folder laid out as above (`download/v0.8.0/manifest.json` and the archive next to it, with the manifest's `url` pointing at the copy), change one byte of the archive, and run `MAKIBA_RELEASES_URL=file:///that/folder sh install.sh --version 0.8.0 --prefix /tmp/try`: it exits 6 and `/tmp/try/bin` stays empty.
+The two hashes must be equal. The archive holds `makiba`, `LICENSE` and `THIRD-PARTY-NOTICES`. To see the installer refuse a changed archive, copy a release to a folder laid out as above (`download/v0.8.1/manifest.json` and the archive next to it, with the manifest's `url` pointing at the copy), change one byte of the archive, and run `MAKIBA_RELEASES_URL=file:///that/folder sh install.sh --version 0.8.1 --prefix /tmp/try`: it exits 6 and `/tmp/try/bin` stays empty.
 
 ## What the checksum protects
 
