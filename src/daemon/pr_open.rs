@@ -7,10 +7,11 @@
 //! the forms GitHub documents for a mention or an Issue reference: a code block alone is not
 //! relied on, since a squash merge may copy the body into a commit message.
 
-use super::gh::{GhError, run_gh};
+use super::gh::{GH_TIMEOUT, GhError, run_gh_for};
 use crate::words::Words;
 use serde_json::{Value, json};
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 /// The most characters of a title, and of the copied commit messages in a body.
 const TITLE_MAX: usize = 200;
@@ -24,6 +25,8 @@ pub(super) struct Found {
     pub url: String,
     /// `open`, `closed` or `merged`.
     pub state: String,
+    /// The commit its branch is at, when GitHub says it.
+    pub head: Option<String>,
 }
 
 /// One commit's subject and whole message.
@@ -33,9 +36,9 @@ pub(super) struct Commit {
     pub message: String,
 }
 
-fn gh(args: &[&str]) -> Result<String, String> {
+fn gh(args: &[&str], timeout: Duration) -> Result<String, String> {
     let never = AtomicBool::new(false);
-    run_gh(&super::gh::program(), args, &never).map_err(|e| match e {
+    run_gh_for(&super::gh::program(), args, &never, timeout).map_err(|e| match e {
         GhError::Missing => "gh is not there".to_string(),
         GhError::Cancelled => "gh was stopped".to_string(),
         GhError::Failed(f) => match f.stderr.trim() {
@@ -46,7 +49,7 @@ fn gh(args: &[&str]) -> Result<String, String> {
 }
 
 /// `s` for a query value: every byte but those git branch names commonly hold, percent-encoded.
-fn query(s: &str) -> String {
+pub(super) fn query(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
@@ -59,13 +62,18 @@ fn query(s: &str) -> String {
 
 /// Every pull request, whatever its state, whose head is `branch` of `repo` (`owner/name`).
 pub(super) fn list(repo: &str, branch: &str) -> Result<Vec<Found>, String> {
+    list_for(repo, branch, GH_TIMEOUT)
+}
+
+/// `list` with the caller's timeout: a read someone waits for (Issue 2733).
+pub(super) fn list_for(repo: &str, branch: &str, timeout: Duration) -> Result<Vec<Found>, String> {
     let owner = repo.split('/').next().unwrap_or_default();
     let path = format!(
         "repos/{repo}/pulls?head={}:{}&state=all&per_page={PAGE}",
         query(owner),
         query(branch)
     );
-    let out = gh(&["api", &path, "--hostname", "github.com"])?;
+    let out = gh(&["api", &path, "--hostname", "github.com"], timeout)?;
     let rows: Vec<Value> = serde_json::from_str(&out)
         .map_err(|e| format!("the list of pull requests cannot be read: {e}"))?;
     if rows.len() >= PAGE {
@@ -95,6 +103,7 @@ pub(super) fn list(repo: &str, branch: &str) -> Result<Vec<Found>, String> {
             } else {
                 "merged".to_string()
             },
+            head: r["head"]["sha"].as_str().map(String::from),
         });
     }
     Ok(found)
@@ -108,23 +117,26 @@ pub(super) fn create(
     title: &str,
     body: &str,
 ) -> Result<(i64, String), String> {
-    let out = gh(&[
-        "api",
-        "-X",
-        "POST",
-        &format!("repos/{repo}/pulls"),
-        // `-f` takes each value as it is: none is read as a file or a number.
-        "-f",
-        &format!("title={title}"),
-        "-f",
-        &format!("head={branch}"),
-        "-f",
-        &format!("base={base}"),
-        "-f",
-        &format!("body={body}"),
-        "--hostname",
-        "github.com",
-    ])?;
+    let out = gh(
+        &[
+            "api",
+            "-X",
+            "POST",
+            &format!("repos/{repo}/pulls"),
+            // `-f` takes each value as it is: none is read as a file or a number.
+            "-f",
+            &format!("title={title}"),
+            "-f",
+            &format!("head={branch}"),
+            "-f",
+            &format!("base={base}"),
+            "-f",
+            &format!("body={body}"),
+            "--hostname",
+            "github.com",
+        ],
+        GH_TIMEOUT,
+    )?;
     let v: Value = serde_json::from_str(&out).unwrap_or(json!(null));
     let number = v["number"]
         .as_i64()

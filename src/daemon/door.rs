@@ -46,6 +46,7 @@ mod messages;
 mod notes;
 mod prompt_answer;
 mod pull_request;
+mod pull_verb;
 mod questions;
 mod reports;
 mod review_rounds;
@@ -1174,7 +1175,8 @@ pub struct Door {
     review_waits: Vec<std::time::Duration>,
     /// The tasks whose review runs now: one at a time per task.
     reviewing: Mutex<std::collections::HashSet<String>>,
-    /// The turn of an edit of an Issue: one at a time (Issue 2723). Never taken while `w` is held.
+    /// The turn of an edit of an Issue or a pull request: one at a time (Issues 2723, 2733). Never
+    /// taken while `w` is held.
     issue_edits: Mutex<()>,
     /// The entries an answer could not reopen, for the tick to reopen (Issue 629).
     reopens: Reopens,
@@ -1310,9 +1312,12 @@ impl Door {
                 "",
             ));
             let kept = withheld(&w, &self.state, verb, &args);
-            // Issue 2723: the record of an `issue` call keeps no private string in its token.
-            let idem = idem
-                .filter(|i| v != Verb::Issue || private_token(&w, &self.state, Some(i)).is_none());
+            // Issues 2723, 2733: the record of an `issue` or `pull` call keeps no private string in
+            // its token.
+            let idem = idem.filter(|i| {
+                !matches!(v, Verb::Issue | Verb::Pull)
+                    || private_token(&w, &self.state, Some(i)).is_none()
+            });
             let _ = record(&w, &actor, verb, &kept, idem, &r);
             return r;
         }
@@ -1323,8 +1328,8 @@ impl Door {
         {
             return Err(refusal);
         }
-        // Issue 2723: so is a text for GitHub.
-        if v == Verb::Issue
+        // Issues 2723, 2733: so is a text for GitHub.
+        if matches!(v, Verb::Issue | Verb::Pull)
             && let Some(refusal) = private_issue(&w, &self.state, &args)
                 .or_else(|| private_token(&w, &self.state, idem))
         {
@@ -1464,6 +1469,9 @@ impl Door {
         }
         if v == Verb::Issue {
             return self.issue(w, &actor, &args, idem);
+        }
+        if v == Verb::Pull {
+            return self.pull(w, &actor, &args, idem);
         }
         // Issue 307: the check before CI reads GitHub and git with the lock released, as the gate.
         let mut base_merge = false;
@@ -2451,6 +2459,8 @@ fn run(
         Verb::Place => Err(internal("place is handled by the door's handle")),
         // Its calls of gh hold no lock (Issue 2723): `handle` calls `issue`.
         Verb::Issue => Err(internal("issue is handled by the door's handle")),
+        // So do those of `pull` (Issue 2733).
+        Verb::Pull => Err(internal("pull is handled by the door's handle")),
         Verb::Close => close(w, actor, role, args),
         Verb::Show => show(w, actor, args),
         Verb::Inbox => {

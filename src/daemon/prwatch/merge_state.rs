@@ -201,7 +201,7 @@ pub(super) fn merge_sentence(seen: MergeSeen, repo: &str, pr: i64) -> String {
         }
         MergeSeen::NotFollowed => {
             return format!(
-                " makibad does not read this pull request's merge state (not followed): read it with gh pr view {pr} --repo {repo} --json mergeStateStatus,headRefOid,state,isDraft before telling anyone it is ready. Where it is its task's current pull request, makibad asks the person to merge it by hand itself, and a notice names the request."
+                " makibad does not read this pull request's merge state (not followed): read it with the tool pull (action view, repo {repo}, pr {pr}) before telling anyone it is ready. Where it is its task's current pull request, makibad asks the person to merge it by hand itself, and a notice names the request."
             );
         }
     };
