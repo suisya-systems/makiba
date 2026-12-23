@@ -809,16 +809,17 @@ jobs:
         run: |
           cargo clean --locked -p makiba
           rm -rf target/tmp
-  macos:
-    # makiba on macOS, on Apple silicon (Issue 2530): clippy, the whole Rust suite on the real base,
-    # the doctests and the Python tests. A test that cannot pass there yet is on
-    # docs/macos-left-out.txt; every other failure turns the job red. Not a required check. It runs at
-    # every push to main, and on a pull request only where scope's step `macos` does not say skip,
-    # since a run takes about 40 minutes and macOS runners are short (#2339, #2383). Not run at a
-    # test-commit head (its declared test fails there), nor on merge_group (a push to main has the
-    # same tree). tests/test_ci_macos.py.
+  macos-shard:
+    # makiba on macOS, on Apple silicon (Issue 2530): the whole Rust suite on the real base, dealt to
+    # the shards by target as in real-base-shard (Issue 2728), and the doctests. `macos` judges it.
     needs: scope
     if: ${{ !cancelled() && (github.event_name == 'push' || (github.event_name == 'pull_request' && needs.scope.outputs.test_commit != 'true' && needs.scope.outputs.macos != 'skip')) }}
+    # The number of shards is this list's length; nothing else names it. Four macOS jobs a run with
+    # `macos-py`, of the five the organization may have at once.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     runs-on: macos-15
     # A bound on a hang, not a measure of the suite.
     timeout-minutes: 90
@@ -839,11 +840,6 @@ jobs:
           key: ${{ runner.os }}-cargo-deps-macos-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-deps-macos-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      # pytest is pinned as in tests-py (Issue 605).
-      - run: python3 -m pip install pytest==9.1.1 pyyaml
       - name: Install the pinned cargo-nextest
         # Version and SHA-256 are pinned in the script; nothing is installed unless the digest matches.
         run: bash scripts/install-nextest.sh "$HOME/.cargo"
@@ -876,30 +872,77 @@ jobs:
       - name: Free disk space before the build
         if: ${{ !cancelled() }}
         run: df -h .
-      - name: Clippy
-        if: ${{ !cancelled() }}
-        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Suite on the real base
-        # nextest exits 100 when tests failed; the verdict judges those by the list. Any other failure
-        # (a target that does not build, no base) fails here.
+        # This shard's own targets, by the deal of real-base-shard. nextest exits 100 when tests failed;
+        # `macos` judges those by the list. Any other failure (a target that does not build, no base)
+        # fails here.
         if: ${{ !cancelled() }}
         env:
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           TMPDIR: ${{ steps.scratch.outputs.dir }}
         run: |
           export HC_BIN="$HOME/.makiba-base/bin/hc"
           "$HC_BIN" --version
           dir=target/nextest/ci
           mkdir -p "$dir"
-          rm -f "$dir/list.json" "$dir/junit.xml"
+          rm -f "$dir/shard" "$dir/targets" "$dir/list.json" "$dir/junit.xml"
+          # The deal of the targets, as in real-base-shard but for `alone`: on macOS these two files
+          # are a third of the suite's test time, so the first shard has them with the library and
+          # the binaries only; the others share the rest by name.
+          cargo metadata --locked --no-deps --format-version 1 > "$dir/metadata.json"
+          python3 -I - "$SHARD" "$dir" <<'EOF'
+          import json, sys
+          from pathlib import Path
+          k, n = map(int, sys.argv[1].split("/"))
+          if not 1 <= k <= n or n < 2:
+              sys.exit(f"shard {k} of {n}: the deal needs two shards or more")
+          folder = Path(sys.argv[2])
+          (package,) = json.loads((folder / "metadata.json").read_text())["packages"]
+          names = {"lib": [], "bin": [], "test": []}
+          for target in package["targets"]:
+              if target["kind"] == ["custom-build"]:
+                  continue
+              kind = " ".join(target["kind"])
+              if kind not in names:
+                  sys.exit(f"target {target['name']} is of kind {kind}, which no shard takes")
+              names[kind].append(target["name"])
+          own = package["name"]
+          targets = [own for _ in names["lib"]] + [f"{own}::bin/{b}" for b in names["bin"]]
+          targets += [f"{own}::{t}" for t in names["test"]]
+          (folder / "targets").write_text("".join(f"{t}\n" for t in sorted(targets)))
+          alone = ("agent_sandbox_reach_2532", "approval_mode_pinned_targets")
+          rest = sorted(t for t in names["test"] if t not in alone)
+          args = ["--lib", "--bins"] if k == 1 else []
+          for t in [t for t in names["test"] if t in alone] if k == 1 else rest[k - 2::n - 1]:
+              args += ["--test", t]
+          if not args:
+              sys.exit(f"shard {k} of {n} has no target")
+          (folder / "args").write_text("".join(f"{a}\n" for a in args))
+          EOF
+          # No mapfile: the macos job tests this text with bash 3.2, which has none.
+          args=()
+          while IFS= read -r a; do args+=("$a"); done < "$dir/args"
+          if [ "${SHARD%%/*}" = 1 ]; then
+            # approval_mode_pinned_targets re-runs other targets, each built by its case one after
+            # another behind cargo's lock. The ones that name its words are built here at once; one
+            # that this grep misses is still built by its case.
+            again=()
+            for f in $(grep -lE 'makibad::run|daemon::run|in_mode' tests/*.rs | xargs grep -lE 'MODE_ENV|MAKIBA_MERGE_APPROVAL_MODE'); do
+              f=${f#tests/}; again+=(--test "${f%.rs}")
+            done
+            cargo test --locked --no-run "${args[@]}" "${again[@]}"
+          fi
+          # A failed test still leaves the list and the shard, so the verdict can name it.
           status=0
-          MAKIBA_TEST_REAL_BASE=1 cargo nextest run --locked --profile ci --no-fail-fast || status=$?
+          MAKIBA_TEST_REAL_BASE=1 cargo nextest run --locked --profile ci --no-fail-fast "${args[@]}" || status=$?
           df -h .
-          cargo nextest list --locked --profile ci --message-format json > "$dir/list.json"
+          cargo nextest list --locked --profile ci "${args[@]}" --message-format json > "$dir/list.json"
+          echo "$SHARD" > "$dir/shard"
           [ "$status" -eq 100 ] || exit "$status"
       - name: What macOS shows of another process
         # nextest hides what a passing test prints, and process_facts_2529 says there whether macOS
         # shows the environment of a started process (Issue 2529). The suite judges its tests.
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && strategy.job-index == 0 }}
         run: |
           cargo nextest run --locked --no-fail-fast --success-output immediate --test process_facts_2529 || [ $? -eq 100 ]
       - name: The real base is what ran (a missing hc must fail the fixture)
@@ -911,10 +954,80 @@ jobs:
           fi
           grep -q "the real base is the pinned release" "$RUNNER_TEMP/negative.log" || { cat "$RUNNER_TEMP/negative.log"; echo "it failed for another reason"; exit 1; }
       - name: Doctests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && strategy.job-index == 0 }}
         env:
           TMPDIR: ${{ steps.scratch.outputs.dir }}
         run: cargo test --locked --doc
+      - name: Keep the shard's report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-shard-${{ matrix.shard }}
+          path: |
+            target/nextest/ci/shard
+            target/nextest/ci/targets
+            target/nextest/ci/list.json
+            target/nextest/ci/junit.xml
+          if-no-files-found: warn
+          # A rerun of failed jobs uploads the same name again.
+          overwrite: true
+      - name: Keep only the dependencies in the cache
+        run: |
+          cargo clean --locked -p makiba
+          rm -rf target/tmp
+  macos-py:
+    # Clippy and the Python tests on macOS, beside the shards (Issue 2728). `macos` judges them.
+    needs: scope
+    if: ${{ !cancelled() && (github.event_name == 'push' || (github.event_name == 'pull_request' && needs.scope.outputs.test_commit != 'true' && needs.scope.outputs.macos != 'skip')) }}
+    runs-on: macos-15
+    # A bound on a hang, not a measure of the tests.
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # A key of its own, which no key of macos-shard starts: Clippy's output for the dependencies is
+      # not the build's.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-deps-clippy-macos-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-deps-clippy-macos-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # pytest is pinned as in tests-py (Issue 605).
+      - run: python3 -m pip install pytest==9.1.1 pyyaml
+      - name: Install the pinned cargo-nextest
+        # Version and SHA-256 are pinned in the script; nothing is installed unless the digest matches.
+        run: bash scripts/install-nextest.sh "$HOME/.cargo"
+      # The steps below run after a failed one too, so that one run shows everything that is wrong.
+      - name: The tests' scratch lies outside the per-user folders
+        # The same text as in macos-shard, which says why.
+        id: scratch
+        if: ${{ !cancelled() }}
+        run: |
+          dir=/private/tmp/t
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          mkdir -m 700 "$dir"
+          real=$(cd "$dir" && pwd -P)
+          echo "the runner's TMPDIR: ${TMPDIR:-none}; the tests' TMPDIR: $real"
+          for name in DARWIN_USER_TEMP_DIR DARWIN_USER_CACHE_DIR; do
+            own=$(getconf "$name")
+            [ -n "$own" ] || { echo "getconf names no $name"; exit 1; }
+            own=$(cd "$own" && pwd -P)
+            echo "$name: $own"
+            case "$real/" in "$own"/*) echo "the tests' TMPDIR lies in $name"; exit 1 ;; esac
+          done
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Python tests
         # pytest exits 1 when tests failed; the verdict judges those by the list.
         if: ${{ !cancelled() }}
@@ -927,18 +1040,168 @@ jobs:
           status=0
           python3 -m pytest -q tests --junitxml="$dir/pytest.xml" || status=$?
           [ "$status" -eq 1 ] || exit "$status"
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-py
+          path: target/nextest/ci/pytest.xml
+          if-no-files-found: warn
+          # A rerun of failed jobs uploads the same name again.
+          overwrite: true
+      - name: What makiba needs to know of a Mac
+        # Part 1 of the probe of Issue 2528. It reports and does not judge: a probe that ends early is
+        # a warning. After the tests and their report, so that one that hangs hides neither. The step
+        # ends one that hangs itself, before timeout-minutes, which would fail the job: at TERM the
+        # probe ends all it started, and KILL is for one that does not. It writes to a file, so that
+        # nothing left of it holds the step's output open.
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: |
+          set -m
+          said="$RUNNER_TEMP/macos-facts.txt"
+          bash scripts/probes/macos-facts.sh > "$said" 2>&1 & probe=$!
+          (sleep 480; kill -TERM "$probe"; sleep 30; kill -KILL -- "-$probe") & bound=$!
+          status=0
+          wait "$probe" || status=$?
+          kill -KILL -- "-$bound" 2>/dev/null || true
+          cat "$said"
+          [ "$status" -eq 0 ] || echo "::warning title=macos-facts ended early::exit $status"
+      - name: Keep only the dependencies in the cache
+        run: |
+          cargo clean --locked -p makiba
+          rm -rf target/tmp
+  macos:
+    # The verdict over `macos-shard` and `macos-py` (Issue 2728), on Linux, so it takes no macOS
+    # runner. A test that cannot pass on macOS yet is on docs/macos-left-out.txt; every other failure
+    # turns this red. Not a required check. The three run at every push to main, and on a pull request
+    # only where scope's step `macos` does not say skip, since macOS runners are short (#2339, #2383).
+    # One job took 44 to 61 minutes; the first run split took 19 from its first macOS job to the end of
+    # this one (2026-12-23). Not run at a test-commit head (its declared test fails there), nor on
+    # merge_group (a push to main has the same tree). A shard whose tests failed is green: run that
+    # shard again, not this job alone. tests/test_ci_macos.py.
+    needs: [scope, macos-shard, macos-py]
+    if: ${{ !cancelled() && (github.event_name == 'push' || (github.event_name == 'pull_request' && needs.scope.outputs.test_commit != 'true' && needs.scope.outputs.macos != 'skip')) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: macos-shard-*
+          path: shards
+      - uses: actions/download-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: macos-py
+          path: macos-py
+      - name: Verdict over the shards
+        # The same text as in `tests`. It judges no failed test; the next step does.
+        if: ${{ !cancelled() }}
+        env:
+          RESULTS: macos-shard=${{ needs.macos-shard.result }} macos-py=${{ needs.macos-py.result }}
+        run: |
+          python3 -I - shards <<'EOF'
+          import collections, json, os, re, sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          bad = []
+          results = os.environ.get("RESULTS", "").split()
+          if not results:
+              bad.append("no shard job's result was passed in")
+          for r in results:
+              if r.partition("=")[2] != "success":
+                  bad.append(f"job result {r!r} is not success")
+          root = Path(sys.argv[1])
+          files = ("shard", "targets", "list.json", "junit.xml")
+          folders = sorted({p.parent for n in files for p in root.rglob(n)})
+          shards, listed, cases = [], None, []
+          built, assigned, ran = collections.Counter(), collections.Counter(), collections.Counter()
+          for d in folders:
+              try:
+                  spec = (d / "shard").read_text().strip()
+                  m = re.fullmatch(r"([0-9]+)/([0-9]+)", spec)
+                  if not m:
+                      raise ValueError(f"shard is {spec!r}, not K/N")
+                  targets = (d / "targets").read_text().splitlines()
+                  if not targets or len(set(targets)) != len(targets):
+                      raise ValueError(f"its list of {len(targets)} targets is empty or names one twice")
+                  suites = json.loads((d / "list.json").read_text())["rust-suites"]
+                  found = list(ET.parse(d / "junit.xml").getroot().iter("testcase"))
+                  mine = collections.Counter()
+                  for binary, suite in suites.items():
+                      if suite["status"] != "listed":
+                          bad.append(f"{spec}: {binary} is {suite['status']}, not listed")
+                      for name, t in suite["testcases"].items():
+                          if t["ignored"]:
+                              continue
+                          mine[binary, name] += 1
+                          if t["filter-match"] != {"status": "matches"}:
+                              bad.append(f"{spec}: {binary} {name} is filtered out: {t['filter-match']}")
+              except (OSError, ValueError, KeyError, TypeError, AttributeError, ET.ParseError) as e:
+                  bad.append(f"report {d}: {e!r}")
+                  continue
+              did = collections.Counter((c.get("classname"), c.get("name")) for c in found)
+              for c in found:
+                  if c.find("failure") is not None or c.find("error") is not None:
+                      print(f"FAILED {c.get('classname')} {c.get('name')} ({spec})")
+              if did != mine:
+                  bad.append(f"{spec}: ran {sum(did.values())} tests, assigned {sum(mine.values())};"
+                             f" not run {sorted(mine - did)[:5]}; not assigned {sorted(did - mine)[:5]}")
+              if listed is None:
+                  listed = targets
+              elif targets != listed:
+                  bad.append(f"{spec}: its list of targets differs from another shard's")
+              shards.append((int(m[1]), int(m[2])))
+              built += collections.Counter(list(suites))
+              assigned += mine
+              ran += did
+              cases += found
+          totals = {n for _, n in shards}
+          if len(totals) != 1 or sorted(k for k, _ in shards) != list(range(1, max(totals) + 1)):
+              bad.append(f"the reports are not of shards 1 to N, each once: {sorted(shards)}")
+          every = collections.Counter(listed or [])
+          if built != every:
+              bad.append(f"not each target built by exactly one shard: missing {sorted(every - built)[:5]};"
+                         f" twice or unknown {sorted(built - every)[:5]}")
+          want = collections.Counter(set(assigned))
+          if not want:
+              bad.append("no test is listed")
+          for what, got in (("assigned to", assigned), ("run by", ran)):
+              if got != want:
+                  bad.append(f"not each test {what} exactly one shard: missing {sorted(want - got)[:5]};"
+                             f" twice or unknown {sorted(got - want)[:5]}")
+          if os.environ.get("REAL_BASE") == "1":
+              # The real base ran: real_base_wire's events test takes 16 s or more on it (two
+              # scripted terminal runs) and returns at once on the stand-in.
+              name = "events_subscribe_sends_a_snapshot_then_notices_and_heartbeats"
+              found = [c for c in cases
+                       if c.get("name") == name and c.get("classname", "").endswith("real_base_wire")]
+              if len(found) != 1:
+                  bad.append(f"real_base_wire::{name}: {len(found)} entries in the JUnit reports, not one")
+              else:
+                  took = float(found[0].get("time"))
+                  print(f"real_base_wire::{name} took {took:.1f} s")
+                  if took < 10:
+                      bad.append("under 10 s: the suite did not run on the real base")
+          for line in bad:
+              print(f"VERDICT: {line}")
+          if bad:
+              sys.exit(1)
+          print(f"VERDICT: {sum(want.values())} tests, each run by exactly one of {len(shards)} shards")
+          EOF
       - name: Verdict by the list of what cannot pass on macOS yet
         # Red: a failed test that is not on the list, a line of the list that is not of its form, a
         # report that is missing, a test that did not run, or a suite that was not on the real base.
         # A listed test that passes, and an entry that names no test, are reported and stay green.
         if: ${{ !cancelled() }}
         run: |
-          dir=target/nextest/ci
-          python3 -I - docs/macos-left-out.txt "$dir/list.json" "$dir/junit.xml" "$dir/pytest.xml" <<'EOF'
+          python3 -I - docs/macos-left-out.txt shards macos-py/pytest.xml <<'EOF'
           import collections, json, re, sys
           import xml.etree.ElementTree as ET
           from pathlib import Path
-          list_file, listed_file, rust_xml, py_xml = sys.argv[1:]
+          list_file, shards, py_xml = sys.argv[1:]
           bad, entries, issue = [], {}, None
           for n, line in enumerate(Path(list_file).read_text(encoding="utf-8").splitlines(), 1):
               if not line.strip() or line.startswith("#"):
@@ -971,16 +1234,23 @@ jobs:
               except (OSError, ValueError, ET.ParseError) as e:
                   bad.append(f"{path}: {e!r}")
               return seen
-          ran = read(rust_xml)
+          def reports(name):
+              found = sorted(Path(shards).rglob(name))
+              if not found:
+                  bad.append(f"{shards}: no {name}")
+              return found
+          ran = set().union(*map(read, reports("junit.xml")))
           read(py_xml)
           passed -= failed
-          try:
-              suites = json.loads(Path(listed_file).read_text(encoding="utf-8"))["rust-suites"]
-              want = {(b, t) for b, s in suites.items() for t, v in s["testcases"].items() if not v["ignored"]}
-              if want != ran:
-                  bad.append(f"listed but not run {sorted(want - ran)[:5]}; run but not listed {sorted(ran - want)[:5]}")
-          except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-              bad.append(f"{listed_file}: {e!r}")
+          want = set()
+          for path in reports("list.json"):
+              try:
+                  suites = json.loads(path.read_text(encoding="utf-8"))["rust-suites"]
+                  want |= {(b, t) for b, s in suites.items() for t, v in s["testcases"].items() if not v["ignored"]}
+              except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                  bad.append(f"{path}: {e!r}")
+          if want != ran:
+              bad.append(f"listed but not run {sorted(want - ran)[:5]}; run but not listed {sorted(ran - want)[:5]}")
           # The real base ran, as in the shards' verdict: this test takes 16 s or more on it and returns
           # at once on the stand-in. Only its own failure, when that is on the list, takes its place.
           events = ("makiba::real_base_wire", "events_subscribe_sends_a_snapshot_then_notices_and_heartbeats")
@@ -1003,40 +1273,6 @@ jobs:
                 f" {len(new)} failed that {list_file} does not name")
           sys.exit(1 if bad or new else 0)
           EOF
-      - name: Keep the reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos
-          path: |
-            target/nextest/ci/list.json
-            target/nextest/ci/junit.xml
-            target/nextest/ci/pytest.xml
-          if-no-files-found: warn
-          # A rerun of failed jobs uploads the same name again.
-          overwrite: true
-      - name: What makiba needs to know of a Mac
-        # Part 1 of the probe of Issue 2528. It reports and does not judge: a probe that ends early is
-        # a warning. After the verdict and the reports, so that one that hangs hides neither. The step
-        # ends one that hangs itself, before timeout-minutes, which would fail the job: at TERM the
-        # probe ends all it started, and KILL is for one that does not. It writes to a file, so that
-        # nothing left of it holds the step's output open.
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: |
-          set -m
-          said="$RUNNER_TEMP/macos-facts.txt"
-          bash scripts/probes/macos-facts.sh > "$said" 2>&1 & probe=$!
-          (sleep 480; kill -TERM "$probe"; sleep 30; kill -KILL -- "-$probe") & bound=$!
-          status=0
-          wait "$probe" || status=$?
-          kill -KILL -- "-$bound" 2>/dev/null || true
-          cat "$said"
-          [ "$status" -eq 0 ] || echo "::warning title=macos-facts ended early::exit $status"
-      - name: Keep only the dependencies in the cache
-        run: |
-          cargo clean --locked -p makiba
-          rm -rf target/tmp
   lint:
     runs-on: ubuntu-latest
     steps:
