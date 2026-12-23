@@ -1,6 +1,6 @@
 # Start on your own repository
 
-This page takes you from nothing to makiba working on a GitHub repository of yours: install, first launch, preparing the repository, its goals, your first request, and what you will be asked. It is written for makiba 0.7.0. Words in angle brackets are yours to fill in: `<OWNER/NAME>` is your repository, `<slug>` the short name makiba gives it.
+This page takes you from nothing to makiba working on a GitHub repository of yours: install, first launch, preparing the repository, its goals, your first request, and what you will be asked. It is written for makiba 0.8.0. Words in angle brackets are yours to fill in: `<OWNER/NAME>` is your repository, `<slug>` the short name makiba gives it.
 
 Type every command in your own login shell, not inside Claude Code: `makiba up`, `makiba down` and `makiba base upgrade` refuse to run when a `CLAUDE*` variable or a base terminal's `HC_*` variable is set.
 
@@ -22,11 +22,11 @@ mkdir -p -m 700 "$XDG_RUNTIME_DIR"
 
 ### On a Mac, before section 2
 
-These steps were written from documentation and from makiba's code; section 10 says what has been tried on a Mac. On a Mac this page needs a makiba newer than 0.7.0, which does not hold the work for macOS. Only a newer one has a second reader there (section 5), says in `makiba up` and `makiba doctor` that the Command Line Tools or Homebrew are missing, and has git's own hook refuse a worker's commit that skips the hooks. While 0.7.0 is the latest release, the install line of section 2 gives you 0.7.0.
+These steps were written from documentation and from makiba's code; section 10 says what has been tried on a Mac. On a Mac this page needs makiba 0.8.0 or newer: the releases before it do not hold the work for macOS. Only 0.8.0 or newer has a second reader there (section 5), says in `makiba up` and `makiba doctor` that the Command Line Tools or Homebrew are missing, and has git's own hook refuse a worker's commit that skips the hooks.
 
 1. Work in a terminal on the Mac itself, not over SSH: Claude Code keeps its login in your login keychain, which an SSH session may not be able to use.
 2. Install Apple's Command Line Tools, and wait until their installer has finished: `xcode-select --install`. Until then `git` and `python3` in `/usr/bin` only start that installer, and the install line below needs `python3` for the base.
-3. Install [Homebrew](https://brew.sh) as its page says, also the lines it prints at its end, which put `brew` on your `PATH`. The lines `makiba up` prints for a missing program use it (a makiba newer than 0.7.0 also says when Homebrew itself is missing or not on your `PATH`). Then `brew install gh` and `gh auth login`.
+3. Install [Homebrew](https://brew.sh) as its page says, also the lines it prints at its end, which put `brew` on your `PATH`. The lines `makiba up` prints for a missing program use it (makiba 0.8.0 or newer also says when Homebrew itself is missing or not on your `PATH`). Then `brew install gh` and `gh auth login`.
 4. Put `~/.local/bin` on your `PATH`, then open a new terminal:
 
    ```sh
@@ -122,7 +122,7 @@ Choices 2 and 3 ask you less once the repository has the file `.github/trust-pat
 
 ## 5. CI: optional, and the stronger proof
 
-**On macOS give the second reader a token, and use a makiba newer than 0.7.0.** A second reader reviews each worker's change in a sandbox that keeps your files from it. In 0.7.0 it cannot start on macOS, with or without a token. In a newer makiba codex reads there when it is installed as one program file and signed in with its login file (`auth.json` in `~/.codex`). A codex installed by npm is a script and is not used. This was tried on one Intel Mac, not on Apple silicon. When codex cannot read, a fresh Claude Code session does. The sandbox keeps your keychain, and so your Claude login, from that session, so it needs a token of its own. Run `claude setup-token`, put the token it prints alone on one line in `~/.config/makiba/reader.token` (beside `person.key`, if you moved that), and run `chmod 600` on the file. If your terminal broke the token over two lines, join them: a file with a space or a second line in it is not used. With neither codex nor the token no review runs: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI. On Linux the file is not needed.
+**On macOS give the second reader a token, and use makiba 0.8.0 or newer.** A second reader reviews each worker's change in a sandbox that keeps your files from it. In 0.7.0 it cannot start on macOS, with or without a token. In 0.8.0 or newer codex reads there when it is installed as one program file and signed in with its login file (`auth.json` in `~/.codex`). A codex installed by npm is a script and is not used. This was tried on one Intel Mac, not on Apple silicon. When codex cannot read, a fresh Claude Code session does. The sandbox keeps your keychain, and so your Claude login, from that session, so it needs a token of its own. Run `claude setup-token`, put the token it prints alone on one line in `~/.config/makiba/reader.token` (beside `person.key`, if you moved that), and run `chmod 600` on the file. If your terminal broke the token over two lines, join them: a file with a space or a second line in it is not used. With neither codex nor the token no review runs: under the merge approval mode `human` each such merge comes to you with a warning, and under `acceptance` you merge it in the GitHub web UI. On Linux the file is not needed.
 
 With CI, `makibad` merges a pull request only when CI passed at its exact head, and its proof is a run apart from the worker.
 
@@ -252,7 +252,7 @@ makiba up
 
 `makiba down` records the state and ends the workers' terminals; `makiba up` brings the work back. `makiba down --secretary` also ends the secretary, and `--stop-base` the base. To update makiba, run `makiba upgrade` ([installing.md](installing.md), "Update"). To go on with your history on another machine, see [moving-to-another-machine.md](moving-to-another-machine.md).
 
-When something seems wrong, run `makiba doctor`. It says, in your language, what is wrong on this machine and how to mend it, also when makibad is not running. It changes nothing. What is missing on a Mac in particular (Apple's Command Line Tools, Homebrew, a sandbox that cannot start), and that the second reader needs a token there, is said only by a makiba newer than 0.7.0.
+When something seems wrong, run `makiba doctor`. It says, in your language, what is wrong on this machine and how to mend it, also when makibad is not running. It changes nothing. What is missing on a Mac in particular (Apple's Command Line Tools, Homebrew, a sandbox that cannot start), and that the second reader needs a token there, is said only by makiba 0.8.0 or newer.
 
 ## 10. What was tried on a Mac
 
