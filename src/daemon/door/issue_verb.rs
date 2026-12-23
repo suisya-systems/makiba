@@ -479,9 +479,13 @@ fn unread(why: &str) -> DoorError {
 }
 
 /// The HTTP status of a failed call: gh's own line `gh: <message> (HTTP <status>)`, read at its end
-/// only, since the message can hold anything. None when gh wrote no such line or more than one.
+/// only, since the message can hold anything. None when gh wrote no such line or more than one, or
+/// so much that the end of it may not have been kept.
 fn status(e: &GhError) -> Option<u16> {
     let GhError::Failed(f) = e else { return None };
+    if f.stderr.len() >= gh::KEPT_STDERR {
+        return None;
+    }
     let mut all = f.stderr.lines().filter_map(|l| {
         let said = l.trim_end().strip_prefix("gh: ")?.strip_suffix(')')?;
         let (_, code) = said.rsplit_once("(HTTP ")?;

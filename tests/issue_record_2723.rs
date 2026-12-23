@@ -21,6 +21,9 @@ const SECRET: &str = "quiet-otter-host-77";
 
 const STAND_IN: &str = r##"#!/bin/sh
 case "$*" in
+  # 4,096 bytes that end like a status, then the call's own.
+  *"--method POST"*issues/4/comments*) printf 'gh: %4081s(HTTP 422) (HTTP 502)\n' "" >&2; exit 1 ;;
+  *issues/4) echo '{"number":4,"html_url":"https://github.com/o/p/issues/4","title":"T","state":"open"}' ;;
   *"--method POST"*issues/3/comments*) echo "gh: upstream said HTTP 422 at quiet-otter-host-77 (HTTP 502)" >&2; exit 1 ;;
   *issues/3) echo '{"number":3,"html_url":"https://github.com/o/p/issues/3","title":"T","state":"open"}' ;;
   *"--method POST"*) echo "gh: broken pipe at quiet-otter-host-77" >&2; exit 1 ;;
@@ -100,19 +103,20 @@ fn no_private_string_reaches_the_record_by_the_token_or_the_answer() {
     assert!(e.message.contains("it may have been written"), "{e:?}");
 
     // A status inside what gh says is not the status of the call: the outcome is not known.
-    let comment = json!({"action": "comment", "number": 3, "body": "Hello."});
-    for _ in 0..2 {
-        let e = ask(&secretary, comment.clone(), "d").unwrap_err();
-        assert_eq!(e.kind, ErrorKind::Unavailable, "{e:?}");
-        assert!(e.message.contains("it may have been written"), "{e:?}");
-        assert!(!e.message.contains("nothing was written"), "{e:?}");
+    // Neither is one that stands where what is kept of gh's words was cut.
+    for (n, idem) in [(3, "d"), (3, "d"), (4, "e"), (4, "e")] {
+        let comment = json!({"action": "comment", "number": n, "body": "Hello."});
+        let e = ask(&secretary, comment, idem).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unavailable, "{n}: {}", e.message.trim());
+        assert!(e.message.contains("it may have been written"), "{n}");
+        assert!(!e.message.contains("nothing was written"), "{n}");
     }
 
     let all = rows();
     let states: Vec<&str> = all.iter().map(|r| r.0.as_str()).collect();
     assert_eq!(
         states,
-        ["rejected", "done", "failed", "failed", "failed"],
+        ["rejected", "done", "failed", "failed", "failed", "failed"],
         "{all:?}"
     );
     assert!(!format!("{all:?}").contains(SECRET), "{all:?}");
