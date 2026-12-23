@@ -473,7 +473,11 @@ impl ApprovedSteps {
 
     /// The read of the head's runs, when a call for `a` may start now.
     /// None is made while the door's `pr` reruns the head's failed jobs (Issue 2734): the approval
-    /// came after that call took its turn, and a list read now may not show its reruns.
+    /// came after that call took its turn, and a list read now may not show its reruns. Once it has
+    /// ended, GitHub's list alone says what became of its reruns, also when their outcome is not
+    /// known: a run still at its failed attempt is rerun for the approval, a request of its own. To
+    /// wait for the `pr` call's rerun instead would leave the approval waiting for good for one
+    /// that GitHub never got.
     fn read_runs_of(&mut self, a: &Approval) {
         if self.ready(a.id) && !super::gh::rerunning(&a.repo, &a.head) {
             let (gh, ep) = (self.gh.clone(), runs_ep(a));
