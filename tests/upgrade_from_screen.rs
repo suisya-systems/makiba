@@ -183,7 +183,24 @@ impl Case {
     fn upgrade(&self, args: &[&str]) -> Output {
         let mut all = vec!["upgrade"];
         all.extend(args);
-        self.screen(&all).output().unwrap()
+        let mut command = self
+            .screen(&all)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A hang watchdog, not a wait: the panic lets `Drop` print upgrade.log before the test
+        // runner ends the test (Issue 2716). What the command writes fits the pipes.
+        let until = Instant::now() + Duration::from_secs(120);
+        while command.try_wait().unwrap().is_none() {
+            if Instant::now() >= until {
+                let _ = command.kill();
+                let _ = command.wait();
+                panic!("upgrade {args:?} had not returned after 120 s");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        command.wait_with_output().unwrap()
     }
 
     /// A release of `version`, the latest too. `before` is run by every call of its file;
@@ -301,6 +318,14 @@ impl Case {
 
 impl Drop for Case {
     fn drop(&mut self) {
+        // A failed test says what the upgrade's run wrote (Issue 2716).
+        if std::thread::panicking() {
+            let log = self.p("state/makiba/upgrade.log");
+            match fs::read_to_string(&log) {
+                Ok(said) => eprintln!("{}:\n{said}", log.display()),
+                Err(e) => eprintln!("{}: {e}", log.display()),
+            }
+        }
         let _ = fs::remove_file(self.p("hold"));
         if let Some(pid) = self.pid().filter(|p| *p > 1) {
             unsafe { libc::kill(pid, libc::SIGTERM) };
