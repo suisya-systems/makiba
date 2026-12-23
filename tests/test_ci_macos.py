@@ -485,7 +485,8 @@ def test_the_suite_step_leaves_only_failed_tests_to_the_verdict(tmp_path, exits,
 def test_the_suite_step_fails_without_a_base(tmp_path):
     cargo(tmp_path, 0)
     r = run_step("Suite on the real base", tmp_path, SHARD="2/3")
-    assert r.returncode == 127 and ".makiba-base/bin/hc" in r.stderr, r.stdout + r.stderr
+    # The bash of macOS, 3.2, ends with 1 here and newer ones with 127.
+    assert r.returncode != 0 and ".makiba-base/bin/hc" in r.stderr, r.stdout + r.stderr
     assert not (tmp_path / "calls").exists()
 
 

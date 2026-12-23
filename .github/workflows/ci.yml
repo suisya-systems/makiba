@@ -1076,9 +1076,10 @@ jobs:
     # runner. A test that cannot pass on macOS yet is on docs/macos-left-out.txt; every other failure
     # turns this red. Not a required check. The three run at every push to main, and on a pull request
     # only where scope's step `macos` does not say skip, since macOS runners are short (#2339, #2383).
-    # One job took 44 to 61 minutes; split, about 20 by estimate. Not run at a test-commit head (its
-    # declared test fails there), nor on merge_group (a push to main has the same tree). A shard whose
-    # tests failed is green: run that shard again, not this job alone. tests/test_ci_macos.py.
+    # One job took 44 to 61 minutes; the first run split took 19 from its first macOS job to the end of
+    # this one (2026-12-23). Not run at a test-commit head (its declared test fails there), nor on
+    # merge_group (a push to main has the same tree). A shard whose tests failed is green: run that
+    # shard again, not this job alone. tests/test_ci_macos.py.
     needs: [scope, macos-shard, macos-py]
     if: ${{ !cancelled() && (github.event_name == 'push' || (github.event_name == 'pull_request' && needs.scope.outputs.test_commit != 'true' && needs.scope.outputs.macos != 'skip')) }}
     runs-on: ubuntu-latest
