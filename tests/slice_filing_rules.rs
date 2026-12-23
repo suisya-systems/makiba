@@ -70,7 +70,8 @@ fn the_issue_skill_rewrites_the_dependents_of_the_cut_issue() {
         &[
             "When the split is approved, before the first slice's test commit is pushed, every open Issue that depends on #N has its dependency line rewritten to the slices it needs, from the Cut section's map",
             "keep #N only where the first slice is enough",
-            "--paginate",
+            "list every open Issue",
+            "`mcp__makiba__issue`, `action` `list` with `depends_on`",
             "every dependency line (`Blocked by`, `Depends on`, `Requires`",
             "A dependent you cannot judge goes to the designer of #N as a question before the landing.",
         ],
