@@ -188,7 +188,10 @@ pub fn main(args: &[String]) -> ExitCode {
     if let Some(v) = crate::up::agent_variable() {
         return fail(
             ErrorKind::Denied,
-            format!("{v} is set: run `makiba down` from the person's login shell"),
+            crate::up::agent_refusal(
+                "makiba down",
+                format!("{v} is set: run `makiba down` from the person's login shell"),
+            ),
         );
     }
     let dir = crate::daemon::state_dir();
