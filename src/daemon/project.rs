@@ -551,6 +551,11 @@ fn finish(w: &StateWriter, job: &Job, r: std::result::Result<Value, DoorError>) 
                     }
                     None => String::new(),
                 };
+                let tell = if first {
+                    tell + &hosts_word(w, &job.slug, &v["groups"])?
+                } else {
+                    tell
+                };
                 w.ensure_project(&job.slug, None, Some(&origin_of(owner, name)))?;
                 w.conn().execute(
                     "UPDATE projects SET origin_url = ?2, default_branch = ?3 WHERE slug = ?1",
@@ -581,6 +586,50 @@ fn finish(w: &StateWriter, job: &Job, r: std::result::Result<Value, DoorError>) 
         };
         settle(w, job, &line, r.as_ref().err(), Some(&body))
     })
+}
+
+/// Issue 2745: what a first registration adds to the notice when the project has a tool group
+/// and none of the usual hosts of its packages is listed; empty otherwise. The groups are those
+/// the clone's files show (`shown`) and those of its `read_paths`, as a worker's launch reopens
+/// both. Nothing is listed here: only the person does that.
+fn hosts_word(w: &StateWriter, slug: &str, shown: &Value) -> Result<String> {
+    use crate::agents::tool_groups::{GROUPS, spelled, without_package_hosts};
+    let reads = reads_of(w.conn(), slug)?;
+    let groups: Vec<&str> = GROUPS
+        .iter()
+        .filter(|(g, entries)| {
+            shown.as_array().is_some_and(|a| a.iter().any(|s| s == g))
+                || entries.iter().any(|e| reads.contains(&spelled(e)))
+        })
+        .map(|(g, _)| *g)
+        .collect();
+    let mut list = hosts_of(w.conn(), slug)?;
+    let without = without_package_hosts(&groups, &list);
+    if without.is_empty() {
+        return Ok(String::new());
+    }
+    for h in without.iter().flat_map(|(_, hosts)| hosts.iter()) {
+        if !list.iter().any(|l| l == h) {
+            list.push(h.to_string());
+        }
+    }
+    let hosts: Vec<String> = without
+        .iter()
+        .map(|(g, hosts)| format!("{g}: {}", hosts.join(", ")))
+        .collect();
+    let lang = super::language::conversation_language(w.conn())?;
+    let words = crate::words::Words::new(lang.as_deref().unwrap_or("en"));
+    Ok(format!(
+        " No usual package host of its tool groups is listed. Tell the person once, in these words: {}",
+        words.fill(
+            "setup.no_hosts",
+            &[
+                ("slug", slug.to_string()),
+                ("hosts", hosts.join("; ")),
+                ("list", list.join(",")),
+            ],
+        )
+    ))
 }
 
 /// The command `done` or `failed` with its line, and the notice to the secretary.
@@ -1105,9 +1154,17 @@ fn fetch(
             &default_branch,
             cancel,
         ));
+    let files: Vec<&str> = entries
+        .iter()
+        .filter(|e| e["type"] == json!("blob"))
+        .filter_map(|e| e["path"].as_str())
+        .collect();
+    let groups: Vec<&str> = crate::agents::tool_groups::recognise(&files)
+        .into_keys()
+        .collect();
     Ok(json!({"slug": slug, "repo": repo, "action": action,
               "default_branch": default_branch, "head": head, "no_ci": no_ci,
-              "publish_only": publish_only}))
+              "publish_only": publish_only, "groups": groups}))
 }
 
 struct Git<'a> {

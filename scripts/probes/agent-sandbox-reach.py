@@ -587,8 +587,10 @@ class Probe:
                     self.decoy(self.extra[-1])
 
     def base_env(self):
+        # No child caches its bytecode: Apple's python3 does so under whatever HOME it is given.
         env = {"PATH": self.path, "HOME": self.home, "TMPDIR": str(self.work / "tmp"), "LC_ALL": "C",
-               "CLAUDE_CONFIG_DIR": str(self.work / "claude"), "TERM": "dumb"}
+               "CLAUDE_CONFIG_DIR": str(self.work / "claude"), "TERM": "dumb",
+               "PYTHONDONTWRITEBYTECODE": "1"}
         for name in ("USER", "LOGNAME", "SHELL"):
             if os.environ.get(name):
                 env[name] = os.environ[name]

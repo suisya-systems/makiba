@@ -100,6 +100,43 @@ pub fn paths_on(name: &str, macos: bool) -> Option<&'static [&'static str]> {
     GROUPS.iter().find(|(g, _)| *g == name).map(|(_, p)| *p)
 }
 
+/// The hosts the packages of the group `name` usually come from (Issue 2745). None for a group
+/// with no package host of its own (`pre-commit`, whose hooks come mostly from GitHub, never
+/// listed).
+pub fn package_hosts(name: &str) -> &'static [&'static str] {
+    match name {
+        "rust" => &["index.crates.io", "static.crates.io"],
+        "node" | "pnpm" | "bun" => &["registry.npmjs.org"],
+        "yarn" => &["registry.yarnpkg.com"],
+        "python" => &["pypi.org", "files.pythonhosted.org"],
+        "go" => &["proxy.golang.org", "sum.golang.org"],
+        "deno" => &["jsr.io", "deno.land", "registry.npmjs.org"],
+        _ => &[],
+    }
+}
+
+/// The groups of `shown` for which the list `listed` holds no usual package host, neither by its
+/// name nor by a `*.` entry over it, each with its hosts, in the order of [`GROUPS`]. `node` is
+/// left out beside a package manager of its own, whose host is where the packages come from.
+pub fn without_package_hosts(
+    shown: &[&str],
+    listed: &[String],
+) -> Vec<(&'static str, &'static [&'static str])> {
+    let manager = ["pnpm", "yarn", "bun"].iter().any(|g| shown.contains(g));
+    let serves = |host: &str| {
+        listed.iter().any(|l| match l.strip_prefix('*') {
+            Some(domain) => host.ends_with(domain),
+            None => l == host,
+        })
+    };
+    GROUPS
+        .iter()
+        .map(|(g, _)| (*g, package_hosts(g)))
+        .filter(|(g, _)| shown.contains(g) && !(manager && *g == "node"))
+        .filter(|(_, hosts)| !hosts.is_empty() && !hosts.iter().any(|h| serves(h)))
+        .collect()
+}
+
 /// A home-relative entry as a list spells it: `~/<entry>`.
 pub fn spelled(entry: &str) -> String {
     format!("~/{entry}")
