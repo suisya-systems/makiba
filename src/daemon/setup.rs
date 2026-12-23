@@ -14,7 +14,8 @@
 //!   no file shows (web fonts at build time) are questions for the person, never a host.
 //! - Issue 2747: `uv.lock`, `poetry.lock`, `Pipfile.lock` and requirements files, each in a strict
 //!   form ([`python`]), show at most that packages come from PyPI; the hosts are then those of
-//!   `tool_groups::package_hosts`, never one a file names. `pyproject.toml` is not read.
+//!   `tool_groups::package_hosts`, never one a file names. `pyproject.toml` is not read, only
+//!   searched for `tool.uv` beside or above a requirements file, which that stops.
 //! - Readiness (Issue 1438), read only: the default branch's rulesets and protection (the reader
 //!   of `required_checks`), the workflow files, `.github/acceptance-check` and the goal ledger,
 //!   each with what makiba does without it. A read that fails is a question, never "none";
@@ -804,11 +805,42 @@ fn read_github(
         .filter(|p| PYTHON_LOCKFILES.contains(&file_name(p)))
         .map(|p| folder(p))
         .collect();
-    let configs: Vec<&str> = files
+    let mut configs: Vec<&str> = files
         .iter()
         .copied()
         .filter(|p| PYTHON_CONFIGS.contains(&file_name(p)))
         .collect();
+    let requirements_file = |p: &str| {
+        let name = file_name(p);
+        name.starts_with("requirements") && name.ends_with(".txt")
+    };
+    let raw = |p: &str| {
+        let content = format!(
+            "repos/{repo}/contents/{}?ref={}",
+            path_part(p),
+            path_part(&branch)
+        );
+        api(&[
+            "api",
+            "--hostname",
+            "github.com",
+            "-H",
+            "Accept: application/vnd.github.raw",
+            &content,
+        ])
+    };
+    // uv takes its index from pyproject.toml too: one at or above a requirements file that holds
+    // `tool.uv`, or cannot be read, stops that file. The text is searched, not read as TOML.
+    for p in files.iter().filter(|p| file_name(p) == "pyproject.toml") {
+        let above = folder(p);
+        if files
+            .iter()
+            .any(|r| requirements_file(r) && r.starts_with(&above))
+            && raw(p).map_or(true, |t| t.contains("tool.uv"))
+        {
+            configs.push(p);
+        }
+    }
     for p in files {
         let name = file_name(p);
         let pp = shown(p);
@@ -837,7 +869,7 @@ fn read_github(
             }
             continue;
         }
-        let requirements = name.starts_with("requirements") && name.ends_with(".txt");
+        let requirements = requirements_file(p);
         if requirements && let Some(config) = configs.iter().find(|c| p.starts_with(&folder(c))) {
             hosts.ask_of(
                 &pp,
@@ -853,19 +885,7 @@ fn read_github(
         if !npm && !python && name != "Cargo.lock" {
             continue;
         }
-        let content = format!(
-            "repos/{repo}/contents/{}?ref={}",
-            path_part(p),
-            path_part(&branch)
-        );
-        let text = match api(&[
-            "api",
-            "--hostname",
-            "github.com",
-            "-H",
-            "Accept: application/vnd.github.raw",
-            &content,
-        ]) {
+        let text = match raw(p) {
             Ok(t) => t,
             Err(e) => {
                 hosts.ask_of(
