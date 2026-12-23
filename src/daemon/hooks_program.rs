@@ -21,7 +21,8 @@
 //! program would run the commands with their connection to `launchd`, so only a link to `makibad`'s
 //! own program is right.
 
-use crate::agents::{self, agent_shell, can_run};
+use crate::agents::agent_shell::{self, AgentShell};
+use crate::agents::{self, can_run};
 use crate::db::writer::NewEvent;
 use crate::db::{Result, StateWriter};
 use crate::spec::AGENT_SECRETARY;
@@ -88,19 +89,31 @@ impl HooksProgram {
         self
     }
 
-    /// The pass over this organization's agents' shell; `None` where agents have none. A link an
-    /// earlier `makibad` did not make yet, or made to another file, is put right here with no
-    /// anomaly: nothing was seen to fail.
+    /// The pass over the agents' shell `shell`.
+    pub fn of_shell(shell: &AgentShell) -> HooksProgram {
+        let own = shell.own().map(Path::to_path_buf);
+        HooksProgram::new(shell.link().to_path_buf(), own, WAIT).of_agent_shell()
+    }
+
+    /// The pass over this organization's agents' shell; `None` where agents have none.
     pub fn of_this_agent_shell(w: &StateWriter) -> Option<HooksProgram> {
-        if !cfg!(target_os = "macos") {
-            return None;
+        Some(HooksProgram::of_shell(&AgentShell::here()?).at_start(w))
+    }
+
+    /// At `makibad`'s start: a link that is not there at all is made with no anomaly, for an
+    /// earlier `makibad` may never have made it, and nothing runs through a name that is missing.
+    /// Whatever else is there is left to the pass, which writes it down: commands may have run
+    /// through it with their connection to `launchd`.
+    pub fn at_start(self, w: &StateWriter) -> HooksProgram {
+        let gone = std::fs::symlink_metadata(&self.entry)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if gone && runs_for_an_agent(w).unwrap_or(false) && self.put_back().is_ok() {
+            eprintln!(
+                "makibad: {} was not there and is made",
+                self.entry.display()
+            );
         }
-        let own = super::exe::started_path().map(Path::to_path_buf);
-        let pass = HooksProgram::new(agent_shell::link(), own, WAIT).of_agent_shell();
-        if !pass.right() && runs_for_an_agent(w).unwrap_or(false) {
-            let _ = pass.put_back();
-        }
-        Some(pass)
+        self
     }
 
     /// Whether what is at the entry is what the agents need there.
@@ -302,8 +315,10 @@ fn write(w: &StateWriter, entry: &Path, shell: bool, o: &Owed) -> Result<()> {
     let body = match &o.what {
         What::PutBack if shell => format!(
             "Anomaly {RULE}, over: {entry}, {program}, was gone or led elsewhere, seen at {since}. \
-             makibad has put it back. Tool calls refused meanwhile, with an error that names that \
-             path, can be made again; nobody has to do anything else."
+             makibad has put it back. Where it was gone, the agents' commands were refused, with an \
+             error that names that path: they can be made again. Where it led to another program, \
+             commands may have run with the connection to launchd that makiba takes from them: \
+             tell the person."
         ),
         What::Raised(why) if shell => format!(
             "Anomaly {RULE}: {entry}, {program}, has not been makiba's own since {since}. Where \

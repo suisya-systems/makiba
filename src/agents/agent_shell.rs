@@ -238,6 +238,11 @@ impl AgentShell {
         &self.link
     }
 
+    /// `makibad`'s own program, which the link leads to when it is right.
+    pub fn own(&self) -> Option<&Path> {
+        self.own.as_deref()
+    }
+
     /// Make the link lead to makibad's own program and the settings file at `path` name it, or say
     /// why the launch cannot go on.
     pub fn ready(&self, path: &Path) -> Result<(), String> {

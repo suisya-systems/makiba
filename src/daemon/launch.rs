@@ -758,6 +758,12 @@ impl Launch {
         if let Some(shell) = self.agent_shell(&*agent) {
             let settings =
                 settings_file(&self.settings, row.task.as_deref(), &row.role, &row.spawn);
+            // A wrong link that agents alive now have used is written down before it is put right.
+            if let Err(e) = super::hooks_program::HooksProgram::of_shell(shell)
+                .look(w, std::time::Instant::now())
+            {
+                return Outcome::Down(e.to_string());
+            }
             if let Err(why) = shell.ready(&settings) {
                 return Outcome::Down(format!(
                     "the agent's commands cannot be started without a connection to launchd: {why}"
