@@ -1130,12 +1130,16 @@ impl Prepare {
         } else {
             None
         };
-        let settings_file = super::launch::settings_file(
+        let placed = super::launch::settings_file(
             &self.places.settings,
             l.task.as_deref(),
             &l.role,
             &l.spawn,
         );
+        // Issue 2548: every step below writes the draft; the run's earlier worker, whose terminal
+        // ends only when the launch starts, goes on reading the file it was started with.
+        let draft = agents::SettingsDraft::of(&placed).map_err(|e| e.to_string())?;
+        let settings_file = draft.file().to_path_buf();
         agent
             .write_task_settings(&settings_file, &settings)
             .map_err(|e| e.to_string())?;
@@ -1240,6 +1244,12 @@ impl Prepare {
                 &settings_file,
             )?;
         }
+        // What the launch step adds to every agent (Issues 1999, 2509), so that the file put in
+        // place lacks no read deny; that step adds them again, for a launch an older makibad
+        // prepared.
+        agents::deny_private_places(&settings_file).map_err(|e| e.to_string())?;
+        agents::deny_door_files(&settings_file, &agents::doors_dir(&placed))
+            .map_err(|e| e.to_string())?;
         // Issue 2663: every launch of a program with a limit, whether or not it uses a short root,
         // is closed to what others keep there, and its finished lists are read back.
         if let Some((_, roots)) = &short {
@@ -1249,6 +1259,7 @@ impl Prepare {
                 .ok_or("no home folder is known: the launch's lists are read with it")?;
             check_short_tmp(&settings_file, &home, &tmp, roots)?;
         }
+        draft.place().map_err(|e| e.to_string())?;
         super::crash::hold("settings_ready");
         let n = w
             .write(|| {
