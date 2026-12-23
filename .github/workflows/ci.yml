@@ -277,6 +277,13 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: ubuntu-latest
+    # A shard links every test program and filled the runner's disk (Issue 2705). The programs are
+    # linked without debug tables, most of their size (a panic still names its file and line, a
+    # backtrace only its functions), and cargo keeps no incremental files, which no later build here
+    # reads. The builds that tests start inherit both. The dependencies in the cache stay valid.
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_STRIP: debuginfo
     steps:
       - uses: actions/checkout@v4
         with:
@@ -303,6 +310,8 @@ jobs:
       - name: Install the pinned cargo-nextest
         # Version and SHA-256 are pinned in the script; nothing is installed unless the digest matches.
         run: bash scripts/install-nextest.sh "$HOME/.cargo"
+      - name: Free disk space before the build
+        run: df -h
       - name: Suite
         # rustup installs the toolchain of rust-toolchain.toml on the first cargo call. nextest runs
         # each test in a process of its own across all binaries (#642), with the `ci` profile of
@@ -322,6 +331,10 @@ jobs:
           cargo nextest list --locked --profile ci --partition "$PARTITION" --message-format json > "$dir/list.json"
           echo "$PARTITION" > "$dir/shard"
           exit "$status"
+      - name: Free disk space after the suite
+        # Also after a failed suite: the next approach to the limit is seen here (Issue 2705).
+        if: always()
+        run: df -h
       - name: Doctests
         # nextest runs no doctests, so `cargo test --doc` runs them, in the first shard only.
         env:
@@ -499,6 +512,10 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: ubuntu-latest
+    # As in tests-shard: what is built must leave room on the runner's disk (Issue 2705).
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_STRIP: debuginfo
     steps:
       - uses: actions/checkout@v4
         with:
@@ -519,6 +536,8 @@ jobs:
       - name: Install the pinned cargo-nextest
         # Version and SHA-256 are pinned in the script; nothing is installed unless the digest matches.
         run: bash scripts/install-nextest.sh "$HOME/.cargo"
+      - name: Free disk space before the build
+        run: df -h
       - name: Suite on the real base
         # This shard's slice of the suite; that the real base ran is judged by `real-base` from the
         # reports. The files of an earlier run (target/ is cached) are removed first.
@@ -535,6 +554,10 @@ jobs:
           cargo nextest list --locked --profile ci --partition "$PARTITION" --message-format json > "$dir/list.json"
           echo "$PARTITION" > "$dir/shard"
           exit "$status"
+      - name: Free disk space after the suite
+        # As in tests-shard, also after a failed suite.
+        if: always()
+        run: df -h
       - name: Doctests
         # nextest runs no doctests, so `cargo test --doc` runs them, in the first shard only.
         env:
@@ -685,6 +708,10 @@ jobs:
     runs-on: macos-15
     # A bound on a hang, not a measure of the suite.
     timeout-minutes: 90
+    # No incremental files, as in tests-shard: 12 GiB were left after the suite (Issue 2705). The
+    # suite's step prints the free space, also when tests failed.
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -732,6 +759,9 @@ jobs:
             echo "$name: $own"
             case "$real/" in "$own"/*) echo "the tests' TMPDIR lies in $name"; exit 1 ;; esac
           done
+      - name: Free disk space before the build
+        if: ${{ !cancelled() }}
+        run: df -h .
       - name: Clippy
         if: ${{ !cancelled() }}
         run: cargo clippy --locked --all-targets -- -D warnings
