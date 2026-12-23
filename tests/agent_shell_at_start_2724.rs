@@ -99,10 +99,11 @@ fn a_launch_that_puts_the_link_right_says_it_while_another_agent_is_alive() {
     symlink(&s.other, &s.link).unwrap();
     let root = s.link.parent().unwrap();
     std::fs::create_dir_all(root.join("settings")).unwrap();
-    let spawn = add_launch(&s.w, Role::Secretary, root, "b", None, "claude_code").unwrap();
+    // Not the secretary: its launch writes its skills into the share folder of whoever runs this.
+    let spawn = add_launch(&s.w, Role::Curator, root, "b", None, "claude_code").unwrap();
     let ready = "UPDATE run_launch SET stage = 'settings_ready' WHERE spawn_id = ?1";
     s.w.conn().execute(ready, [&spawn]).unwrap();
-    let file = root.join(format!("settings/secretary-{spawn}.json"));
+    let file = root.join(format!("settings/curator-{spawn}.json"));
     std::fs::write(file, "{}").unwrap();
     let shell = AgentShell::of(s.link.clone(), Some(s.own.clone()), root.join("managed"));
     let launch = Launch::new(root, "127.0.0.1:1".into())
