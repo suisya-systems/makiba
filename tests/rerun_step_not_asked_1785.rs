@@ -41,15 +41,35 @@ fn folder_files(root: &Path, file: &str) -> Vec<PathBuf> {
     out
 }
 
-/// A line that names the step: `rerun` beside the `pr` tool or its `state`.
+/// The one call an agent is told to make (Issue 2734): by it makibad reruns the failed jobs.
+const RERUNS: &str = "mcp__makiba__pr with `state` `rerun` and `failed_jobs` true";
+
+/// A line that names the step: `rerun` beside the `pr` tool or its `state`, anywhere but in
+/// `RERUNS`.
 fn names_the_step(line: &str) -> bool {
-    let l = line.to_lowercase();
+    let l = line.to_lowercase().replace(RERUNS, "");
     l.contains("rerun")
         && (l.contains("mcp__makiba__pr")
             || l.contains("`state` `rerun`")
             || l.contains("state rerun")
             || l.contains("record the rerun")
             || l.contains("makiba pr rerun"))
+}
+
+#[test]
+fn only_the_call_that_reruns_the_failed_jobs_is_let_through() {
+    let call = format!("To rerun a flaky job, call {RERUNS}.");
+    assert!(!names_the_step(&call));
+    for line in [
+        "After the rerun, call mcp__makiba__pr with `state` `rerun`.",
+        "To rerun, call mcp__makiba__pr with `state` `rerun` and `failed_jobs` false.",
+        "To rerun, call mcp__makiba__pr with `state` `rerun` and `failed_jobs`.",
+        "`failed_jobs` true reruns; without it, `state` `rerun` records one.",
+        &format!("{call} Then record the rerun."),
+        &format!("{call} Or give `state` `rerun` alone."),
+    ] {
+        assert!(names_the_step(line), "{line}");
+    }
 }
 
 #[test]
