@@ -37,6 +37,15 @@ filter = "binary(approval_mode_pinned_targets)"
 platform = 'cfg(target_os = "macos")'
 slow-timeout = { period = "60s", terminate-after = 10 }
 
+# A test of agent_sandbox_reach_2532 runs the sandbox probe four times. On the macOS CI runner
+# (macos-15) it passed in as much as 292.8 s and was ended at 300 s in another run, so on macOS this
+# binary gets 600 s too (Issue 2752). In the one run seen since the job was split (Issue 2728) it took
+# 174.5 s. Intel was not measured. Linux keeps 300 s.
+[[profile.default.overrides]]
+filter = "binary(agent_sandbox_reach_2532)"
+platform = 'cfg(target_os = "macos")'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 # A worker's local run (Issue 945, docs/design/test-transports.md section 4.1): the tests whose
 # subject is the Unix socket live in modules named `unix_socket` and run in CI only, since a
 # worker's sandbox refuses `socket(AF_UNIX)`: `cargo nextest run --profile worker --test <t>`.
@@ -60,7 +69,7 @@ path = "junit.xml"
 filter = "binary(build_skills_path)"
 threads-required = 4
 
-# The macos job runs this profile (Issues 2584 and 2598; see the default profile's overrides).
+# The macos job runs this profile (Issues 2584, 2598 and 2752; see the default profile's overrides).
 [[profile.ci.overrides]]
 filter = "binary(build_skills_path)"
 platform = 'cfg(target_os = "macos")'
@@ -68,5 +77,10 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 
 [[profile.ci.overrides]]
 filter = "binary(approval_mode_pinned_targets)"
+platform = 'cfg(target_os = "macos")'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[[profile.ci.overrides]]
+filter = "binary(agent_sandbox_reach_2532)"
 platform = 'cfg(target_os = "macos")'
 slow-timeout = { period = "60s", terminate-after = 10 }
