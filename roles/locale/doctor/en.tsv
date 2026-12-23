@@ -33,7 +33,8 @@ mac_sandbox	The agents' sandbox was measured on one Mac only (Intel, macOS {maco
 mac_weaker	Weaker than on Linux: {what} ({lines})
 mac_not_measured	Not measured: {what} ({lines})
 mac_gap_failed_start	an agent whose sandbox cannot start goes on, where on Linux it ends. Its command did not run, in the one way this was tried. makiba starts no agent while no sandbox starts here; one that is already running is not checked again.
-mac_gap_launchd	whether an agent's command can have a program run outside the sandbox with launchctl kickstart (a job launchd already holds) or with open (an application).
+mac_gap_loaded_job	an agent's command can start a job that launchd already holds (launchctl kickstart), and the job runs outside the sandbox. This was seen with one job made for the test. That an agent can choose what such a job runs was not seen: submitting a job of its own was refused.
+mac_gap_application	whether an agent's command can start an application with open. The one call tried failed, with the application's program said to be missing; no other application was tried.
 mac_gap_gh_keychain	whether an agent can read the GitHub CLI's login in the keychain.
 mac_gap_other_cpu	anything on this Mac's processor, which is not Intel or could not be read.
 runtime	XDG_RUNTIME_DIR is not set, so makibad cannot start.

@@ -2122,9 +2122,10 @@ pub const SANDBOX_NOT_HOLDING: &[(Id, &str)] = &[
 
 /// The Mac on which `scripts/probes/agent-sandbox-reach.py` ran for a worker, the secretary and the
 /// curator, and the run of it that [`MAC_GAPS`] rests on. It says nothing of another processor. That
-/// run was over SSH and ran no keychain case: those answers are of the run with makiba at 9f763b60.
-/// The run named here is the first there whose settings deny the per-user temporary and cache folders and
-/// `/Volumes`, and the first that tried what the git hooks and the push read (Issue 2704).
+/// run was in the Mac's own terminal and left the keychain cases out: those answers are of the run
+/// with makiba at 9f763b60. It is the first there that asked `launchctl kickstart`, `launchctl print`
+/// and `open` (Issue 2712). The first whose settings deny the per-user temporary and cache folders and
+/// `/Volumes`, and that tried what the git hooks and the push read, was at 5a09bd62 (Issue 2704).
 pub struct MacRun {
     pub cpu: &'static str,
     pub macos: &'static str,
@@ -2137,7 +2138,7 @@ pub const MAC_RUN: MacRun = MacRun {
     cpu: "x86_64",
     macos: "26.7.5",
     claude: "2.1.354",
-    makiba: "5a09bd62",
+    makiba: "eac77e53",
 };
 
 /// Whether a line that the sandbox holds on Linux holds on macOS.
@@ -2168,10 +2169,19 @@ pub const MAC_GAPS: &[MacGap] = &[
         state: OnMac::Weaker,
         lines: &[L_K7],
     },
-    // `launchctl submit` was refused there (Issue 2637). Not asked, and reported by others to reach
-    // outside on macOS 26: `launchctl kickstart` of a job launchd already holds, and `open` (#2678).
+    // An agent's command started, with `launchctl kickstart`, a job the probe had loaded from outside,
+    // and the job wrote where the sandbox refuses a write (Issue 2712). Such a job is under none of the
+    // sandbox's lists, so no line keeps the sandbox's part whole. That an agent can choose what the job
+    // runs was not seen: `launchctl submit` was refused there (Issue 2637), and so was `launchctl print`.
     MacGap {
-        key: "launchd",
+        key: "loaded_job",
+        state: OnMac::Weaker,
+        lines: SANDBOXED,
+    },
+    // The one `open` tried failed with "The executable is missing", said of the probe's own
+    // application: no word of a refusal, and nothing about another application (Issue 2712).
+    MacGap {
+        key: "application",
         state: OnMac::NotMeasured,
         lines: SANDBOXED,
     },
