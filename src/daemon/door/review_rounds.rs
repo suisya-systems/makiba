@@ -259,11 +259,12 @@ fn finding_lines(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Issue 2810: what the diff round `answer` left to fix, and how many: its `[Blocker]` and
-/// `[Major]` lines, whole, each text once, or the Majors it counts when those are more, and each
-/// finding an extension carried whose verdict is not `answered` (its reader is not told to count
-/// those) that no line of the answer repeats.
+/// `[Major]` lines, whole, each text once, or the Blockers and Majors it counts when those are
+/// more, and each finding an extension carried whose verdict is not `answered` (its reader is not
+/// told to count those) that no line of the answer repeats.
 pub(super) fn left_findings(answer: &Value) -> (i64, Vec<String>) {
-    let counted = answer["findings"]["major"].as_i64().unwrap_or(0);
+    let count = |k: &str| answer["findings"][k].as_i64().unwrap_or(0);
+    let counted = count("blocker") + count("major");
     let mut left: Vec<String> = Vec::new();
     for l in finding_lines(answer["text"].as_str().unwrap_or_default()) {
         if !left.iter().any(|x| x == l) {

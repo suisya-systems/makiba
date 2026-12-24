@@ -1081,10 +1081,7 @@ fn what_next(c: &Connection, d: &Due, review: Option<&Value>) -> Result<String> 
             a.entry, a.task
         ));
     }
-    if super::serial::push_held(c, &d.task)?
-        || super::auto_merge::waiting(c, of.0, of.1, of.2, None)?.is_none()
-            && super::auto_merge::failed_waiting(c, of.0, of.1, of.2)?.is_none()
-    {
+    if super::serial::push_held(c, &d.task)? || !super::auto_merge::will_ask(c, of.0, of.1, of.2)? {
         return Ok(format!(
             "{settle} does not ask for its merge now (a hold, a push or an update of it stands, or \
              a merge request for this head was made already)."

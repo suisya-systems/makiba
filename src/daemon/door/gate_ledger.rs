@@ -1393,10 +1393,11 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
         _ => "not-established",
     });
     // Issue 2810: what the round left to fix, for the warning the person approves; `review` is the
-    // round's own record, so that the approval holds for no other round.
-    if r["state"] == json!("passed") {
+    // round's own record, so that the approval holds for no other round. Blockers alone are the
+    // state `blockers`, with its own warning; with more beside them, all are listed.
+    if l["verdict"] == json!("passed") {
         let (n, lines) = left_findings(l);
-        if n > 0 {
+        if n > l["findings"]["blocker"].as_i64().unwrap_or(0) {
             r["left"] = json!({"n": n, "findings": lines, "review": id});
         }
     }
