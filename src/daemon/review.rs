@@ -555,8 +555,9 @@ impl Form {
     }
 
     /// Whether what a judged run printed is kept from every agent. It is where a declared test may
-    /// read the person's other processes: the rule that refuses it was seen to on one Mac only
-    /// (`docs/threat-model.md`), and what the test printed could carry their secrets out.
+    /// read the person's other processes: the rules that refuse it their arguments and environment
+    /// were seen to on one Mac only, and their signing names are not refused (Issue 2801,
+    /// `docs/threat-model.md`). What the test printed could carry them out.
     pub(super) fn withholds_output(self) -> bool {
         self == Form::Seatbelt
     }
@@ -3287,14 +3288,22 @@ pub mod seatbelt {
     /// The rules of every round, in parts: those of the profile a real Claude reader worked in. A
     /// local judgement (`judge_profile`) has `PROCESS`, `DEVICES` and `SYSCTL` of them.
     ///
-    /// The last rule of `PROCESS` keeps the arguments and environment of the person's other
-    /// processes from a reader (Issue 2634) and from a declared test (Issue 2655). Seen for both on
-    /// one Mac (Intel i9-9880H, macOS 26.7.5), not on Apple silicon: a program in the profile was
-    /// refused them and still shown the sandbox's own processes. Not `(target others)`: there that
-    /// showed it every process of its own process group.
+    /// The last rule of `PROCESS`, together with the short list of `SYSCTL`, keeps the arguments and
+    /// environment of the person's other processes from a reader (Issue 2634) and from a declared
+    /// test (Issue 2655). Seen for both on an Intel Mac (macOS 26.7.5), not on Apple silicon: a
+    /// program in the profile was refused them and still shown the sandbox's own processes. Not
+    /// `(target others)`: there that showed it every process of its own process group. It does not
+    /// cover the signing name of a process, its group or its session: a declared test reads those
+    /// of any process there (Issue 2801); of a reader it is not measured.
     const PROCESS: &str = r#"(allow process-exec) (allow process-fork)
 (allow signal (target same-sandbox)) (allow process-info* (target same-sandbox)) (deny process-info*)
 "#;
+
+    /// A local judgement's alone, beside `PROCESS` (Issue 2800): the list of process numbers, in
+    /// which a declared test finds a process it started. The one call can be asked by user, parent,
+    /// terminal or group, so it tells those of each number too. Seen on an Intel Mac (macOS
+    /// 26.7.5): with it nothing else was told of a process outside that was not told without it.
+    const JUDGE_PROCESS: &str = "(allow process-info-listpids)\n";
 
     const DEVICES: &str = r#"(allow file-read* (subpath "/dev/fd") (literal "/") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom"))
 (allow file-write* (literal "/dev/null"))
@@ -3311,9 +3320,10 @@ pub mod seatbelt {
 "#;
 
     /// The sysctl names are there so that a reader is given no more of the machine than it was
-    /// measured with. They do NOT keep the arguments and environment of the person's other
-    /// processes from it: no sysctl rule did (`docs/threat-model.md`); the last rule of
-    /// `PROCESS` does.
+    /// measured with. They and the last rule of `PROCESS` keep the arguments and environment of the
+    /// person's other processes from it only together (`docs/threat-model.md`): without that rule no
+    /// sysctl rule did, and with every sysctl allowed that rule did not (seen in the profile of a
+    /// local judgement, Issue 2800). So a wider rule here opens them again.
     const SYSCTL: &str = r#"(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "machdep.") (sysctl-name-prefix "kern.os") (sysctl-name "kern.version") (sysctl-name "kern.hostname") (sysctl-name "kern.argmax") (sysctl-name "kern.maxproc") (sysctl-name "kern.maxfiles") (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.ngroups") (sysctl-name "kern.boottime") (sysctl-name "kern.usrstack64") (sysctl-name "kern.secure_kernel") (sysctl-name "kern.iossupportversion") (sysctl-name "kern.willshutdown") (sysctl-name "vm.loadavg") (sysctl-name "sysctl.proc_cputype"))
 "#;
 
@@ -3587,8 +3597,9 @@ pub mod seatbelt {
 
     /// The profile of a local judgement of declared tests (Issue 2533): `profile`'s rules less every
     /// way to the network, for several `programs`, with the `system` folders of `toolchains` beside
-    /// `SYSTEM`. A Unix socket is the run's own only in `scratch`: that rule rests on documentation,
-    /// not on a run on a Mac.
+    /// `SYSTEM` and the list of process numbers (`JUDGE_PROCESS`), which no reader has. A Unix
+    /// socket is the run's own only in `scratch`: that rule rests on documentation, not on a run on
+    /// a Mac.
     pub fn judge_profile(
         programs: &[PathBuf],
         system: &[&Path],
@@ -3596,7 +3607,7 @@ pub mod seatbelt {
         scratch: &Path,
         mounts: &[Mount],
     ) -> Result<String, String> {
-        let mut fixed = start() + PROCESS + DEVICES + JUDGE_SERVICES + SYSCTL;
+        let mut fixed = start() + PROCESS + JUDGE_PROCESS + DEVICES + JUDGE_SERVICES + SYSCTL;
         // Issue 2659: Apple's python3 asks for its own real path, and does not start where a folder
         // on that way may not be looked at. Seen on one Mac (Intel i9-9880H, macOS 26.7.5).
         above(Path::new(COMMAND_LINE_TOOLS), &mut fixed)?;
