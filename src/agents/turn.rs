@@ -19,6 +19,8 @@
 //!   place. This holds against habit, not against intent.
 //! - A process that is stopped (SIGSTOP), or what is left of a build whose first process was killed
 //!   and then hangs, keeps its place until it is ended.
+//! - Where this program or the command alone is killed with SIGKILL, a process of the build that
+//!   closed the descriptor it inherited, as Python's `subprocess` does, runs on without a place.
 //! - A process that left the command's process group and does not end with it may run on without a
 //!   place after the command's time is up. The other choice, to leave the place to whoever still has
 //!   the lock, would let a daemon that a build started take it for good.
@@ -481,8 +483,8 @@ fn run(mut command: Command, real: &Path, place: Option<File>, times: &Times) ->
     };
     let group = child.id() as i32;
     watch(child, tell);
-    let (status, signalled) = match keep(&told, group, times) {
-        Kept::Ended { status, signalled } => (status, signalled),
+    let status = match keep(&told, group, times) {
+        Kept::Ended(status) => status,
         Kept::TimedOut => {
             free(place);
             return ExitCode::from(TIMED_OUT);
@@ -492,11 +494,7 @@ fn run(mut command: Command, real: &Path, place: Option<File>, times: &Times) ->
         Ok(status) => match status.code() {
             Some(code) => {
                 // Also from a process the command left behind on purpose, which has the lock too.
-                // One that was asked to end may leave a build behind that was not done: while its
-                // group is there, the place is that build's until the last process ends.
-                if !(signalled && send(group, 0)) {
-                    free(place);
-                }
+                free(place);
                 ExitCode::from(code as u8)
             }
             // Its compilers and tests may go on: the place is theirs until the last one ends.
@@ -523,11 +521,8 @@ fn free(place: Option<File>) {
 }
 
 enum Kept {
-    Ended {
-        status: io::Result<ExitStatus>,
-        /// A signal was passed on to it before.
-        signalled: bool,
-    },
+    /// It ended, and where a signal was passed on to it before, so did its whole group.
+    Ended(io::Result<ExitStatus>),
     /// Its time was up, and no process of its group is left.
     TimedOut,
 }
@@ -537,18 +532,36 @@ enum Kept {
 fn keep(told: &Receiver<Told>, group: i32, times: &Times) -> Kept {
     let end = Instant::now() + times.end;
     let mut signalled = false;
+    // The end of a command that was asked to end, whose group may still be there: what it leaves is
+    // a build that was not done, and may have closed the descriptor it inherited.
+    let mut ended: Option<(io::Result<ExitStatus>, Instant)> = None;
+    let mut spoke = false;
     loop {
-        let status = match told.recv_timeout(end.saturating_duration_since(Instant::now())) {
-            Ok(Told::Ended(status)) => status,
+        let mut wait = end.saturating_duration_since(Instant::now());
+        if let Some((status, since)) = ended.take() {
+            if !send(group, 0) {
+                return Kept::Ended(status);
+            }
+            if !spoke && since.elapsed() >= times.say {
+                say("the command has ended; its place stays taken until what it started has too.");
+                spoke = true;
+            }
+            ended = Some((status, since));
+            wait = wait.min(Duration::from_millis(50));
+        }
+        match told.recv_timeout(wait) {
+            Ok(Told::Ended(status)) if signalled => ended = Some((status, Instant::now())),
+            Ok(Told::Ended(status)) => return Kept::Ended(status),
             Ok(Told::Signal(signal)) => {
                 send(group, signal);
                 signalled = true;
-                continue;
             }
+            Err(RecvTimeoutError::Timeout) if Instant::now() < end => {}
             Err(RecvTimeoutError::Timeout) => break,
-            Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("nobody watches it")),
-        };
-        return Kept::Ended { status, signalled };
+            Err(RecvTimeoutError::Disconnected) => {
+                return Kept::Ended(Err(io::Error::other("nobody watches it")));
+            }
+        }
     }
     say(&format!(
         "this command held its place for {}, the longest it may; it is ended now.",
@@ -722,10 +735,11 @@ impl Turn {
             .filter(|d| !d.contains([':', '\n']))
             .ok_or_else(|| format!("{} cannot be an entry of PATH", self.dir.display()))?;
         let quoted = format!("'{}'", dir.replace('\'', r"'\''"));
-        let minutes = self
-            .minutes
-            .map(|m| format!("  export {MINUTES_ENV}={m}\n"))
-            .unwrap_or_default();
+        // Always written, so that no value the terminal inherited from the base is taken for it.
+        let minutes = format!(
+            "  export {MINUTES_ENV}={}\n",
+            self.minutes.unwrap_or(MINUTES)
+        );
         Ok(format!(
             "# Written by makibad (makiba#2793): a worker's heavy builds and tests take turns.\n\
              if [ -z \"${{{HELD_ENV}:-}}\" ]; then\n\
