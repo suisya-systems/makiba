@@ -852,7 +852,7 @@ impl Case {
         let w = StateWriter::open(&self.db).unwrap();
         let answer = json!({"verdict": "passed", "kind": "diff", "reader": "codex", "round": 1,
                             "allowed": 3, "head": head,
-                            "findings": {"blocker": 0, "major": 1, "minor": 0}, "reason": null});
+                            "findings": {"blocker": 0, "major": 0, "minor": 0}, "reason": null});
         w.conn()
             .execute(
                 "INSERT INTO commands (actor, verb, status, result_json)
