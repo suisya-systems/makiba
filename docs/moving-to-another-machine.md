@@ -1,6 +1,6 @@
 # Moving makiba to another machine
 
-This page takes your organization from one machine to another, with its history: what `makiba metrics`, `makiba holder-cost` and `makiba status` count on the old machine they count on the new one, and the work you do there adds to it. Linux to Linux and Linux to macOS take the same steps. No step was tried on a Mac yet: what this page says of macOS comes from reading the code and the documents, not from a run.
+This page takes your organization from one machine to another, with its history: what `makiba metrics`, `makiba holder-cost` and `makiba status` count on the old machine they count on the new one, and the work you do there adds to it. Linux to Linux and Linux to macOS take the same steps. The move was made from Linux (WSL2) to an Intel Mac, both on v0.8.1, with the steps of this page put into scripts: the counts and all three comparisons were the same on both machines. It was not tried on Apple silicon.
 
 The history is one file, `state.db`. `makiba move out` makes a copy of it that is ready to be used elsewhere, and `makiba move in` puts that copy in place. The rest is copied by hand or made anew, as below. No key is copied by makiba, and none needs to be.
 
@@ -35,7 +35,9 @@ You can try the move and go on with the old machine. A trial is steps 2 to 4, wi
 
 The old machine is stopped from `makiba down` in step 3: in a trial, until you run `makiba up` there again, which you can do as soon as the files are copied and deleted there; in a real move, for good, and nothing works until the new one is up.
 
-No stop time is promised. In a rehearsal on Linux with a made-up ledger of 578 MB, `move out` took 7 s, `move in` 4 s and `holder-cost` 85 s. `makiba down`, `makiba up` and the copy between machines were not timed, and nothing was timed on a Mac.
+No stop time is promised. In a rehearsal on Linux with a made-up ledger of 578 MB, `move out` took 7 s, `move in` 4 s and `holder-cost` 85 s. The rehearsal did not time `makiba down`, `makiba up` or the copy between machines.
+
+In the real move, from Linux to an Intel Mac, with a ledger of 575 MB, 37 s passed from the stop on the old machine to the end of the copying (`move out` about 5 s, the copy about 18 s), and 19 s on the new machine from the start of the move in to `makiba up`. These were measured once and are not promised.
 
 Count on the disk for about twice the ledger on each machine: on the old one the ledger and `moved.db`, on the new one `moved.db` and the `state.db` made from it. `ls -lh ~/.local/state/makiba/state.db*` shows the ledger's size.
 
@@ -49,7 +51,7 @@ Count on the disk for about twice the ledger on each machine: on the old one the
    MAKIBA_STATE_DIR="$HOME/makiba-scratch" makiba approval-key --make
    ```
 
-   It prints the key's public line for `.github/acceptance-approvers`. Land that line through the old machine, **beside** the old one, in each such repository. Then remove the scratch folder. The old line goes once the old machine is no longer used. That two lines work side by side is read from the checker and was not tried.
+   It prints the key's public line for `.github/acceptance-approvers`. Land that line through the old machine, **beside** the old one, in each such repository. Then remove the scratch folder. The old line goes once the old machine is no longer used. Two lines side by side were tried with throwaway keys: a signature of each key was accepted, and one of a third key was refused.
 
 ## 2. Finish what is open on the old machine
 
@@ -128,6 +130,8 @@ NEW=user@new-machine
 scp "$HOME/makiba-move/moved.db" "$NEW:makiba-move/"
 scp "$HOME/makiba-move/metrics.txt" "$HOME/makiba-move/holder-cost.txt" "$HOME/makiba-move/usage.txt" "$NEW:makiba-move/old/"
 ```
+
+From WSL, `scp` can be very slow: in a trial it ran at about 0.5 MB/s straight from WSL, while the `scp` of Windows was fast.
 
 Copy the folders of the table above the same way (not in a trial).
 
@@ -208,6 +212,8 @@ Then resume your ranges (`makiba range resume <id>`). The trial ends here.
 4. Run `makiba up`.
 5. For each project, clone it again: `makiba project <slug> <OWNER/NAME>`.
 6. Look at the settings `move out` named (`makiba config get <key>`, with `--project <slug>` where it names a project). `notify_command` is a program on the old machine: until you set it again, each call to you fails, and says so. A read path or a generator that is not there is left out of a launch.
+
+   A project's `read_paths` is not set by hand: `makiba config set read_paths` is refused, since makibad alone writes it, and no command takes an entry out. An entry of the old machine can stay. A launch leaves out a listed path that is not there, and a worker's launch opens the tool folders that the files of its repository call for (`Cargo.toml` opens the Rust ones), whether or not the list names them. A listed path that is there on the new machine, or appears there later, is opened to that project's workers at a launch. makibad leaves out some names and places that can hold a credential, but it does not search the folders it opens whole, so look at what the listed folders hold before you give the project work or resume its range: `makiba config get read_paths --project <slug>` shows the list. `move out` names the setting only when an entry is an absolute path.
 7. If `max_concurrent_workers` was set for the old machine, set what this one can carry.
 8. If your projects fetch their dependencies ahead of a launch, the first workers find an empty cache, because the history says the fetch was made. Fetch once by hand in the new clone (for Rust, `cargo fetch`).
 9. Resume your ranges: `makiba range resume <id>`.
