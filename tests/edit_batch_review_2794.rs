@@ -169,8 +169,75 @@ fn a_patch_never_certifies_what_an_edit_beside_it_wrote() {
         }
         r.pre("apply_patch", &patch, "toolu_patch");
         r.put("one\nTWO\nthree\n");
-        r.hook("PostToolUse", "apply_patch", &patch, "toolu_patch");
+        let (code, err) = r.hook("PostToolUse", "apply_patch", &patch, "toolu_patch");
+        // The bytes stay, with no certificate for the push.
+        let left = "one\nTWO\nthree\n";
+        assert_eq!((code, r.read().as_str()), (0, left), "stale {stale}: {err}");
         assert!(certified(&r.dir).is_empty(), "stale {stale}");
+    }
+}
+
+/// A call that takes the id of one still in flight on its file certifies only its own input's
+/// bytes: those there may be the earlier call's, whose record it replaces.
+#[test]
+fn a_call_with_the_id_of_one_in_flight_never_certifies_that_ones_bytes() {
+    let patch = "*** Begin Patch\n*** Add File: a.txt\n+added\n*** End Patch";
+    let patch = json!({ "command": patch });
+    for patch_first in [true, false] {
+        for stale in [true, false] {
+            let r = Run::new(START);
+            let edit = r.edit("two", "TWO");
+            let mut calls = [
+                ("apply_patch", &patch, "added\n", "toolu_same.0"),
+                ("Edit", &edit, "one\nTWO\nthree\n", "toolu_same"),
+            ];
+            if !patch_first {
+                calls.reverse();
+            }
+            let [(tool, input, left, record), (then, its, _, _)] = calls;
+            r.pre(tool, input, "toolu_same");
+            if stale {
+                r.age(record);
+            }
+            r.pre(then, its, "toolu_same");
+            r.put(left);
+            let (code, err) = r.hook("PostToolUse", then, its, "toolu_same");
+            let case = format!("{tool} first, stale {stale}: {err}");
+            assert_eq!((code, r.read().as_str()), (0, left), "{case}");
+            assert!(certified(&r.dir).is_empty(), "{case}");
+        }
+    }
+}
+
+/// Straight quotes stand for curly ones at the start and at the end of a file, and beside other
+/// characters of more than one byte.
+#[test]
+fn curly_quotes_are_found_at_each_end_and_beside_long_characters() {
+    for (start, left) in [
+        ("“é”ü two\n", "“n”ü two\n"),
+        ("two\n→“é”", "two\n→“n”"),
+        ("→“é”ü\n", "→“n”ü\n"),
+    ] {
+        let r = Run::new(start);
+        let (code, err) = r.beside_a_refused_bash(&r.edit("\"é\"", "\"n\""), left);
+        assert_eq!((code, r.read().as_str()), (0, left), "{start:?}: {err}");
+        let certs = certified(&r.dir);
+        assert_eq!(certs.len(), 1, "{start:?}");
+        assert_eq!(certs[0].raw, id_of(left), "{start:?}");
+    }
+}
+
+/// Two places that share a quote are more than one, so the forms do not tell which was meant.
+#[test]
+fn a_text_that_overlaps_itself_is_no_form() {
+    let start = "“x”x”\n";
+    for all in [false, true] {
+        let r = Run::new(start);
+        let mut input = r.edit("\"x\"", "\"n\"");
+        input["replace_all"] = json!(all);
+        let (code, err) = r.beside_a_refused_bash(&input, "“n”x”\n");
+        assert_eq!((code, r.read().as_str()), (2, start), "all {all}: {err}");
+        assert!(certified(&r.dir).is_empty(), "all {all}");
     }
 }
 

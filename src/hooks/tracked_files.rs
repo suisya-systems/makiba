@@ -1879,7 +1879,7 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
             if let Ok(m) = std::fs::metadata(p.tree.join(rel)) {
                 touches.push(format!("/inode/{}/{}", m.dev(), m.ino()));
             }
-            v["beside"] = json!(note_beside(p, &name, &touches, &inflight)?);
+            v["beside"] = json!(note_beside(p, &touches, &inflight)?);
             v["touches"] = json!(touches);
         }
         if let (Some(rel), true) = (&rel, tool == "Edit" || tool == "MultiEdit")
@@ -1898,19 +1898,15 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
     register(p, &name, vec![rec])
 }
 
-/// Issue 2536: whether another file-tool call of `inflight` than `name` is on the file `touches`
-/// names; each such call is marked `beside`, on every record it has, so that neither certifies
-/// bytes that are not its own input's. A stale call counts, and one marked refused too: the mark
-/// is keyed by the call's id alone and outlives its record, so it may be an earlier call's.
-fn note_beside(
-    p: &Places,
-    name: &str,
-    touches: &[String],
-    inflight: &[Rec],
-) -> Result<bool, String> {
+/// Issue 2536: whether a file-tool call of `inflight`, registered before the one asking, is on the
+/// file `touches` names; each such call is marked `beside`, on every record it has, so that neither
+/// certifies bytes that are not its own input's. A stale call counts, and one marked refused too:
+/// the mark is keyed by the call's id alone and outlives its record, so it may be an earlier
+/// call's. So does one with the asking call's own id, whose record `register` then replaces.
+fn note_beside(p: &Places, touches: &[String], inflight: &[Rec]) -> Result<bool, String> {
     let others: BTreeSet<&str> = inflight
         .iter()
-        .filter(|r| r.is_file_tool() && r.call() != name && r.on_file(touches))
+        .filter(|r| r.is_file_tool() && r.on_file(touches))
         .map(Rec::call)
         .collect();
     for r in inflight.iter().filter(|r| others.contains(r.call())) {
@@ -2053,7 +2049,7 @@ fn patch_recs(
         .filter(|r| r.tool() != apply_patch::TOOL)
         .cloned()
         .collect();
-    let beside = note_beside(p, name, &touched, &others)?;
+    let beside = note_beside(p, &touched, &others)?;
     for r in &mut out {
         r.v["beside"] = json!(beside);
     }
@@ -2541,10 +2537,18 @@ fn curly_match(text: &str, old: &str, all: bool) -> Option<String> {
         stands.resize(plain.len(), at);
     }
     stands.push(text.len());
+    let first = old.chars().next()?.len_utf8();
     let mut found: Option<&str> = None;
     for (at, _) in plain.match_indices(old) {
         let here = &text[stands[at]..stands[at + old.len()]];
-        if found.is_some_and(|f| !all || f != here) {
+        // `match_indices` passes over a place that starts inside this one; it would end before
+        // `end`, so the search for it stays as long as the text it is in.
+        let mut end = plain.len().min(at + 2 * old.len() - 1);
+        while !plain.is_char_boundary(end) {
+            end -= 1;
+        }
+        let overlapped = plain[at + first..end].contains(old);
+        if overlapped || found.is_some_and(|f| !all || f != here) {
             return None;
         }
         found = Some(here);
