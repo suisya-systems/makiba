@@ -62,6 +62,10 @@ fn models() -> Vec<Value> {
                       "cache_read": 1, "calls": 1, "unknown": []});
     let mut task = part.clone();
     task["task_id"] = json!("r1-10");
+    // Issue 2788: a review round, so the fields of `usage.tasks[].rounds[]` are sent.
+    task["rounds"] = json!([{"mode": "diff", "round": 1, "verdict": "passed", "running": false,
+                             "worker": [row.clone()], "reviewer": [row.clone()]}]);
+    task["since_rounds"] = json!([row.clone()]);
     status["usage"] = json!({"tasks": [task], "overhead": part, "prices": null,
         "days": [{"day": "2026-11-24", "model": "m", "input": 1, "output": 1, "cache_write": 1,
                   "cache_read": 1, "calls": 1, "unknown": []}]});
