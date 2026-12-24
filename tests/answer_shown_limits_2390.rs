@@ -1,19 +1,27 @@
 //! Issue 2390, beside tests/answer_shown_version_2390.rs: the edges of `makiba answer --shown` that
 //! docs/screen-model-fields.md states. An answered entry that takes a further answer compares the
 //! version too, and a refusal leaves the earlier answer and its message as they were; a merge
-//! refuses a yes as denied whatever version is named; and the head of a language check question's
-//! pull request is read when the answer comes, not a part of the version.
+//! refuses a yes as denied whatever version is named, and an open entry that takes no explain
+//! refuses one as a conflict; a prompt's version is compared after its screen was read; and the
+//! head of a language check question's pull request is read from makibad's record when the answer
+//! comes, not a part of the version.
 //!
 //! The door runs in process on a fresh state.db.
 
 use makiba::base::stub::Stub;
-use makiba::daemon::door::{Door, issue_key};
+use makiba::base::{
+    Base, BaseDenies, BaseError, BaseInfo, BlockKind, EventStream, LaunchSpec, State, Status,
+    Terminal, TerminalRef,
+};
+use makiba::daemon::door::{Door, issue_key, sha256_hex};
 use makiba::db::writer::{NewEvent, RunUpsert, StateWriter};
 use makiba::spec::{ANSWER_VERSION_NOT_OPEN, DoorError, ErrorKind, Role};
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const OTHER: &str = "0000000000000000";
 
@@ -181,7 +189,180 @@ fn a_merge_refuses_a_yes_as_denied_whatever_version_is_named_open_or_closed() {
 }
 
 #[test]
-fn a_push_keeps_the_version_of_a_language_check_question_and_its_yes_is_for_the_new_head() {
+fn an_entry_that_takes_no_explain_refuses_it_as_a_conflict_though_it_is_open() {
+    let org = Org::new();
+    // Added, not yet put to the person.
+    let with_secretary = org.secretary(json!({"action": "add", "task": "t9",
+        "question": "Rename the setting?", "background": "B.", "if_yes": "It is done.",
+        "if_no": "It is left.", "recommend": "yes", "why": "W."}))["id"]
+        .as_i64()
+        .unwrap();
+    let c = org.conn();
+    c.execute(
+        "INSERT INTO pending (run_id, kind, question, prompt_text, prompt_sum, status)
+         VALUES (1, 'prompt', 'w-t9 asks for permission', 'x', 'y', 'escalated')",
+        [],
+    )
+    .unwrap();
+    for id in [with_secretary, c.last_insert_rowid()] {
+        let e = org
+            .answer(id, "explain", &org.version(id))
+            .expect_err("takes no explain");
+        assert_eq!(e.kind, ErrorKind::Conflict, "{e:?}");
+        assert!(e.message.contains("takes no explain"), "{e:?}");
+    }
+}
+
+/// A base whose one terminal is `t9`'s worker, blocked on the prompt of `SCREEN`. While its screen
+/// is read, the entry gets another background; it counts the keys pressed.
+struct ChangedInTheRead {
+    stub: Stub,
+    db: PathBuf,
+    pressed: Arc<AtomicUsize>,
+}
+
+const SCREEN: [&str; 5] = [
+    "Bash command",
+    "  rm build.log",
+    "Do you want to proceed?",
+    "> 1. Yes",
+    "  2. No",
+];
+
+fn terminal() -> Terminal {
+    Terminal {
+        id: TerminalRef("term-1".into()),
+        name: "w-t9".into(),
+        tags: BTreeMap::from([
+            ("makiba.spawn".to_string(), "s1".to_string()),
+            ("makiba.org".to_string(), "/org".to_string()),
+            ("makiba.task_id".to_string(), "t9".to_string()),
+            ("makiba.role".to_string(), "worker".to_string()),
+        ]),
+        status: Some(Status {
+            state: State::Blocked,
+            kind: Some(BlockKind::Permission),
+            msg: None,
+        }),
+        turn: Some(1),
+        alive: true,
+        replaced: false,
+        exit_code: None,
+    }
+}
+
+impl Base for ChangedInTheRead {
+    fn name(&self) -> &'static str {
+        "stub"
+    }
+    fn hello(&self) -> Result<BaseInfo, BaseError> {
+        self.stub.hello()
+    }
+    fn launch(&self, spec: &LaunchSpec) -> Result<TerminalRef, BaseError> {
+        self.stub.launch(spec)
+    }
+    fn list(&self) -> Result<Vec<Terminal>, BaseError> {
+        Ok(vec![terminal()])
+    }
+    fn get(&self, _t: &TerminalRef) -> Result<Terminal, BaseError> {
+        Ok(terminal())
+    }
+    fn read(&self, _t: &TerminalRef, _lines: usize) -> Result<Vec<String>, BaseError> {
+        let changed = Connection::open(&self.db)
+            .unwrap()
+            .execute(
+                "UPDATE pending SET context_json = json_set(context_json, '$.background', 'New.')
+                 WHERE kind = 'prompt'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        Ok(SCREEN.iter().map(|l| l.to_string()).collect())
+    }
+    fn keys(&self, _t: &TerminalRef, _keys: &[&str]) -> Result<(), BaseError> {
+        self.pressed.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn send(&self, t: &TerminalRef, text: &str, only_if_idle: bool) -> Result<(), BaseError> {
+        self.stub.send(t, text, only_if_idle)
+    }
+    fn end(&self, t: &TerminalRef) -> Result<(), BaseError> {
+        self.stub.end(t)
+    }
+    fn events(&self) -> Result<EventStream, BaseError> {
+        self.stub.events()
+    }
+    fn start(&self) -> Result<(), BaseError> {
+        self.stub.start()
+    }
+    fn worker_denies(&self) -> BaseDenies {
+        self.stub.worker_denies()
+    }
+}
+
+/// The version is compared after the terminal was read, in the transaction that reserves the key.
+#[test]
+fn a_prompt_entry_that_changes_while_the_screen_is_read_gets_no_key() {
+    let mut org = Org::new();
+    let pressed = Arc::new(AtomicUsize::new(0));
+    let base = ChangedInTheRead {
+        stub: Stub::new(),
+        db: org.db.clone(),
+        pressed: pressed.clone(),
+    };
+    org.door = Door::new(
+        StateWriter::open(&org.db).unwrap(),
+        Arc::new(base),
+        "claude_code".into(),
+    );
+    let text = SCREEN[2..].join("\n");
+    let c = org.conn();
+    c.execute_batch(
+        "INSERT INTO run_launch (run_id, spawn_id, agent, brief, worktree, stage, conversation_id)
+         VALUES (1, 's1', 'fake', 'b', '/w', 'verified', 'c1');
+         INSERT INTO events (kind, run_id, occurred_at, payload_json)
+         VALUES ('terminal_status', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-5 seconds'),
+                 json_object('spawn_id', 's1', 'state', 'blocked', 'kind', 'permission'));",
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO pending (run_id, kind, question, prompt_text, prompt_sum, status)
+         VALUES (1, 'prompt', 'w-t9 asks for permission' || char(10) || ?1, ?1, ?2, 'escalated')",
+        rusqlite::params![text, sha256_hex(&text)],
+    )
+    .unwrap();
+    let id = c.last_insert_rowid();
+    let v = org.version(id);
+    let e = org.answer(id, "yes", &v).expect_err("changed in the read");
+    assert_eq!(e.kind, ErrorKind::Stale, "{e:?}");
+    assert!(e.message.starts_with(ANSWER_VERSION_NOT_OPEN), "{e:?}");
+    assert_eq!(pressed.load(Ordering::SeqCst), 0);
+    // The version it has now is taken: the same change in the read again changes nothing.
+    org.answer(id, "yes", &org.version(id)).unwrap();
+    assert_eq!(pressed.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_language_check_yes_with_no_head_on_record_is_taken_and_writes_no_pass() {
+    let org = Org::new();
+    let id = org
+        .asked("Approve the change to the language check of o/p#7: tools/language-allowlist.txt");
+    org.answer(id, "yes", &org.version(id)).unwrap();
+    assert_eq!(org.answered(id), ("answered".into(), "yes".into()));
+    let passes: i64 = org
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM events WHERE kind = 'stop_passed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(passes, 0);
+}
+
+/// The pass names the newest head on record, so a push makibad has not recorded is not in it.
+#[test]
+fn a_push_keeps_the_version_of_a_language_check_question_and_its_yes_is_for_the_recorded_head() {
     let org = Org::new();
     let head = |kind: &str, oid: &str| {
         StateWriter::open(&org.db)

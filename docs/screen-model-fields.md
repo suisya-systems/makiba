@@ -43,9 +43,10 @@ makiba notes beside them (`PendingContext::NOT_IN_VERSION`), the time that passe
 given without new plain words, a switch of the conversation language, and what is read live beside
 the entry: a merge's CI, what must land before a pull request the person merges by hand, and the
 head of the pull request in a question about the language check. That question names files and no
-head: a yes to it is recorded for the head the pull request has when the answer comes, so a push in
-between changes no version. The version may differ after an upgrade of makiba though nothing was
-asked anew.
+head: the pass that a yes to it writes names the newest head makibad has on record for the pull
+request when the answer comes. So a push in between changes no version, one makibad has not
+recorded is not seen, and with no head on record the yes is taken and no pass is written. The
+version may differ after an upgrade of makiba though nothing was asked anew.
 
 The model leaves out some entries (one still open with the secretary, all but one of those about
 one pull request). `pending[]` of `makiba status --json` lists every open and escalated entry with
@@ -62,8 +63,8 @@ on the entry.
 | 0 | | taken: `status` in the printed JSON is `answered`, or `explain_asked` |
 | 2 | `usage` | the call is out of form, or this makiba or its makibad does not know `--shown` |
 | 3 | `not_found` | there is no such entry |
-| 4 | `denied` | this entry or this key takes no such answer |
-| 5 | `conflict` | the entry is answered or withdrawn already, or what the yes grants can no longer be granted |
+| 4 | `denied` | this key gives no such answer, or an entry of this kind takes no yes or no (a merge, a prompt makiba does not recognize) |
+| 5 | `conflict` | the entry is answered or withdrawn already; or it takes no explain (a permission prompt, a question still with the secretary); or it belongs to no task that could be answered; or what the yes grants can no longer be granted. The message says which: a 5 alone does not say that the entry is closed |
 | 6 | `unavailable` | makibad is not running or did not answer; or, of a permission prompt, the base pressed no key |
 | 7 | `stale` | the message starts with `ANSWER_VERSION_NOT_OPEN: `: the entry has another version; read it again. Without that word: the permission prompt is no longer on the worker's screen |
 | 70 | `internal` | anything else |
