@@ -7,6 +7,12 @@
 //! ended at once, and one past its time limit is ended, each with its key revoked and the
 //! secretary told. Spec sections 2, 5.3 and 10.
 //!
+//! `makiba down` cuts off a curator that runs (Issue 2726, `cut_off`): its key is revoked, a launch
+//! under way is failed, the secretary is told when no report was sent, and `down` ends the
+//! terminal. One `down` could not end is ended here, with no further notice; until it is gone the
+//! newest close stays unanswered, so the pass that ends it launches the next cycle, which gets the
+//! same notes, as a cut cycle reported nothing.
+//!
 //! The base is the truth for "one at a time": a curator terminal of this organization, or a
 //! curator launch not yet verified, means no second launch, so a restarted `makibad` needs no
 //! stored flag. The count is made once after every start of `makibad` and once per new close.
@@ -450,6 +456,68 @@ enum End {
     Limit,
     /// Its launch failed (Issue 333): ended at once, the keys revoked and the secretary told.
     Failed,
+    /// `makiba down` cut it off and could not end it (Issue 2726): `down` told the secretary.
+    Cut,
+}
+
+/// What a pass left of a curator terminal.
+enum Settled {
+    Gone,
+    Runs,
+    /// Cut off by `makiba down` and not yet ended.
+    CutLeft,
+}
+
+/// The `failed_reason` of a curator launch `makiba down` found under way.
+const CUT_REASON: &str = "makiba down";
+
+/// `makiba down` (Issue 2726), with `makibad` stopped: every curator launch under way or with a
+/// live key is cut off, in one transaction. Its keys are revoked, a launch under way is failed,
+/// and the secretary is told of a cycle that sent no report. `down` ends the terminal after.
+pub(crate) fn cut_off(w: &StateWriter) -> Result<()> {
+    w.transaction(|w| {
+        let cut: Vec<(String, String, bool)> = {
+            let mut st = w.conn().prepare(
+                "SELECT l.spawn_id, l.stage,
+                        EXISTS (SELECT 1 FROM events c, messages m
+                                WHERE c.kind = 'curator_counted'
+                                  AND json_extract(c.payload_json, '$.spawn_id') = l.spawn_id
+                                  AND m.sender = ?1 AND m.recipient = ?2 AND m.kind = 'message'
+                                  AND m.event_id > c.id)
+                 FROM run_launch l
+                 WHERE l.role = 'curator'
+                   AND (l.stage NOT IN ('verified', 'failed')
+                        OR EXISTS (SELECT 1 FROM agents a
+                                   WHERE a.spawn_id = l.spawn_id AND a.revoked_at IS NULL))",
+            )?;
+            st.query_map([spec::AGENT_CURATOR, spec::AGENT_SECRETARY], |r| {
+                r.try_into()
+            })?
+            .collect::<std::result::Result<_, _>>()?
+        };
+        for (spawn, stage, reported) in cut {
+            super::resume::revoke_keys(w, &spawn)?;
+            // A failed launch: the secretary was told when it failed.
+            if stage == "failed" {
+                continue;
+            }
+            if stage != "verified" {
+                w.conn().execute(
+                    "UPDATE run_launch SET stage = 'failed', failed_reason = ?2
+                     WHERE spawn_id = ?1",
+                    [&spawn, CUT_REASON],
+                )?;
+            }
+            if !reported {
+                super::verify::notify_secretary(
+                    w,
+                    None,
+                    "makiba down cut off the curator's cycle and revoked its key: it did not report, so the raw notes may not all be curated. The next cycle takes the same notes up again.",
+                )?;
+            }
+        }
+        Ok(())
+    })
 }
 
 pub struct Curator {
@@ -529,8 +597,18 @@ impl Curator {
     fn decide(&mut self, w: &StateWriter, base: &dyn Base, terminals: &[Terminal]) -> Result<()> {
         let mut running = false;
         let ours: Vec<&Terminal> = terminals.iter().filter(|t| self.is_ours(t)).collect();
+        let mut cut_left = false;
         for t in ours {
-            running |= !self.settle(w, base, t)?;
+            match self.settle(w, base, t)? {
+                Settled::Gone => {}
+                Settled::Runs => running = true,
+                Settled::CutLeft => cut_left = true,
+            }
+        }
+        // The close is not answered while a cut curator is left (Issue 2726): the pass that ends
+        // it launches the next.
+        if cut_left {
+            return Ok(());
         }
         let latest: i64 = w.conn().query_row(
             "SELECT COALESCE(max(id), 0) FROM events WHERE kind = 'run_closed'",
@@ -683,44 +761,50 @@ impl Curator {
         Ok(())
     }
 
-    /// A curator terminal that reported (its keys revoked first), whose launch failed (Issue 333),
+    /// A curator terminal that reported (its keys revoked first), that `makiba down` cut off
+    /// (Issue 2726), whose launch failed (Issue 333),
     /// is finished (its program exited, the base keeps it and its name) or is past the time limit
     /// is ended, its key revoked; a failed launch and the time limit with a notice to the
     /// secretary, written after the end.
-    /// Returns whether it is gone. A failed end is tried again by the next pass.
-    fn settle(&mut self, w: &StateWriter, base: &dyn Base, t: &Terminal) -> Result<bool> {
+    /// Returns what is left. A failed end is tried again by the next pass.
+    fn settle(&mut self, w: &StateWriter, base: &dyn Base, t: &Terminal) -> Result<Settled> {
         let spawn = t.tags.get(TAG_SPAWN).cloned().unwrap_or_default();
         // Ended already; what is left is written at the start of a pass.
         if self.unsettled.iter().any(|(s, _)| *s == spawn) {
-            return Ok(true);
+            return Ok(Settled::Gone);
         }
         if t.alive && self.reported(w, &spawn)? {
             // Keys first: a failed end is tried again by the next pass, the report still there.
             w.transaction(|w| super::resume::revoke_keys(w, &spawn))?;
             if let Err(e) = base.end(&t.id) {
                 eprintln!("makibad: cannot end the curator terminal {}: {e}", t.id.0);
-                return Ok(false);
+                return Ok(Settled::Runs);
             }
-            return Ok(true);
+            return Ok(Settled::Gone);
         }
-        let why = if self.failed(w, &spawn)? {
+        let why = if self.cut(w, &spawn)? {
+            End::Cut
+        } else if self.failed(w, &spawn)? {
             End::Failed
         } else if t.alive && self.age_ms(w, &spawn)?.is_some_and(|a| a >= self.limit()) {
             End::Limit
         } else if t.alive {
-            return Ok(false);
+            return Ok(Settled::Runs);
         } else {
             End::Exited
         };
         if let Err(e) = base.end(&t.id) {
             eprintln!("makibad: cannot end the curator terminal {}: {e}", t.id.0);
-            return Ok(false);
+            return Ok(match why {
+                End::Cut => Settled::CutLeft,
+                _ => Settled::Runs,
+            });
         }
         if let Err(e) = self.finish(w, &spawn, why) {
             self.unsettled.push((spawn, why));
             return Err(e);
         }
-        Ok(true)
+        Ok(Settled::Gone)
     }
 
     /// After the end: the keys revoked and, for a failed launch or past the time limit, the
@@ -729,7 +813,7 @@ impl Curator {
         w.transaction(|w| {
             super::resume::revoke_keys(w, spawn)?;
             let body = match why {
-                End::Exited => return Ok(()),
+                End::Exited | End::Cut => return Ok(()),
                 End::Limit => format!(
                     "The curator was ended after its time limit of {} minutes. Its cycle may be unfinished: the raw notes were not all curated.",
                     self.timeout.as_secs() / 60
@@ -738,6 +822,24 @@ impl Curator {
             };
             super::verify::notify_secretary(w, None, &body)
         })
+    }
+
+    /// Whether `makiba down` cut off the curator of launch `spawn` (Issue 2726): failed by it
+    /// while under way, or verified with its keys all revoked, so that it can do nothing more.
+    fn cut(&self, w: &StateWriter, spawn: &str) -> Result<bool> {
+        Ok(w.conn()
+            .query_row(
+                "SELECT (l.stage = 'failed' AND l.failed_reason IS ?2)
+                     OR (l.stage = 'verified'
+                         AND EXISTS (SELECT 1 FROM agents a WHERE a.spawn_id = l.spawn_id)
+                         AND NOT EXISTS (SELECT 1 FROM agents a
+                                         WHERE a.spawn_id = l.spawn_id AND a.revoked_at IS NULL))
+                 FROM run_launch l WHERE l.spawn_id = ?1",
+                [spawn, CUT_REASON],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
     }
 
     /// Whether the launch `spawn` failed.
