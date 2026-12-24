@@ -301,6 +301,23 @@ pub(crate) fn left_warning(r: &Value) -> Option<Warned> {
     Some(Warned { line, part })
 }
 
+/// Issue 2810: `left` of a review state: what the passed round `l`, recorded as `id`, left to fix.
+/// Null for none, or a round that did not pass.
+fn left_of(id: i64, l: &Value) -> Value {
+    match left_findings(l) {
+        Some((n, lines)) if l["verdict"] == json!("passed") => {
+            json!({"n": n, "findings": lines, "review": id})
+        }
+        _ => Value::Null,
+    }
+}
+
+/// Issue 2810: what the task's last diff review `row` left, for a refusal before the gate read the
+/// review: in the form `left_warning` takes, with the head that round read.
+pub(super) fn left_of_row((id, l): &(i64, Value)) -> Value {
+    json!({"head": l["head"], "reader": l["reader"], "left": left_of(*id, l)})
+}
+
 /// Issue 2810: the review state the gate will read for `head` of `task`'s pull request, for a
 /// notice: `gate_review` on the task's rows now, against the fetched `base` in `clone`, and
 /// `lists_only` true for a change of makiba's lists alone, which the person decides (Issue 2331).
@@ -1395,11 +1412,9 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
     // Issue 2810: what the round left to fix, for the warning the person approves; `review` is the
     // round's own record, so that the approval holds for no other round. Blockers alone are the
     // state `blockers`, with its own warning; with more beside them, all are listed.
-    if l["verdict"] == json!("passed") {
-        let (n, lines) = left_findings(l);
-        if n > l["findings"]["blocker"].as_i64().unwrap_or(0) {
-            r["left"] = json!({"n": n, "findings": lines, "review": id});
-        }
+    let left = left_of(*id, l);
+    if !left.is_null() {
+        r["left"] = left;
     }
     // Issue 1849: a carry over a resolved merge vouches for no test edit and no refactor claim.
     let resolved = !r["resolved"].is_null();

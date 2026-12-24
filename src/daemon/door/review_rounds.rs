@@ -261,17 +261,23 @@ fn finding_lines(text: &str) -> impl Iterator<Item = &str> {
 /// Issue 2810: what the diff round `answer` left to fix, and how many: its `[Blocker]` and
 /// `[Major]` lines, whole, each text once, or the Blockers and Majors it counts when those are
 /// more, and each finding an extension carried whose verdict is not `answered` (its reader is not
-/// told to count those) that no line of the answer repeats.
-pub(super) fn left_findings(answer: &Value) -> (i64, Vec<String>) {
-    let count = |k: &str| answer["findings"][k].as_i64().unwrap_or(0);
-    let counted = count("blocker") + count("major");
+/// told to count those) that no line of the answer repeats. `None` when nothing is left but the
+/// Blockers it counts, which the state `blockers` holds.
+pub(super) fn left_findings(answer: &Value) -> Option<(i64, Vec<String>)> {
     let mut left: Vec<String> = Vec::new();
     for l in finding_lines(answer["text"].as_str().unwrap_or_default()) {
         if !left.iter().any(|x| x == l) {
             left.push(l.to_string());
         }
     }
-    let counted = counted.max(left.len() as i64);
+    // Each kind apart: a Major that is listed and not counted does not hide behind a Blocker that
+    // is counted and not listed.
+    let count = |k: &str| answer["findings"][k].as_i64().unwrap_or(0);
+    let of = |k: &str, mark: &str| {
+        let listed = left.iter().filter(|l| l.starts_with(mark)).count();
+        count(k).max(listed as i64)
+    };
+    let counted = of("blocker", "[Blocker]") + of("major", "[Major]");
     let carried: Vec<String> = answer["extension"]["carried"]
         .as_array()
         .into_iter()
@@ -282,8 +288,9 @@ pub(super) fn left_findings(answer: &Value) -> (i64, Vec<String>) {
         .map(String::from)
         .collect();
     let n = counted + carried.len() as i64;
+    let more = n > count("blocker");
     left.extend(carried);
-    (n, left)
+    more.then_some((n, left))
 }
 
 /// Issue 2414: the findings of a round's answer `text` (`finding_lines`), each cut to

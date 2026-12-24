@@ -4703,22 +4703,27 @@ impl Door {
             } else {
                 reason = format!("{reason}; {line}");
             }
-            // Issue 2810: a finding left to fix holds the head for the person's approval of its
-            // merge entry, which accepts what is left for that head; also on a head refused here
-            // that a gate pass (Issue 948) lets through below. Beside a Blocker the head stays
-            // refused, and its reason names what is left, so that a pass is bound to it; only a
-            // change of the lists alone has the person's entry then. Under human every head has one.
-            if mode == "acceptance"
-                && let Some(Warned { line, part }) = left_warning(rv)
-            {
-                if state == "blockers" && !lists_only {
-                    reason = format!("{reason}; {line}");
-                } else {
-                    warn = true;
-                    parts.push(part);
-                    reason = format!("{reason}; WARNING {line}: the person decides this landing");
-                    warnings.push(line);
-                }
+        }
+        // Issue 2810: a finding left to fix holds the head for the person's approval of its merge
+        // entry, which accepts what is left for that head; also on a head refused here that a gate
+        // pass (Issue 948) lets through below. A refusal before the gate read the review is held to
+        // what the task's last one left. Beside a Blocker the head stays refused, and its reason
+        // names what is left, so that a pass is bound to it; only a change of the lists alone has
+        // the person's entry then. Under human every head has one.
+        let unread = (review.is_none() && verdict != "unavailable")
+            .then(|| now.review.row.as_ref().map(left_of_row))
+            .flatten();
+        if mode == "acceptance"
+            && let Some(rv) = review.as_ref().or(unread.as_ref())
+            && let Some(Warned { line, part }) = left_warning(rv)
+        {
+            if rv["state"] == json!("blockers") && !lists_only {
+                reason = format!("{reason}; {line}");
+            } else {
+                warn = true;
+                parts.push(part);
+                reason = format!("{reason}; WARNING {line}: the person decides this landing");
+                warnings.push(line);
             }
         }
         // Issue 282: a test that was there before the test commit, is not declared and differs at

@@ -233,13 +233,18 @@ impl Case {
         );
     }
 
+    /// GitHub names `head` as pull request 7's.
+    fn view(&self, head: &str) {
+        let view = json!({"number": 7, "url": format!("file://{}/pull/7", self.origin.display()),
+                          "baseRefName": "main", "headRefOid": head});
+        std::fs::write(self.gh.join("view.7"), view.to_string()).unwrap();
+    }
+
     /// Pull request 7 at the head, its CI passed there, told ready.
     fn publish(&self) {
         let head = &self.head;
         self.git(&["update-ref", "refs/pull/7/head", head]);
-        let view = json!({"number": 7, "url": format!("file://{}/pull/7", self.origin.display()),
-                          "baseRefName": "main", "headRefOid": head});
-        std::fs::write(self.gh.join("view.7"), view.to_string()).unwrap();
+        self.view(head);
         prwatch::register(&self.writer(), "pr_opened", "p", &self.repo, 7, head).unwrap();
         let run = json!({"app": ACTIONS, "name": "test", "conclusion": "success",
                          "completed_at": T1, "suite": 1});
@@ -399,6 +404,81 @@ fn a_pass_of_another_refusal_does_not_accept_the_findings_left() {
     let landed = c.approve(&v["pending_id"], &entry["text_sum"]).unwrap();
     assert_eq!(landed["status"], json!("accepted"), "{landed}");
     assert_eq!(c.count("merge_attempted"), 1);
+}
+
+/// GitHub names another head than the one CI passed at: refused before the gate reads the review.
+fn refused_unread(name: &str, line: &str) -> (Case, String) {
+    let c = Case::new(name, ".makiba/serial-folders");
+    c.in_range();
+    let line = c.left(c.review(&[line]), &[line]);
+    c.view(C);
+    let v = c.request();
+    assert_eq!(v["status"], json!("refused"), "{v}");
+    assert!(v["review"].is_null(), "{v}");
+    let named = v["reason"].as_str().unwrap().contains(&line);
+    assert_eq!(named, line.contains("[Major]"), "{v}");
+    (c, line)
+}
+
+fn assert_waits_for_approval(c: &Case, line: &str) {
+    let v = c.request();
+    assert_eq!(v["status"], json!("pending"), "{v}");
+    assert_eq!(c.count("merge_attempted"), 0);
+    let entry = c.context(&v["pending_id"]);
+    let warnings = entry["warnings"].as_array().unwrap();
+    assert!(warnings.contains(&json!(line)), "{entry}");
+}
+
+#[test]
+fn a_pass_of_a_refusal_that_read_no_review_does_not_accept_the_findings_left() {
+    let (c, line) = refused_unread("mlw-unread", "[Major] a - b - c");
+    c.pass(&c.stop());
+    assert_waits_for_approval(&c, &line);
+    // With nothing left to fix the refusal is as before.
+    refused_unread("mlw-unread-none", "[Minor] a - b - c");
+}
+
+#[test]
+fn a_head_refused_before_the_review_was_read_goes_on_once_the_cause_is_gone() {
+    let (c, line) = refused_unread("mlw-gone", "[Major] a - b - c");
+    c.view(&c.head);
+    assert_waits_for_approval(&c, &line);
+}
+
+/// Refused after the review is read: the change of the lists waits for the other pull request.
+#[test]
+fn a_pass_of_a_later_refusal_does_not_accept_the_findings_left() {
+    let c = Case::new("mlw-later", ".makiba/serial-folders");
+    c.other_task();
+    c.in_range();
+    let lines = ["[Major] a - b - c"];
+    let line = c.left(c.review(&lines), &lines);
+    let v = c.request();
+    assert_eq!(v["verdict"], json!("merge_order"), "{v}");
+    assert!(v["reason"].as_str().unwrap().contains(&line), "{v}");
+    c.pass(&c.stop());
+    assert_waits_for_approval(&c, &line);
+}
+
+/// The answer counts one Blocker and lists one Major: two findings.
+#[test]
+fn a_major_listed_but_not_counted_is_named_beside_a_blocker_counted_but_not_listed() {
+    let c = Case::new("mlw-uneven", ".makiba/serial-folders");
+    c.review(&["[Major] d - e - f"]);
+    c.conn()
+        .execute(
+            "UPDATE commands SET result_json = json_set(result_json,
+               '$.result.findings.blocker', 1, '$.result.findings.major', 0)
+             WHERE verb = 'review'",
+            [],
+        )
+        .unwrap();
+    let v = c.request();
+    assert_eq!(v["status"], json!("pending"), "{v}");
+    let entry = c.context(&v["pending_id"]);
+    let text = entry["warnings"].to_string();
+    assert!(text.contains("it left 2 finding(s) to fix"), "{entry}");
+    assert!(text.contains("[Major] d - e - f"), "{entry}");
 }
 
 #[test]
