@@ -169,7 +169,13 @@ fn task_entry(t: &Value, prices: &Value, w: &Words) -> Value {
                 "mode": r["mode"], "round": r["round"], "verdict": r["verdict"],
                 "running": r["running"],
                 "worker": recorded(&list_of(&r["worker"]), prices, w),
-                "reviews": recorded(&list_of(&r["reviewer"]), prices, w),
+                // A round under way has no sum yet, whatever is recorded of it already (the
+                // readers' calls are written apart from the round's end).
+                "reviews": if r["running"] == true {
+                    Value::Null
+                } else {
+                    recorded(&list_of(&r["reviewer"]), prices, w)
+                },
             })
         })
         .collect();

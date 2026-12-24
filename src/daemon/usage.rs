@@ -654,21 +654,14 @@ struct Round {
     reviewer: ByModel,
 }
 
-/// Whether the daemon lock beside the ledger is free: no `makibad` runs, whatever process has
-/// the pid the `dispatcher` row names. It is asked only of a stale heartbeat, so a read does not
-/// meet a `makibad` that serves or starts. A lock that is not there or cannot be read says nothing.
-fn lock_is_free(c: &rusqlite::Connection) -> bool {
-    let stale = crate::status_local::heartbeat_age(c)
-        .is_none_or(|age| age >= crate::status_local::STALE.as_secs_f64());
-    stale
-        && c.path()
-            .and_then(|db| Path::new(db).parent())
-            .and_then(|dir| std::fs::File::open(dir.join("makibad.lock")).ok())
-            .is_some_and(|lock| lock.try_lock_shared().is_ok())
-}
-
-/// When the `makibad` of the `dispatcher` row started, while it still runs: it recorded no stop,
-/// its process is there and its lock is not free (a crash records nothing). `None` otherwise.
+/// When the `makibad` of the `dispatcher` row started, while it still runs: it recorded no stop
+/// and its process is there (a crash records nothing). `None` otherwise.
+///
+/// A known limit, weighed in Issue 2788's reviews: after a crash with no restart, another process
+/// given the same pid makes an unfinished round read running, beside a `makibad` that status shows
+/// stopped. A read does not probe the daemon lock (a `makibad` starting at that moment would take
+/// the reader for another one), and the heartbeat alone would show a stalled `makibad`'s round as
+/// not running. Each fix of the limit drew a worse fault.
 fn serving_since(c: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
     let row: Option<(Option<i64>, Option<String>)> = c
         .query_row(
@@ -681,9 +674,7 @@ fn serving_since(c: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    Ok(row.and_then(|(pid, started)| {
-        started.filter(|_| pid.is_some_and(process_is_there) && !lock_is_free(c))
-    }))
+    Ok(row.and_then(|(pid, started)| started.filter(|_| pid.is_some_and(process_is_there))))
 }
 
 /// Whether a process of this id exists, another user's too.
@@ -1187,13 +1178,6 @@ mod tests {
             .unwrap();
         let running = || rounds(w.conn(), &Bounds(None, None)).unwrap()["t"][0].running;
         assert!(running());
-        // Round 2: the pid is another process's by now; the daemon lock says no `makibad` runs.
-        let lock = std::fs::File::create(dir.path().join("makibad.lock")).unwrap();
-        assert!(!running(), "the lock is free");
-        lock.lock().unwrap();
-        assert!(running(), "a stalled makibad holds its lock");
-        drop(lock);
-        std::fs::remove_file(dir.path().join("makibad.lock")).unwrap();
         // A worker's call of no readable time is in no interval.
         w.conn()
             .execute_batch(
