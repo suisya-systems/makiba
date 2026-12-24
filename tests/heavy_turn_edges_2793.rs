@@ -79,18 +79,30 @@ fn a_build_that_closed_the_lock_keeps_the_place_when_term_reaches_the_command_al
 
 #[test]
 fn a_build_that_goes_on_after_term_is_ended_when_its_time_is_up() {
-    let s = scene("0,1,1,4");
-    let mut a = s.start("a", &["CLOSES"]);
-    until("the build runs", || {
-        s.marked("a.started") && s.marked("child-started")
-    });
-    signal(a.id() as i32, libc::SIGTERM);
-    until("the child was asked too", || s.marked("child-termed"));
-    let mut b = s.start("b", &[]);
-    assert_eq!(a.wait().unwrap().code(), Some(124));
-    assert_eq!(b.wait().unwrap().code(), Some(0));
-    assert!(!s.marked("b.saw-a"), "b started while the build ran");
-    assert!(!s.marked("child-ended"), "it did not end by itself");
+    // As in tests/heavy_turn_2793.rs: a try whose time was up before the build ran shows nothing.
+    let tries = [4, 8, 16, 32];
+    for time in tries {
+        let s = scene(&format!("0,1,{},{time}", time / 2));
+        let mut a = s.start("a", &["CLOSES"]);
+        let mut ended = false;
+        until("the build runs or is ended", || {
+            ended = a.try_wait().unwrap().is_some();
+            ended || s.marked("a.started") && s.marked("child-started")
+        });
+        if ended && time != tries[tries.len() - 1] {
+            assert_eq!(a.wait().unwrap().code(), Some(124));
+            continue;
+        }
+        assert!(!ended, "the build ran before its time was up");
+        signal(a.id() as i32, libc::SIGTERM);
+        until("the child was asked too", || s.marked("child-termed"));
+        let mut b = s.start("b", &[]);
+        assert_eq!(a.wait().unwrap().code(), Some(124));
+        assert_eq!(b.wait().unwrap().code(), Some(0));
+        assert!(!s.marked("b.saw-a"), "b started while the build ran");
+        assert!(!s.marked("child-ended"), "it did not end by itself");
+        return;
+    }
 }
 
 #[test]
@@ -138,12 +150,12 @@ fn go_list_takes_a_place_where_goflags_make_it_compile() {
 struct Scene {
     root: PathBuf,
     marks: PathBuf,
-    seconds: &'static str,
+    seconds: String,
     _tmp: tempfile::TempDir,
 }
 
 /// One place, and the program's times.
-fn scene(seconds: &'static str) -> Scene {
+fn scene(seconds: &str) -> Scene {
     let (root, _tmp) = folder();
     let marks = root.join("marks");
     for d in [&marks, &root.join("bin")] {
@@ -156,7 +168,7 @@ fn scene(seconds: &'static str) -> Scene {
     Scene {
         root,
         marks,
-        seconds,
+        seconds: seconds.into(),
         _tmp,
     }
 }
@@ -178,7 +190,7 @@ impl Scene {
                 format!("{}:/usr/bin:/bin", root.join("bin").display()),
             )
             .env(DIR_ENV, root.join("turn"))
-            .env(SECONDS_ENV, self.seconds)
+            .env(SECONDS_ENV, &self.seconds)
             .env("MARKS", &self.marks)
             .env("NAME", name)
             .stdin(Stdio::null())

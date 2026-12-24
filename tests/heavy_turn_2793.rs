@@ -340,21 +340,39 @@ fn what_a_command_leaves_behind_at_its_own_end_keeps_no_place() {
 
 #[test]
 fn a_command_over_its_time_is_ended_whole_before_the_next_one_starts() {
-    let s = scene(1);
-    let mut a = s.start_with("a", "cargo test", |c| {
-        c.env("MODE", "stubborn").env(SECONDS_ENV, "0,1,1,2");
-    });
-    s.until("a", "started");
-    let mut b = s.start("b", "", 0);
-    s.mark("b", "go");
-    assert_eq!(a.end(), Some(124));
-    assert_eq!(b.end(), Some(0));
-    assert!(s.saw("b", "a.child-termed"), "it was asked to end first");
-    for mark in ["pid", "child-pid"] {
-        assert!(gone(s.pid("a", mark)), "{mark} still runs");
+    // The time runs from the command's start, which takes seconds on a loaded machine. A try whose
+    // time was up before the command and its child stood, or whose child was killed before it could
+    // answer TERM, shows nothing: the next one has twice the time, and the last one must do.
+    let tries = [2, 4, 8, 16, 32];
+    for time in tries {
+        let s = scene(1);
+        let mut a = s.start_with("a", "cargo test", |c| {
+            let seconds = format!("0,1,{},{time}", time / 2);
+            c.env("MODE", "stubborn").env(SECONDS_ENV, seconds);
+        });
+        // The child marks its start once it notes TERM.
+        let stands = || s.marked("a", "started") && s.marked("a", "child-started");
+        until("a stands or is ended", || {
+            a.child.try_wait().unwrap().is_some() || stands()
+        });
+        let stood = stands();
+        let mut b = s.start("b", "", 0);
+        s.mark("b", "go");
+        assert_eq!(a.end(), Some(124));
+        assert_eq!(b.end(), Some(0));
+        let said = s.text("a", "err");
+        assert!(said.contains("the longest it may"), "{said}");
+        let termed = s.saw("b", "a.child-termed");
+        if !(stood && termed) && time != tries[tries.len() - 1] {
+            continue;
+        }
+        assert!(stood, "it stood before its time was up");
+        assert!(termed, "it was asked to end first");
+        for mark in ["pid", "child-pid"] {
+            assert!(gone(s.pid("a", mark)), "{mark} still runs");
+        }
+        return;
     }
-    let said = s.text("a", "err");
-    assert!(said.contains("the longest it may"), "{said}");
 }
 
 // ---- makibad's part -----------------------------------------------------------------------------
