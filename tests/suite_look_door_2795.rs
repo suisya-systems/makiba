@@ -167,21 +167,34 @@ fn an_ask_whose_looks_are_never_fresh_is_queued_and_granted_later() {
 }
 
 /// The look saw a suite of `b`; it ended and `a` was handed the grant since. An ask of `a` from
-/// that look is answered from the ledger: `a` holds it and is not queued behind itself.
+/// that look is answered from the ledger: `a` holds it and is not queued behind itself. A grant `a`
+/// held at the look already does not pass over the suite seen there, also once the look is not
+/// fresh.
 #[test]
 fn an_asker_handed_the_grant_since_the_look_holds_it() {
     let o = org("handed", &[("a", "in_use"), ("b", "in_use")]);
-    let look = Folders::read(o.w.conn()).unwrap().look_by(
-        &[PathBuf::from("/nonexistent/b")],
-        &mut |folder| Ok(folder.to_path_buf()),
-        &mut |_| Ok(Vec::new()),
-    );
-    assert_eq!(look.running(), ["b"]);
+    let look_at_b = || {
+        let look = Folders::read(o.w.conn()).unwrap().look_by(
+            &[PathBuf::from("/nonexistent/b")],
+            &mut |folder| Ok(folder.to_path_buf()),
+            &mut |_| Ok(Vec::new()),
+        );
+        assert_eq!(look.running(), ["b"]);
+        look
+    };
+    let look = look_at_b();
     let r = suite::ask(o.w.conn(), "a", &look).unwrap();
     assert!(matches!(&r, Ask::Refused(h) if h.task == "b"), "{r:?}");
     grant(&o.w, "a");
     let r = suite::ask(o.w.conn(), "a", &look).unwrap();
     assert!(matches!(&r, Ask::Held(h) if h.task == "a"), "{r:?}");
+
+    let look = look_at_b();
+    grant(&o.w, "b");
+    release(&o.w, "b");
+    assert!(!look.fresh(o.w.conn()).unwrap());
+    let r = suite::ask(o.w.conn(), "a", &look).unwrap();
+    assert!(matches!(&r, Ask::Refused(h) if h.task == "b"), "{r:?}");
 }
 
 /// One worker may be at work. The holder's done report frees the slot and hands the grant to a run

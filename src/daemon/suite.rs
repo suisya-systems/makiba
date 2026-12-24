@@ -576,11 +576,12 @@ pub enum Ask {
 pub fn ask(conn: &Connection, task: &str, look: &Look) -> rusqlite::Result<Ask> {
     let all = holders(conn, look)?;
     let fresh = look.fresh(conn)?;
-    // The asker was handed the grant since an old look: the ledger says so, and what the look saw
+    // The asker was handed the grant since the look: the ledger says so, and what the look saw
     // running then does not queue it behind itself.
-    if !fresh
-        && all.iter().all(|h| h.task == task || !h.granted)
-        && let Some(own) = all.iter().find(|h| h.task == task && h.granted)
+    if all.iter().all(|h| h.task == task || !h.granted)
+        && let Some(own) = all
+            .iter()
+            .find(|h| h.task == task && h.granted && h.event > look.mark)
     {
         return Ok(Ask::Held(own.clone()));
     }
