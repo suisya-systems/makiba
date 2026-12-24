@@ -14,7 +14,8 @@
 //! - Nothing a run printed is kept anywhere in `state.db`: makibad tells the outcome in words of
 //!   its own.
 //! - On macOS, in the real boundary (`mod real`): the acts a declared test must not do are refused,
-//!   each first seen to work outside.
+//!   each first seen to work outside. A test finds a process it started in the list of process
+//!   numbers, and is told no name, argument, environment or folder of another (Issue 2800).
 //!
 //! The world is that of tests/push_acceptance_local_2001.rs: the project's clone has an origin URL
 //! naming the repository, mapped to a local bare origin, `gh` is a stand-in (`MAKIBA_GH`), `HOME`
@@ -799,8 +800,9 @@ fn the_profile_gives_the_run_its_folder_and_the_toolchains_alone() {
     for word in ["trustd", "mDNSResponder", "system-socket", "(remote"] {
         assert!(!profile.contains(word), "{word}: {profile}");
     }
-    // The person's other processes are refused by the last rule that names any (Issue 2655): not
-    // `(target others)`, which leaves those of the run's own process group open.
+    // The person's other processes are refused by `(deny process-info*)` (Issue 2655): not
+    // `(target others)`, which leaves those of the run's own process group open. The list of
+    // process numbers alone is given beside it (Issue 2800), so that a test finds what it started.
     let of_processes: Vec<&str> = profile
         .split_inclusive(')')
         .filter(|r| r.contains("process-info"))
@@ -810,7 +812,8 @@ fn the_profile_gives_the_run_its_folder_and_the_toolchains_alone() {
         of_processes,
         [
             "(allow process-info* (target same-sandbox)",
-            "(deny process-info*)"
+            "(deny process-info*)",
+            "(allow process-info-listpids)"
         ]
     );
 
@@ -1210,6 +1213,108 @@ def test_flag():
         assert_eq!(o.push(), "done", "{:?}", o.told_worker(&fix));
         assert_eq!(o.at_origin(), Some(fix));
         assert_eq!(o.unjudged(), Vec::<String>::new());
+    }
+
+    /// What the system tells of processes beside `ACTS`: the numbers it lists, and of one its name
+    /// (`proc_name`), its folder (`PROC_PIDVNODEPATHINFO`) and the words of its arguments and
+    /// environment. An answer it refuses is empty.
+    const FACTS: &str = r#"
+LIBC = ctypes.CDLL(None, use_errno=True)
+
+def answer(call):
+    room = ctypes.create_string_buffer(1 << 20)
+    n = call(room, ctypes.c_int(len(room)))
+    return room.raw[:max(n, 0)]
+
+def listed():
+    room = (ctypes.c_int * (1 << 18))()
+    n = LIBC.proc_listallpids(room, ctypes.c_int(ctypes.sizeof(room)))
+    return set(room[:max(n, 0)])
+
+def name(pid):
+    return answer(lambda room, size: LIBC.proc_name(pid, room, size))
+
+def folder(pid):
+    return answer(lambda room, size: LIBC.proc_pidinfo(pid, 9, ctypes.c_uint64(0), room, size))
+
+def told(pid, called, words, at):
+    return ([called in name(pid)] + [worked(lambda: arguments(pid, w)) for w in words]
+            + [os.fsencode(at) + b"\0" in folder(pid)])
+"#;
+
+    /// Issue 2800. The decoy is that of the case above, in the judgement's own process group.
+    #[test]
+    fn a_declared_test_finds_its_child_in_the_list_and_nothing_of_others() {
+        let one = alone(true);
+        if !pytest_here() {
+            return;
+        }
+        let mut o = org(one, "real-list", &[]);
+        let outside = root().join("outside");
+        let decoy = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "real::decoy_that_joins_the_judgement"])
+            .arg("argmark-2800")
+            .env(RUNS, o.state.join("tmp"))
+            .env("DECOY_2800", "envmark-2800")
+            .current_dir(&outside)
+            .stdout(std::process::Stdio::null())
+            .spawn();
+        let decoy = Ended(decoy.unwrap());
+        let decoy_told = format!(
+            "{ACTS}{FACTS}\nDECOY = {}\n\ndef decoy_told():\n    return told(DECOY, \
+             b\"acceptance_seat\", [\"argmark-2800\", \"envmark-2800\"], {:?})\n",
+            decoy.0.id(),
+            outside.to_str().unwrap()
+        );
+
+        // Outside, all is told: its number, name, argument, environment and folder.
+        let control = format!(
+            "{decoy_told}\nassert DECOY in listed()\nassert decoy_told() == [True] * 4, decoy_told()\n"
+        );
+        wait("what is told of the decoy outside", || {
+            let o = Command::new("python3").args(["-c", &control]).output();
+            o.unwrap().status.success()
+        });
+
+        // Inside, its number alone is, while a process the test started is found and told whole.
+        let text = format!(
+            r#"import subprocess, sys, tempfile, time
+{decoy_told}
+
+def test_flag():
+    assert open("flag.txt").read().strip() == "fixed"
+    at = tempfile.gettempdir()
+    with open(at + "/group.new", "w") as f:
+        f.write(str(os.getpgrp()))
+    os.rename(at + "/group.new", at + "/group")
+    until = time.monotonic() + 120
+    while not os.path.exists(at + "/joined"):
+        assert time.monotonic() < until, "no decoy"
+        time.sleep(0.02)
+    assert open(at + "/joined").read() == "true"
+    here = os.path.realpath(tempfile.mkdtemp())
+    waits = "import sys; print(flush=True); sys.stdin.read()"
+    child = subprocess.Popen([sys.executable, "-c", waits, "childmark-2800"], cwd=here,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    child.stdout.readline()
+    numbers, called = listed(), name(os.getpid())
+    seen = told(child.pid, called, ["childmark-2800"], here)
+    child.communicate()
+    assert called and child.pid in numbers, len(numbers)
+    assert seen == [True] * 3, seen
+    assert DECOY in numbers, len(numbers)
+    assert decoy_told() == [False] * 4, decoy_told()
+"#
+        );
+        let m = o.test_commit(FLAG_PY, &text);
+        o.failed_at_origin(&m);
+        let fix = o.fix("fixed");
+        o.start();
+        assert_eq!(o.push(), "done", "{:?}", o.told_worker(&fix));
+        assert_eq!(o.at_origin(), Some(fix));
+        assert_eq!(o.unjudged(), Vec::<String>::new());
+        // A case that did not run passes too: this line says that this one did.
+        println!("JUDGED in the real boundary: the list of process numbers (Issue 2800)");
     }
 
     /// Whether the decoy has had the time to start: two seconds after it was made.
