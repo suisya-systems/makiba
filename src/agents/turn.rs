@@ -21,6 +21,8 @@
 //!   and then hangs, keeps its place until it is ended.
 //! - Where this program or the command alone is killed with SIGKILL, a process of the build that
 //!   closed the descriptor it inherited, as Python's `subprocess` does, runs on without a place.
+//! - Where the command alone gets a signal and answers it with an exit code of its own, this program
+//!   cannot tell that end from a usual one, and what is left of the build runs on without a place.
 //! - A process that left the command's process group and does not end with it may run on without a
 //!   place after the command's time is up. The other choice, to leave the place to whoever still has
 //!   the lock, would let a daemon that a build started take it for good.
@@ -521,7 +523,8 @@ fn free(place: Option<File>) {
 }
 
 enum Kept {
-    /// It ended, and where a signal was passed on to it before, so did its whole group.
+    /// It ended, and where a signal was passed on to it before or it [`died`], so did its whole
+    /// group.
     Ended(io::Result<ExitStatus>),
     /// Its time was up, and no process of its group is left.
     TimedOut,
@@ -532,8 +535,8 @@ enum Kept {
 fn keep(told: &Receiver<Told>, group: i32, times: &Times) -> Kept {
     let end = Instant::now() + times.end;
     let mut signalled = false;
-    // The end of a command that was asked to end, whose group may still be there: what it leaves is
-    // a build that was not done, and may have closed the descriptor it inherited.
+    // The end of a command by a signal, or after one, whose group may still be there: what it leaves
+    // is a build that was not done, and may have closed the descriptor it inherited.
     let mut ended: Option<(io::Result<ExitStatus>, Instant)> = None;
     let mut spoke = false;
     loop {
@@ -550,7 +553,9 @@ fn keep(told: &Receiver<Told>, group: i32, times: &Times) -> Kept {
             wait = wait.min(Duration::from_millis(50));
         }
         match told.recv_timeout(wait) {
-            Ok(Told::Ended(status)) if signalled => ended = Some((status, Instant::now())),
+            Ok(Told::Ended(status)) if signalled || died(&status) => {
+                ended = Some((status, Instant::now()));
+            }
             Ok(Told::Ended(status)) => return Kept::Ended(status),
             Ok(Told::Signal(signal)) => {
                 send(group, signal);
@@ -588,6 +593,13 @@ fn keep(told: &Receiver<Told>, group: i32, times: &Times) -> Kept {
         std::thread::sleep(Duration::from_millis(50));
     }
     Kept::TimedOut
+}
+
+/// Whether a signal that this program did not pass on ended the command. Not SIGKILL: who kills the
+/// command alone gets its end at once, and what is left of the build has the lock.
+fn died(status: &io::Result<ExitStatus>) -> bool {
+    let by = status.as_ref().ok().and_then(|s| s.signal());
+    by.is_some_and(|signal| signal != libc::SIGKILL)
 }
 
 /// Send `signal` (0: none) to the process group `group`: whether the group is still there.

@@ -1,7 +1,8 @@
 //! Issue 2793: cases the review of the change found, beside the declared tests/heavy_turn_2793.rs.
 //!
 //! - A command that answers TERM with an exit code of its own keeps its place while its build runs,
-//!   also where the build closed the lock it inherited.
+//!   also where the build closed the lock it inherited; so does one that dies of TERM. The time limit
+//!   holds for what goes on after it.
 //! - The time limit is makibad's, not one the terminal inherited.
 //! - `go list` is heavy where it compiles.
 //! - A turn folder that a worker could not use refuses the launch, also after a failed start.
@@ -24,16 +25,18 @@ const CAP: Duration = Duration::from_secs(60);
 
 /// The run `a` ends with 5 at TERM and leaves a child in its group that notes TERM and goes on until
 /// it is told to; with `$CLOSES` the child first closes each descriptor it inherited, as Python's
-/// `subprocess` does. Any other run marks what it saw at its start.
+/// `subprocess` does, and with `$DIES` the run dies of TERM. Any other run marks what it saw at its
+/// start.
 const STAND_IN: &str = r#"#!/bin/bash
 stay() { while [ -d "$MARKS" ] && [ ! -e "$MARKS/$1" ]; do sleep 0.05; done; }
 ls "$MARKS" > "$MARKS/$NAME.saw"
+echo $$ > "$MARKS/$NAME.pid"
 : > "$MARKS/$NAME.started"
 [ "$NAME" = a ] || exit 0
 ( if [ -n "$CLOSES" ]; then for n in {3..99}; do eval "exec $n>&-"; done; fi
   trap ': > "$MARKS/child-termed"' TERM; : > "$MARKS/child-started"; stay child-go
   : > "$MARKS/child-ended" ) &
-trap 'exit 5' TERM
+[ -n "$DIES" ] || trap 'exit 5' TERM
 stay never
 "#;
 
@@ -57,15 +60,46 @@ fn turn(root: &Path) -> Turn {
 
 #[test]
 fn a_command_that_ends_itself_at_term_keeps_its_place_while_its_build_runs() {
-    ends_itself_at_term("");
+    the_place_outlives_term(&[], false, 5);
 }
 
 #[test]
 fn a_build_that_closed_the_lock_keeps_the_place_after_term_too() {
-    ends_itself_at_term("1");
+    the_place_outlives_term(&["CLOSES"], false, 5);
 }
 
-fn ends_itself_at_term(closes: &str) {
+#[test]
+fn a_build_that_closed_the_lock_keeps_the_place_when_term_reaches_the_command_alone() {
+    the_place_outlives_term(&["CLOSES", "DIES"], true, 128 + libc::SIGTERM);
+}
+
+#[test]
+fn a_build_that_goes_on_after_term_is_ended_when_its_time_is_up() {
+    let s = scene("0,1,1,4");
+    let mut a = s.start("a", &["CLOSES"]);
+    until("the build runs", || {
+        s.marked("a.started") && s.marked("child-started")
+    });
+    signal(a.id() as i32, libc::SIGTERM);
+    until("the child was asked too", || s.marked("child-termed"));
+    let mut b = s.start("b", &[]);
+    assert_eq!(a.wait().unwrap().code(), Some(124));
+    assert_eq!(b.wait().unwrap().code(), Some(0));
+    // SAFETY: signal 0 sends nothing.
+    let left = unsafe { libc::kill(-s.pid("a"), 0) } == 0;
+    assert!(!left, "the build still runs");
+    assert!(!s.marked("child-ended"), "it did not end by itself");
+}
+
+struct Scene {
+    root: PathBuf,
+    marks: PathBuf,
+    seconds: &'static str,
+    _tmp: tempfile::TempDir,
+}
+
+/// One place, and the program's times.
+fn scene(seconds: &'static str) -> Scene {
     let (root, _tmp) = folder();
     let marks = root.join("marks");
     for d in [&marks, &root.join("bin")] {
@@ -73,7 +107,17 @@ fn ends_itself_at_term(closes: &str) {
     }
     common::exe::write(&root.join("bin/cargo"), STAND_IN);
     turn(&root).make().unwrap();
-    let start = |name: &str| -> Child {
+    Scene {
+        root,
+        marks,
+        seconds,
+        _tmp,
+    }
+}
+
+impl Scene {
+    fn start(&self, name: &str, how: &[&str]) -> Child {
+        let root = &self.root;
         Command::new(root.join("turn/bin/cargo/cargo"))
             .arg("test")
             .env_clear()
@@ -82,38 +126,64 @@ fn ends_itself_at_term(closes: &str) {
                 format!("{}:/usr/bin:/bin", root.join("bin").display()),
             )
             .env(DIR_ENV, root.join("turn"))
-            .env(SECONDS_ENV, "0,1,1,3600")
-            .env("MARKS", &marks)
+            .env(SECONDS_ENV, self.seconds)
+            .env("MARKS", &self.marks)
             .env("NAME", name)
-            .env("CLOSES", closes)
+            .envs(how.iter().map(|h| (h, "1")))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(root.join(format!("{name}.err"))).unwrap())
             .spawn()
             .unwrap()
-    };
-    let marked = |mark: &str| marks.join(mark).exists();
-    let mut a = start("a");
+    }
+
+    fn marked(&self, mark: &str) -> bool {
+        self.marks.join(mark).exists()
+    }
+
+    fn text(&self, mark: &str) -> String {
+        std::fs::read_to_string(self.marks.join(mark)).unwrap()
+    }
+
+    /// The command itself, not the turn program; also the number of its process group.
+    fn pid(&self, name: &str) -> i32 {
+        self.text(&format!("{name}.pid")).trim().parse().unwrap()
+    }
+}
+
+fn signal(pid: i32, signal: i32) {
+    // SAFETY: the call takes two numbers; the process was not waited for yet, so the number is its.
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+}
+
+/// `a` gets TERM, by the turn program or, with `alone`, only the command itself, and ends with
+/// `code`; its child goes on, and `b` does not start before that one has ended.
+fn the_place_outlives_term(how: &[&str], alone: bool, code: i32) {
+    let s = scene("0,1,1,3600");
+    let mut a = s.start("a", how);
     until("the build runs", || {
-        marked("a.started") && marked("child-started")
+        s.marked("a.started") && s.marked("child-started")
     });
-    let mut b = start("b");
+    let mut b = s.start("b", &[]);
     until("b waits", || {
-        std::fs::read_to_string(root.join("b.err"))
+        std::fs::read_to_string(s.root.join("b.err"))
             .unwrap()
             .contains("waiting for its turn")
     });
-    // SAFETY: the call takes two numbers; `a` is not waited for yet, so its number is its own.
-    assert_eq!(unsafe { libc::kill(a.id() as i32, libc::SIGTERM) }, 0);
-    until("the child was asked too", || marked("child-termed"));
+    if alone {
+        signal(s.pid("a"), libc::SIGTERM);
+    } else {
+        signal(a.id() as i32, libc::SIGTERM);
+        until("the child was asked too", || s.marked("child-termed"));
+    }
     // Time for a wrong start: several tries of the waiting one.
     std::thread::sleep(Duration::from_secs(1));
-    let early = marked("b.started");
-    std::fs::write(marks.join("child-go"), "").unwrap();
-    assert_eq!(a.wait().unwrap().code(), Some(5));
+    let early = s.marked("b.started");
+    std::fs::write(s.marks.join("child-go"), "").unwrap();
+    assert_eq!(a.wait().unwrap().code(), Some(code));
     assert_eq!(b.wait().unwrap().code(), Some(0));
     assert!(!early, "b started while the build ran");
-    let saw = std::fs::read_to_string(marks.join("b.saw")).unwrap();
+    let saw = s.text("b.saw");
     assert!(saw.lines().any(|l| l == "child-ended"), "{saw}");
 }
 
