@@ -106,7 +106,7 @@ To merge, in either mode, call mcp__makiba__merge with `repo`, `pr`, `head` (the
 
 - `accepted`: end your turn; a notice says merged, enqueued, refused by GitHub or not known. On refused by GitHub, deal with the cause and call merge again; on not known, the notice says whether `makibad` asks again itself (makibad's own merge request, above).
 - `unavailable`: GitHub could not be read, and nothing was judged. With a `pending_id`, it is the person's, as `pending` is; without one, `makibad` asks again itself (makibad's own merge request, above).
-- `pending`: tell the person the pull request, its link, the warnings, and that they approve it in their shell with `makiba merge approve <id>`.
+- `pending`: tell the person the pull request, its link, the warnings, and that they approve it in their shell with `makiba merge approve <id>`. For a warning that the review left findings to fix, give each finding too, and ask no other question about them: the approval accepts them for that head.
 - Refused `merge_order` with `waits` true: no stop line applies. Merge the pull requests it names as usual, ask the person nothing and do not call merge for this one: `makibad` asks again itself.
 - Refused `merge_order` without `waits` (stop line 7): merge what can be merged and call merge again after their landing notices; where nothing can go first, or the person wants another order, tell the person, with the link and the reason.
 

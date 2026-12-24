@@ -1044,7 +1044,7 @@ const NOT_COUNTED: &str = "EXISTS (SELECT 1 FROM events h
 /// Whether a merge request for `head` of `repo#pr` was made, by anyone (makibad included), but a
 /// request refused for a hold (Issue 1976), for a head never told ready (Issue 2021) or for an
 /// `update` or `hold` readiness (Issue 2042).
-fn requested(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
+pub(super) fn requested(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
     Ok(c.query_row(
         &format!(
             "SELECT EXISTS (SELECT 1 FROM commands m WHERE verb = 'merge'

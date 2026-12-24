@@ -4700,6 +4700,17 @@ impl Door {
                 parts.push(part);
                 warnings.push(line.clone());
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
+            } else if allow
+                && mode == "acceptance"
+                && let Some(Warned { line, part }) = left_warning(rv)
+            {
+                // Issue 2810: a finding left to fix holds the head for the person's approval of its
+                // merge entry, which accepts what is left for that head. Under human every head has
+                // one.
+                warn = true;
+                parts.push(part);
+                warnings.push(line.clone());
+                reason = format!("{reason}; WARNING {line}: the person decides this landing");
             } else {
                 reason = format!("{reason}; {line}");
             }
@@ -8428,7 +8439,8 @@ impl Door {
                     let c = &e.context;
                     if c.head() == Some(head.as_str()) && c.method() == Some(method.as_str()) {
                         // Issue 592: an entry whose approval text is not the reading's (none
-                        // before and one now, or another set) takes the new reading in place.
+                        // before and one now, or another set) takes the new reading in place, and
+                        // so does one whose warnings are not the reading's (Issue 2810).
                         let by = c.requested_by().unwrap_or(actor).to_string();
                         let fresh = merge_entry_context(
                             &w,
@@ -8441,7 +8453,7 @@ impl Door {
                             &by,
                             Some(e.id),
                         )?;
-                        if fresh["approval"] != *c.approval_raw() {
+                        if fresh["approval"] != *c.approval_raw() || j.warnings != c.warnings() {
                             w.conn().execute(
                                 "UPDATE pending SET context_json = ?1
                                  WHERE id = ?2 AND kind = 'merge' AND status = 'open'

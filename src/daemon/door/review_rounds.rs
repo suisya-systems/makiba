@@ -247,16 +247,48 @@ const CARRIED_BYTES: usize = 400;
 const CARRIED_FORM: &str = "carried-findings";
 const UNREAD_FORM: &str = "unread-head";
 
-/// Issue 2414: the `[Blocker]` and `[Major]` lines of a round's answer `text`, each as written
-/// after leading whitespace, `-`, `*` and backticks (and without trailing backticks), cut to
-/// `CARRIED_BYTES`, at most `CARRIED_MAX`, named `F1`.. in order.
-fn carried_lines(text: &str) -> Carried {
+/// The `[Blocker]` and `[Major]` lines of a round's answer `text`, each whole, as written after
+/// leading whitespace, `-`, `*` and backticks (and without trailing backticks).
+fn finding_lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines()
         .map(|l| {
             l.trim_start_matches(|c: char| c.is_whitespace() || "-*`".contains(c))
                 .trim_end_matches(|c: char| c.is_whitespace() || c == '`')
         })
         .filter(|l| l.starts_with("[Blocker]") || l.starts_with("[Major]"))
+}
+
+/// Issue 2810: what the diff round `answer` left to fix, and how many: its `[Blocker]` and
+/// `[Major]` lines, whole, each text once, or the Majors it counts when those are more, and each
+/// finding an extension carried whose verdict is not `answered` (its reader is not told to count
+/// those) that no line of the answer repeats.
+pub(super) fn left_findings(answer: &Value) -> (i64, Vec<String>) {
+    let counted = answer["findings"]["major"].as_i64().unwrap_or(0);
+    let mut left: Vec<String> = Vec::new();
+    for l in finding_lines(answer["text"].as_str().unwrap_or_default()) {
+        if !left.iter().any(|x| x == l) {
+            left.push(l.to_string());
+        }
+    }
+    let counted = counted.max(left.len() as i64);
+    let carried: Vec<String> = answer["extension"]["carried"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["verdict"] != "answered")
+        .filter_map(|c| c["finding"].as_str())
+        .filter(|f| !left.iter().any(|l| l.starts_with(f)))
+        .map(String::from)
+        .collect();
+    let n = counted + carried.len() as i64;
+    left.extend(carried);
+    (n, left)
+}
+
+/// Issue 2414: the findings of a round's answer `text` (`finding_lines`), each cut to
+/// `CARRIED_BYTES`, at most `CARRIED_MAX`, named `F1`.. in order.
+fn carried_lines(text: &str) -> Carried {
+    finding_lines(text)
         .take(CARRIED_MAX)
         .enumerate()
         .map(|(i, l)| {

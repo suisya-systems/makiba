@@ -2,6 +2,8 @@
 # line: a warning whose English row does not is shown as the gate wrote it, in every language.
 warning.review_none	review of {head}: none (no diff review was run)
 warning.review_blockers	review of {head}: passed by {reader} but with {n} blocker(s) found
+warning.review_left	review of {head}: passed by {reader} but it left {n} finding(s) to fix (review {review}): {findings}
+warning.review_left_unlisted	review of {head}: passed by {reader} but it left {n} finding(s) to fix (review {review}), which its answer does not list
 warning.review_not_established	review of {head}: not established ({reason})
 warning.tests_edited	tests that were there before the test commit and are edited (after it and not declared, or in the test commit itself): {files}
 warning.helpers_changed	test helpers changed after the test commit, which no rule can tell a fix from a weakening: {files}
