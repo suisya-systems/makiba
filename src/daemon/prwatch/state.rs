@@ -31,85 +31,24 @@ pub(in crate::daemon) struct Followed {
 /// pull request was read closed, a run outside a range completed, or any run closed with
 /// `--abandon` (Issue 385: its work may still land), within a day of its close; and, whatever the
 /// run's status or age, while the pull request has a merge act awaiting its landing (Issue 434).
+///
+/// Read without a task on every tick, several times, so that read's history is read once for all
+/// runs (`all_sql`); one task's is read through its run's own events (`one_sql`), which costs that
+/// one less (Issue 2782). This file's tests hold the two to the same rows.
 pub(in crate::daemon) fn followed(c: &Connection, task: Option<&str>) -> Result<Vec<Followed>> {
-    // Each run's current pull request is read once (the CTE is materialized, so the planner
-    // does not put `current_pr_sql` back into each comparison below): compared per event of
-    // `merge_attempted`, `merge_dequeued` and `pr_merged` as `is_current_pr_sql`, it was read
-    // again for each of those events, about 0.3 s a call on a ledger of 65000 events (Issue
-    // 1203).
-    let of_current = |t: &str| {
-        format!(
-            "(lower(json_extract({t}.payload_json, '$.repo')) = lower(r.repo)
-              AND json_extract({t}.payload_json, '$.pr') = r.pr)"
-        )
+    let rows = match task {
+        Some(t) => candidates(c, &one_sql(), params![t])?,
+        None => candidates(c, &all_sql(), params![])?,
     };
-    let mut q = c.prepare(&format!(
-        "WITH cur AS MATERIALIZED (
-           SELECT r.id, r.task_id, r.status, r.range_id, r.completed_at,
-                  {repo} AS repo, {pr} AS pr
-           FROM runs r
-           WHERE (?1 IS NULL OR r.task_id = ?1))
-         SELECT * FROM (
-           SELECT r.id AS run, r.task_id, r.repo, r.pr,
-                  coalesce((SELECT max(g.id) FROM events g WHERE g.run_id = r.id
-                            AND g.kind IN ('pr_opened', 'fix_pushed')), 0),
-                  coalesce((SELECT max(g.id) FROM events g WHERE g.run_id = r.id
-                            AND g.kind IN ('pr_closed', 'pr_reopened')), 0),
-                  {closed},
-                  (r.status IN ('queued', 'in_use', 'review', 'suspended', 'parked')
-                   OR (r.range_id IS NOT NULL AND r.status = 'completed')
-                   OR (r.status != 'abandoned' AND r.task_id IN ({awaited}))
-                   OR (NOT {closed} AND r.completed_at IS NOT NULL
-                       AND julianday('now') - julianday(r.completed_at) <= 1.0
-                       AND ((r.range_id IS NULL AND r.status = 'completed')
-                            OR r.status = 'abandoned'))
-                   OR {hand_waits}) AS plain,
-                  EXISTS (SELECT 1 FROM events a WHERE a.kind = 'merge_attempted'
-                          AND {attempted}) AS attempted,
-                  EXISTS (SELECT 1 FROM events d WHERE d.kind = 'merge_dequeued'
-                          AND json_extract(d.payload_json, '$.why') = 'unmergeable'
-                          AND {dequeued}) AS dequeued
-           FROM cur r
-           WHERE r.repo IS NOT NULL AND r.pr IS NOT NULL
-             AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 'pr_merged'
-                             AND e.run_id = r.id AND {merged}))
-         WHERE plain OR attempted OR dequeued
-         ORDER BY run",
-        repo = current_pr_sql("r", "repo"),
-        pr = current_pr_sql("r", "pr"),
-        closed = pr_closed_sql("r"),
-        awaited = AWAITED,
-        // Issue 1847: a request for the person's hand merge of the pull request keeps the run's
-        // pull request followed, so the merge is read and closes the request.
-        hand_waits = "EXISTS (SELECT 1 FROM pending h WHERE h.run_id = r.id AND h.kind = 'merge'
-                       AND h.status = 'escalated' AND json_extract(h.context_json, '$.hand') = 1
-                       AND lower(json_extract(h.context_json, '$.repo')) = lower(r.repo)
-                       AND json_extract(h.context_json, '$.pr') = r.pr)",
-        merged = of_current("e"),
-        attempted = of_current("a"),
-        dequeued = of_current("d"),
-    ))?;
-    let rows: Vec<(i64, Followed, bool, bool, bool)> = q
-        .query_map([task], |r| {
-            Ok((
-                r.get(0)?,
-                Followed {
-                    task: r.get(1)?,
-                    repo: r.get(2)?,
-                    pr: r.get(3)?,
-                    gen_reg: r.get(4)?,
-                    gen_close: r.get(5)?,
-                    closed: r.get(6)?,
-                    act: false,
-                },
-                r.get(7)?,
-                r.get(8)?,
-                r.get(9)?,
-            ))
-        })?
-        .collect::<std::result::Result<_, _>>()?;
     let mut out = Vec::new();
-    for (run, mut f, plain, attempted, dequeued) in rows {
+    for Candidate {
+        run,
+        mut f,
+        plain,
+        attempted,
+        dequeued,
+    } in rows
+    {
         // Each run records its own landing: another run's `pr_merged` of the same pull request
         // does not end the act for this one.
         f.act = attempted && super::door::act_awaiting_for(c, &f.repo, f.pr, Some(run))?.is_some();
@@ -127,6 +66,170 @@ pub(in crate::daemon) fn followed(c: &Connection, task: Option<&str>) -> Result<
         }
     }
     Ok(out)
+}
+
+/// A row of `one_sql` or `all_sql`: a run whose pull request may be followed.
+#[derive(Debug, PartialEq, Eq)]
+struct Candidate {
+    run: i64,
+    /// `act` is not known yet (false).
+    f: Followed,
+    /// Followed by the run's status, its age, a wait for it or a hand merge asked for.
+    plain: bool,
+    /// A `merge_attempted` names its pull request.
+    attempted: bool,
+    /// A `merge_dequeued` with `why` `unmergeable` names its pull request.
+    dequeued: bool,
+}
+
+fn candidates(c: &Connection, sql: &str, bound: &[&dyn rusqlite::ToSql]) -> Result<Vec<Candidate>> {
+    Ok(c.prepare(sql)?
+        .query_map(bound, |r| {
+            Ok(Candidate {
+                run: r.get(0)?,
+                f: Followed {
+                    task: r.get(1)?,
+                    repo: r.get(2)?,
+                    pr: r.get(3)?,
+                    gen_reg: r.get(4)?,
+                    gen_close: r.get(5)?,
+                    closed: r.get(6)?,
+                    act: false,
+                },
+                plain: r.get(7)?,
+                attempted: r.get(8)?,
+                dequeued: r.get(9)?,
+            })
+        })?
+        .collect::<std::result::Result<_, _>>()?)
+}
+
+/// Whether the run `r`, of the pull request `r.repo`, `r.pr`, is followed whatever was attempted;
+/// `closed` tells whether its pull request was read closed.
+fn plain_sql(closed: &str) -> String {
+    format!(
+        "(r.status IN ('queued', 'in_use', 'review', 'suspended', 'parked')
+          OR (r.range_id IS NOT NULL AND r.status = 'completed')
+          OR (r.status != 'abandoned' AND r.task_id IN ({AWAITED}))
+          OR (NOT {closed} AND r.completed_at IS NOT NULL
+              AND julianday('now') - julianday(r.completed_at) <= 1.0
+              AND ((r.range_id IS NULL AND r.status = 'completed')
+                   OR r.status = 'abandoned'))
+          OR {hand_waits})",
+        // Issue 1847: a request for the person's hand merge of the pull request keeps the run's
+        // pull request followed, so the merge is read and closes the request. An entry whose
+        // context is not JSON asks for none, and does not fail the read (Issue 2782).
+        hand_waits = "EXISTS (SELECT 1 FROM pending h WHERE h.run_id = r.id AND h.kind = 'merge'
+                       AND h.status = 'escalated'
+                       AND CASE WHEN json_valid(h.context_json)
+                           THEN json_extract(h.context_json, '$.hand') = 1
+                                AND lower(json_extract(h.context_json, '$.repo')) = lower(r.repo)
+                                AND json_extract(h.context_json, '$.pr') = r.pr END)",
+    )
+}
+
+/// The candidates of every run. The kinds read of the history are each read once, from the kind;
+/// a search per run made one call cost all runs there ever were times their events (Issue 2782).
+fn all_sql() -> String {
+    format!(
+        "WITH reg AS MATERIALIZED (
+           SELECT g.run_id, max(g.id) AS id FROM events g
+           WHERE g.kind IN ('pr_opened', 'fix_pushed') GROUP BY g.run_id),
+         seen AS MATERIALIZED (
+           SELECT w.run_id, max(w.id) AS id FROM pr_watches w GROUP BY w.run_id),
+         ends AS MATERIALIZED (
+           SELECT p.run_id, max(CASE WHEN p.kind = 'pr_closed' THEN p.id END) AS closed,
+                  max(CASE WHEN p.kind = 'pr_reopened' THEN p.id END) AS reopened
+           FROM events p WHERE p.kind IN ('pr_closed', 'pr_reopened') GROUP BY p.run_id),
+         merged AS MATERIALIZED (
+           SELECT e.run_id, lower(json_extract(e.payload_json, '$.repo')) AS repo,
+                  json_extract(e.payload_json, '$.pr') AS pr
+           FROM events e WHERE e.kind = 'pr_merged'),
+         tried AS MATERIALIZED (
+           SELECT DISTINCT lower(json_extract(a.payload_json, '$.repo')) AS repo,
+                  json_extract(a.payload_json, '$.pr') AS pr
+           FROM events a WHERE a.kind = 'merge_attempted'),
+         refused AS MATERIALIZED (
+           SELECT DISTINCT lower(json_extract(d.payload_json, '$.repo')) AS repo,
+                  json_extract(d.payload_json, '$.pr') AS pr
+           FROM events d WHERE d.kind = 'merge_dequeued'
+             AND json_extract(d.payload_json, '$.why') = 'unmergeable'),
+         -- The current pull request as `current_pr_sql` reads it, closed as `pr_closed_sql` does.
+         cur AS MATERIALIZED (
+           SELECT r.id, r.task_id, r.status, r.range_id, r.completed_at,
+                  coalesce(json_extract(g.payload_json, '$.repo'), w.repo) AS repo,
+                  coalesce(json_extract(g.payload_json, '$.pr'), w.pr) AS pr,
+                  coalesce(reg.id, 0) AS gen_reg,
+                  max(coalesce(ends.closed, 0), coalesce(ends.reopened, 0)) AS gen_close,
+                  coalesce(ends.closed > max(coalesce(reg.id, 0), coalesce(ends.reopened, 0)), 0)
+                    AS closed
+           FROM runs r
+           LEFT JOIN reg ON reg.run_id = r.id LEFT JOIN events g ON g.id = reg.id
+           LEFT JOIN seen ON seen.run_id = r.id LEFT JOIN pr_watches w ON w.id = seen.id
+           LEFT JOIN ends ON ends.run_id = r.id)
+         SELECT * FROM (
+           SELECT r.id AS run, r.task_id, r.repo, r.pr, r.gen_reg, r.gen_close, r.closed,
+                  {plain} AS plain,
+                  EXISTS (SELECT 1 FROM tried t
+                          WHERE t.repo = lower(r.repo) AND t.pr = r.pr) AS attempted,
+                  EXISTS (SELECT 1 FROM refused t
+                          WHERE t.repo = lower(r.repo) AND t.pr = r.pr) AS dequeued
+           FROM cur r
+           WHERE r.repo IS NOT NULL AND r.pr IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM merged m WHERE m.run_id = r.id
+                             AND m.repo = lower(r.repo) AND m.pr = r.pr))
+         WHERE plain OR attempted OR dequeued
+         ORDER BY run",
+        plain = plain_sql("r.closed"),
+    )
+}
+
+/// The candidate of the run of the task `?1`. A null `?1` reads every run's, at the cost
+/// `all_sql` avoids: only the comparison of the two does so.
+fn one_sql() -> String {
+    // The run's current pull request is read once (the CTE is materialized, so the planner
+    // does not put `current_pr_sql` back into each comparison below): compared per event of
+    // `merge_attempted`, `merge_dequeued` and `pr_merged` as `is_current_pr_sql`, it was read
+    // again for each of those events (Issue 1203).
+    let of_current = |t: &str| {
+        format!(
+            "(lower(json_extract({t}.payload_json, '$.repo')) = lower(r.repo)
+              AND json_extract({t}.payload_json, '$.pr') = r.pr)"
+        )
+    };
+    let closed = pr_closed_sql("r");
+    format!(
+        "WITH cur AS MATERIALIZED (
+           SELECT r.id, r.task_id, r.status, r.range_id, r.completed_at,
+                  {repo} AS repo, {pr} AS pr
+           FROM runs r
+           WHERE (?1 IS NULL OR r.task_id = ?1))
+         SELECT * FROM (
+           SELECT r.id AS run, r.task_id, r.repo, r.pr,
+                  coalesce((SELECT max(g.id) FROM events g WHERE g.run_id = r.id
+                            AND g.kind IN ('pr_opened', 'fix_pushed')), 0),
+                  coalesce((SELECT max(g.id) FROM events g WHERE g.run_id = r.id
+                            AND g.kind IN ('pr_closed', 'pr_reopened')), 0),
+                  {closed},
+                  {plain} AS plain,
+                  EXISTS (SELECT 1 FROM events a WHERE a.kind = 'merge_attempted'
+                          AND {attempted}) AS attempted,
+                  EXISTS (SELECT 1 FROM events d WHERE d.kind = 'merge_dequeued'
+                          AND json_extract(d.payload_json, '$.why') = 'unmergeable'
+                          AND {dequeued}) AS dequeued
+           FROM cur r
+           WHERE r.repo IS NOT NULL AND r.pr IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 'pr_merged'
+                             AND e.run_id = r.id AND {merged}))
+         WHERE plain OR attempted OR dequeued
+         ORDER BY run",
+        repo = current_pr_sql("r", "repo"),
+        pr = current_pr_sql("r", "pr"),
+        plain = plain_sql(&closed),
+        merged = of_current("e"),
+        attempted = of_current("a"),
+        dequeued = of_current("d"),
+    )
 }
 
 /// Whether `repo#pr` has a `merge_dequeued` with `why` `unmergeable` (Issue 575: a queue act, or a
@@ -1162,3 +1265,6 @@ pub(in crate::daemon) fn base_read(
     )
     .optional()
 }
+
+#[cfg(test)]
+mod tests;
