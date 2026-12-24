@@ -102,7 +102,10 @@ fn sums(rows: &[&Value], prices: &Value, w: &Words) -> Value {
         }
         _ => None,
     };
+    // Issue 2788: up to when the sum holds.
+    let newest = rows.iter().filter_map(|r| r["newest_at"].as_str()).max();
     json!({
+        "newest_at": newest,
         "input": total[0], "output": total[1], "cache_write": total[2], "cache_read": total[3],
         "calls": calls, "cost": cost, "cost_unknown": {"models": models, "kinds": kinds},
         "cost_priced": cost_priced, "cost_priced_words": cost_priced_words,
@@ -125,6 +128,74 @@ fn with(mut v: Value, key: &str, val: Value) -> Value {
     v
 }
 
+/// The sums of `rows`, `null` where no call is recorded: nothing to add is not a cost of zero.
+fn recorded(rows: &[&Value], prices: &Value, w: &Words) -> Value {
+    if rows.is_empty() {
+        return Value::Null;
+    }
+    sums(rows, prices, w)
+}
+
+/// Issue 2788: the sums of `rows` (each with its `role`) by part: the worker, the reviews (the
+/// readers) and every other role. They add up to the sum of `rows`.
+fn roles(rows: &[&Value], prices: &Value, w: &Words) -> Value {
+    let part = |keep: &dyn Fn(&str) -> bool| {
+        let of: Vec<&Value> = rows
+            .iter()
+            .filter(|r| keep(r["role"].as_str().unwrap_or("")))
+            .copied()
+            .collect();
+        recorded(&of, prices, w)
+    };
+    json!({
+        "worker": part(&|r| r == "worker"),
+        "reviews": part(&|r| r == "reviewer"),
+        "other": part(&|r| r != "worker" && r != "reviewer"),
+    })
+}
+
+fn list_of(v: &Value) -> Vec<&Value> {
+    v.as_array().into_iter().flatten().collect()
+}
+
+/// One entry of `usage.tasks`: the task's sum, its parts by role, each review round with the
+/// worker's sum before it, and the worker's sum since the last round (Issue 2788).
+fn task_entry(t: &Value, prices: &Value, w: &Words) -> Value {
+    let rows = rows_of(t);
+    let rounds: Vec<Value> = list_of(&t["rounds"])
+        .into_iter()
+        .map(|r| {
+            json!({
+                "mode": r["mode"], "round": r["round"], "verdict": r["verdict"],
+                "running": r["running"],
+                "worker": recorded(&list_of(&r["worker"]), prices, w),
+                // A round under way has no sum yet, whatever is recorded of it already (the
+                // readers' calls are written apart from the round's end).
+                "reviews": if r["running"] == true {
+                    Value::Null
+                } else {
+                    recorded(&list_of(&r["reviewer"]), prices, w)
+                },
+            })
+        })
+        .collect();
+    // A task with no round listed: all of the worker's calls are since the last one.
+    let since = if t["rounds"].is_array() {
+        list_of(&t["since_rounds"])
+    } else {
+        rows.iter()
+            .filter(|r| r["role"] == "worker")
+            .copied()
+            .collect()
+    };
+    let mut v = sums(&rows, prices, w);
+    v["task_id"] = t["task_id"].clone();
+    v["roles"] = roles(&rows, prices, w);
+    v["rounds"] = Value::Array(rounds);
+    v["since_last_round"] = recorded(&since, prices, w);
+    v
+}
+
 /// The model's `usage`, or `None` when the status read carries none.
 pub fn part(status: &Value, w: &Words) -> Option<Value> {
     let u = status.get("usage").filter(|u| u.is_object())?;
@@ -133,13 +204,7 @@ pub fn part(status: &Value, w: &Words) -> Option<Value> {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|t| {
-            with(
-                sums(&rows_of(t), prices, w),
-                "task_id",
-                t["task_id"].clone(),
-            )
-        })
+        .map(|t| task_entry(t, prices, w))
         .collect();
     let overhead = if u["overhead"].is_object() {
         sums(&rows_of(&u["overhead"]), prices, w)
