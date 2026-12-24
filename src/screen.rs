@@ -1364,18 +1364,18 @@ const ANSWER_CONFIRM: [&str; 16] = [
     "failed",
 ];
 
-/// Issue 2387: a version of the question an entry shows: the first 16 hex digits of the SHA-256 of
-/// its question text, the same for the same text and another for another text.
-fn question_version(p: &Value) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(p["question"].as_str().unwrap_or("").as_bytes());
-    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
-}
-
-/// Issue 2387: the time the entry was asked (`asked_at`) and the version of its question.
+/// Issue 2387: the time the entry was asked (`asked_at`) and the version of what it asks, as the
+/// status read gives it (Issue 2390: the one the door compares an answer's `shown` with). A made-up
+/// status that names none (`screen_sample`) gets the version of the parts it has.
 fn add_asked(entry: &mut Value, p: &Value) {
     entry["asked_at"] = p["created_at"].clone();
-    entry["version"] = json!(question_version(p));
+    entry["version"] = match p["version"].as_str() {
+        Some(v) => json!(v),
+        None => json!(
+            crate::pending::PendingContext::of(p["context"].clone())
+                .version(p["question"].as_str().unwrap_or(""))
+        ),
+    };
 }
 
 /// Issue 1414: an entry of `pending[]` that is a merge the person can approve.

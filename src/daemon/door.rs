@@ -1106,8 +1106,9 @@ fn more_args(v: Verb) -> &'static [&'static str] {
             "need",
         ],
         Verb::Update => &["head"],
-        // Issue 2398: the path and control the person's answer came by.
-        Verb::Answer => &["via", "control"],
+        // Issue 2398: the path and control the person's answer came by. Issue 2390: the version of
+        // the entry they were shown.
+        Verb::Answer => &["via", "control", "shown"],
         Verb::Merge => &["shown", "signature"],
         Verb::Config => &["action", "key", "value", "project", "expect"],
         Verb::Gate => &["repo", "pr", "head"],

@@ -411,6 +411,8 @@ pub(super) fn answer_prompt(
                 format!("the entry or {}'s prompt changed while it was read", p.task),
             ));
         };
+        // Issue 2390: in the reservation, before the key is pressed.
+        version_open(w, p.id, args)?;
         w.conn()
             .execute(
                 "UPDATE pending SET status = 'answered', answer = ?1, answered_by = ?2,

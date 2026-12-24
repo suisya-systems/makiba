@@ -18,6 +18,9 @@ pub const CUT_AT: usize = 1500;
 pub const ANSWER_PATHS: [&str; 4] = ["shell", "walk", "screen", "phone"];
 /// The longest `control` an answer keeps (Issue 2398).
 pub const ANSWER_CONTROL_MAX: usize = 64;
+/// The first word of the message of the `stale` refusal of an answer whose `shown` is not the
+/// entry's version now (Issue 2390). A program tells that refusal by it.
+pub const ANSWER_VERSION_NOT_OPEN: &str = "ANSWER_VERSION_NOT_OPEN";
 
 // Tag keys on the base's terminals (spec section 6.3).
 pub const TAG_ROLE: &str = "makiba.role";
@@ -771,6 +774,11 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
         "what a transfer entry asks to copy, null for another entry: `task` (whose kept folder \
          it goes into), `name` (the file's name), `size` (its bytes) and `sha256` (of the bytes \
          makibad holds and copies on a yes)",
+    ),
+    (
+        "pending[].version",
+        "the version of what the entry asks, which `makiba answer --shown` names: it changes when \
+         the question, another of the words the person decides from or what a yes grants changes",
     ),
     ("pr_watches[].head_oid", "the watched head"),
     ("pr_watches[].pr", "the watched pull request's number"),
@@ -1714,7 +1722,7 @@ pub const VERBS: &[VerbSpec] = &[
         verb: Verb::Answer,
         // Issue 1764: the empty form is the person's walk over what waits; the door never sees it.
         forms: &[
-            "<pending id> yes|no|explain [--note <t>] [--typed] [--decided-by <who>] [--via shell|walk|screen|phone] [--control <c>]",
+            "<pending id> yes|no|explain [--note <t>] [--typed] [--decided-by <who>] [--via shell|walk|screen|phone] [--control <c>] [--shown <version>]",
             "",
         ],
         roles: ONLY_SECRETARY,

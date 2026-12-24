@@ -143,6 +143,41 @@ impl PendingContext {
         PendingContext::parse(text).unwrap_or_default()
     }
 
+    /// The version of an entry as the person is shown it (Issues 2387, 2390): the first 16 hex
+    /// digits of the SHA-256 of its `question` and of this context without the fields of
+    /// [`PendingContext::NOT_IN_VERSION`]. So it changes with the question, its background, its
+    /// plain words, what yes and no lead to and what a yes grants, and a field added later counts
+    /// until it is listed there.
+    pub fn version(&self, question: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut shown = self.0.clone();
+        if let Value::Object(fields) = &mut shown {
+            fields.retain(|name, _| !Self::NOT_IN_VERSION.contains(&name.as_str()));
+        }
+        let digest = Sha256::digest(serde_json::json!([question, shown]).to_string().as_bytes());
+        digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The fields that [`PendingContext::version`] leaves out: what makiba notes on an entry
+    /// beside its question (who may answer it, its answers, when it was written, how it left the
+    /// list), none of which the person decides from; and `after_prs`, what a hand merge waited
+    /// for, of which the person is shown what is still open now. `gate_event` is not here: a
+    /// merge entry shows the reading of the event it names.
+    pub const NOT_IN_VERSION: &'static [&'static str] = &[
+        "after_prs",
+        "answer_message",
+        "answers",
+        "approved_on",
+        "decided_by",
+        "done",
+        "done_at",
+        "kept",
+        "lines_at",
+        "owner",
+        "set_aside",
+        "withdrawn_by",
+    ];
+
     /// A context already read as JSON.
     pub fn of(value: Value) -> PendingContext {
         PendingContext(value)

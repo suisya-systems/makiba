@@ -1142,11 +1142,16 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
     for p in &mut out {
         let m = p.as_object_mut().expect("a row is an object");
         let screen = m.remove("screen") == Some(json!(1));
+        let stored = m.remove("context_json").unwrap_or_default();
+        // Issue 2390: the version `makiba answer --shown` names, from the stored row as the door
+        // reads it, so before the question of an entry made from a screen is cut below.
+        let parsed = PendingContext::lossy(stored.as_str().unwrap_or("{}"));
+        let version = parsed.version(m["question"].as_str().unwrap_or_default());
+        m.insert("version".into(), json!(version));
         if screen {
             let first = m["question"].as_str().unwrap_or_default();
             m["question"] = json!(first.lines().next().unwrap_or_default());
         }
-        let stored = m.remove("context_json").unwrap_or_default();
         let gate = m.remove("gate").unwrap_or_default();
         let explain = explain_state(
             m.remove("takes_explain") == Some(json!(1)),
@@ -1165,7 +1170,6 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
             None => Value::Null,
         };
         m.insert("issue".into(), issue);
-        let parsed = PendingContext::lossy(stored.as_str().unwrap_or("{}"));
         m.insert("context".into(), context(&parsed, screen));
         // Issue 1754: the hold whose question for the person this entry is; null for any other.
         m.insert("hold".into(), json!(parsed.hold()));
