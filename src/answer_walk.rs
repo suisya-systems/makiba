@@ -269,6 +269,7 @@ pub fn walk(
                         decided_by: None,
                         via: None,
                         control: None,
+                        shown: None,
                     });
                     break;
                 }
@@ -286,6 +287,7 @@ pub fn walk(
                         decided_by: None,
                         via: None,
                         control: None,
+                        shown: None,
                     });
                     break;
                 }
@@ -320,6 +322,7 @@ pub fn traced(c: Command) -> Command {
             decided_by,
             via: None,
             control: None,
+            shown,
         } => {
             let key = match answer.as_deref() {
                 Some("yes") => "y",
@@ -334,6 +337,7 @@ pub fn traced(c: Command) -> Command {
                 decided_by,
                 via: Some("walk".to_string()),
                 control: Some(key.to_string()),
+                shown,
             }
         }
         other => other,

@@ -1440,6 +1440,8 @@ pub(super) fn question(
     }
     let decided_by = decided_by_arg(args)?;
     let (via, control) = trace_arg(args)?;
+    // Issue 2390: out of form, or with `typed`, it is refused here, before anything is typed.
+    shown_arg(args)?;
     let note = args
         .get("note")
         .and_then(Value::as_str)
@@ -1661,6 +1663,59 @@ pub(super) fn trace_arg(args: &Value) -> Result<(Option<String>, Option<String>)
     Ok((via, control))
 }
 
+/// `answer`'s `shown` (Issue 2390): the version of the entry the answer is for, or `None` when the
+/// argument is absent. Only absence means an answer to whatever stands: a null, an empty text or
+/// another type is refused. Never with `typed`, whose text reaches the terminal before the answer
+/// is recorded, so no version could be compared in the same step.
+fn shown_arg(args: &Value) -> Result<Option<&str>, DoorError> {
+    let shown = match args.get("shown") {
+        None => return Ok(None),
+        Some(Value::String(v)) if !v.is_empty() => v,
+        Some(_) => {
+            return Err(usage(
+                "shown is the version of the entry that was shown, as makiba screen model gives it; nothing was done",
+            ));
+        }
+    };
+    if args.get("typed") == Some(&json!(true)) {
+        return Err(usage(
+            "an answer that names the version shown is never typed; nothing was done",
+        ));
+    }
+    Ok(Some(shown))
+}
+
+/// Issue 2390, in the transaction that records the answer: refused as `stale`, with
+/// `spec::ANSWER_VERSION_NOT_OPEN` first in its message, when the answer names a version (`shown`)
+/// other than the one entry `id` has now.
+pub(super) fn version_open(w: &StateWriter, id: i64, args: &Value) -> Result<(), DoorError> {
+    let Some(shown) = shown_arg(args)? else {
+        return Ok(());
+    };
+    let now = w
+        .conn()
+        .query_row(
+            "SELECT question, context_json FROM pending WHERE id = ?1",
+            [id],
+            |r| {
+                let context = PendingContext::lossy(&r.get::<_, String>(1)?);
+                Ok(context.version(&r.get::<_, String>(0)?))
+            },
+        )
+        .map_err(internal)?;
+    if shown == now {
+        return Ok(());
+    }
+    Err(refuse(
+        ErrorKind::Stale,
+        format!(
+            "{}: pending entry {id} changed since the version that was shown; nothing was recorded",
+            crate::spec::ANSWER_VERSION_NOT_OPEN
+        ),
+        "read the entry's version again (pending[] of makiba status --json, or makiba screen model) and answer what it asks now; an entry that is not listed any more was set aside or closed, or its pull request is with GitHub",
+    ))
+}
+
 /// Issue 2398: the person's own earlier answer of the entry `id` that their different answer
 /// `answer` replaces, when nothing has acted on it yet; else `None`, and the entry stays answered.
 /// Nothing has acted on it when all of this holds:
@@ -1759,6 +1814,8 @@ pub(super) fn answer(w: &StateWriter, actor: &str, role: Role, args: &Value) -> 
             "the answer of a prompt is handled by the door's handle",
         ));
     };
+    // Issue 2390: before anything a yes grants.
+    version_open(w, q.id, args)?;
     // Issue 2043: the person's yes to a refused read adds it, after its checks are run again.
     if q.answer == "yes"
         && let Some(task) = &q.task
@@ -1894,6 +1951,7 @@ fn explain(w: &StateWriter, actor: &str, args: &Value) -> Response {
         .map(str::trim)
         .filter(|n| !n.is_empty());
     let entry = explain_entry(w.conn(), id)?;
+    version_open(w, id, args)?;
     let event = write_event(
         w,
         "pending_explain_asked",

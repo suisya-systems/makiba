@@ -634,6 +634,10 @@ pub enum Command {
         /// The control pressed on that path (a key, a button), kept with the answer.
         #[arg(long)]
         control: Option<String>,
+        /// The version of the entry that was shown (Issue 2390), as `makiba screen model` gives
+        /// it: the answer is refused as stale, and nothing recorded, when the entry has another.
+        #[arg(long, value_name = "VERSION")]
+        shown: Option<String>,
     },
     /// Record that a pull request was opened or a fix pushed, and watch its CI; `rerun` watches
     /// the same head again after a rerun of its failed CI jobs.
@@ -1139,6 +1143,7 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
             decided_by,
             via,
             control,
+            shown,
         } => {
             // Issue 1764: with no arguments it is the person's walk, which runs locally.
             let (Some(pending_id), Some(answer)) = (pending_id, answer) else {
@@ -1158,6 +1163,9 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
             }
             if let Some(c) = control {
                 args["control"] = c.into();
+            }
+            if let Some(v) = shown {
+                args["shown"] = v.into();
             }
             ("answer", args)
         }
@@ -1847,6 +1855,7 @@ pub fn main(c: Command) -> ExitCode {
         decided_by: None,
         via: None,
         control: None,
+        shown: None,
     } = &c
     {
         return crate::answer_walk::main();
