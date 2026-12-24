@@ -2042,6 +2042,21 @@ fn patch_recs(
             v,
         });
     }
+    // Issue 2536: beside another tool's call on any of its files, one gone stale or marked refused
+    // too, the whole patch certifies nothing. An earlier patch gives its files up instead (2517).
+    let touched: Vec<String> = out
+        .iter()
+        .flat_map(|r| strings(&r.v["touches"]).unwrap_or_default())
+        .collect();
+    let others: Vec<Rec> = inflight
+        .iter()
+        .filter(|r| r.tool() != apply_patch::TOOL)
+        .cloned()
+        .collect();
+    let beside = note_beside(p, name, &touched, &others)?;
+    for r in &mut out {
+        r.v["beside"] = json!(beside);
+    }
     // The whole call: what it wrote elsewhere may start from the file it gave up.
     for r in inflight.iter().filter(|r| given_up.contains(&r.call())) {
         let mut v = r.v.clone();
@@ -2511,26 +2526,30 @@ fn straight(c: char) -> char {
     }
 }
 
-/// The text of `text` that is `old` once curly quotes are read as straight: the one place there
-/// is, or with `all` every place, when all hold the same text.
+/// The text of `text` that is `old` once the curly quotes of `text` are read as straight: the one
+/// place there is, or with `all` every place, when all hold the same text. An `old` with a curly
+/// quote of its own is not one of the forms.
 fn curly_match(text: &str, old: &str, all: bool) -> Option<String> {
-    let text: Vec<char> = text.chars().collect();
-    let old: Vec<char> = old.chars().map(straight).collect();
-    let mut found: Option<&[char]> = None;
-    let mut at = 0;
-    while at + old.len() <= text.len() {
-        let here = &text[at..at + old.len()];
-        if !here.iter().zip(&old).all(|(t, o)| straight(*t) == *o) {
-            at += 1;
-            continue;
-        }
+    if old.chars().any(|c| straight(c) != c) {
+        return None;
+    }
+    // The text with straight quotes, and where each of its bytes stands in `text`.
+    let mut plain = String::with_capacity(text.len());
+    let mut stands = Vec::with_capacity(text.len() + 1);
+    for (at, c) in text.char_indices() {
+        plain.push(straight(c));
+        stands.resize(plain.len(), at);
+    }
+    stands.push(text.len());
+    let mut found: Option<&str> = None;
+    for (at, _) in plain.match_indices(old) {
+        let here = &text[stands[at]..stands[at + old.len()]];
         if found.is_some_and(|f| !all || f != here) {
             return None;
         }
         found = Some(here);
-        at += old.len();
     }
-    found.map(|f| f.iter().collect())
+    found.map(str::to_string)
 }
 
 /// `new` with its straight quotes made curly, of each kind that `found` holds a curly one of: one
@@ -2808,11 +2827,12 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     // Restore, then tell whether the change went past the worktree.
     let mut paths: Vec<String> = forbidden.iter().map(|(r, _)| r.clone()).collect();
     // Issue 2794: every file-tool call on those paths that the batch holds or that is still in
-    // flight, which an earlier batch may have judged before it wrote.
+    // flight, which an earlier batch may have judged before it wrote. One marked refused is named
+    // too: the mark may be an earlier call's of that id, and one name too many costs a look.
     let in_flight = read_recs(&p.dir, INFLIGHT);
     let named: Vec<String> = done
         .iter()
-        .chain(in_flight.iter().filter(|r| !refused(&p.dir, r)))
+        .chain(in_flight.iter())
         .filter(|r| r.is_file_tool() && paths.iter().any(|rel| rel == r.s("file")))
         .map(Rec::shown)
         .collect();
