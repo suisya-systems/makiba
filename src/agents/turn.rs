@@ -17,8 +17,6 @@
 //! Known limits:
 //! - Only what `PATH` finds comes here: a program named by its path, or `python -m pytest`, takes no
 //!   place. This holds against habit, not against intent.
-//! - `go list` that compiles because of a `GOFLAGS` kept by `go env -w` takes no place: only the
-//!   variable is read.
 //! - A process that is stopped (SIGSTOP), or what is left of a build whose first process was killed
 //!   and then hangs, keeps its place until it is ended.
 //! - Where this program or the command alone is killed with SIGKILL, a process of the build that
@@ -39,9 +37,9 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, ExitStatus};
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -274,13 +272,13 @@ pub fn main(program: &str, args: &[OsString]) -> ExitCode {
     let held = std::env::var_os(HELD_ENV).is_some_and(|v| !v.is_empty());
     let mut command = Command::new(&real);
     command.args(args);
-    // go reads flags from this variable too, and `go list` is heavy by its flags.
-    let mut judged = args.to_vec();
-    if program == "go" && !args.is_empty() {
-        let flags = std::env::var("GOFLAGS").unwrap_or_default();
-        judged.extend(flags.split_whitespace().map(OsString::from));
-    }
-    if held || !heavy(program, &judged) {
+    let is_heavy = || {
+        heavy(program, args)
+            || program == "go"
+                && args.iter().any(|a| a == "list")
+                && heavy(program, &[args, &go_flags(&real)].concat())
+    };
+    if held || !is_heavy() {
         // Returns only when it could not be started.
         let e = command.exec();
         return not_started(&real, &e);
@@ -301,6 +299,22 @@ pub fn main(program: &str, args: &[OsString]) -> ExitCode {
         .env(HELD_ENV, "1")
         .env("PATH", without_turn(&path, &dir));
     run(command, &real, place, &times)
+}
+
+/// The flags go adds to a command by itself, from `GOFLAGS` or what `go env -w` kept: `go list` is
+/// heavy by its flags. go is asked, which knows where it keeps them. Where it does not answer there
+/// are none: it will not list either. Quotes may stand around a flag, and none is in one that counts.
+fn go_flags(real: &Path) -> Vec<OsString> {
+    let asked = Command::new(real)
+        .args(["env", "GOFLAGS"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let said = asked.map(|out| out.stdout).unwrap_or_default();
+    String::from_utf8_lossy(&said)
+        .split(|c: char| c.is_whitespace() || c == '\'' || c == '"')
+        .map(OsString::from)
+        .collect()
 }
 
 fn not_started(real: &Path, e: &io::Error) -> ExitCode {
@@ -469,17 +483,19 @@ fn passed_on() -> Vec<i32> {
 /// Start `command` in a process group of its own and stay until it ends; its exit code.
 fn run(mut command: Command, real: &Path, place: Option<File>, times: &Times) -> ExitCode {
     let (tell, told) = channel();
-    // Set in the signal's handler, not when it is told: the command may get the same signal, and
-    // its end may be told first.
-    let signalled = Arc::new(AtomicBool::new(false));
-    for signal in passed_on() {
-        if let Err(e) = signal_hook::flag::register(signal, Arc::clone(&signalled)) {
-            say(&format!("signal {signal} is not noted: {e}"));
-        }
-    }
-    // Before the command starts: a signal from here on reaches it.
+    // The last signal, 0 for none. Set in its handler, not when it is told: the command may get the
+    // same signal, and its end may be told first.
+    let signalled = Arc::new(AtomicUsize::new(0));
+    // Before the command starts: a signal from here on reaches it. The listener comes first, so that
+    // no signal is only noted.
     match signal_hook::iterator::Signals::new(passed_on()) {
         Ok(mut signals) => {
+            for signal in passed_on() {
+                let noted = Arc::clone(&signalled);
+                if let Err(e) = signal_hook::flag::register_usize(signal, noted, signal as usize) {
+                    say(&format!("signal {signal} is not noted: {e}"));
+                }
+            }
             let tell = tell.clone();
             std::thread::spawn(move || {
                 for signal in signals.forever() {
@@ -496,6 +512,11 @@ fn run(mut command: Command, real: &Path, place: Option<File>, times: &Times) ->
         && let Err(e) = rustix::io::fcntl_setfd(place, rustix::io::FdFlags::empty())
     {
         say(&format!("the command does not inherit its place: {e}"));
+    }
+    // Asked to end already: nothing is started.
+    match signalled.load(Ordering::SeqCst) {
+        0 => {}
+        signal => return ExitCode::from(128 + signal as u8),
     }
     let child = match command.process_group(0).spawn() {
         Ok(child) => child,
@@ -549,8 +570,8 @@ enum Kept {
 }
 
 /// Pass signals on to the command's `group` until the command ends, or end the group when the
-/// command's time is up. `signalled` is set once this program got a signal to pass on.
-fn keep(told: &Receiver<Told>, signalled: &AtomicBool, group: i32, times: &Times) -> Kept {
+/// command's time is up. `signalled` is not 0 once this program got a signal to pass on.
+fn keep(told: &Receiver<Told>, signalled: &AtomicUsize, group: i32, times: &Times) -> Kept {
     let end = Instant::now() + times.end;
     // The end of a command by a signal, or after one, whose group may still be there: what it leaves
     // is a build that was not done, and may have closed the descriptor it inherited.
@@ -570,12 +591,14 @@ fn keep(told: &Receiver<Told>, signalled: &AtomicBool, group: i32, times: &Times
             wait = wait.min(Duration::from_millis(50));
         }
         match told.recv_timeout(wait) {
-            Ok(Told::Ended(status)) if signalled.load(Ordering::SeqCst) || died(&status) => {
+            Ok(Told::Ended(status)) if signalled.load(Ordering::SeqCst) != 0 || died(&status) => {
                 ended = Some((status, Instant::now()));
             }
             Ok(Told::Ended(status)) => return Kept::Ended(status),
             Ok(Told::Signal(signal)) => {
                 send(group, signal);
+                // Also one that came before its noting was set up.
+                signalled.store(signal as usize, Ordering::SeqCst);
             }
             Err(RecvTimeoutError::Timeout) if Instant::now() < end => {}
             Err(RecvTimeoutError::Timeout) => break,

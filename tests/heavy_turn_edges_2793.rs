@@ -27,7 +27,9 @@ const CAP: Duration = Duration::from_secs(60);
 /// it is told to; with `$CLOSES` the child first closes each descriptor it inherited, as Python's
 /// `subprocess` does, and with `$DIES` the run dies of TERM. Any other run marks what it saw at its
 /// start.
+/// As `go env GOFLAGS` it answers as go does: the variable, else what `go env -w` kept.
 const STAND_IN: &str = r#"#!/bin/bash
+[ "$1" != env ] || { echo "${GOFLAGS:-$KEPT}"; exit 0; }
 stay() { while [ -d "$MARKS" ] && [ ! -e "$MARKS/$1" ]; do sleep 0.05; done; }
 ls "$MARKS" > "$MARKS/$NAME.saw"
 echo "$MAKIBA_TURN_HELD" > "$MARKS/$NAME.held"
@@ -119,13 +121,15 @@ fn a_command_that_ends_before_the_turn_program_saw_the_signal_keeps_the_place() 
 #[test]
 fn go_list_takes_a_place_where_goflags_make_it_compile() {
     let s = scene("0,1,1,3600");
-    for (name, flags, held) in [
-        ("plain", "", false),
-        ("tags", "-tags=export", false),
-        ("export", "-tags=x -export", true),
+    for (name, from, flags, held) in [
+        ("plain", "GOFLAGS", "", false),
+        ("tags", "GOFLAGS", "-tags=export", false),
+        ("export", "GOFLAGS", "-tags=x -export", true),
+        ("quoted", "GOFLAGS", "'-tags=x y' '-export'", true),
+        ("kept", "KEPT", "\"-export\"", true),
     ] {
         let mut go = s.command("go", &["list", "./..."], name);
-        assert!(go.env("GOFLAGS", flags).status().unwrap().success());
+        assert!(go.env(from, flags).status().unwrap().success());
         let said = s.text(&format!("{name}.held"));
         assert_eq!(!said.trim().is_empty(), held, "{name}: {said}");
     }
