@@ -256,7 +256,7 @@ makiba down
 makiba up
 ```
 
-`makiba down` records the state and ends the workers' terminals; `makiba up` brings the work back. `makiba down --secretary` also ends the secretary, and `--stop-base` the base. To update makiba, run `makiba upgrade` ([installing.md](installing.md), "Update"). To go on with your history on another machine, see [moving-to-another-machine.md](moving-to-another-machine.md).
+`makiba down` records the state and ends the workers' terminals; `makiba up` brings the work back. It also ends a curator (the short-lived session that tidies the lesson notes) that runs at that moment, and a later curator takes up the notes of the cycle it cut off. `makiba down --secretary` also ends the secretary, and `--stop-base` the base. To update makiba, run `makiba upgrade` ([installing.md](installing.md), "Update"). To go on with your history on another machine, see [moving-to-another-machine.md](moving-to-another-machine.md).
 
 When something seems wrong, run `makiba doctor`. It says, in your language, what is wrong on this machine and how to mend it, also when makibad is not running. It changes nothing. What is missing on a Mac in particular (Apple's Command Line Tools, Homebrew, a sandbox that cannot start), and that the second reader needs a token there, is said only by makiba 0.8.0 or newer.
 

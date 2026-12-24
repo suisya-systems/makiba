@@ -403,7 +403,8 @@ pub enum Command {
         #[arg(long)]
         no_secretary: bool,
     },
-    /// Record the state and end the worker terminals; the secretary and the base only when asked.
+    /// Record the state and end the worker and curator terminals; the secretary and the base only
+    /// when asked.
     Down {
         #[arg(long)]
         secretary: bool,

@@ -1,7 +1,8 @@
 //! `makiba down` (spec section 12, Issue 41): stop the organization so that `makiba up` brings
 //! its work back. It runs locally, like `up`: it stops `makibad`, records the state, ends the
-//! worker terminals of this organization (the secretary's only with `--secretary`) and stops the
-//! base only with `--stop-base`.
+//! worker and curator terminals of this organization (the secretary's only with `--secretary`) and
+//! stops the base only with `--stop-base`. A curator it ends is cut off first
+//! (`daemon::curator::cut_off`, Issue 2726).
 //!
 //! Recording the state is one transaction (`suspend`): every run `in_use` or `review`, and every
 //! run with a launch under way, becomes `suspended`; launches under way are failed with the reason
@@ -121,6 +122,7 @@ pub fn run(dir: &Path, base: &dyn Base, opts: Options) -> std::result::Result<Su
         })
         .map_err(|e| e.to_string())?;
     }
+    crate::daemon::curator::cut_off(&w).map_err(|e| e.to_string())?;
     let terminals = base
         .list()
         .map_err(|e| format!("cannot list the base's terminals: {e}"))?;
@@ -131,7 +133,7 @@ pub fn run(dir: &Path, base: &dyn Base, opts: Options) -> std::result::Result<Su
             continue;
         }
         match t.tags.get(TAG_ROLE).map(String::as_str) {
-            Some("worker") => {}
+            Some("worker" | "curator") => {}
             Some("secretary") if opts.secretary => {}
             _ => continue,
         }
