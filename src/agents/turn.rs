@@ -19,6 +19,9 @@
 //!   place. This holds against habit, not against intent.
 //! - A process that is stopped (SIGSTOP), or what is left of a build whose first process was killed
 //!   and then hangs, keeps its place until it is ended.
+//! - A process that left the command's process group and does not end with it may run on without a
+//!   place after the command's time is up. The other choice, to leave the place to whoever still has
+//!   the lock, would let a daemon that a build started take it for good.
 //! - The order of the waiting is only roughly first come, first served.
 
 use super::agent_shell;
@@ -75,9 +78,7 @@ const CARGO_OWN: &[&str] = &[
 ];
 /// The options of cargo before its subcommand that take the word after them.
 const CARGO_VALUE: &[&str] = &["--color", "--config", "-Z", "-C"];
-const GO_LIGHT: &[&str] = &[
-    "version", "env", "fmt", "mod", "list", "doc", "help", "work",
-];
+const GO_LIGHT: &[&str] = &["version", "env", "fmt", "mod", "doc", "help", "work"];
 
 fn asks_help_or_version(word: &str) -> bool {
     matches!(word, "--help" | "-h" | "--version" | "-V")
@@ -101,8 +102,16 @@ pub fn heavy(program: &str, args: &[OsString]) -> bool {
                 [first, rest @ ..] if first.starts_with("-C=") => rest,
                 all => all,
             };
-            rest.first()
-                .is_some_and(|w| !GO_LIGHT.contains(w) && !asks_help_or_version(w))
+            // `go list` compiles what it lists where it is to name the results.
+            let compiles = |w: &&str| {
+                let w = w.trim_start_matches('-');
+                w.starts_with("export") || w.starts_with("compiled")
+            };
+            match rest {
+                ["list", flags @ ..] => flags.iter().any(|w| w.starts_with('-') && compiles(w)),
+                [w, ..] => !GO_LIGHT.contains(w) && !asks_help_or_version(w),
+                [] => false,
+            }
         }
         _ => !words
             .iter()
@@ -203,7 +212,9 @@ impl Times {
         let mut times = Times {
             say: Duration::from_secs(2),
             pass: Duration::from_secs(60),
-            kill: Duration::from_secs(10),
+            // Over the 10 s cargo-nextest gives its own tests (its documentation, slow-timeout):
+            // each has a process group of its own, which only nextest ends.
+            kill: Duration::from_secs(15),
             end: Duration::from_secs(60 * minutes.unwrap_or(MINUTES)),
         };
         let given: Vec<Duration> = text(SECONDS_ENV)
@@ -470,8 +481,8 @@ fn run(mut command: Command, real: &Path, place: Option<File>, times: &Times) ->
     };
     let group = child.id() as i32;
     watch(child, tell);
-    let status = match keep(&told, group, times) {
-        Kept::Ended(status) => status,
+    let (status, signalled) = match keep(&told, group, times) {
+        Kept::Ended { status, signalled } => (status, signalled),
         Kept::TimedOut => {
             free(place);
             return ExitCode::from(TIMED_OUT);
@@ -481,7 +492,11 @@ fn run(mut command: Command, real: &Path, place: Option<File>, times: &Times) ->
         Ok(status) => match status.code() {
             Some(code) => {
                 // Also from a process the command left behind on purpose, which has the lock too.
-                free(place);
+                // One that was asked to end may leave a build behind that was not done: while its
+                // group is there, the place is that build's until the last process ends.
+                if !(signalled && send(group, 0)) {
+                    free(place);
+                }
                 ExitCode::from(code as u8)
             }
             // Its compilers and tests may go on: the place is theirs until the last one ends.
@@ -508,7 +523,11 @@ fn free(place: Option<File>) {
 }
 
 enum Kept {
-    Ended(io::Result<ExitStatus>),
+    Ended {
+        status: io::Result<ExitStatus>,
+        /// A signal was passed on to it before.
+        signalled: bool,
+    },
     /// Its time was up, and no process of its group is left.
     TimedOut,
 }
@@ -517,17 +536,19 @@ enum Kept {
 /// command's time is up.
 fn keep(told: &Receiver<Told>, group: i32, times: &Times) -> Kept {
     let end = Instant::now() + times.end;
+    let mut signalled = false;
     loop {
-        match told.recv_timeout(end.saturating_duration_since(Instant::now())) {
-            Ok(Told::Ended(status)) => return Kept::Ended(status),
+        let status = match told.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(Told::Ended(status)) => status,
             Ok(Told::Signal(signal)) => {
                 send(group, signal);
+                signalled = true;
+                continue;
             }
             Err(RecvTimeoutError::Timeout) => break,
-            Err(RecvTimeoutError::Disconnected) => {
-                return Kept::Ended(Err(io::Error::other("nobody watches it")));
-            }
-        }
+            Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("nobody watches it")),
+        };
+        return Kept::Ended { status, signalled };
     }
     say(&format!(
         "this command held its place for {}, the longest it may; it is ended now.",
@@ -585,6 +606,15 @@ pub struct Turn {
     managed: PathBuf,
     places: usize,
     minutes: Option<u64>,
+}
+
+/// Whether a worker can read the file `path`; an error says why not.
+fn readable(path: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a file", path.display()));
+    }
+    open(path).map(drop)
 }
 
 impl Turn {
@@ -655,12 +685,7 @@ impl Turn {
                 .open(&path)
             {
                 Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    let meta = std::fs::metadata(&path).map_err(|e| said(&path, e))?;
-                    if !meta.is_file() {
-                        return Err(format!("{} is not a file", path.display()));
-                    }
-                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => readable(&path)?,
                 Err(e) => return Err(said(&path, e)),
             }
         }
@@ -668,9 +693,13 @@ impl Turn {
             ("places", format!("{}\n", self.places)),
             ("env.sh", self.script()?),
         ] {
-            if !self.dir.join(name).exists() {
+            let path = self.dir.join(name);
+            // Not `exists`: what cannot be looked at is there, and `readable` says why it is no use.
+            if std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
                 self.write(name, &text)?;
             }
+            readable(&path)?;
         }
         Ok(())
     }

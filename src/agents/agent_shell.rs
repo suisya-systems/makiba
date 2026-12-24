@@ -19,7 +19,8 @@
 
 use serde_json::Value;
 use std::ffi::{OsStr, OsString};
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -180,14 +181,30 @@ pub fn set(path: &Path, link: &Path) -> io::Result<()> {
     super::set_env(path, PREFIX, &link.display().to_string())
 }
 
+/// The most bytes of a settings file that are read.
+const MOST_SETTINGS: u64 = 4 << 20;
+
 /// The settings a file of Claude Code's holds; `None` where there is none. An unreadable one is an
-/// error.
+/// error, and so is one that is not a file or is too large: a project's is under the control of who
+/// writes the project, and makibad neither waits for a pipe nor reads a device without end.
 pub(super) fn settings(path: &Path) -> io::Result<Option<Value>> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path);
+    let file = match opened {
+        Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MOST_SETTINGS + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MOST_SETTINGS {
+        return Err(io::Error::other("too large for settings"));
+    }
     let text = String::from_utf8_lossy(&bytes);
     serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map(Some)
