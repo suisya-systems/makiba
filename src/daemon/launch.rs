@@ -799,6 +799,19 @@ impl Launch {
                 ));
             }
             Self::say_passed_over(row, agent_role, shell);
+            // Issue 2775: on macOS, no local port for the commands of a worker and the curator; the
+            // secretary keeps the person's own settings. The worker's rules say so, and are written
+            // again for the same reason as above.
+            if agent_role != Role::Secretary
+                && let Err(e) = agents::close_local_ports(&settings)
+            {
+                return Outcome::Down(format!("the settings' local ports: {e}"));
+            }
+            if agent_role == Role::Worker
+                && let Err(e) = agents::write_rules_for(agent_role, true)
+            {
+                return Outcome::Down(format!("the rules file: {e}"));
+            }
         }
         let token = match super::door::issue_key(w, role, &row.name(), row.run_id, Some(&row.spawn))
         {

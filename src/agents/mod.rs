@@ -106,12 +106,28 @@ fn role_files(role: Role) -> Option<(&'static str, &'static str)> {
 /// Mac (macOS 26.7.5, Claude Code 2.1.354, git 2.50.1): in the worktree `git init` fails; under the
 /// sandbox's `TMPDIR` (`/tmp/claude-501` there) `git init`, `git clone` and commits pass. That
 /// `git clone` fails in the worktree is what the Issue saw with `--template=`.
+///
+/// Issue 2775: nor can a command use a local port there (`close_local_ports`), so the line says what
+/// to do with a declared test that needs one.
 const NEW_REPOSITORY_ON_MACOS: &str = "- On macOS: A new repository is made under `$TMPDIR`, \
     not in your worktree: in the worktree `git init` and `git clone` fail, because the sandbox \
     keeps a repository's hooks and config read-only, on purpose. `git init` and `git clone` under \
     `$TMPDIR` work. Your commands have no connection to launchd: `ssh`, git over ssh and programs \
     that ask the system for the account (Python's `pwd`) fail there. Report what you needed them \
-    for; do not look for another way.\n";
+    for; do not look for another way. Use no local port and no Unix socket in a command, and do \
+    not try whether one works: makiba's settings close both, so take it that a test can neither listen \
+    on 127.0.0.1 or any other address nor connect to another program there. Write a declared test \
+    that needs one all the same, never one that skips itself or takes another branch because of \
+    the sandbox, and let the system's own error show in its output. Run its cases that need none. \
+    For each other case your \"test commit\" report names it and says that you saw it neither fail \
+    nor pass, and why; that takes the place of the two runs of **Test first**, step 1. Before you \
+    commit the change, ask the secretary for what CI's log says of those cases at the test commit: \
+    a word that CI failed, makibad's too, is not enough, since that commit always fails there. Go \
+    on only when they failed at the test's own assertion; with another cause, or no such log, \
+    `report` `blocked`. Your done report names them again as not run here, so that the secretary \
+    looks for them in CI's run at your head, which starts only after that report. `report` \
+    `blocked` as well, naming the cases, before the test commit where no CI judges it, and when a \
+    push is refused for a case that only wants a port.\n";
 
 /// The rules of `role` as they are placed on macOS (`macos`) or elsewhere.
 pub fn rules_for(role: Role, macos: bool) -> Option<Cow<'static, str>> {
@@ -147,7 +163,13 @@ pub fn rules_path(role: Role) -> PathBuf {
 
 /// Write the role's rules file from the binary unless it already holds them.
 pub fn write_rules(role: Role) -> io::Result<()> {
-    let Some(rules) = rules_here(role) else {
+    write_rules_for(role, cfg!(target_os = "macos"))
+}
+
+/// `write_rules` with the rules as they are on macOS (`macos`) or elsewhere (Issue 2775: the launch
+/// step writes macOS's again, for a launch an older `makibad` prepared).
+pub fn write_rules_for(role: Role, macos: bool) -> io::Result<()> {
+    let Some(rules) = rules_for(role, macos) else {
         return Ok(());
     };
     let path = rules_path(role);
@@ -818,6 +840,29 @@ pub fn deny_private_places(path: &Path) -> io::Result<()> {
     let fs = &mut settings["sandbox"]["filesystem"];
     add_missing(&mut fs["denyRead"], &places);
     add_missing(&mut fs["denyWrite"], &places);
+    write_settings(path, &settings, written_on(path, &text))
+}
+
+/// Have the settings file at `path` say that the shell commands may use no local port (Issue 2775):
+/// `sandbox.network.allowLocalBinding` is `false`, whatever the file said. On macOS `true` opens
+/// every local port, to listen on and to connect to, those of the person's own programs among them.
+/// The sandbox refuses both when nothing names the key; the explicit value is a guard against
+/// another settings file that a launch reads, such as the repository's. Whether such a file opens
+/// the ports, and whether this value holds over it, was not measured.
+pub fn close_local_ports(path: &Path) -> io::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let mut settings: serde_json::Value = serde_json::from_str(&text).map_err(io::Error::other)?;
+    let mut at = &mut settings;
+    for key in ["sandbox", "network"] {
+        at = at
+            .as_object_mut()
+            .map(|o| o.entry(key).or_insert_with(|| serde_json::json!({})))
+            .filter(|v| v.is_object())
+            .ok_or_else(|| {
+                io::Error::other(format!("{}: {key} is not an object", path.display()))
+            })?;
+    }
+    at["allowLocalBinding"] = false.into();
     write_settings(path, &settings, written_on(path, &text))
 }
 
