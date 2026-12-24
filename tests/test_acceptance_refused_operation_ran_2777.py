@@ -75,6 +75,27 @@ def test_a_go_file_that_does_not_build_at_head(repo, tmp_path, said, line):  # n
     failed_for(rc, out, line)
 
 
+# `cargo fetch` prints FAKE_FETCH and succeeds; `cargo test` prints FAKE_CARGO and fails.
+CARGO = """import os, sys
+if sys.argv[1] == "fetch":
+    print(os.environ["FAKE_FETCH"])
+elif sys.argv[1] == "test":
+    print(os.environ["FAKE_CARGO"])
+    sys.exit(101)
+"""
+
+
+@pytest.mark.parametrize("fetched, said, line", [(WORDS, "not fixed", OWN), ("", WORDS, EACH)])
+def test_what_a_fetch_printed_is_not_the_tests(repo, tmp_path, fetched, said, line):  # noqa: F811
+    branch(repo, {"tests/b.rs": "#[test]\nfn b() {}\n"}, ["Acceptance-Test: tests/b.rs"])
+    ran = f"running 1 test\n{said}\ntest result: FAILED. 0 passed; 1 failed; 0 ignored"
+    env = {**on_path(tmp_path, cargo=CARGO), "FAKE_FETCH": fetched, "FAKE_CARGO": ran}
+    rc, out = check(repo, "--side", "head", **env)
+    assert "tests/b.rs fails at head" in out and f"  {said}" in out, out
+    assert "\0" not in out, out
+    failed_for(rc, out, line)
+
+
 def test_a_pytest_file_that_collects_nothing_at_head(repo):  # noqa: F811
     branch(repo, {"tests/test_a.py": COLLECTS_NOTHING}, ["Acceptance-Test: tests/test_a.py"])
     rc, out = check(repo, "--side", "head")
