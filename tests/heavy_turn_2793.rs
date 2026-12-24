@@ -281,7 +281,9 @@ fn no_more_than_the_places_run_at_once_and_each_waiting_one_starts() {
         assert_eq!(started().len(), most, "two at once and no more");
     }
     until("every place is free", || s.taken() == 0);
-    let said = s.text(&format!("r{}", let_go[5]), "err");
+    // One of the first two says nothing of a wait, and may be let go last.
+    let waited = let_go.iter().rfind(|i| !first.contains(i)).unwrap();
+    let said = s.text(&format!("r{waited}"), "err");
     assert!(said.contains("at most 2 at once"), "{said}");
     assert!(said.contains("do not start it again"), "{said}");
     assert!(said.contains("its turn came after"), "{said}");
