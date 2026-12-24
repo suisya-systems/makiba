@@ -12,6 +12,8 @@ from test_acceptance_refused_operation_2777 import (
     LISTER,
     OWN,
     OWN_REASON,
+    PACKAGE,
+    VITEST,
     WORDS,
     branch,
     check,
@@ -93,6 +95,17 @@ def test_what_a_fetch_printed_is_not_the_tests(repo, tmp_path, fetched, said, li
     rc, out = check(repo, "--side", "head", **env)
     assert "tests/b.rs fails at head" in out and f"  {said}" in out, out
     assert "\0" not in out, out
+    failed_for(rc, out, line)
+
+
+@pytest.mark.parametrize("said, line", [(WORDS.upper(), OWN), (WORDS, EACH), (WORDS.lower(), EACH)])
+def test_the_forms_of_the_words_are_the_same_in_a_report(repo, tmp_path, said, line):  # noqa: F811
+    """The two forms that the search of the output knows, and no other."""
+    on_main(repo, {"package.json": PACKAGE, "node_modules/.bin/vitest": VITEST})
+    branch(repo, {"src/a.test.js": "\n"}, ["Acceptance-Test: src/a.test.js"])
+    report = json.dumps([{"status": "failed", "failureMessages": [f"Error: {said}"]}])
+    rc, out = check(repo, "--side", "head", FAKE_REPORT=report, **on_path(tmp_path))
+    assert "src/a.test.js fails at head" in out, out
     failed_for(rc, out, line)
 
 

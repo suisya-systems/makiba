@@ -1048,14 +1048,18 @@ kept_tests=${kept_tests%$NL}
 # one folder shared by the two worktrees (or by two runs) lets cargo reuse a build made from the
 # other's sources (Issue #232). Python tests get no target folder from the checker at all.
 unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
-# Issue 2777: under --side, what a fetch that succeeded printed is dropped: it is not what the test
-# did. The run appends, so that the test's output then starts at the file's start.
 run_rs() { # run_rs <tree> <name> <where>: output in $work/out, Cargo's exit status returned
   echo "acceptance-check: building $2 at $3 in target folder $1/target"
-  : >"$work/out"
-  (cd "$1" && export CARGO_TERM_COLOR=never CARGO_TARGET_DIR="$1/target" CARGO_BUILD_BUILD_DIR="$1/target" &&
-    cargo fetch --locked && { [ -z "$side" ] || : >"$work/out"; } &&
-    cargo test --locked --test "$2") </dev/null >>"$work/out" 2>&1
+  if [ -z "$side" ]; then
+    (cd "$1" && export CARGO_TERM_COLOR=never CARGO_TARGET_DIR="$1/target" CARGO_BUILD_BUILD_DIR="$1/target" &&
+      cargo fetch --locked && cargo test --locked --test "$2") </dev/null >"$work/out" 2>&1
+  else
+    # Issue 2777: what a fetch that succeeded printed is dropped: it is not what the test did. The
+    # run appends, so that the test's output then starts at the file's start.
+    : >"$work/out"
+    (cd "$1" && export CARGO_TERM_COLOR=never CARGO_TARGET_DIR="$1/target" CARGO_BUILD_BUILD_DIR="$1/target" &&
+      cargo fetch --locked && : >"$work/out" && cargo test --locked --test "$2") </dev/null >>"$work/out" 2>&1
+  fi
 }
 # pytest looks above the worktree too: for a config file (whose folder then becomes the rootdir,
 # and conftest.py files up to it are loaded) when the worktree has none. Above the worktree is the
@@ -1405,8 +1409,8 @@ for e in mine:
     if e.get("status") == "failed" and ef == 0:
         broken = True
 print("broken" if broken else "counts %d %d %d" % (p, f, s))
-# Issue 2777: the error of a failed test may be in the report alone.
-if sys.argv[3] and "operation not permitted" in json.dumps(mine).lower():
+# Issue 2777: the error of a failed test may be in the report alone. The words are those of failed().
+if sys.argv[3] and any(w + "peration not permitted" in json.dumps(mine) for w in "Oo"):
     print("Operation not permitted (in the JSON report of the runner)", file=sys.stderr)
 ' "$report" "$1/$2" "$side" </dev/null 2>>"$work/out") || res=absent
 }
