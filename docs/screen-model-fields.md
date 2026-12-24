@@ -37,11 +37,14 @@ whole. makibad compares it with the entry's version in the transaction that reco
 Without `--shown` an answer goes to the entry as it stands.
 
 The version covers the entry's question and its stored context: the background, what yes and no
-lead to, the recommendation, the plain words, and what a yes grants (such as review rounds, a file
-or a head). It leaves out what makiba notes beside them (`PendingContext::NOT_IN_VERSION`), the
-time that passed, an explanation given without new plain words, a switch of the conversation
-language, and what is read live beside the entry: a merge's CI, and what must land before a pull
-request the person merges by hand. It may differ after an upgrade of makiba though nothing was
+lead to, the recommendation, the plain words, and what a yes grants as far as the entry stores it
+(such as review rounds, a file, or the head of a push that waits for a yes). It leaves out what
+makiba notes beside them (`PendingContext::NOT_IN_VERSION`), the time that passed, an explanation
+given without new plain words, a switch of the conversation language, and what is read live beside
+the entry: a merge's CI, what must land before a pull request the person merges by hand, and the
+head of the pull request in a question about the language check. That question names files and no
+head: a yes to it is recorded for the head the pull request has when the answer comes, so a push in
+between changes no version. The version may differ after an upgrade of makiba though nothing was
 asked anew.
 
 The model leaves out some entries (one still open with the secretary, all but one of those about
@@ -65,11 +68,12 @@ on the entry.
 | 7 | `stale` | the message starts with `ANSWER_VERSION_NOT_OPEN: `: the entry has another version; read it again. Without that word: the permission prompt is no longer on the worker's screen |
 | 70 | `internal` | anything else |
 
-An entry that is closed answers 5 whatever version is named, but where an answered entry takes a
-further answer without `--shown` too (the person's change of an answer nothing acted on, a yes
-after a no to a step auto mode refused): there the version is compared as on an open one. After a 6
-whose answer was lost, or a 70, the answer may have been recorded: read the model again before
-another try.
+Whether this key may give this answer to this kind of entry is judged first: a yes or no to a merge
+answers 4, open or closed. Any other entry that is closed answers 5 whatever version is named, but
+where an answered entry takes a further answer without `--shown` too (the person's change of an
+answer nothing acted on, a yes after a no to a step auto mode refused): there the version is
+compared as on an open one. After a 6 whose answer was lost, or a 70, the answer may have been
+recorded: read the model again before another try.
 
 ## The fields
 
