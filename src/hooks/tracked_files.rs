@@ -43,6 +43,11 @@
 //! with the file it started from as the source, as an Edit's. A patch is refused while another call
 //! that changes one of its paths is in flight, so neither certifies the other's bytes.
 //!
+//! Issues 2794 and 2536: an Edit's own bytes are the plain replacement or what Claude Code's Edit
+//! was measured to leave (`edit_by_forms`), so such an Edit stays beside a Bash call. A file-tool
+//! call that had another on the same file in flight (`beside`) certifies only its own bytes. A
+//! refusal names every file-tool call on a path it puts back.
+//!
 //! Choices of the build, inside the approved design: a forbidden path stops the run when its own
 //! index or HEAD-tree entry changed during the batch (the change may have been staged or
 //! committed), and is only restored otherwise; a post-hook with no record of the current
@@ -55,6 +60,7 @@ use std::ffi::CString;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -130,16 +136,26 @@ enum Fail {
         cause: String,
         paths: Vec<String>,
         calls: Vec<String>,
+        /// Issue 2794: what the refusal adds for the agent alone (`undone_words`); the stop's
+        /// record, which the person's entry is made from, does not hold it.
+        undone: String,
     },
+}
+
+impl Fail {
+    fn stop(cause: String, paths: Vec<String>, calls: Vec<String>) -> Fail {
+        Fail::Stop {
+            cause,
+            paths,
+            calls,
+            undone: String::new(),
+        }
+    }
 }
 
 impl From<String> for Fail {
     fn from(cause: String) -> Fail {
-        Fail::Stop {
-            cause,
-            paths: Vec::new(),
-            calls: Vec::new(),
-        }
+        Fail::stop(cause, Vec::new(), Vec::new())
     }
 }
 
@@ -192,6 +208,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
             cause,
             paths,
             mut calls,
+            undone,
         }) => {
             if calls.is_empty() {
                 calls.push(call.clone());
@@ -201,7 +218,7 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
             Err(refusal(
                 &call,
                 format!(
-                    "the run is stopped ({cause}; stop {id}): makibad asks the person; until they answer, every call but a blocked report is refused, so report blocked and wait"
+                    "the run is stopped ({cause}; stop {id}): makibad asks the person; until they answer, every call but a blocked report is refused, so report blocked and wait{undone}"
                 ),
             ))
         }
@@ -1302,6 +1319,21 @@ impl Rec {
     fn is_file_tool(&self) -> bool {
         FILE_TOOLS.contains(&self.tool())
     }
+    /// Whether the call is on a file of `touches`: paths, and inodes, which hard links share.
+    fn on_file(&self, touches: &[String]) -> bool {
+        touches.iter().any(|t| t == self.s("file"))
+            || self.v["touches"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| touches.iter().any(|t| x == t)))
+    }
+    /// Issue 2794: how a refusal names a file-tool call.
+    fn shown(&self) -> String {
+        let of = format!("{} of {}", self.tool(), self.s("file"));
+        match self.s("what") {
+            "" => of,
+            what => format!("{of}: {what:?}"),
+        }
+    }
     /// Issue 2209: when the call was registered, in the order the hook ran.
     fn at_order(&self) -> Option<(u64, u64)> {
         order(&self.v, "at_seq", "at_ms")
@@ -1841,6 +1873,15 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
         // Issue 2204: a Bash call whose registration went stale and was judged may still be
         // running; it keeps a mismatching result of this call from being certified.
         v["bash_open"] = json!(inflight.iter().any(|r| r.tool() == "Bash"));
+        v["what"] = json!(first_line(&payload["tool_input"]));
+        if let Some(rel) = &rel {
+            let mut touches = vec![rel.clone()];
+            if let Ok(m) = std::fs::metadata(p.tree.join(rel)) {
+                touches.push(format!("/inode/{}/{}", m.dev(), m.ino()));
+            }
+            v["beside"] = json!(note_beside(p, &touches, &inflight)?);
+            v["touches"] = json!(touches);
+        }
         if let (Some(rel), true) = (&rel, tool == "Edit" || tool == "MultiEdit")
             && let Some((_, bytes)) = regular_bytes(p, rel)?
         {
@@ -1855,6 +1896,41 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
         v,
     };
     register(p, &name, vec![rec])
+}
+
+/// Issue 2536: whether a file-tool call of `inflight`, registered before the one asking, is on the
+/// file `touches` names; each such call is marked `beside`, on every record it has, so that neither
+/// certifies bytes that are not its own input's. A stale call counts, and one marked refused too:
+/// the mark is keyed by the call's id alone and outlives its record, so it may be an earlier
+/// call's. So does one with the asking call's own id, whose record `register` then replaces.
+fn note_beside(p: &Places, touches: &[String], inflight: &[Rec]) -> Result<bool, String> {
+    let others: BTreeSet<&str> = inflight
+        .iter()
+        .filter(|r| r.is_file_tool() && r.on_file(touches))
+        .map(Rec::call)
+        .collect();
+    for r in inflight.iter().filter(|r| others.contains(r.call())) {
+        let mut r = r.clone();
+        r.v["beside"] = json!(true);
+        write_rec(&p.dir, INFLIGHT, &r)?;
+    }
+    Ok(!others.is_empty())
+}
+
+/// Issue 2794: the first line of a file tool's text (what an Edit replaces, what a Write writes),
+/// cut to 60 characters, by which a refusal names the call.
+fn first_line(input: &Value) -> String {
+    let text = input["old_string"]
+        .as_str()
+        .or_else(|| input["edits"][0]["old_string"].as_str())
+        .or_else(|| input["content"].as_str())
+        .unwrap_or_default();
+    text.lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(60)
+        .collect()
 }
 
 /// Writes the records of the call `call` to `inflight/`, all with the next place in the order.
@@ -1927,13 +2003,7 @@ fn patch_recs(
         // Two calls on one file at once: neither could tell its bytes, or what it started from,
         // from the other's. A stale one, whose end was never seen, gives its claims up instead.
         for r in inflight.iter().filter(|r| {
-            r.is_file_tool()
-                && r.call() != name
-                && (touches.iter().any(|t| t == r.s("file"))
-                    || r.v["touches"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|x| touches.iter().any(|t| x == t))))
-                && !refused(&p.dir, r)
+            r.is_file_tool() && r.call() != name && r.on_file(&touches) && !refused(&p.dir, r)
         }) {
             if !r.b("stale") {
                 return Err(Fail::Refuse(refusal(
@@ -1968,10 +2038,26 @@ fn patch_recs(
             v,
         });
     }
+    // Issue 2536: beside another tool's call on any of its files, one gone stale or marked refused
+    // too, the whole patch certifies nothing. An earlier patch gives its files up instead (2517).
+    let touched: Vec<String> = out
+        .iter()
+        .flat_map(|r| strings(&r.v["touches"]).unwrap_or_default())
+        .collect();
+    let others: Vec<Rec> = inflight
+        .iter()
+        .filter(|r| r.tool() != apply_patch::TOOL)
+        .cloned()
+        .collect();
+    let beside = note_beside(p, &touched, &others)?;
+    for r in &mut out {
+        r.v["beside"] = json!(beside);
+    }
     // The whole call: what it wrote elsewhere may start from the file it gave up.
     for r in inflight.iter().filter(|r| given_up.contains(&r.call())) {
         let mut v = r.v.clone();
         v["given_up"] = json!(true);
+        v["beside"] = json!(true);
         let name = r.name.clone();
         write_rec(&p.dir, INFLIGHT, &Rec { name, v })?;
     }
@@ -2184,11 +2270,10 @@ fn note_after(
     {
         {
             let now = regular_bytes(p, &rel)?;
-            let expected = expected_bytes(p, rec, payload);
-            let matches = match (&now, &expected) {
-                (Some((_, b)), Some(x)) => b == x,
-                _ => false,
-            };
+            let matches = now.as_ref().is_some_and(|(_, b)| {
+                expected_bytes(p, rec, payload).as_ref() == Some(b)
+                    || expected_by_forms(p, rec, payload).as_ref() == Some(b)
+            });
             match &now {
                 Some((kind, bytes)) => {
                     let raw = blob_id(bytes);
@@ -2206,8 +2291,10 @@ fn note_after(
                     let by_patch = rec.tool() == apply_patch::TOOL;
                     let untouched = by_patch
                         && (!rec.b("writes") || rec.s("before") == raw || rec.b("given_up"));
-                    if succeeded && (matches || !bash_near) && tool != "NotebookEdit" && !untouched
-                    {
+                    // Issue 2536: nor are they the call's when another file-tool call was in flight
+                    // on the file: they may be that call's, and start from what it read.
+                    let own = matches || (!bash_near && !rec.b("beside"));
+                    if succeeded && own && tool != "NotebookEdit" && !untouched {
                         let clean = clean_id(p, &rel, bytes)?;
                         let is_edit = tool == "Edit" || tool == "MultiEdit" || rec.b("derived");
                         let source = is_edit
@@ -2363,6 +2450,133 @@ fn expected_bytes(p: &Places, rec: &Rec, payload: &Value) -> Option<Vec<u8>> {
     }
 }
 
+/// Issue 2794: the bytes Claude Code's Edit leaves where they are not the plain replacement, by the
+/// forms measured (`edit_by_forms`), from the source its pre-hook read and its input alone.
+fn expected_by_forms(p: &Places, rec: &Rec, payload: &Value) -> Option<Vec<u8>> {
+    if rec.tool() != "Edit" {
+        return None;
+    }
+    let input = &payload["tool_input"];
+    let source = String::from_utf8(bytes_of(p, rec.v["source"]["raw"].as_str()?).ok()?).ok()?;
+    edit_by_forms(
+        &source,
+        input["old_string"].as_str()?,
+        input["new_string"].as_str()?,
+        input["replace_all"].as_bool().unwrap_or(false),
+    )
+    .map(String::into_bytes)
+}
+
+/// `source` edited as Claude Code's Edit does it in the three forms measured for Issue 2794, which
+/// combine: a file whose every line ends in CRLF is edited with LF and written back with CRLF;
+/// straight quotes stand for the file's curly ones, and those given in `new` are made curly; and
+/// a text replaced by nothing takes the newline after it too. `None` where the forms do not tell
+/// the bytes (mixed line ends, a text that is there in more than one way): judged as before then.
+/// A form computed wrongly gives bytes the file does not hold, so it accepts nothing.
+fn edit_by_forms(source: &str, old: &str, new: &str, all: bool) -> Option<String> {
+    let ends = source.matches("\r\n").count();
+    let crlf = ends > 0;
+    if old.is_empty()
+        || old.contains('\r')
+        || new.contains('\r')
+        || source.matches('\r').count() != ends
+        || (crlf && source.matches('\n').count() != ends)
+    {
+        return None;
+    }
+    let text = if crlf {
+        source.replace("\r\n", "\n")
+    } else {
+        source.to_string()
+    };
+    let (found, new) = if text.contains(old) {
+        (old.to_string(), new.to_string())
+    } else {
+        let found = curly_match(&text, old, all)?;
+        let new = curled(new, &found);
+        (found, new)
+    };
+    let with_newline = format!("{found}\n");
+    let taken = if new.is_empty() && !found.ends_with('\n') && text.contains(&with_newline) {
+        if !all && text.matches(&found).count() != 1 {
+            return None;
+        }
+        with_newline
+    } else {
+        found
+    };
+    let out = if all {
+        text.replace(&taken, &new)
+    } else {
+        text.replacen(&taken, &new, 1)
+    };
+    Some(if crlf { out.replace('\n', "\r\n") } else { out })
+}
+
+/// A curly quote read as its straight one.
+fn straight(c: char) -> char {
+    match c {
+        '\u{201c}' | '\u{201d}' => '"',
+        '\u{2018}' | '\u{2019}' => '\'',
+        c => c,
+    }
+}
+
+/// The text of `text` that is `old` once the curly quotes of `text` are read as straight: the one
+/// place there is, or with `all` every place, when all hold the same text. An `old` with a curly
+/// quote of its own is not one of the forms.
+fn curly_match(text: &str, old: &str, all: bool) -> Option<String> {
+    if old.chars().any(|c| straight(c) != c) {
+        return None;
+    }
+    // The text with straight quotes, and where each of its bytes stands in `text`.
+    let mut plain = String::with_capacity(text.len());
+    let mut stands = Vec::with_capacity(text.len() + 1);
+    for (at, c) in text.char_indices() {
+        plain.push(straight(c));
+        stands.resize(plain.len(), at);
+    }
+    stands.push(text.len());
+    let first = old.chars().next()?.len_utf8();
+    let mut found: Option<&str> = None;
+    for (at, _) in plain.match_indices(old) {
+        let here = &text[stands[at]..stands[at + old.len()]];
+        // `match_indices` passes over a place that starts inside this one; it would end before
+        // `end`, so the search for it stays as long as the text it is in.
+        let mut end = plain.len().min(at + 2 * old.len() - 1);
+        while !plain.is_char_boundary(end) {
+            end -= 1;
+        }
+        let overlapped = plain[at + first..end].contains(old);
+        if overlapped || found.is_some_and(|f| !all || f != here) {
+            return None;
+        }
+        found = Some(here);
+    }
+    found.map(str::to_string)
+}
+
+/// `new` with its straight quotes made curly, of each kind that `found` holds a curly one of: one
+/// opens at the start, after white space, or after an opening bracket, and closes otherwise.
+fn curled(new: &str, found: &str) -> String {
+    let double = found.contains(['\u{201c}', '\u{201d}']);
+    let single = found.contains(['\u{2018}', '\u{2019}']);
+    let mut before: Option<char> = None;
+    new.chars()
+        .map(|c| {
+            let opens = before.is_none_or(|b| b.is_whitespace() || "([{".contains(b));
+            before = Some(c);
+            match (c, opens) {
+                ('"', true) if double => '\u{201c}',
+                ('"', false) if double => '\u{201d}',
+                ('\'', true) if single => '\u{2018}',
+                ('\'', false) if single => '\u{2019}',
+                _ => c,
+            }
+        })
+        .collect()
+}
+
 // --- Judging ----------------------------------------------------------------------------------
 
 /// What a forbidden path is put back to.
@@ -2373,9 +2587,41 @@ enum Target {
     After(String, Kind),
 }
 
-/// Judges the batch (every record in `done/` and every stale record not judged yet) against E:
-/// restores what no rule accepts, and replaces E.
+/// `judge_batch`, with the file-tool calls it may have undone said in a stop's refusal too.
 fn judge(p: &Places, e: &State) -> Result<(), Fail> {
+    let mut undone = String::new();
+    judge_batch(p, e, &mut undone).map_err(|fail| match fail {
+        Fail::Stop {
+            cause,
+            paths,
+            calls,
+            ..
+        } => Fail::Stop {
+            cause,
+            paths,
+            calls,
+            undone,
+        },
+        refused => refused,
+    })
+}
+
+/// Issue 2794: the words that name the file-tool calls `calls` on the paths a check put back, each
+/// one it knows: which of them are lost it does not tell, since one name too many costs a look.
+fn undone_words(calls: &[String]) -> String {
+    if calls.is_empty() {
+        return String::new();
+    }
+    format!(
+        ". These file-tool calls may be undone; look at the file and make each missing one again, one at a time: {}",
+        calls.join("; ")
+    )
+}
+
+/// Judges the batch (every record in `done/` and every stale record not judged yet) against E:
+/// restores what no rule accepts, and replaces E. `undone` gets the words that name the file-tool
+/// calls on the paths put back.
+fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     let done = read_recs(&p.dir, DONE);
     let stale: Vec<Rec> = read_recs(&p.dir, INFLIGHT)
         .into_iter()
@@ -2551,14 +2797,11 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
         }
     }
     if !untold.is_empty() {
-        return Err(Fail::Stop {
-            cause: format!(
-                "a new file the check cannot judge: {} (a name that is not UTF-8, or a file under a folder git ignored before, while a Bash call ran and the ignore rules changed)",
-                untold.join(", ")
-            ),
-            paths: untold,
-            calls: calls_of(&batch),
-        });
+        let cause = format!(
+            "a new file the check cannot judge: {} (a name that is not UTF-8, or a file under a folder git ignored before, while a Bash call ran and the ignore rules changed)",
+            untold.join(", ")
+        );
+        return Err(Fail::stop(cause, untold, calls_of(&batch)));
     }
     // Issue 2365: a declared generator's new file leaves the run as a file tool's would.
     for rel in &generated {
@@ -2587,6 +2830,17 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
     }
     // Restore, then tell whether the change went past the worktree.
     let mut paths: Vec<String> = forbidden.iter().map(|(r, _)| r.clone()).collect();
+    // Issue 2794: every file-tool call on those paths that the batch holds or that is still in
+    // flight, which an earlier batch may have judged before it wrote. One marked refused is named
+    // too: the mark may be an earlier call's of that id, and one name too many costs a look.
+    let in_flight = read_recs(&p.dir, INFLIGHT);
+    let named: Vec<String> = done
+        .iter()
+        .chain(in_flight.iter())
+        .filter(|r| r.is_file_tool() && paths.iter().any(|rel| rel == r.s("file")))
+        .map(Rec::shown)
+        .collect();
+    *undone = undone_words(&named);
     for (rel, target) in &forbidden {
         restore(p, &root, rel, target)?;
     }
@@ -2594,11 +2848,11 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
         paths.push(format!("{}/", super::tracked_write::KEEP));
         let keep = p.tree.join(super::tracked_write::KEEP);
         if std::fs::remove_dir(&keep).is_err() {
-            return Err(Fail::Stop {
-                cause: "a Bash call made the missing keep folder and put files in it".into(),
+            return Err(Fail::stop(
+                "a Bash call made the missing keep folder and put files in it".into(),
                 paths,
-                calls: calls_of(&batch),
-            });
+                calls_of(&batch),
+            ));
         }
     }
     let mut past = past_worktree(p, e, &c, &forbidden)?;
@@ -2635,15 +2889,24 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
                 "; taking the new files out of the index failed: {why}"
             ));
         }
-        return Err(Fail::Stop {
-            cause,
-            paths,
-            calls: calls_of(&batch),
-        });
+        return Err(Fail::stop(cause, paths, calls_of(&batch)));
     }
     let calls = calls_of(&batch);
+    // Issue 2794: with no Bash call in the batch, no Bash call is blamed, and where a file-tool
+    // call is known the write is not said to be outside any.
+    let bash = batch.iter().any(|r| r.tool() == "Bash");
+    let matched = if bash || named.is_empty() {
+        calls.join("; ")
+    } else {
+        "a write on the path of the file-tool calls named here".to_string()
+    };
+    let who = if bash {
+        "this Bash call changed or made"
+    } else {
+        "something the check cannot tell to be a file tool's own changed or made"
+    };
     let mut why = format!(
-        "this Bash call changed or made {}, which git tracks, a file tool wrote, or no file tool wrote; the change is undone (a new file is removed); write such a file only with the Write tool or the Edit tool",
+        "{who} {}, which git tracks, a file tool wrote, or no file tool wrote; the change is undone (a new file is removed); write such a file only with the Write tool or the Edit tool{undone}",
         paths.join(", ")
     );
     // Issue 2364: what a forward kept patch put back, and what a program may have made.
@@ -2678,7 +2941,7 @@ fn judge(p: &Places, e: &State) -> Result<(), Fail> {
             ));
         }
     }
-    Err(Fail::Refuse(refusal(&calls.join("; "), why)))
+    Err(Fail::Refuse(refusal(&matched, why)))
 }
 
 /// Issue 2364: the paths new since E, by the untracked files git lists and the index, that no
@@ -2943,10 +3206,12 @@ fn unstage(p: &Places, paths: &[String]) -> Result<(), String> {
 
 /// Puts `rel` back to `target`, through folder handles that follow no link.
 fn restore(p: &Places, root: &Dir, rel: &str, target: &Target) -> Result<(), Fail> {
-    let fail = |why: String| Fail::Stop {
-        cause: format!("{rel} cannot be restored: {why}"),
-        paths: vec![rel.to_string()],
-        calls: Vec::new(),
+    let fail = |why: String| {
+        Fail::stop(
+            format!("{rel} cannot be restored: {why}"),
+            vec![rel.to_string()],
+            Vec::new(),
+        )
     };
     let (dir, name) = match parent_of(root, rel) {
         Ok(Some(x)) => x,
