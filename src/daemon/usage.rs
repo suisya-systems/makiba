@@ -551,7 +551,8 @@ fn days(c: &rusqlite::Connection, p: &Bounds) -> rusqlite::Result<Vec<serde_json
                 COALESCE(SUM(input), 0), COUNT(input),
                 COALESCE(SUM(output), 0), COUNT(output),
                 COALESCE(SUM(cache_write), 0), COUNT(cache_write),
-                COALESCE(SUM(cache_read), 0), COUNT(cache_read), MAX(at)
+                COALESCE(SUM(cache_read), 0), COUNT(cache_read),
+                MAX(strftime('%Y-%m-%dT%H:%M:%fZ', at))
          FROM usage_calls
          WHERE (?1 IS NULL OR (julianday(at) >= julianday(?1) AND julianday(at) < julianday(?2)))
          GROUP BY day, model ORDER BY day IS NULL, day, model",
@@ -584,12 +585,13 @@ struct Tally {
     calls: i64,
     sums: [i64; 4],
     reported: [i64; 4],
-    /// The newest call's time as `julianday` reads it, and as recorded.
+    /// The newest call's time as `julianday` reads it, and in the one form (`STAMP`) that sorts
+    /// as its time does; none for a time SQLite cannot read.
     newest: Option<(f64, String)>,
 }
 
 impl Tally {
-    fn add(&mut self, counts: &[Option<i64>; 4], at: &str, day: Option<f64>) {
+    fn add(&mut self, counts: &[Option<i64>; 4], stamp: Option<&str>, day: Option<f64>) {
         self.calls += 1;
         for (k, n) in counts.iter().enumerate() {
             if let Some(n) = n {
@@ -597,10 +599,10 @@ impl Tally {
                 self.reported[k] += 1;
             }
         }
-        if let Some(d) = day
+        if let Some((d, stamp)) = day.zip(stamp)
             && self.newest.as_ref().is_none_or(|(n, _)| d > *n)
         {
-            self.newest = Some((d, at.to_string()));
+            self.newest = Some((d, stamp.to_string()));
         }
     }
 
@@ -652,11 +654,40 @@ struct Round {
     reviewer: ByModel,
 }
 
+/// When the `makibad` of the `dispatcher` row started, while it still runs: it recorded no stop and
+/// its process is there (a crash records nothing). `None` otherwise.
+fn serving_since(c: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
+    let row: Option<(Option<i64>, Option<String>)> = c
+        .query_row(
+            "SELECT d.pid, d.started_at FROM dispatcher d
+             WHERE d.id = 1 AND NOT EXISTS (
+                 SELECT 1 FROM events e WHERE e.kind = 'dispatcher_stopped'
+                   AND json_extract(e.payload_json, '$.pid') = d.pid
+                   AND e.occurred_at >= d.started_at)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.and_then(|(pid, started)| started.filter(|_| pid.is_some_and(process_is_there))))
+}
+
+/// Whether a process of this id exists, another user's too.
+fn process_is_there(pid: i64) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // Signal 0 sends nothing: it only says whether the process could be signalled.
+    pid > 0
+        && (unsafe { libc::kill(pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH))
+}
+
 /// The review rounds of every task, each task's in the order they started. Two reads of the events
 /// of the round kinds, whatever the number of tasks. A round is running while nothing ended it, its
-/// run is not closed and the `makibad` that started it is the one of the `dispatcher` row: a stop
-/// cuts a round off without a record until the task's next one.
+/// run is not closed and the `makibad` that started it still serves: a stop cuts a round off
+/// without a record until the task's next one.
 fn rounds(c: &rusqlite::Connection, p: &Bounds) -> rusqlite::Result<HashMap<String, Vec<Round>>> {
+    let serving = serving_since(c)?;
     let mut ends: HashMap<i64, Option<String>> = HashMap::new();
     let mut q = c.prepare(
         "SELECT json_extract(payload_json, '$.started'), json_extract(payload_json, '$.verdict')
@@ -678,15 +709,14 @@ fn rounds(c: &rusqlite::Connection, p: &Bounds) -> rusqlite::Result<HashMap<Stri
                 json_extract(e.payload_json, '$.round'), julianday(e.occurred_at),
                 COALESCE(json_extract(e.payload_json, '$.ended_recorded'), 0) = 1
                   AND COALESCE(r.status NOT IN ('completed', 'failed', 'abandoned'), 1)
-                  AND COALESCE((SELECT julianday(e.occurred_at) >= julianday(started_at)
-                                FROM dispatcher WHERE id = 1), 0),
+                  AND COALESCE(julianday(e.occurred_at) >= julianday(?3), 0),
                 ?1 IS NULL OR (julianday(e.occurred_at) >= julianday(?1)
                                AND julianday(e.occurred_at) < julianday(?2))
          FROM events e LEFT JOIN runs r ON r.task_id = json_extract(e.payload_json, '$.task')
          WHERE e.kind = 'codex_round_started' ORDER BY e.id",
     )?;
     let mut tasks: HashMap<String, Vec<Round>> = HashMap::new();
-    let mut rows = q.query(params![p.0, p.1])?;
+    let mut rows = q.query(params![p.0, p.1, serving])?;
     while let Some(r) = rows.next()? {
         let (Some(task), Some(at)) = (r.get::<_, Option<String>>(1)?, r.get(4)?) else {
             continue;
@@ -807,8 +837,8 @@ pub fn read_json_in(
     // One pass over the calls: each is counted to its task's role and model, and, where the task
     // has review rounds, to a round (a reader's by its id, the worker's by its time).
     let mut q = c.prepare(
-        "SELECT task_id, role, model, input, output, cache_write, cache_read, at,
-                julianday(at), call_id
+        "SELECT task_id, role, model, input, output, cache_write, cache_read,
+                strftime('%Y-%m-%dT%H:%M:%fZ', at), julianday(at), call_id
          FROM usage_calls
          WHERE (?1 IS NULL OR (julianday(at) >= julianday(?1) AND julianday(at) < julianday(?2)))",
     )?;
@@ -826,7 +856,8 @@ pub fn read_json_in(
         let role: String = r.get(1)?;
         let model: String = r.get(2)?;
         let counts: [Option<i64>; 4] = [r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?];
-        let at: String = r.get(7)?;
+        let stamp: Option<String> = r.get(7)?;
+        let stamp = stamp.as_deref();
         let day: Option<f64> = r.get(8)?;
         let rounds = task.as_ref().and_then(|t| by_task.get_mut(t));
         let part = parts.entry(task).or_default();
@@ -851,14 +882,14 @@ pub fn read_json_in(
                 bucket
                     .entry(model.clone())
                     .or_default()
-                    .add(&counts, &at, day);
+                    .add(&counts, stamp, day);
             }
         }
-        part.all.add(&counts, &at, day);
+        part.all.add(&counts, stamp, day);
         part.by_role
             .entry((role, model))
             .or_default()
-            .add(&counts, &at, day);
+            .add(&counts, stamp, day);
     }
     // A period with no call still says so (its week was quiet), where all time has nothing to show.
     if parts.is_empty() && period.is_none() {
@@ -1118,6 +1149,72 @@ mod tests {
         assert_eq!(empty["landed"], serde_json::json!([]), "{empty}");
         let all = read_json_in(w.conn(), None).unwrap().unwrap();
         assert_eq!(all["task_clauses"].as_object().unwrap().len(), 2, "{all}");
+    }
+
+    /// Issue 2788, diff review round 1: a round with no end is running only while the `makibad`
+    /// that started it serves: not after its recorded stop, nor once its process is gone.
+    #[test]
+    fn a_round_of_a_makibad_that_no_longer_serves_is_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        let me = std::process::id();
+        w.conn()
+            .execute_batch(&format!(
+                "INSERT INTO dispatcher (id, pid, started_at, subscribed)
+                 VALUES (1, {me}, '2026-12-01T08:00:00.000Z', 1);
+                 INSERT INTO events (kind, actor, occurred_at, payload_json) VALUES
+                   ('codex_round_started', 'makibad', '2026-12-01T09:00:00.000Z',
+                    '{{\"task\":\"t\",\"mode\":\"diff\",\"round\":1,\"ended_recorded\":true}}');"
+            ))
+            .unwrap();
+        let running = || rounds(w.conn(), &Bounds(None, None)).unwrap()["t"][0].running;
+        assert!(running());
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let dead = gone.id();
+        gone.wait().unwrap();
+        let pid = |p: u32| {
+            w.conn()
+                .execute("UPDATE dispatcher SET pid = ?1", [p])
+                .unwrap();
+        };
+        pid(dead);
+        assert!(!running(), "its process is gone");
+        pid(me);
+        w.conn()
+            .execute(
+                "INSERT INTO events (kind, actor, occurred_at, payload_json) VALUES
+                   ('dispatcher_stopped', 'makibad', '2026-12-01T10:00:00.000Z',
+                    json_object('pid', ?1))",
+                [me],
+            )
+            .unwrap();
+        assert!(!running(), "it recorded its stop");
+    }
+
+    /// Issue 2788, diff review round 1: the newest call is the newest time, in one form, however
+    /// the times were written.
+    #[test]
+    fn the_newest_call_is_chosen_by_its_time_and_said_in_one_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        w.conn()
+            .execute_batch(
+                "INSERT INTO usage_calls (call_id, task_id, role, model, at) VALUES
+                   ('a', 't', 'worker', 'm', '2026-12-18T10:00:00.500Z'),
+                   ('b', 't', 'worker', 'm', '2026-12-18T10:00:00Z'),
+                   ('c', 't', 'worker', 'm', 'no time');",
+            )
+            .unwrap();
+        let u = read_json(w.conn()).unwrap().unwrap();
+        let newest = "2026-12-18T10:00:00.500Z";
+        assert_eq!(u["tasks"][0]["by_role"][0]["newest_at"], newest, "{u}");
+        let day = u["days"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| !d["day"].is_null())
+            .unwrap();
+        assert_eq!(day["newest_at"], newest, "{u}");
     }
 
     /// The defaults read past a line of the cap's length in one read.

@@ -149,7 +149,7 @@ Paths are from `model`; `[]` stands for each entry of a list.
 | `usage.tasks[].roles.worker` | the worker's sum |
 | `usage.tasks[].roles.reviews` | the sum of the review rounds' readers |
 | `usage.tasks[].roles.other` | the sum of every other role |
-| `usage.tasks[].rounds` | the task's review rounds in the order they started, design and diff; empty where it has had none. In a period (`usage.period`), the rounds that started in it or count a call of it (Issue 2788) |
+| `usage.tasks[].rounds` | the task's review rounds in the order they started, design and diff; empty where it has had none. In a period (`usage.period`), a task is listed only with a call in it, and its entry holds the rounds that started in the period or count a call of it (Issue 2788) |
 | `usage.tasks[].rounds[].mode` | `design` or `diff` |
 | `usage.tasks[].rounds[].round` | the round's number among the task's rounds of its mode; a round that was not counted leaves its number to the next one |
 | `usage.tasks[].rounds[].verdict` | `passed`, `not-established` or `unavailable`, as recorded at the round's end; null for a round under way, one a stop of makibad cut off, and one older than the record |
