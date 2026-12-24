@@ -654,8 +654,21 @@ struct Round {
     reviewer: ByModel,
 }
 
-/// When the `makibad` of the `dispatcher` row started, while it still runs: it recorded no stop and
-/// its process is there (a crash records nothing). `None` otherwise.
+/// Whether the daemon lock beside the ledger is free: no `makibad` runs, whatever process has
+/// the pid the `dispatcher` row names. It is asked only of a stale heartbeat, so a read does not
+/// meet a `makibad` that serves or starts. A lock that is not there or cannot be read says nothing.
+fn lock_is_free(c: &rusqlite::Connection) -> bool {
+    let stale = crate::status_local::heartbeat_age(c)
+        .is_none_or(|age| age >= crate::status_local::STALE.as_secs_f64());
+    stale
+        && c.path()
+            .and_then(|db| Path::new(db).parent())
+            .and_then(|dir| std::fs::File::open(dir.join("makibad.lock")).ok())
+            .is_some_and(|lock| lock.try_lock_shared().is_ok())
+}
+
+/// When the `makibad` of the `dispatcher` row started, while it still runs: it recorded no stop,
+/// its process is there and its lock is not free (a crash records nothing). `None` otherwise.
 fn serving_since(c: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
     let row: Option<(Option<i64>, Option<String>)> = c
         .query_row(
@@ -668,7 +681,9 @@ fn serving_since(c: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    Ok(row.and_then(|(pid, started)| started.filter(|_| pid.is_some_and(process_is_there))))
+    Ok(row.and_then(|(pid, started)| {
+        started.filter(|_| pid.is_some_and(process_is_there) && !lock_is_free(c))
+    }))
 }
 
 /// Whether a process of this id exists, another user's too.
@@ -864,10 +879,13 @@ pub fn read_json_in(
         if let Some(rounds) = rounds {
             let bucket = match role.as_str() {
                 "worker" => {
-                    // Before the first round that started after the call; after the last one for a
-                    // call later than every start, or with a time that cannot be read.
-                    let next = day.and_then(|d| rounds.iter_mut().find(|round| round.at > d));
-                    Some(next.map_or(&mut part.since_rounds, |round| &mut round.worker))
+                    // Before the first round that started after the call, else after the last one.
+                    // A call whose time cannot be read is of no interval: only the sums by role
+                    // count it.
+                    day.map(|d| {
+                        let next = rounds.iter_mut().find(|round| round.at > d);
+                        next.map_or(&mut part.since_rounds, |round| &mut round.worker)
+                    })
                 }
                 "reviewer" => {
                     let started = round_of(&r.get::<_, String>(9)?);
@@ -1169,6 +1187,23 @@ mod tests {
             .unwrap();
         let running = || rounds(w.conn(), &Bounds(None, None)).unwrap()["t"][0].running;
         assert!(running());
+        // Round 2: the pid is another process's by now; the daemon lock says no `makibad` runs.
+        let lock = std::fs::File::create(dir.path().join("makibad.lock")).unwrap();
+        assert!(!running(), "the lock is free");
+        lock.lock().unwrap();
+        assert!(running(), "a stalled makibad holds its lock");
+        drop(lock);
+        std::fs::remove_file(dir.path().join("makibad.lock")).unwrap();
+        // A worker's call of no readable time is in no interval.
+        w.conn()
+            .execute_batch(
+                "INSERT INTO usage_calls (call_id, task_id, role, model, at) VALUES
+                   ('u', 't', 'worker', 'm', 'no time');",
+            )
+            .unwrap();
+        let u = read_json(w.conn()).unwrap().unwrap();
+        assert_eq!(u["tasks"][0]["calls"], 1, "{u}");
+        assert_eq!(u["tasks"][0]["since_rounds"], serde_json::json!([]), "{u}");
         let mut gone = std::process::Command::new("true").spawn().unwrap();
         let dead = gone.id();
         gone.wait().unwrap();

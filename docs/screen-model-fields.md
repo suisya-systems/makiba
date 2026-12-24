@@ -156,7 +156,7 @@ Paths are from `model`; `[]` stands for each entry of a list.
 | `usage.tasks[].rounds[].running` | true while the round is under way: its readers' sum is not yet known |
 | `usage.tasks[].rounds[].reviews` | the sum of the round's readers; null, never zero, for a round under way and where no call of its readers is recorded |
 | `usage.tasks[].rounds[].worker` | the worker's sum from the start of the round before (from the task's start for the first) to this round's start, so calls made while the round before ran are in it; null where no call is recorded |
-| `usage.tasks[].since_last_round` | the worker's sum since the last round started (all of it where the task has had none), or null |
+| `usage.tasks[].since_last_round` | the worker's sum since the last round started (all of it where the task has had none), or null. Where the task has rounds, a call whose time cannot be read is in neither this nor a round's `worker`, only in `roles.worker` |
 | `usage.overhead` | the same sums for what belongs to no task (the secretary, the curator), or null |
 | `usage.period` | `{from, to}` (UTC) when `makiba status --json --usage-week`, `--usage-from` or `--usage-to` asked for a period: every sum above is then of the calls at or after `from` and before `to`, a task spanning the bound split by its calls' times; a week ending now is the period when only the week is asked; null for all time, the default (Issue 2506). `usage.clauses` and their `prs` then hold only the tasks with a call in the period |
 | `usage.days` | the same sums per day of the calls' times, in the host's local time zone |
