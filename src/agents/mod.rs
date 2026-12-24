@@ -115,8 +115,8 @@ const NEW_REPOSITORY_ON_MACOS: &str = "- On macOS: A new repository is made unde
     `$TMPDIR` work. Your commands have no connection to launchd: `ssh`, git over ssh and programs \
     that ask the system for the account (Python's `pwd`) fail there. Report what you needed them \
     for; do not look for another way. Use no local port and no Unix socket in a command, and do \
-    not try whether one works: makiba's settings close both, so a test can neither listen on \
-    127.0.0.1 or any other address nor connect to another program there. Write a declared test \
+    not try whether one works: makiba's settings close both, so take it that a test can neither listen \
+    on 127.0.0.1 or any other address nor connect to another program there. Write a declared test \
     that needs one all the same, never one that skips itself or takes another branch because of \
     the sandbox, and let the system's own error show in its output. Run its cases that need none. \
     For each other case your \"test commit\" report names it and says that you saw it neither fail \
