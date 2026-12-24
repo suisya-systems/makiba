@@ -85,7 +85,13 @@ pub(super) fn suite(
                 "since": h.since,
             })),
             super::suite::Ask::Refused(h) => {
-                let how = if h.granted { "granted" } else { "running" };
+                // The asker named with no fresh look: what runs now is not known (Issue 2795).
+                let unsettled = !h.granted && h.task == task && !fresh;
+                let how = match (h.granted, unsettled) {
+                    (true, _) => "granted",
+                    (_, true) => "unsettled",
+                    _ => "running",
+                };
                 // The refusal queues the asker (Issue 749): a run queued already keeps its place.
                 let place = match super::suite::place(w.conn(), task).map_err(internal)? {
                     Some(p) => p,
@@ -101,7 +107,7 @@ pub(super) fn suite(
                 write_event(w, "suite_refused", actor, Some(task), &payload).map_err(internal)?;
                 let why = if h.granted {
                     format!("task {} holds the full-suite grant", h.task)
-                } else if h.task == task && !fresh {
+                } else if unsettled {
                     "the grants changed while makibad looked for running suites".to_string()
                 } else {
                     format!("a suite still runs in the worktree of task {}", h.task)
@@ -166,8 +172,9 @@ impl Door {
         mut w: MutexGuard<'a, StateWriter>,
         label: &str,
     ) -> Result<(MutexGuard<'a, StateWriter>, super::suite::Look), DoorError> {
-        crate::daemon::crash::arm(&self.state);
         for left in (0..LOOKS).rev() {
+            // Each look, so that a test can hold every one of them.
+            crate::daemon::crash::arm(&self.state);
             let look = self.look_for_suites(w).map_err(internal)?;
             w = self.writer();
             begin_as(&w, label).map_err(internal)?;
@@ -184,8 +191,9 @@ impl Door {
 
     /// The grant handed on after a release or a report was committed and the ended grant's marker
     /// removed (Issues 749 and 2795), in a transaction of its own. What fails here is logged and
-    /// left to the next pass of makibad's loop: the release or report stands.
-    pub(super) fn hand_suite_on(&self, w: MutexGuard<'_, StateWriter>) {
+    /// left to the next pass of makibad's loop: the release or report stands. `fill`: the slot a
+    /// report freed is filled here, after the run handed the grant is at work again and counts.
+    pub(super) fn hand_suite_on(&self, w: MutexGuard<'_, StateWriter>, fill: bool) {
         let r = (|| -> crate::db::Result<()> {
             if super::suite::queued(w.conn())?.is_empty() {
                 return Ok(());
@@ -193,7 +201,14 @@ impl Door {
             crate::daemon::crash::arm(&self.state);
             let look = self.look_for_suites(w)?;
             let w = self.writer();
-            if let Some(task) = w.transaction(|w| suite_hand_off(w, &look))? {
+            let handed = w.transaction(|w| {
+                let handed = suite_hand_off(w, &look)?;
+                if fill {
+                    super::belt::fill(w, &self.agent)?;
+                }
+                Ok(handed)
+            })?;
+            if let Some(task) = handed {
                 super::suite::markers_agree(&w, &task);
             }
             Ok(())

@@ -1874,7 +1874,7 @@ impl Door {
                 _ => false,
             };
             if grant_over {
-                self.hand_suite_on(w);
+                self.hand_suite_on(w, v == Verb::Report);
             }
         }
         r
@@ -2577,8 +2577,14 @@ fn run(
     }?;
     // A done report, a close, an escalation and a stop written for a recorded head free a slot:
     // the belt fills it in the same transaction (belt.md 3.4, 4.1). Any other answer of these
-    // verbs fills nothing new.
-    if matches!(v, Verb::Report | Verb::Close | Verb::Pending | Verb::Pr) {
+    // verbs fills nothing new. While a run waits for the full-suite grant, a report that may end
+    // it leaves the fill to its hand-off (`Door::hand_suite_on`, Issue 2795), which may send a run
+    // in review back to work; one that fails leaves it to the belt's next pass.
+    let hands_on = v == Verb::Report
+        && role == Role::Worker
+        && args["state"] != json!("start")
+        && !super::suite::queued(w.conn()).map_err(internal)?.is_empty();
+    if matches!(v, Verb::Report | Verb::Close | Verb::Pending | Verb::Pr) && !hands_on {
         super::belt::fill(w, agent).map_err(internal)?;
     }
     Ok(r)

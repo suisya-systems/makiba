@@ -431,13 +431,27 @@ fn lower(name: &OsStr) -> String {
     name.to_string_lossy().to_lowercase()
 }
 
-/// The names in `folder` that are symbolic links.
+/// The names in `folder` that are, or may be, symbolic links. Only the folder itself missing is
+/// an error of kind `NotFound` (or `NotADirectory`), which says that it holds none.
 fn links_in(folder: &Path) -> io::Result<Vec<OsString>> {
+    links_of(std::fs::read_dir(folder)?.map(|entry| {
+        entry.map(|e| {
+            let link = e.file_type().map(|t| t.is_symlink());
+            (e.file_name(), link)
+        })
+    }))
+}
+
+/// `links_in` for the entries of a folder that is there: a listing cut short is an error of kind
+/// `Other`, whatever its own kind was, and an entry whose type cannot be read counts as a link.
+fn links_of(
+    entries: impl Iterator<Item = io::Result<(OsString, io::Result<bool>)>>,
+) -> io::Result<Vec<OsString>> {
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(folder)? {
-        let entry = entry?;
-        if entry.file_type()?.is_symlink() {
-            found.push(entry.file_name());
+    for entry in entries {
+        let (name, link) = entry.map_err(io::Error::other)?;
+        if link.unwrap_or(true) {
+            found.push(name);
         }
     }
     Ok(found)
@@ -561,6 +575,15 @@ pub enum Ask {
 /// What an ask of `task` gets, by `look`.
 pub fn ask(conn: &Connection, task: &str, look: &Look) -> rusqlite::Result<Ask> {
     let all = holders(conn, look)?;
+    let fresh = look.fresh(conn)?;
+    // The asker was handed the grant since an old look: the ledger says so, and what the look saw
+    // running then does not queue it behind itself.
+    if !fresh
+        && all.iter().all(|h| h.task == task || !h.granted)
+        && let Some(own) = all.iter().find(|h| h.task == task && h.granted)
+    {
+        return Ok(Ask::Held(own.clone()));
+    }
     if let Some(other) = all.iter().find(|h| h.task != task) {
         return Ok(Ask::Refused(other.clone()));
     }
@@ -569,7 +592,7 @@ pub fn ask(conn: &Connection, task: &str, look: &Look) -> rusqlite::Result<Ask> 
         return Ok(Ask::Held(own));
     }
     let first = queued(conn)?.into_iter().next();
-    if first.is_none_or(|f| f == task) && look.fresh(conn)? {
+    if first.is_none_or(|f| f == task) && fresh {
         return Ok(Ask::Grant);
     }
     Ok(Ask::Refused(own.unwrap_or_else(|| Holder {
@@ -624,6 +647,25 @@ pub fn next(conn: &Connection, look: &Look) -> rusqlite::Result<Option<String>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 2795: an entry that vanished, or a listing cut short, is not a folder with no links.
+    #[test]
+    fn an_entry_that_cannot_be_read_does_not_hide_the_links() {
+        let gone = || io::Error::from(io::ErrorKind::NotFound);
+        let found = links_of(
+            [
+                Ok(("plain".into(), Ok(false))),
+                Ok(("vanished".into(), Err(gone()))),
+                Ok(("link".into(), Ok(true))),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(found.unwrap(), ["vanished", "link"]);
+        let cut = links_of([Ok(("plain".into(), Ok(false))), Err(gone())].into_iter());
+        assert_eq!(cut.unwrap_err().kind(), io::ErrorKind::Other);
+        let missing = links_in(Path::new("/nonexistent/folder"));
+        assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
 
     #[test]
     fn a_folder_with_no_suite_or_that_does_not_exist_is_not_running() {
