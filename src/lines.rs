@@ -146,6 +146,7 @@ ids! {
     S_28 = Step 28,
     S_29 = Step 29,
     S_30 = Step 30,
+    S_31 = Step 31,
 }
 
 /// What holds a line or a step.
@@ -2114,6 +2115,24 @@ pub const ENTRIES: &[Entry] = &[
             Holder::Test {
                 file: "tests/push_limits_gate_2402.rs",
                 func: Some("the_mode_does_not_change_while_a_push_of_the_project_is_under_way"),
+            },
+        ],
+    },
+    Entry {
+        id: S_31,
+        statement: "A Claude Code worker's heavy build or test, started by the program's bare name, takes one of a fixed number of places on the machine before it runs, and waits while none is free.",
+        holders: &[
+            Holder::Test {
+                file: "tests/heavy_turn_2793.rs",
+                func: Some("no_more_than_the_places_run_at_once_and_each_waiting_one_starts"),
+            },
+            Holder::Test {
+                file: "tests/heavy_turn_2793.rs",
+                func: Some("a_killed_commands_place_is_taken_until_its_build_is_gone"),
+            },
+            Holder::Test {
+                file: "tests/heavy_turn_2793.rs",
+                func: Some("only_a_workers_settings_name_the_file_that_leads_to_the_turns"),
             },
         ],
     },

@@ -153,6 +153,7 @@ The registry `src/lines.rs` names each line (what must not happen, ids `L-K` and
 | S-28 | No known private string reaches GitHub in the secretary's Issue or pull request text. | Hook `merge-gate`, which reads command lines; makibad's verbs `issue` and `pull`. | No |
 | S-29 | A pull request does not land while a question of its task waits for the person. | makibad's gate. | No |
 | S-30 | In a repository whose settings the person cannot change, makibad pushes a head only after the person's yes to it. | makibad's push gate. | No |
+| S-31 | A Claude Code worker's heavy build or test, started by the program's bare name, waits for one of a fixed number of places on the machine. | makiba's links first in `PATH`, through `CLAUDE_ENV_FILE` in the worker's settings, and a file lock of the system. It holds load, not safety: a program named by its path, `MAKIBA_TURN_HELD` set by hand, or a `CLAUDE_ENV_FILE` in managed settings (unsupported; makibad's log names one it finds in the managed files) goes round it. | No |
 
 ## 4. Measurements
 

@@ -47,9 +47,13 @@
 //! On macOS every launch first asks whether a sandbox starts (Issue 2616, `agents::SandboxTrial`),
 //! and fails with the reason when none does. It also fails when its agent's shell commands could not
 //! be started without a connection to `launchd` (Issue 2724, `agents::agent_shell`).
+//!
+//! A Claude Code worker's launch fails too when its heavy builds and tests could not be made to take
+//! turns (Issue 2793, `agents::turn`).
 
 use super::hooks_program::HooksProgram;
 use crate::agents::agent_shell::{self, AgentShell};
+use crate::agents::turn::{self, Turn};
 use crate::agents::{self, Agent, AgentLaunch, DoorAccess, Role};
 use crate::base::Terminal;
 use crate::base::{Base, LaunchSpec};
@@ -214,6 +218,9 @@ pub struct Launch {
     /// The watch over that program's link: one for the launches and for `makibad`'s own look, since
     /// it keeps what it could not write yet.
     shell_watch: Option<Mutex<HooksProgram>>,
+    /// What makes a worker's heavy commands take turns (Issue 2793); `None` until `makibad` hands
+    /// it in.
+    turn: Option<Turn>,
     /// Launches this process started whose record is not written yet, by spawn id.
     pending: Mutex<BTreeMap<String, Pending>>,
     /// Launches this process failed after the base refused them, by spawn id, with when they
@@ -282,6 +289,7 @@ impl Launch {
             sandbox: agents::SandboxTrial::here(),
             agent_shell: None,
             shell_watch: None,
+            turn: None,
             pending: Mutex::new(BTreeMap::new()),
             failed: Mutex::new(BTreeMap::new()),
         }
@@ -306,6 +314,48 @@ impl Launch {
             .map(|s| Mutex::new(HooksProgram::of_shell(s)));
         self.agent_shell = shell;
         self
+    }
+
+    /// What makes a worker's heavy commands take turns (Issue 2793).
+    pub fn with_turn(mut self, turn: Option<Turn>) -> Launch {
+        self.turn = turn;
+        self
+    }
+
+    /// The turns of a launch of `agent` as `role`: a Claude Code worker's alone, since the other
+    /// agent programs do not read the variable.
+    fn turn(&self, agent: &dyn Agent, role: Role) -> Option<&Turn> {
+        self.turn
+            .as_ref()
+            .filter(|_| role == Role::Worker && agent.name() == "claude_code")
+    }
+
+    /// Say in the log where a file of the person's own is, which `turn`'s takes the place of, and
+    /// which managed settings take the place of `turn`'s: the launch goes on, since what is lost is
+    /// load and the person may not be able to change those.
+    fn say_env_files(row: &Row, turn: &Turn) {
+        let project = Path::new(&row.worktree).join(".claude");
+        let files = [
+            project.join("settings.local.json"),
+            project.join("settings.json"),
+        ];
+        let env = std::env::var_os(turn::ENV_FILE);
+        for place in agent_shell::set_at(turn::ENV_FILE, env.as_deref(), &files) {
+            eprintln!(
+                "makibad: {}: {} in {place} is passed over: a worker's commands read {}",
+                row.name(),
+                turn::ENV_FILE,
+                turn.env_file().display()
+            );
+        }
+        for place in turn.managed() {
+            eprintln!(
+                "makibad: {}: the managed settings may set {} ({place}), which outranks makiba's: \
+                 this worker's heavy builds and tests may start without waiting for a turn",
+                row.name(),
+                turn::ENV_FILE,
+            );
+        }
     }
 
     /// `f` of the watch over the agents' shell; nothing where agents have none.
@@ -609,6 +659,19 @@ impl Launch {
         if self.agent_shell(agent).is_some() {
             unset.push(agent_shell::PREFIX.to_string());
         }
+        // Nor is what the base was started with a worker's: a build it was started by holds no
+        // place for the worker's (Issue 2793).
+        if self.turn(agent, role).is_some() {
+            unset.extend(
+                [
+                    turn::ENV_FILE,
+                    turn::HELD_ENV,
+                    turn::DIR_ENV,
+                    turn::SECONDS_ENV,
+                ]
+                .map(str::to_string),
+            );
+        }
         // The secretary's conversation-language hook (Issue 1018) reads the setting from this
         // organization's state.db: the folder this process uses, absolute, since the terminal
         // inherits the base's environment and its own working folder.
@@ -812,6 +875,17 @@ impl Launch {
             {
                 return Outcome::Down(format!("the rules file: {e}"));
             }
+        }
+        // Issue 2793: here for the same reason, a launch prepared by an older `makibad`.
+        if let Some(turn) = self.turn(&*agent, agent_role) {
+            let settings =
+                settings_file(&self.settings, row.task.as_deref(), &row.role, &row.spawn);
+            if let Err(why) = turn.ready(&settings) {
+                return Outcome::Down(format!(
+                    "the worker's heavy builds and tests cannot be made to take turns: {why}"
+                ));
+            }
+            Self::say_env_files(row, turn);
         }
         let token = match super::door::issue_key(w, role, &row.name(), row.run_id, Some(&row.spawn))
         {
