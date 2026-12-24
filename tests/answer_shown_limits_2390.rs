@@ -213,6 +213,61 @@ fn an_entry_that_takes_no_explain_refuses_it_as_a_conflict_though_it_is_open() {
     }
 }
 
+/// A merge entry shows the reading of the gate event it names, so another event is another version;
+/// what a hand merge waited for is shown as it stands now, so it is not a part of it.
+#[test]
+fn a_new_gate_reading_changes_a_merges_version_and_a_stored_landing_order_does_not() {
+    let org = Org::new();
+    let c = org.conn();
+    let gate = |verdict: &str| {
+        c.execute(
+            "INSERT INTO events (kind, payload_json)
+             VALUES ('acceptance_gate', json_object('verdict', ?1))",
+            [verdict],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    };
+    let (first, second) = (gate("ask"), gate("pass"));
+    c.execute(
+        "INSERT INTO pending (run_id, kind, question, context_json, status)
+         VALUES (1, 'merge', 'Merge o/p#7?', ?1, 'escalated')",
+        [json!({"repo": "o/p", "pr": 7, "reason": "R.", "gate_event": first}).to_string()],
+    )
+    .unwrap();
+    let id = c.last_insert_rowid();
+    let set = |path: &str, value: Value| {
+        c.execute(
+            "UPDATE pending SET context_json = json_set(context_json, ?2, json(?3)) WHERE id = ?1",
+            rusqlite::params![id, path, value.to_string()],
+        )
+        .unwrap();
+    };
+    let old = org.version(id);
+    set("$.after_prs", json!([8]));
+    assert_eq!(org.version(id), old);
+    set("$.gate_event", json!(second));
+    let now = org.version(id);
+    assert_ne!(now, old);
+    let e = org
+        .answer(id, "explain", &old)
+        .expect_err("another reading of the gate");
+    assert_eq!(e.kind, ErrorKind::Stale, "{e:?}");
+    assert!(e.message.starts_with(ANSWER_VERSION_NOT_OPEN), "{e:?}");
+    org.answer(id, "explain", &now).unwrap();
+}
+
+#[test]
+fn a_shown_with_no_value_is_refused_by_the_command_line_itself() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_makiba"))
+        .args(["answer", "7", "yes", "--shown"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.starts_with("error: "), "{said}");
+}
+
 /// A base whose one terminal is `t9`'s worker, blocked on the prompt of `SCREEN`. While its screen
 /// is read, the entry gets another background; it counts the keys pressed.
 struct ChangedInTheRead {

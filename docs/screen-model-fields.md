@@ -38,10 +38,11 @@ Without `--shown` an answer goes to the entry as it stands.
 
 The version covers the entry's question and its stored context: the background, what yes and no
 lead to, the recommendation, the plain words, and what a yes grants as far as the entry stores it
-(such as review rounds, a file, or the head of a push that waits for a yes). It leaves out what
-makiba notes beside them (`PendingContext::NOT_IN_VERSION`), the time that passed, an explanation
-given without new plain words, a switch of the conversation language, and what is read live beside
-the entry: a merge's CI, what must land before a pull request the person merges by hand, and the
+(such as review rounds, a file, or the head of a push that waits for a yes); and, of a merge, the
+gate's reading the entry was written from. It leaves out what makiba notes beside them
+(`PendingContext::NOT_IN_VERSION`), the time that passed, an explanation given without new plain
+words, a switch of the conversation language, and what is read live beside the entry: titles, a
+merge's CI, what must land before a pull request the person merges by hand, and the
 head of the pull request in a question about the language check. That question names files and no
 head: the pass that a yes to it writes names the newest head makibad has on record for the pull
 request when the answer comes. So a push in between changes no version, one makibad has not
@@ -54,8 +55,9 @@ the same `version`, but for a hand merge whose pull request is with GitHub. An e
 nothing to show again: it was set aside or closed.
 
 The exit code says what became of the answer. A refusal's first line on standard error is
-`makiba: <kind>: <message>`, but for a call this makiba's command line does not know (an older one
-given `--shown`), which exits 2 with a text of its own. An exit of 2, 3, 4, 5 or 7 changed nothing
+`makiba: <kind>: <message>`, but for a call the command line itself cannot read (`--shown` with no
+value, an argument it does not know, as an older makiba given `--shown`), which exits 2 with a text
+that starts with `error: `. An exit of 2, 3, 4, 5 or 7 changed nothing
 on the entry.
 
 | Exit | Kind | When |

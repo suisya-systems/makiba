@@ -159,16 +159,18 @@ impl PendingContext {
     }
 
     /// The fields that [`PendingContext::version`] leaves out: what makiba notes on an entry
-    /// beside its question (who may answer it, its answers, when and from what record it was
-    /// written, how it left the list), none of which the person decides from.
+    /// beside its question (who may answer it, its answers, when it was written, how it left the
+    /// list), none of which the person decides from; and `after_prs`, what a hand merge waited
+    /// for, of which the person is shown what is still open now. `gate_event` is not here: a
+    /// merge entry shows the reading of the event it names.
     pub const NOT_IN_VERSION: &'static [&'static str] = &[
+        "after_prs",
         "answer_message",
         "answers",
         "approved_on",
         "decided_by",
         "done",
         "done_at",
-        "gate_event",
         "kept",
         "lines_at",
         "owner",
