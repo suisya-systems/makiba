@@ -30,6 +30,8 @@ const CAP: Duration = Duration::from_secs(60);
 const STAND_IN: &str = r#"#!/bin/bash
 stay() { while [ -d "$MARKS" ] && [ ! -e "$MARKS/$1" ]; do sleep 0.05; done; }
 ls "$MARKS" > "$MARKS/$NAME.saw"
+echo "$MAKIBA_TURN_HELD" > "$MARKS/$NAME.held"
+[ "$NAME" = a ] || ! read -r of < "$MARKS/a.pid" || ! kill -0 -- "-$of" || : > "$MARKS/$NAME.saw-a"
 echo $$ > "$MARKS/$NAME.pid"
 : > "$MARKS/$NAME.started"
 [ "$NAME" = a ] || exit 0
@@ -85,10 +87,48 @@ fn a_build_that_goes_on_after_term_is_ended_when_its_time_is_up() {
     let mut b = s.start("b", &[]);
     assert_eq!(a.wait().unwrap().code(), Some(124));
     assert_eq!(b.wait().unwrap().code(), Some(0));
-    // SAFETY: signal 0 sends nothing.
-    let left = unsafe { libc::kill(-s.pid("a"), 0) } == 0;
-    assert!(!left, "the build still runs");
+    assert!(!s.marked("b.saw-a"), "b started while the build ran");
     assert!(!s.marked("child-ended"), "it did not end by itself");
+}
+
+#[test]
+fn a_command_that_ends_before_the_turn_program_saw_the_signal_keeps_the_place() {
+    for _ in 0..5 {
+        let s = scene("0,1,1,3600");
+        let mut a = s.start("a", &[]);
+        until("the build runs", || {
+            s.marked("a.started") && s.marked("child-started")
+        });
+        let mut b = s.start("b", &[]);
+        // Stopped, the turn program finds both at once when it goes on: the end and the signal.
+        let front = a.id() as i32;
+        signal(front, libc::SIGSTOP);
+        signal(s.pid("a"), libc::SIGTERM);
+        std::thread::sleep(Duration::from_millis(300));
+        signal(front, libc::SIGTERM);
+        signal(front, libc::SIGCONT);
+        std::thread::sleep(Duration::from_secs(1));
+        let early = s.marked("b.started");
+        std::fs::write(s.marks.join("child-go"), "").unwrap();
+        assert_eq!(a.wait().unwrap().code(), Some(5));
+        assert_eq!(b.wait().unwrap().code(), Some(0));
+        assert!(!early, "b started while the build ran");
+    }
+}
+
+#[test]
+fn go_list_takes_a_place_where_goflags_make_it_compile() {
+    let s = scene("0,1,1,3600");
+    for (name, flags, held) in [
+        ("plain", "", false),
+        ("tags", "-tags=export", false),
+        ("export", "-tags=x -export", true),
+    ] {
+        let mut go = s.command("go", &["list", "./..."], name);
+        assert!(go.env("GOFLAGS", flags).status().unwrap().success());
+        let said = s.text(&format!("{name}.held"));
+        assert_eq!(!said.trim().is_empty(), held, "{name}: {said}");
+    }
 }
 
 struct Scene {
@@ -105,7 +145,9 @@ fn scene(seconds: &'static str) -> Scene {
     for d in [&marks, &root.join("bin")] {
         std::fs::create_dir_all(d).unwrap();
     }
-    common::exe::write(&root.join("bin/cargo"), STAND_IN);
+    for program in ["cargo", "go"] {
+        common::exe::write(&root.join("bin").join(program), STAND_IN);
+    }
     turn(&root).make().unwrap();
     Scene {
         root,
@@ -117,9 +159,15 @@ fn scene(seconds: &'static str) -> Scene {
 
 impl Scene {
     fn start(&self, name: &str, how: &[&str]) -> Child {
+        let mut cargo = self.command("cargo", &["test"], name);
+        cargo.envs(how.iter().map(|h| (h, "1"))).spawn().unwrap()
+    }
+
+    fn command(&self, program: &str, args: &[&str], name: &str) -> Command {
         let root = &self.root;
-        Command::new(root.join("turn/bin/cargo/cargo"))
-            .arg("test")
+        let mut command = Command::new(root.join("turn/bin").join(program).join(program));
+        command
+            .args(args)
             .env_clear()
             .env(
                 "PATH",
@@ -129,12 +177,10 @@ impl Scene {
             .env(SECONDS_ENV, self.seconds)
             .env("MARKS", &self.marks)
             .env("NAME", name)
-            .envs(how.iter().map(|h| (h, "1")))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(std::fs::File::create(root.join(format!("{name}.err"))).unwrap())
-            .spawn()
-            .unwrap()
+            .stderr(std::fs::File::create(root.join(format!("{name}.err"))).unwrap());
+        command
     }
 
     fn marked(&self, mark: &str) -> bool {
