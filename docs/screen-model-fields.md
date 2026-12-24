@@ -144,6 +144,19 @@ Paths are from `model`; `[]` stands for each entry of a list.
 | `usage.tasks[].left_out` | what `cost_priced` leaves out: `{calls, input, output, cache_write, cache_read, models, kinds}`, the calls and tokens of the rows with an unpriced model or an unknown kind, and the models and kinds as `cost_unknown` names them; `calls` is 0 where `cost` is complete |
 | `usage.tasks[].cost_priced_words` | the words that say the priced cost leaves calls out and how many; null where `cost` is complete or no call is priced |
 | `usage.tasks[].cache_share` | cache read / (input + cache write + cache read), or null |
+| `usage.tasks[].newest_at` | the time of the newest call the sum counts, so up to when it holds; every sum has it, null where no time is known (Issue 2788) |
+| `usage.tasks[].roles` | the task's sum in parts, which add up to it; each a sum as `usage.tasks[]` has it (cost, `cost_priced`, `left_out`, `newest_at` and the words), or null where the part has no recorded call (Issue 2788) |
+| `usage.tasks[].roles.worker` | the worker's sum |
+| `usage.tasks[].roles.reviews` | the sum of the review rounds' readers |
+| `usage.tasks[].roles.other` | the sum of every other role |
+| `usage.tasks[].rounds` | the task's review rounds in the order they started, design and diff; empty where it has had none. In a period (`usage.period`), the rounds that started in it or count a call of it (Issue 2788) |
+| `usage.tasks[].rounds[].mode` | `design` or `diff` |
+| `usage.tasks[].rounds[].round` | the round's number among the task's rounds of its mode; a round that was not counted leaves its number to the next one |
+| `usage.tasks[].rounds[].verdict` | `passed`, `not-established` or `unavailable`, as recorded at the round's end; null for a round under way, one a stop of makibad cut off, and one older than the record |
+| `usage.tasks[].rounds[].running` | true while the round is under way: its readers' sum is not yet known |
+| `usage.tasks[].rounds[].reviews` | the sum of the round's readers; null, never zero, for a round under way and where no call of its readers is recorded |
+| `usage.tasks[].rounds[].worker` | the worker's sum from the start of the round before (from the task's start for the first) to this round's start, so calls made while the round before ran are in it; null where no call is recorded |
+| `usage.tasks[].since_last_round` | the worker's sum since the last round started (all of it where the task has had none), or null |
 | `usage.overhead` | the same sums for what belongs to no task (the secretary, the curator), or null |
 | `usage.period` | `{from, to}` (UTC) when `makiba status --json --usage-week`, `--usage-from` or `--usage-to` asked for a period: every sum above is then of the calls at or after `from` and before `to`, a task spanning the bound split by its calls' times; a week ending now is the period when only the week is asked; null for all time, the default (Issue 2506). `usage.clauses` and their `prs` then hold only the tasks with a call in the period |
 | `usage.days` | the same sums per day of the calls' times, in the host's local time zone |

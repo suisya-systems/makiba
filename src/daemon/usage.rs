@@ -385,6 +385,20 @@ fn last_line(path: &Path, offset: u64, cap: usize) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// The head of the call id of a review round's reader (Issue 2481), before the round's start event.
+const ROUND_CALL: &str = "review:";
+
+/// The id under which `call`, of a reader of the round whose start is event `started`, is recorded.
+pub fn round_call_id(started: i64, call: &str) -> String {
+    format!("{ROUND_CALL}{started}:{call}")
+}
+
+/// The start of the round a reader's call id names, `None` for a call of no round.
+fn round_of(call_id: &str) -> Option<i64> {
+    let (started, _) = call_id.strip_prefix(ROUND_CALL)?.split_once(':')?;
+    started.parse().ok()
+}
+
 /// Record `calls` in `usage_calls` (Issue 2481: the one upsert of every writer): under `launch`
 /// (none: a call of no launched session, such as a review round's reader), `task` (none:
 /// overhead) and `role`. A call already recorded by its id keeps, for each count, the larger of
@@ -530,14 +544,14 @@ pub fn prices(c: &rusqlite::Connection) -> rusqlite::Result<serde_json::Value> {
 
 /// `usage.days` of the status read: the sums of every recorded call by the day of its time in the
 /// host's local time zone and its model, `{day, model, input, output, cache_write, cache_read,
-/// calls, unknown}`; `day` is null for a time SQLite cannot read.
+/// calls, unknown, newest_at}`; `day` is null for a time SQLite cannot read.
 fn days(c: &rusqlite::Connection, p: &Bounds) -> rusqlite::Result<Vec<serde_json::Value>> {
     let mut q = c.prepare(
         "SELECT date(at, 'localtime') AS day, model, COUNT(*),
                 COALESCE(SUM(input), 0), COUNT(input),
                 COALESCE(SUM(output), 0), COUNT(output),
                 COALESCE(SUM(cache_write), 0), COUNT(cache_write),
-                COALESCE(SUM(cache_read), 0), COUNT(cache_read)
+                COALESCE(SUM(cache_read), 0), COUNT(cache_read), MAX(at)
          FROM usage_calls
          WHERE (?1 IS NULL OR (julianday(at) >= julianday(?1) AND julianday(at) < julianday(?2)))
          GROUP BY day, model ORDER BY day IS NULL, day, model",
@@ -557,16 +571,150 @@ fn days(c: &rusqlite::Connection, p: &Bounds) -> rusqlite::Result<Vec<serde_json
         out.push(serde_json::json!({
             "day": r.get::<_, Option<String>>(0)?, "model": r.get::<_, String>(1)?,
             "input": sums[0], "output": sums[1], "cache_write": sums[2], "cache_read": sums[3],
-            "calls": calls, "unknown": unknown,
+            "calls": calls, "unknown": unknown, "newest_at": r.get::<_, Option<String>>(11)?,
         }));
     }
     Ok(out)
 }
 
+/// The counts of some calls: how many, their sums, how many reported each kind, and the time of
+/// the newest one.
+#[derive(Default)]
+struct Tally {
+    calls: i64,
+    sums: [i64; 4],
+    reported: [i64; 4],
+    /// The newest call's time as `julianday` reads it, and as recorded.
+    newest: Option<(f64, String)>,
+}
+
+impl Tally {
+    fn add(&mut self, counts: &[Option<i64>; 4], at: &str, day: Option<f64>) {
+        self.calls += 1;
+        for (k, n) in counts.iter().enumerate() {
+            if let Some(n) = n {
+                self.sums[k] += n;
+                self.reported[k] += 1;
+            }
+        }
+        if let Some(d) = day
+            && self.newest.as_ref().is_none_or(|(n, _)| d > *n)
+        {
+            self.newest = Some((d, at.to_string()));
+        }
+    }
+
+    fn unknown(&self) -> [bool; 4] {
+        std::array::from_fn(|k| self.reported[k] < self.calls)
+    }
+
+    /// The row of these calls: `{model, input, output, cache_write, cache_read, calls, unknown,
+    /// newest_at}`.
+    fn row(&self, model: &str) -> serde_json::Value {
+        serde_json::json!({
+            "model": model,
+            "input": self.sums[0], "output": self.sums[1],
+            "cache_write": self.sums[2], "cache_read": self.sums[3],
+            "calls": self.calls, "unknown": kind_names(self.unknown()),
+            "newest_at": self.newest.as_ref().map(|(_, at)| at),
+        })
+    }
+}
+
+fn kind_names(set: [bool; 4]) -> Vec<&'static str> {
+    KINDS
+        .iter()
+        .zip(set)
+        .filter(|(_, s)| *s)
+        .map(|(k, _)| *k)
+        .collect()
+}
+
+type ByModel = std::collections::BTreeMap<String, Tally>;
+
+fn model_rows(by: &ByModel) -> Vec<serde_json::Value> {
+    by.iter().map(|(model, t)| t.row(model)).collect()
+}
+
+/// One review round of a task (Issue 2788) and the calls counted to it.
+struct Round {
+    started: i64,
+    /// The start's time, as `julianday` reads it.
+    at: f64,
+    mode: String,
+    round: Option<i64>,
+    verdict: Option<String>,
+    running: bool,
+    /// Whether it started in the period asked (always, for all time).
+    in_period: bool,
+    /// The worker's calls since the start of the round before, up to this one's.
+    worker: ByModel,
+    reviewer: ByModel,
+}
+
+/// The review rounds of every task, each task's in the order they started. Two reads of the events
+/// of the round kinds, whatever the number of tasks. A round is running while nothing ended it, its
+/// run is not closed and the `makibad` that started it is the one of the `dispatcher` row: a stop
+/// cuts a round off without a record until the task's next one.
+fn rounds(c: &rusqlite::Connection, p: &Bounds) -> rusqlite::Result<HashMap<String, Vec<Round>>> {
+    let mut ends: HashMap<i64, Option<String>> = HashMap::new();
+    let mut q = c.prepare(
+        "SELECT json_extract(payload_json, '$.started'), json_extract(payload_json, '$.verdict')
+         FROM events WHERE kind IN ('codex_round_ended', 'codex_round_unavailable') ORDER BY id",
+    )?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let Some(started) = r.get::<_, Option<i64>>(0)? else {
+            continue;
+        };
+        // The round's `codex_round_unavailable` carries no verdict; its end, written after, does.
+        let verdict: Option<String> = r.get(1)?;
+        let end = ends.entry(started).or_default();
+        *end = verdict.or(end.take());
+    }
+    let mut q = c.prepare(
+        "SELECT e.id, json_extract(e.payload_json, '$.task'),
+                COALESCE(json_extract(e.payload_json, '$.mode'), 'diff'),
+                json_extract(e.payload_json, '$.round'), julianday(e.occurred_at),
+                COALESCE(json_extract(e.payload_json, '$.ended_recorded'), 0) = 1
+                  AND COALESCE(r.status NOT IN ('completed', 'failed', 'abandoned'), 1)
+                  AND COALESCE((SELECT julianday(e.occurred_at) >= julianday(started_at)
+                                FROM dispatcher WHERE id = 1), 0),
+                ?1 IS NULL OR (julianday(e.occurred_at) >= julianday(?1)
+                               AND julianday(e.occurred_at) < julianday(?2))
+         FROM events e LEFT JOIN runs r ON r.task_id = json_extract(e.payload_json, '$.task')
+         WHERE e.kind = 'codex_round_started' ORDER BY e.id",
+    )?;
+    let mut tasks: HashMap<String, Vec<Round>> = HashMap::new();
+    let mut rows = q.query(params![p.0, p.1])?;
+    while let Some(r) = rows.next()? {
+        let (Some(task), Some(at)) = (r.get::<_, Option<String>>(1)?, r.get(4)?) else {
+            continue;
+        };
+        let started: i64 = r.get(0)?;
+        let open: bool = r.get(5)?;
+        tasks.entry(task).or_default().push(Round {
+            started,
+            at,
+            mode: r.get(2)?,
+            round: r.get(3)?,
+            verdict: ends.get(&started).cloned().flatten(),
+            running: open && !ends.contains_key(&started),
+            in_period: r.get(6)?,
+            worker: ByModel::new(),
+            reviewer: ByModel::new(),
+        });
+    }
+    Ok(tasks)
+}
+
 /// `usage` of `makiba status --json` (Issue 2407): `{tasks: [{task_id, by_role, input, output,
 /// cache_write, cache_read, calls, unknown}], overhead: {by_role, input, ..., unknown}}`, each
-/// `by_role` entry `{role, model, input, output, cache_write, cache_read, calls, unknown}`. A sum
-/// adds the counts calls reported; `unknown` names the kinds some summed call did not report.
+/// `by_role` entry `{role, model, input, output, cache_write, cache_read, calls, unknown,
+/// newest_at}`. A sum adds the counts calls reported; `unknown` names the kinds some summed call
+/// did not report. A task with review rounds (Issue 2788) also has `rounds`, each `{mode, round,
+/// verdict, running, worker, reviewer}` with rows by model, and `since_rounds`, the worker's rows
+/// after the last round's start.
 /// `None` when no call is recorded, or the ledger is older than the record (not yet migrated).
 pub fn read_json(c: &rusqlite::Connection) -> rusqlite::Result<Option<serde_json::Value>> {
     match read_json_in(c, None) {
@@ -655,68 +803,62 @@ pub fn read_json_in(
         return Ok(None);
     }
     let bounds = resolve(c, period)?;
+    let mut by_task = rounds(c, &bounds)?;
+    // One pass over the calls: each is counted to its task's role and model, and, where the task
+    // has review rounds, to a round (a reader's by its id, the worker's by its time).
     let mut q = c.prepare(
-        "SELECT task_id, role, model, COUNT(*),
-                COALESCE(SUM(input), 0), COUNT(input),
-                COALESCE(SUM(output), 0), COUNT(output),
-                COALESCE(SUM(cache_write), 0), COUNT(cache_write),
-                COALESCE(SUM(cache_read), 0), COUNT(cache_read)
+        "SELECT task_id, role, model, input, output, cache_write, cache_read, at,
+                julianday(at), call_id
          FROM usage_calls
-         WHERE (?1 IS NULL OR (julianday(at) >= julianday(?1) AND julianday(at) < julianday(?2)))
-         GROUP BY task_id, role, model
-         ORDER BY task_id IS NOT NULL, task_id, role, model",
+         WHERE (?1 IS NULL OR (julianday(at) >= julianday(?1) AND julianday(at) < julianday(?2)))",
     )?;
-    // Per task (None: overhead), its rows and their sums: counts, calls, the unknown kinds.
+    // Per task (None: overhead).
+    #[derive(Default)]
     struct Part {
-        rows: Vec<Value>,
-        sums: [i64; 4],
-        calls: i64,
-        unknown: [bool; 4],
+        by_role: std::collections::BTreeMap<(String, String), Tally>,
+        all: Tally,
+        since_rounds: ByModel,
     }
-    let mut parts: Vec<(Option<String>, Part)> = Vec::new();
+    let mut parts: std::collections::BTreeMap<Option<String>, Part> = Default::default();
     let mut rows = q.query(params![bounds.0, bounds.1])?;
     while let Some(r) = rows.next()? {
         let task: Option<String> = r.get(0)?;
-        let calls: i64 = r.get(3)?;
-        let mut sums = [0i64; 4];
-        let mut unknown = [false; 4];
-        for k in 0..4 {
-            sums[k] = r.get(4 + 2 * k)?;
-            unknown[k] = r.get::<_, i64>(5 + 2 * k)? < calls;
+        let role: String = r.get(1)?;
+        let model: String = r.get(2)?;
+        let counts: [Option<i64>; 4] = [r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?];
+        let at: String = r.get(7)?;
+        let day: Option<f64> = r.get(8)?;
+        let rounds = task.as_ref().and_then(|t| by_task.get_mut(t));
+        let part = parts.entry(task).or_default();
+        if let Some(rounds) = rounds {
+            let bucket = match role.as_str() {
+                "worker" => {
+                    // Before the first round that started after the call; after the last one for a
+                    // call later than every start, or with a time that cannot be read.
+                    let next = day.and_then(|d| rounds.iter_mut().find(|round| round.at > d));
+                    Some(next.map_or(&mut part.since_rounds, |round| &mut round.worker))
+                }
+                "reviewer" => {
+                    let started = round_of(&r.get::<_, String>(9)?);
+                    rounds
+                        .iter_mut()
+                        .find(|round| Some(round.started) == started)
+                        .map(|round| &mut round.reviewer)
+                }
+                _ => None,
+            };
+            if let Some(bucket) = bucket {
+                bucket
+                    .entry(model.clone())
+                    .or_default()
+                    .add(&counts, &at, day);
+            }
         }
-        let names = |u: &[bool; 4]| -> Vec<&str> {
-            KINDS
-                .iter()
-                .zip(u)
-                .filter(|(_, u)| **u)
-                .map(|(k, _)| *k)
-                .collect()
-        };
-        let row = json!({
-            "role": r.get::<_, String>(1)?,
-            "model": r.get::<_, String>(2)?,
-            "input": sums[0], "output": sums[1], "cache_write": sums[2], "cache_read": sums[3],
-            "calls": calls,
-            "unknown": names(&unknown),
-        });
-        if parts.last().is_none_or(|(t, _)| *t != task) {
-            parts.push((
-                task.clone(),
-                Part {
-                    rows: Vec::new(),
-                    sums: [0; 4],
-                    calls: 0,
-                    unknown: [false; 4],
-                },
-            ));
-        }
-        let part = &mut parts.last_mut().expect("a part").1;
-        part.rows.push(row);
-        part.calls += calls;
-        for k in 0..4 {
-            part.sums[k] += sums[k];
-            part.unknown[k] |= unknown[k];
-        }
+        part.all.add(&counts, &at, day);
+        part.by_role
+            .entry((role, model))
+            .or_default()
+            .add(&counts, &at, day);
     }
     // A period with no call still says so (its week was quiet), where all time has nothing to show.
     if parts.is_empty() && period.is_none() {
@@ -725,26 +867,44 @@ pub fn read_json_in(
     let mut tasks = Vec::new();
     let mut overhead = Value::Null;
     for (task, p) in parts {
-        let unknown: Vec<&str> = KINDS
+        let by_role: Vec<Value> = p
+            .by_role
             .iter()
-            .zip(p.unknown)
-            .filter(|(_, u)| *u)
-            .map(|(k, _)| *k)
+            .map(|((role, model), t)| {
+                let mut row = t.row(model);
+                row["role"] = json!(role);
+                row
+            })
             .collect();
         let mut v = json!({
-            "by_role": p.rows,
-            "input": p.sums[0], "output": p.sums[1],
-            "cache_write": p.sums[2], "cache_read": p.sums[3],
-            "calls": p.calls,
-            "unknown": unknown,
+            "by_role": by_role,
+            "input": p.all.sums[0], "output": p.all.sums[1],
+            "cache_write": p.all.sums[2], "cache_read": p.all.sums[3],
+            "calls": p.all.calls,
+            "unknown": kind_names(p.all.unknown()),
         });
-        match task {
-            Some(t) => {
-                v["task_id"] = json!(t);
-                tasks.push(v);
-            }
-            None => overhead = v,
+        let Some(t) = task else {
+            overhead = v;
+            continue;
+        };
+        // In a period, a round is listed when it started in it or counts a call of it.
+        let listed: Vec<Value> = by_task
+            .get(&t)
+            .into_iter()
+            .flatten()
+            .filter(|r| r.in_period || !r.worker.is_empty() || !r.reviewer.is_empty())
+            .map(|r| {
+                json!({"mode": r.mode, "round": r.round, "verdict": r.verdict,
+                       "running": r.running, "worker": model_rows(&r.worker),
+                       "reviewer": model_rows(&r.reviewer)})
+            })
+            .collect();
+        if !listed.is_empty() {
+            v["rounds"] = json!(listed);
+            v["since_rounds"] = json!(model_rows(&p.since_rounds));
         }
+        v["task_id"] = json!(t);
+        tasks.push(v);
     }
     // Issue 2482: the person's prices and the calls by day, for the screen's cost.
     // Issue 2483: the clause each task's Issue named at dispatch and the pull requests that landed.

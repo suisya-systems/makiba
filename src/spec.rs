@@ -607,7 +607,9 @@ pub mod close_command {
 /// `{tasks: [{task_id, by_role, input, output, cache_write, cache_read, calls, unknown}],
 /// overhead}`, `overhead` the same without `task_id` (the secretary's and the curator's sessions)
 /// or null, each `by_role` entry `{role, model, input, output, cache_write, cache_read, calls,
-/// unknown}`; a sum adds what calls reported and `unknown` names the kinds some call did not.
+/// unknown, newest_at}`; a sum adds what calls reported and `unknown` names the kinds some call
+/// did not. A task with review rounds (Issue 2788) also has `rounds` (`{mode, round, verdict,
+/// running, worker, reviewer}`, the last two rows by model) and `since_rounds` (rows by model).
 pub const STATUS_FIELDS: &[(&str, &str)] = &[
     (
         "anomalies[].notice",
