@@ -277,7 +277,7 @@ pub(super) fn left_findings(answer: &Value) -> Option<(i64, Vec<String>)> {
         let listed = left.iter().filter(|l| l.starts_with(mark)).count();
         count(k).max(listed as i64)
     };
-    let counted = of("blocker", "[Blocker]") + of("major", "[Major]");
+    let counted = of("blocker", "[Blocker]").saturating_add(of("major", "[Major]"));
     let carried: Vec<String> = answer["extension"]["carried"]
         .as_array()
         .into_iter()
@@ -287,7 +287,7 @@ pub(super) fn left_findings(answer: &Value) -> Option<(i64, Vec<String>)> {
         .filter(|f| !left.iter().any(|l| l.starts_with(f)))
         .map(String::from)
         .collect();
-    let n = counted + carried.len() as i64;
+    let n = counted.saturating_add(carried.len() as i64);
     let more = n > count("blocker");
     left.extend(carried);
     more.then_some((n, left))
@@ -347,7 +347,9 @@ fn short_rounds(w: &StateWriter, task: &str) -> rusqlite::Result<i64> {
 
 /// Issue 2431: the task's last counted diff round, its number and head, when the worker `actor`'s
 /// answer of that round and head passed, counted, with no Blocker and no Major; `None` otherwise
-/// (no such round, or one not established, cut, stopped, or with a Blocker or a Major).
+/// (no such round, or one not established, cut, stopped, or with a Blocker or a Major). Issue 2810:
+/// nor with a finding it listed and did not count, or was asked about and did not answer
+/// (`left_findings`): the short round reads the new words alone, and its answer would hide it.
 fn last_clear_round(
     w: &StateWriter,
     actor: &str,
@@ -389,11 +391,13 @@ fn last_clear_round(
         )
         .optional()?
         .flatten();
-    let findings = answer
+    let answer = answer
         .and_then(|a| serde_json::from_str::<Value>(&a).ok())
-        .map(|a| a["findings"].clone())
         .unwrap_or(Value::Null);
-    let clear = findings["blocker"] == json!(0) && findings["major"] == json!(0);
+    let findings = &answer["findings"];
+    let clear = findings["blocker"] == json!(0)
+        && findings["major"] == json!(0)
+        && left_findings(&answer).is_none();
     Ok(clear.then_some((round, head)))
 }
 
