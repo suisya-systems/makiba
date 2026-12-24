@@ -1271,6 +1271,7 @@ GO
   (cd "$work/golist-src" && GOWORK=off go build -o "$work/golist" .) </dev/null >"$work/golist-build" 2>&1 || return 1
   golist=$work/golist
 }
+notrun_failed=0 # beside a res of "notrun <name>": how many of the file's tests failed
 go_run() { # go_run <tree> <path> <module dir>
   local names st n a p=0 f=0 s=0 nr=0 total=0 first_nr= rel pkg nl=() any=
   runner="go test"; rc=0; : >"$work/out"
@@ -1300,7 +1301,7 @@ go_run() { # go_run <tree> <path> <module dir>
     esac
   done <<<"$st"
   if [ "$total" -eq 0 ] || [ "$nr" -eq "$total" ]; then res=absent
-  elif [ "$nr" -gt 0 ]; then res="notrun $first_nr"
+  elif [ "$nr" -gt 0 ]; then res="notrun $first_nr"; notrun_failed=$f
   else res="counts $p $f $s"
   fi
 }
@@ -1418,7 +1419,7 @@ judge_tc() {
       else
         no "$t was not run by $runner at $w; it must fail before the fix"; tail_out
       fi ;;
-    "notrun "*) failed "${res#notrun } of $t was not run by $runner at $w" ;;
+    "notrun "*) lang_no "${res#notrun } of $t was not run by $runner at $w" ;;
     broken) echo "acceptance-check: $t fails at the test commit (expected)" ;;
     *)
       read -r _ p f s <<<"$res"
@@ -1442,7 +1443,7 @@ judge_head() {
       else
         no "$t was not run by $runner at $w"; tail_out
       fi ;;
-    "notrun "*) failed "${res#notrun } of $t was not run by $runner at $w" ;;
+    "notrun "*) lang_no "${res#notrun } of $t was not run by $runner at $w" ;;
     broken) failed "$t fails at $w: it does not build or load:"; tail_out ;;
     *)
       read -r _ p f s <<<"$res"
@@ -1453,12 +1454,16 @@ judge_head() {
       fi ;;
   esac
 }
-# lang_failed: $res is a failure of a test that ran, or of one that another's end kept from running.
-lang_failed() {
-  local f
-  case $res in broken | "notrun "*) return 0 ;; "counts "*) ;; *) return 1 ;; esac
-  read -r _ _ f _ <<<"$res"
-  [ "$f" -gt 0 ]
+# lang_no <text>: failed() when $res holds a test that ran and failed, or that did not build or
+# load; no() when no test failed.
+lang_no() {
+  local f=0
+  case $res in
+    broken) f=1 ;;
+    "notrun "*) f=$notrun_failed ;;
+    "counts "*) read -r _ _ f _ <<<"$res" ;;
+  esac
+  if [ "$f" -gt 0 ]; then failed "$@"; else no "$@"; fi
 }
 # kept_passes: $res is a kept test's pass at the test commit (at least one test, all passed).
 kept_passes() {
@@ -1642,8 +1647,7 @@ while IFS= read -r line; do
         if kept_passes; then
           echo "acceptance-check: $t (kept) passes at the test commit (expected)"
         else
-          if lang_failed; then say=failed; else say=no; fi
-          "$say" "$t is declared Acceptance-Kept but does not pass at the test commit $first ($res); a kept test must pass there (one that proves the change is declared Acceptance-Test):"
+          lang_no "$t is declared Acceptance-Kept but does not pass at the test commit $first ($res); a kept test must pass there (one that proves the change is declared Acceptance-Test):"
           tail_out
         fi ;;
     esac
