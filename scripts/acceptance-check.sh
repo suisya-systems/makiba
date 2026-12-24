@@ -655,7 +655,19 @@ bad=0
 # Every failure goes through no() (not approvable) unless its site calls approvable().
 other=0
 records=()
-no() { echo "acceptance-check: $*"; bad=1; other=1; }
+# Issue 2777: own=1 once a failure that is not approvable is not that of a run which printed the
+# system's words for a refused act. finish says it under --side, for makibad on macOS, whose sandbox
+# may be what refused.
+own=0
+no() { echo "acceptance-check: $*"; bad=1; other=1; own=1; }
+# failed <text>: no() for a test that ran and failed, whose run's whole output is in $work/out; one
+# that ran nothing, or skipped, was refused nothing. An output that cannot be read holds no such
+# words.
+failed() {
+  local was=$own
+  no "$@"
+  if LC_ALL=C grep -q '[Oo]peration not permitted' "$work/out"; then own=$was; fi
+}
 # Issue 2001: under --side, a failure of the environment, not of a test, is unjudged: printed as
 # no() prints it, and the last line is "ACCEPTANCE: unjudged" unless another failure was found.
 # In the main mode it is no().
@@ -703,7 +715,7 @@ env_failed() {
 }
 approvable() { # approvable <record> <path> <text>: a failure the owner may approve for this head
   echo "acceptance-check: $3"; bad=1
-  if plain "$2"; then records+=("$1"); else other=1; fi
+  if plain "$2"; then records+=("$1"); else other=1; own=1; fi
 }
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1; }
 # carries <signed>: 0 when the head carries the approval signed at the earlier head <signed>
@@ -805,11 +817,16 @@ finish() {
     if sorted=$(set -o pipefail; printf '%s\n' ${records[@]+"${records[@]}"} | LC_ALL=C sort -u); then
       records=()
       while IFS= read -r r; do records+=("$r"); done <<<"$sorted"
-    else other=1
+    else other=1 own=1
     fi
     for r in ${records[@]+"${records[@]}"}; do echo "acceptance-check: approvable $r"; done
   fi
   [ "$other" -eq 0 ] || echo "acceptance-check: not approvable"
+  if [ -n "$side" ] && [ "$other" -ne 0 ]; then
+    if [ "$own" -eq 0 ]; then echo "acceptance-check: each failure met a refused operation"
+    else echo "acceptance-check: a failure met no refused operation"
+    fi
+  fi
   if [ -n "$approvals" ] && approved; then echo "ACCEPTANCE: pass"; exit 0; fi
   echo "ACCEPTANCE: fail"; exit 1
 }
@@ -1078,7 +1095,12 @@ run_py() { # run_py <tree> <test path> <config file or empty>: output in $work/o
   fi
 }
 cannot_ask() { envfail "cannot ask pytest which config file $1 uses at $2: $(tail -1 "$work/py-err")"; }
-tail_out() { LC_ALL=C sed 's/^/  /' "$work/out" | LC_ALL=C tail -20; }
+# Issue 2777: under --side an empty line ends it, so that a last line with no newline does not take
+# the checker's next line into itself.
+tail_out() {
+  LC_ALL=C sed 's/^/  /' "$work/out" | LC_ALL=C tail -20
+  [ -z "$side" ] || echo
+}
 # Go and JS/TS tests (Issue 2308). lang_run <tree> <go|js> <path> <dir> runs the declared test
 # <path> of <tree> from its module or package folder <dir> and judges it on the runner's structured
 # result for that file alone, never on its exit status or on another file it ran. It sets res to
@@ -1330,6 +1352,8 @@ print("both" if v and j else "vitest" if v else "jest" if j else "neither")
     if ! one_of "$1/$lock" ${npm_done[@]+"${npm_done[@]}"}; then
       npm_done+=("$1/$lock")
       (cd "$1/$lock" && npm ci) </dev/null >>"$work/out" 2>&1 || { res="env no node_modules/.bin/$runner and npm ci failed in $lock"; return; }
+      # Issue 2777: what an install printed is not what the test did.
+      [ -z "$side" ] || : >"$work/out"
     fi
     bin=$(js_bin "$1" "$3" "$runner") || { res="env no node_modules/.bin/$runner after npm ci in $lock"; return; }
   fi
@@ -1376,7 +1400,10 @@ for e in mine:
     if e.get("status") == "failed" and ef == 0:
         broken = True
 print("broken" if broken else "counts %d %d %d" % (p, f, s))
-' "$report" "$1/$2" </dev/null 2>>"$work/out") || res=absent
+# Issue 2777: the error of a failed test may be in the report alone.
+if sys.argv[3] and "operation not permitted" in json.dumps(mine).lower():
+    print("Operation not permitted (in the JSON report of the runner)", file=sys.stderr)
+' "$report" "$1/$2" "$side" </dev/null 2>>"$work/out") || res=absent
 }
 # judge_tc <path>: judges $res at the test commit; returns 1 when the path cannot be run here at
 # all (nothing is then run at head).
@@ -1391,7 +1418,7 @@ judge_tc() {
       else
         no "$t was not run by $runner at $w; it must fail before the fix"; tail_out
       fi ;;
-    "notrun "*) no "${res#notrun } of $t was not run by $runner at $w" ;;
+    "notrun "*) failed "${res#notrun } of $t was not run by $runner at $w" ;;
     broken) echo "acceptance-check: $t fails at the test commit (expected)" ;;
     *)
       read -r _ p f s <<<"$res"
@@ -1415,16 +1442,23 @@ judge_head() {
       else
         no "$t was not run by $runner at $w"; tail_out
       fi ;;
-    "notrun "*) no "${res#notrun } of $t was not run by $runner at $w" ;;
-    broken) no "$t fails at $w: it does not build or load:"; tail_out ;;
+    "notrun "*) failed "${res#notrun } of $t was not run by $runner at $w" ;;
+    broken) failed "$t fails at $w: it does not build or load:"; tail_out ;;
     *)
       read -r _ p f s <<<"$res"
-      if [ "$f" -gt 0 ]; then no "$t fails at $w:"; tail_out
+      if [ "$f" -gt 0 ]; then failed "$t fails at $w:"; tail_out
       elif [ $((p + s)) -eq 0 ]; then no "$t runs no test at $w"
       elif [ "$s" -gt 0 ]; then no "$t skips a test at $w"
       else echo "acceptance-check: $t passes at head"
       fi ;;
   esac
+}
+# lang_failed: $res is a failure of a test that ran, or of one that another's end kept from running.
+lang_failed() {
+  local f
+  case $res in broken | "notrun "*) return 0 ;; "counts "*) ;; *) return 1 ;; esac
+  read -r _ _ f _ <<<"$res"
+  [ "$f" -gt 0 ]
 }
 # kept_passes: $res is a kept test's pass at the test commit (at least one test, all passed).
 kept_passes() {
@@ -1501,8 +1535,10 @@ at_head() {
       echo "acceptance-check: $t passes at head"
     elif env_failed py "$rc"; then
       envfail "could not run $t at head $head:"; tail_out
-    else
+    elif [ "$rc" -eq 5 ]; then # it collected no test
       no "$t fails at head $head:"; tail_out
+    else
+      failed "$t fails at head $head:"; tail_out
     fi
     return 0
   fi
@@ -1511,7 +1547,7 @@ at_head() {
   if [ "$rc" -ne 0 ] && env_failed rs "$rc"; then
     envfail "could not run $t at head $head:"; tail_out
   elif [ "$rc" -ne 0 ]; then
-    no "$t fails at head $head:"; tail_out
+    failed "$t fails at head $head:"; tail_out
   elif [ "$count" = 0 ] || [ -z "$res" ]; then
     no "$t runs no test at head $head"
   elif [ "${res#*; 0 ignored;}" = "$res" ]; then
@@ -1583,7 +1619,7 @@ while IFS= read -r line; do
   elif env_failed rs "$rc"; then
     envfail "could not run $t at the test commit $first:"; tail_out
   else
-    no "could not run $t at the test commit $first:"; tail_out
+    failed "could not run $t at the test commit $first:"; tail_out
   fi
   at_head "$kind" "$t" "$n"
 done <<<"$tests"
@@ -1606,7 +1642,8 @@ while IFS= read -r line; do
         if kept_passes; then
           echo "acceptance-check: $t (kept) passes at the test commit (expected)"
         else
-          no "$t is declared Acceptance-Kept but does not pass at the test commit $first ($res); a kept test must pass there (one that proves the change is declared Acceptance-Test):"
+          if lang_failed; then say=failed; else say=no; fi
+          "$say" "$t is declared Acceptance-Kept but does not pass at the test commit $first ($res); a kept test must pass there (one that proves the change is declared Acceptance-Test):"
           tail_out
         fi ;;
     esac
@@ -1630,7 +1667,10 @@ while IFS= read -r line; do
   elif env_failed "$kind" "$rc"; then
     envfail "could not run $t (kept) at the test commit $first:"; tail_out
   else
-    no "$t is declared Acceptance-Kept but fails at the test commit $first; a kept test must pass there (one that proves the change is declared Acceptance-Test):"
+    # Cargo that exits 0 failed no test, and pytest that exits 5 collected none.
+    say=failed
+    if [ "$rc" -eq 0 ] || { [ "$kind" = py ] && [ "$rc" -eq 5 ]; }; then say=no; fi
+    "$say" "$t is declared Acceptance-Kept but fails at the test commit $first; a kept test must pass there (one that proves the change is declared Acceptance-Test):"
     tail_out
   fi
   at_head "$kind" "$t" "$n"
