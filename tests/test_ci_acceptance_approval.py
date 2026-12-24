@@ -7,7 +7,7 @@ request's comments with the job's token and writes each comment whose first line
 `makiba-acceptance-approval v1` to `$RUNNER_TEMP/approvals/<id>`; a read that fails leaves the folder
 empty and the step succeeds. The last step takes the checker from the base and passes it
 `--approvals "$RUNNER_TEMP/approvals"`, only when that checker knows the flag.
-`.github/acceptance-approvers` holds the owner's one allowed-signers line.
+`.github/acceptance-approvers` holds the owner's one or two allowed-signers lines.
 
 `problems(text)` lists what is wrong with a workflow text; the real file has none, and each mutated
 copy below has at least one. The read step and the checker step are also run with bash, the read
@@ -329,14 +329,18 @@ def test_a_base_checker_without_the_flag_is_called_as_before(tmp_path):
 # The signers file.
 
 
-def test_the_approvers_file_holds_the_owners_one_signer_line(tmp_path):
+def test_the_approvers_file_holds_the_owners_signer_lines(tmp_path):
     lines = APPROVERS.read_bytes().decode("ascii").split("\n")
-    assert lines[-1] == "" and len(lines) == 2, lines
-    m = re.fullmatch(
-        r'makiba-owner namespaces="makiba-acceptance-approval" (ssh-ed25519 [A-Za-z0-9+/]+=*)', lines[0]
-    )
-    assert m, lines[0]
-    key = tmp_path / "key.pub"
-    key.write_text(m[1] + "\n", encoding="ascii")
-    r = subprocess.run(["ssh-keygen", "-l", "-f", str(key)], capture_output=True, text=True, timeout=30)
-    assert r.returncode == 0 and "ED25519" in r.stdout, r.stdout + r.stderr
+    assert lines[-1] == "" and len(lines) in (2, 3), lines
+    keys = []
+    for line in lines[:-1]:
+        m = re.fullmatch(
+            r'makiba-owner namespaces="makiba-acceptance-approval" (ssh-ed25519 [A-Za-z0-9+/]+=*)', line
+        )
+        assert m, line
+        key = tmp_path / "key.pub"
+        key.write_text(m[1] + "\n", encoding="ascii")
+        r = subprocess.run(["ssh-keygen", "-l", "-f", str(key)], capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0 and "ED25519" in r.stdout, r.stdout + r.stderr
+        keys.append(m[1])
+    assert len(set(keys)) == len(keys), lines
