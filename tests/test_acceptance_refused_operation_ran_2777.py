@@ -109,6 +109,72 @@ def test_the_forms_of_the_words_are_the_same_in_a_report(repo, tmp_path, said, l
     failed_for(rc, out, line)
 
 
+# A runner that took a second file as well: FAKE_SIBLING is the error of its one test.
+WITH_SIBLING = VITEST.replace(
+    '"assertionResults": cases}]',
+    '"assertionResults": cases}, {"name": "/s/src/a.test.js", "status": "failed", "assertionResults": '
+    '[{"status": "failed", "failureMessages": [os.environ["FAKE_SIBLING"]]}]}]',
+)
+
+
+@pytest.mark.parametrize(
+    "own, sibling, printed, line",
+    [("not fixed", WORDS, WORDS, OWN), ("not fixed", "", WORDS, OWN), (WORDS, "", "", EACH)],
+)
+def test_what_a_sibling_file_printed_is_not_the_tests(repo, tmp_path, own, sibling, printed, line):  # noqa: F811
+    """No line of the output says which file printed it, so the declared file's report alone counts."""
+    assert WITH_SIBLING != VITEST
+    on_main(repo, {"package.json": PACKAGE, "node_modules/.bin/vitest": WITH_SIBLING})
+    branch(repo, {"src/a.test.js": "\n"}, ["Acceptance-Test: src/a.test.js"])
+    report = json.dumps([{"status": "failed", "failureMessages": [f"Error: {own}"]}])
+    env = {"FAKE_REPORT": report, "FAKE_SIBLING": sibling, "FAKE_SAYS": f"{printed}\n"}
+    rc, out = check(repo, "--side", "head", **env, **on_path(tmp_path))
+    assert "src/a.test.js fails at head" in out, out
+    failed_for(rc, out, line)
+
+
+def test_what_a_file_that_ran_alone_printed_is_the_tests(repo, tmp_path):  # noqa: F811
+    on_main(repo, {"package.json": PACKAGE, "node_modules/.bin/vitest": VITEST})
+    branch(repo, {"src/a.test.js": "\n"}, ["Acceptance-Test: src/a.test.js"])
+    report = json.dumps([{"status": "failed", "failureMessages": ["Error: no port"]}])
+    failed_for(*check(repo, "--side", "head", FAKE_REPORT=report, FAKE_SAYS=f"{WORDS}\n", **on_path(tmp_path)), EACH)
+
+
+@pytest.mark.parametrize("tool, said, line", [(WORDS, "not fixed", OWN), ("", WORDS, EACH)])
+def test_what_go_itself_printed_is_not_the_tests(repo, tmp_path, tool, said, line):  # noqa: F811
+    """What the test prints is in the events; the rest is go's own, such as a cache it cannot write."""
+    on_main(repo, {"go.mod": GO_MOD})
+    branch(repo, {"pkg/a_test.go": "package pkg\n"}, ["Acceptance-Test: pkg/a_test.go"])
+    events = [{"Action": "output", "Test": "TestA", "Output": said}]
+    events += [{"Action": "fail", "Test": "TestA"}, {"Action": "pass", "Test": "TestB"}]
+    env = {
+        **on_path(tmp_path, go=GO.replace("else:\n", "else:\n    sys.stderr.write(os.environ['FAKE_GO'])\n")),
+        "FAKE_GO": f"go: writing stat cache: {tool}\n",
+        "FAKE_LISTER": LISTER,
+        "FAKE_EVENTS": "".join(json.dumps(e) + "\n" for e in events),
+    }
+    rc, out = check(repo, "--side", "head", **env)
+    assert "pkg/a_test.go fails at head" in out and "go: writing stat cache" in out, out
+    failed_for(rc, out, line)
+
+
+@pytest.mark.parametrize(
+    "ran, line",
+    [
+        (f"warning: {WORDS}\nrunning 1 test\nnot fixed\ntest result: FAILED. 0 passed; 1 failed; 0 ignored", OWN),
+        (f"warning: x\nrunning 1 test\n{WORDS}\ntest result: FAILED. 0 passed; 1 failed; 0 ignored", EACH),
+        (f"{WORDS}\nerror: could not compile `x` (test \"b\")", EACH),
+    ],
+)
+def test_what_cargo_printed_before_the_tests_ran_is_not_the_tests(repo, tmp_path, ran, line):  # noqa: F811
+    """A target that does not build has nothing but that output."""
+    branch(repo, {"tests/b.rs": "#[test]\nfn b() {}\n"}, ["Acceptance-Test: tests/b.rs"])
+    env = {**on_path(tmp_path, cargo=CARGO), "FAKE_FETCH": "", "FAKE_CARGO": ran}
+    rc, out = check(repo, "--side", "head", **env)
+    assert "tests/b.rs fails at head" in out and WORDS in out, out
+    failed_for(rc, out, line)
+
+
 def test_a_pytest_file_that_collects_nothing_at_head(repo):  # noqa: F811
     branch(repo, {"tests/test_a.py": COLLECTS_NOTHING}, ["Acceptance-Test: tests/test_a.py"])
     rc, out = check(repo, "--side", "head")

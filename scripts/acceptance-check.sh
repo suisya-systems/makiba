@@ -660,13 +660,15 @@ records=()
 # may be what refused.
 own=0
 no() { echo "acceptance-check: $*"; bad=1; other=1; own=1; }
-# failed <text>: no() for a test that ran and failed, whose run's whole output is in $work/out; one
-# that ran nothing, or skipped, was refused nothing. An output that cannot be read holds no such
-# words.
+# failed <text>: no() for a test that ran and failed; one that ran nothing, or skipped, was refused
+# nothing. The test's own whole output is in the file $searched, which each run sets: $work/out
+# less what the runner's tools or another test file printed there. An output that cannot be read
+# holds no such words.
+searched=
 failed() {
   local was=$own
   no "$@"
-  if [ -n "$side" ] && LC_ALL=C grep -q '[Oo]peration not permitted' "$work/out"; then own=$was; fi
+  if [ -n "$side" ] && [ -n "$searched" ] && LC_ALL=C grep -q '[Oo]peration not permitted' "$searched"; then own=$was; fi
 }
 # Issue 2001: under --side, a failure of the environment, not of a test, is unjudged: printed as
 # no() prints it, and the last line is "ACCEPTANCE: unjudged" unless another failure was found.
@@ -1049,6 +1051,7 @@ kept_tests=${kept_tests%$NL}
 # other's sources (Issue #232). Python tests get no target folder from the checker at all.
 unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
 run_rs() { # run_rs <tree> <name> <where>: output in $work/out, Cargo's exit status returned
+  local st
   echo "acceptance-check: building $2 at $3 in target folder $1/target"
   if [ -z "$side" ]; then
     (cd "$1" && export CARGO_TERM_COLOR=never CARGO_TARGET_DIR="$1/target" CARGO_BUILD_BUILD_DIR="$1/target" &&
@@ -1059,6 +1062,14 @@ run_rs() { # run_rs <tree> <name> <where>: output in $work/out, Cargo's exit sta
     : >"$work/out"
     (cd "$1" && export CARGO_TERM_COLOR=never CARGO_TARGET_DIR="$1/target" CARGO_BUILD_BUILD_DIR="$1/target" &&
       cargo fetch --locked && : >"$work/out" && cargo test --locked --test "$2") </dev/null >>"$work/out" 2>&1
+    st=$?
+    # Before "running N tests" it is Cargo and the compiler that print; with no such line nothing
+    # was built, and that output is all there is.
+    searched=$work/out
+    if ! LC_ALL=C sed -n '/^running [0-9][0-9]* tests\{0,1\}$/,$p' "$work/out" >"$work/rs-ran"; then searched=
+    elif [ -s "$work/rs-ran" ]; then searched=$work/rs-ran
+    fi
+    return "$st"
   fi
 }
 # pytest looks above the worktree too: for a config file (whose folder then becomes the rootdir,
@@ -1096,6 +1107,7 @@ own_config() { # own_config <tree> <config file or empty>: the file lies inside 
   [ -n "$f" ] && f=$(cd -P "${f%/*}/" 2>/dev/null && pwd -P)/${f##*/} && under "$f" "$1"
 }
 run_py() { # run_py <tree> <test path> <config file or empty>: output in $work/out, pytest's exit status returned
+  searched=$work/out
   if own_config "$1" "$3"; then
     (cd "$1" && python3 -m pytest -q -p no:cacheprovider --confcutdir="$1" "$2") </dev/null >"$work/out" 2>&1
   else
@@ -1282,7 +1294,7 @@ GO
 notrun_failed=0 # beside a res of "notrun <name>": how many of the file's tests failed
 go_run() { # go_run <tree> <path> <module dir>
   local names st n a p=0 f=0 s=0 nr=0 total=0 first_nr= rel pkg nl=() any=
-  runner="go test"; rc=0; : >"$work/out"
+  runner="go test"; rc=0; : >"$work/out"; searched=$work/out
   command -v go >/dev/null 2>&1 || { res="env go is not on PATH"; return; }
   go_lister || { res="env the checker's Go test lister did not build: $(tail -1 "$work/golist-build" 2>/dev/null)"; return; }
   # A file go/parser cannot read does not build either.
@@ -1298,6 +1310,7 @@ go_run() { # go_run <tree> <path> <module dir>
   st=$("$golist" events ${nl[@]+"${nl[@]}"} <"$work/go-events" 2>>"$work/out") || { res="env the checker's Go test lister could not read go test's events"; return; }
   cat "$work/go-events" >>"$work/out"
   [ "$st" != "build failed" ] || { res=broken; return; }
+  searched=$work/go-events # what the tests printed; the rest is the go command's own
   while read -r n a; do
     [ -n "$n" ] || continue
     total=$((total + 1))
@@ -1326,7 +1339,7 @@ js_bin() {
 npm_done=() # the folders npm ci was run in
 js_run() { # js_run <tree> <path> <package dir>
   local choice bin lock rel v= j= report=$work/js-report.json
-  runner=js; rc=0; : >"$work/out"
+  runner=js; rc=0; : >"$work/out"; searched=$work/out
   # The runner the package names among its dependencies. The JSON is read with python3, which the
   # checker needs anyway, so which runner a package names, and that it names none, is judged also
   # where node is missing; node is needed only to run the runner.
@@ -1367,7 +1380,7 @@ print("both" if v and j else "vitest" if v else "jest" if j else "neither")
     bin=$(js_bin "$1" "$3" "$runner") || { res="env no node_modules/.bin/$runner after npm ci in $lock"; return; }
   fi
   if [ "$3" = . ]; then rel=$2; else rel=${2#"$3"/}; fi
-  rm -f "$report"
+  rm -f "$report" "$work/js-own"
   if [ "$runner" = vitest ]; then
     (cd "$1/$3" && CI=1 NO_COLOR=1 FORCE_COLOR=0 "$bin" run --reporter=json --outputFile="$report" "$rel") </dev/null >>"$work/out" 2>&1; rc=$?
   else
@@ -1410,9 +1423,17 @@ for e in mine:
         broken = True
 print("broken" if broken else "counts %d %d %d" % (p, f, s))
 # Issue 2777: the error of a failed test may be in the report alone. The words are those of failed().
-if sys.argv[3] and any(w + "peration not permitted" in json.dumps(mine) for w in "Oo"):
-    print("Operation not permitted (in the JSON report of the runner)", file=sys.stderr)
-' "$report" "$1/$2" "$side" </dev/null 2>>"$work/out") || res=absent
+# When the runner took another file too, no line it printed says which file it is of: then what the
+# report says of the declared file is all that is searched (js-own).
+if sys.argv[3]:
+    met = any(w + "peration not permitted" in json.dumps(mine) for w in "Oo")
+    said = "Operation not permitted (in the JSON report of the runner)\n" if met else ""
+    sys.stderr.write(said)
+    if len(mine) != len(results):
+        with open(sys.argv[4], "w", encoding="utf-8") as f:
+            f.write(said)
+' "$report" "$1/$2" "$side" "$work/js-own" </dev/null 2>>"$work/out") || res=absent
+  [ ! -f "$work/js-own" ] || searched=$work/js-own
 }
 # judge_tc <path>: judges $res at the test commit; returns 1 when the path cannot be run here at
 # all (nothing is then run at head).
