@@ -1842,15 +1842,17 @@ fn spent(
 
 /// The record of each request of makibad's the ledger holds with no `merge_auto_requested` yet:
 /// the event and one notice to the secretary, in one transaction each, from the command's
-/// stored arguments and answer, whatever the head's state is now.
+/// stored arguments and answer, whatever the head's state is now. The recorded ones are read once
+/// for all requests, not searched again for each there ever was (Issue 2782).
 fn record(w: &StateWriter) -> Result<()> {
     let rows: Vec<(i64, String, String)> = w
         .conn()
         .prepare(
             "SELECT c.id, c.args_json, coalesce(c.result_json, '{}') FROM commands c
              WHERE c.actor = 'makibad' AND c.verb = 'merge' AND c.idem LIKE ?1 || '%'
-               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 'merge_auto_requested'
-                                 AND json_extract(e.payload_json, '$.command') = c.id)
+               AND c.id NOT IN (SELECT json_extract(e.payload_json, '$.command') FROM events e
+                                WHERE e.kind = 'merge_auto_requested'
+                                  AND json_extract(e.payload_json, '$.command') IS NOT NULL)
              ORDER BY c.id",
         )?
         .query_map([IDEM_PREFIX], |q| q.try_into())?
@@ -2035,4 +2037,66 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
         super::delivery::hold(w, told)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StateWriter, Value, json, record, write_event};
+
+    /// The commands named by a `merge_auto_requested`, in the order they were recorded, those of
+    /// `answers` left out.
+    fn recorded(w: &StateWriter, answers: i64) -> Vec<i64> {
+        w.conn()
+            .prepare(
+                "SELECT json_extract(payload_json, '$.command') FROM events
+                 WHERE kind = 'merge_auto_requested' AND id > ?1 ORDER BY id",
+            )
+            .unwrap()
+            .query_map([answers], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// Issue 2782: the requests recorded are those no record names, whatever the other records
+    /// hold where a command's number belongs, and each is recorded once.
+    #[test]
+    fn a_request_is_recorded_when_no_record_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        let ask = |actor: &str, idem: &str| -> i64 {
+            w.conn()
+                .execute(
+                    "INSERT INTO commands (actor, verb, idem, status, args_json, result_json)
+                     VALUES (?1, 'merge', ?2, 'done',
+                             '{\"repo\": \"o/r\", \"pr\": 1, \"head\": \"1111111\", \"auto\": {}}',
+                             '{\"ok\": true, \"result\": {\"status\": \"accepted\"}}')",
+                    [actor, idem],
+                )
+                .unwrap();
+            w.conn().last_insert_rowid()
+        };
+        let ids: Vec<i64> = (0..6)
+            .map(|n| ask("makibad", &format!("auto-merge:{n}")))
+            .collect();
+        ask("makibad", "other:1");
+        ask("person", "auto-merge:1");
+        let put = |payload: Value| {
+            write_event(&w, "merge_auto_requested", "makibad", None, &payload).unwrap();
+            w.conn().last_insert_rowid()
+        };
+        put(json!({"command": ids[1]}));
+        put(json!({"command": ids[3].to_string()}));
+        put(json!({"command": ids[4]}));
+        put(json!({"command": ids[4]}));
+        put(json!({"command": null}));
+        put(json!({"command": "none"}));
+        put(json!({"command": 1_000_000}));
+        let answers = put(json!({"other": ids[0]}));
+
+        record(&w).unwrap();
+        assert_eq!(recorded(&w, answers), [ids[0], ids[2], ids[5]]);
+        record(&w).unwrap();
+        assert_eq!(recorded(&w, answers), [ids[0], ids[2], ids[5]]);
+    }
 }

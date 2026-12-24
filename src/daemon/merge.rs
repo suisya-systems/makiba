@@ -306,7 +306,9 @@ impl Merge {
     }
 }
 
-/// The attempts no outcome names, oldest first.
+/// The attempts no outcome names, oldest first. The outcomes are read once for all attempts, not
+/// searched again for each there ever was (Issue 2782); one that names none is left out of them,
+/// since `NOT IN` a list with a null is never true.
 fn open_attempts(w: &StateWriter) -> Result<Vec<Attempt>> {
     let mut st = w.conn().prepare(&format!(
         "SELECT e.id, e.payload_json, p.slug, coalesce(p.default_branch, 'main')
@@ -314,8 +316,9 @@ fn open_attempts(w: &StateWriter) -> Result<Vec<Attempt>> {
          LEFT JOIN runs r ON r.task_id = json_extract(e.payload_json, '$.task_id')
          LEFT JOIN projects p ON p.id = r.project_id
          WHERE e.kind = 'merge_attempted'
-           AND NOT EXISTS (SELECT 1 FROM events o WHERE o.kind IN ({MERGE_OUTCOMES})
-                           AND json_extract(o.payload_json, '$.attempt') = e.id)
+           AND e.id NOT IN (SELECT json_extract(o.payload_json, '$.attempt') FROM events o
+                            WHERE o.kind IN ({MERGE_OUTCOMES})
+                              AND json_extract(o.payload_json, '$.attempt') IS NOT NULL)
          ORDER BY e.id"
     ))?;
     let rows = st.query_map([], |r| {
@@ -1023,12 +1026,14 @@ impl Merge {
     }
 }
 
-/// The requests no `queue_dequeue_ended` names, oldest first.
+/// The requests no `queue_dequeue_ended` names, oldest first (the ends read once, as the
+/// outcomes in `open_attempts`).
 fn open_requests(w: &StateWriter) -> Result<Vec<Request>> {
     let mut st = w.conn().prepare(
         "SELECT e.id, e.payload_json FROM events e WHERE e.kind = 'queue_dequeue_requested'
-           AND NOT EXISTS (SELECT 1 FROM events o WHERE o.kind = 'queue_dequeue_ended'
-                           AND json_extract(o.payload_json, '$.request') = e.id)
+           AND e.id NOT IN (SELECT json_extract(o.payload_json, '$.request') FROM events o
+                            WHERE o.kind = 'queue_dequeue_ended'
+                              AND json_extract(o.payload_json, '$.request') IS NOT NULL)
          ORDER BY e.id",
     )?;
     let rows = st.query_map([], |r| <(i64, Option<String>)>::try_from(r))?;
@@ -1548,7 +1553,69 @@ mod tests {
         assert_eq!(super::boot(), super::boot());
     }
 
+    // ---- what is open (Issue 2782) --------------------------------------------------------------
+
+    /// Six events of `kind`, and an answer of `end` that names one of them under `key`: the
+    /// second by its number, the fourth by its number in a text, the fifth twice. The other
+    /// answers name nothing (no field, null) or something else. The ids of the six.
+    fn answered(w: &StateWriter, kind: &str, end: &str, key: &str) -> Vec<i64> {
+        let put = |kind: &str, payload: Value| {
+            write_event(w, kind, "makibad", None, &payload).unwrap();
+            w.conn().last_insert_rowid()
+        };
+        let ids: Vec<i64> = (1..=6)
+            .map(|pr| put(kind, json!({"repo": "o/r", "pr": pr, "attempt": 900 + pr})))
+            .collect();
+        put(end, json!({ key: ids[1] }));
+        put(end, json!({ key: ids[3].to_string() }));
+        put(end, json!({ key: ids[4] }));
+        put(end, json!({ key: ids[4] }));
+        put(end, json!({ key: null }));
+        put(end, json!({ key: "none" }));
+        put(end, json!({ key: 1_000_000 }));
+        put(end, json!({"other": ids[0]}));
+        ids
+    }
+
+    fn ledger() -> (tempfile::TempDir, StateWriter) {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        (dir, w)
+    }
+
+    #[test]
+    fn the_open_attempts_are_those_no_outcome_names() {
+        let (_dir, w) = ledger();
+        let ids = answered(&w, "merge_attempted", "merge_enqueued", "attempt");
+        let open: Vec<(i64, i64)> = super::open_attempts(&w)
+            .unwrap()
+            .iter()
+            .map(|a| (a.id, a.pr))
+            .collect();
+        assert_eq!(open, [(ids[0], 1), (ids[2], 3), (ids[5], 6)]);
+    }
+
+    #[test]
+    fn the_open_requests_are_those_no_end_names() {
+        let (_dir, w) = ledger();
+        let ids = answered(
+            &w,
+            "queue_dequeue_requested",
+            "queue_dequeue_ended",
+            "request",
+        );
+        let open: Vec<(i64, i64)> = super::open_requests(&w)
+            .unwrap()
+            .iter()
+            .map(|r| (r.id, r.pr))
+            .collect();
+        assert_eq!(open, [(ids[0], 1), (ids[2], 3), (ids[5], 6)]);
+    }
+
     // ---- the dequeue (Issue 575) ----------------------------------------------------------------
+
+    use super::{StateWriter, Value, write_event};
+    use serde_json::json;
 
     use super::{DqOutcome, Request, dequeue, dequeue_read_only};
     use crate::daemon::prwatch::DequeueKey;
