@@ -1195,10 +1195,7 @@ pub(super) fn report_saving(
             )
             .map_err(internal)?;
     }
-    // The grant it ended goes to the first queued run (Issue 749), after the report has moved its
-    // own run: the reporter may be that run, and the hand-off sends it back to work.
-    if role == Role::Worker && state != "start" {
-        suite_hand_off(w).map_err(internal)?;
-    }
+    // The full-suite grant it ended goes to the first queued run (Issue 749) once this is
+    // committed (`Door::hand_suite_on`): the reporter may be that run, and is sent back to work.
     Ok(json!({"id": id}))
 }

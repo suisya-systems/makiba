@@ -957,11 +957,15 @@ fn serve_until(
                 }
             });
             // Issue 749: the full-suite grant handed to the first queued run once no run holds
-            // it (a holder's close, a suite that ended); the write lock only while a run waits.
+            // it (a holder's close, a suite that ended); the write lock only while a run waits,
+            // and only once the running suites were looked for (Issue 2795).
             clock.time("suite_hand_off", || {
                 let waits = suite::queued(w.conn()).map(|q| !q.is_empty());
                 let r = match waits {
-                    Ok(true) => w.transaction(door::suite_hand_off),
+                    Ok(true) => suite::Folders::read(w.conn())
+                        .map(suite::Folders::look)
+                        .map_err(Into::into)
+                        .and_then(|look| w.transaction(|w| door::suite_hand_off(w, &look))),
                     Ok(false) => Ok(None),
                     Err(e) => Err(e.into()),
                 };

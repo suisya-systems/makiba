@@ -7,8 +7,15 @@ use super::*;
 /// `suite_granted`; held already, answered so; else refused naming the holder, recorded as
 /// `suite_refused` (an answer, not an error: an error would roll the record back). `release`: a
 /// worker its own grant, the secretary or the person any, with a reason; recorded as
-/// `suite_released`.
-pub(super) fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
+/// `suite_released`. `look`: the running suites an ask is answered from, looked for before the
+/// transaction (`Door::begin_ask`, Issue 2795).
+pub(super) fn suite(
+    w: &StateWriter,
+    actor: &str,
+    role: Role,
+    args: &Value,
+    look: Option<&super::suite::Look>,
+) -> Response {
     let state = str_arg(args, "state")?;
     let task = str_arg(args, "task")?;
     if !["ask", "release"].contains(&state) {
@@ -47,14 +54,16 @@ pub(super) fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> R
         }
         // The first queued run is handed the grant before a later asker (Issue 749): its own ask
         // takes it at once, and another's ask hands it on and is then refused.
-        let next = super::suite::next(w.conn()).map_err(internal)?;
+        let look = look.ok_or_else(|| internal("an ask is answered from a look"))?;
+        let fresh = look.fresh(w.conn()).map_err(internal)?;
+        let next = super::suite::next(w.conn(), look).map_err(internal)?;
         let answer = if next.as_deref() == Some(task) {
             super::suite::Ask::Grant
         } else {
             if next.is_some() {
-                suite_hand_off(w).map_err(internal)?;
+                suite_hand_off(w, look).map_err(internal)?;
             }
-            super::suite::ask(w.conn(), task).map_err(internal)?
+            super::suite::ask(w.conn(), task, look).map_err(internal)?
         };
         return match answer {
             super::suite::Ask::Grant => {
@@ -92,6 +101,8 @@ pub(super) fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> R
                 write_event(w, "suite_refused", actor, Some(task), &payload).map_err(internal)?;
                 let why = if h.granted {
                     format!("task {} holds the full-suite grant", h.task)
+                } else if h.task == task && !fresh {
+                    "the grants changed while makibad looked for running suites".to_string()
                 } else {
                     format!("a suite still runs in the worktree of task {}", h.task)
                 };
@@ -127,8 +138,70 @@ pub(super) fn suite(w: &StateWriter, actor: &str, role: Role, args: &Value) -> R
         .is_some();
     let payload = json!({"task_id": task, "by": actor, "reason": reason, "grant": grant});
     let event = write_event(w, "suite_released", actor, Some(task), &payload).map_err(internal)?;
-    suite_hand_off(w).map_err(internal)?;
     Ok(json!({"released": grant.is_some(), "left_queue": queued, "task": task, "event": event}))
+}
+
+/// How often an ask looks for running suites before it answers from a look that is not fresh,
+/// which grants nothing and queues the asker.
+const LOOKS: usize = 3;
+
+impl Door {
+    /// Looks for the running suites with neither the write lock nor the door's lock held (Issue
+    /// 2795): the ledger is read under the door's lock, which is given back before the processes
+    /// and the folders are read.
+    fn look_for_suites(
+        &self,
+        w: MutexGuard<'_, StateWriter>,
+    ) -> rusqlite::Result<super::suite::Look> {
+        let folders = super::suite::Folders::read(w.conn())?;
+        drop(w);
+        Ok(folders.look())
+    }
+
+    /// The look an ask is answered from, and the door's writer with the ask's transaction open
+    /// (`label`). A look during which a grant was made or ended is made again, at most `LOOKS`
+    /// times. On an error no transaction is open.
+    pub(super) fn begin_ask<'a>(
+        &'a self,
+        mut w: MutexGuard<'a, StateWriter>,
+        label: &str,
+    ) -> Result<(MutexGuard<'a, StateWriter>, super::suite::Look), DoorError> {
+        crate::daemon::crash::arm(&self.state);
+        for left in (0..LOOKS).rev() {
+            let look = self.look_for_suites(w).map_err(internal)?;
+            w = self.writer();
+            begin_as(&w, label).map_err(internal)?;
+            match look.fresh(w.conn()) {
+                Ok(fresh) if fresh || left == 0 => return Ok((w, look)),
+                r => {
+                    w.rollback().map_err(internal)?;
+                    r.map_err(internal)?;
+                }
+            }
+        }
+        Err(internal("no look for running suites was made"))
+    }
+
+    /// The grant handed on after a release or a report was committed and the ended grant's marker
+    /// removed (Issues 749 and 2795), in a transaction of its own. What fails here is logged and
+    /// left to the next pass of makibad's loop: the release or report stands.
+    pub(super) fn hand_suite_on(&self, w: MutexGuard<'_, StateWriter>) {
+        let r = (|| -> crate::db::Result<()> {
+            if super::suite::queued(w.conn())?.is_empty() {
+                return Ok(());
+            }
+            crate::daemon::crash::arm(&self.state);
+            let look = self.look_for_suites(w)?;
+            let w = self.writer();
+            if let Some(task) = w.transaction(|w| suite_hand_off(w, &look))? {
+                super::suite::markers_agree(&w, &task);
+            }
+            Ok(())
+        })();
+        if let Err(e) = r {
+            eprintln!("makibad: suite hand-off: {e}");
+        }
+    }
 }
 
 /// What makibad's notice to the worker handed the full-suite grant begins with (Issue 749).
@@ -138,10 +211,14 @@ const SUITE_YOURS: &str = "the full-suite grant is yours";
 /// S-20, `super::suite::next`): a `suite_granted` by `makibad` (`handed` true), the run back from
 /// review to `in_use`, and a notice to its worker. Called by the door after a release and a
 /// worker's done or blocked report, before an ask, and by makibad's pass (a run's close, a suite
-/// that ended, a restart). Returns the task handed it. Its marker is written by the caller once
+/// that ended, a restart), each with a `look` made before the transaction; one that is not fresh
+/// hands nothing on. Returns the task handed it. Its marker is written by the caller once
 /// the hand-off is committed (`super::suite::markers_agree`, Issue 1244), never here.
-pub(in crate::daemon) fn suite_hand_off(w: &StateWriter) -> crate::db::Result<Option<String>> {
-    let Some(task) = super::suite::next(w.conn())? else {
+pub(in crate::daemon) fn suite_hand_off(
+    w: &StateWriter,
+    look: &super::suite::Look,
+) -> crate::db::Result<Option<String>> {
+    let Some(task) = super::suite::next(w.conn(), look)? else {
         return Ok(None);
     };
     let payload = json!({"task_id": task, "handed": true});

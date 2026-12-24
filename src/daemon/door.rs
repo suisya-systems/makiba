@@ -1747,9 +1747,46 @@ impl Door {
         // IMMEDIATE takes the write lock first: a deferred one that reads, then writes after
         // makibad's loop has written, fails at once with `database is locked` (WAL snapshot).
         let label = format!("door {verb}");
-        if let Err(e) = begin_as(&w, &label) {
-            return Err(internal(e));
-        }
+        // Issue 2795: an ask for the full-suite grant looks for running suites first, with both
+        // locks released, so its key and its idem are asked again in the transaction.
+        let (w, look) = if v == Verb::Suite && args["state"] == json!("ask") {
+            let (w, look) = self.begin_ask(w, &label)?;
+            let known = key
+                .map(|k| caller(w.conn(), k))
+                .transpose()
+                .map(Option::flatten);
+            let first = match (&known, idem) {
+                (Ok(Some(k)), Some(idem)) if *k == (actor.clone(), role) => {
+                    replay(&w, &actor, idem)
+                }
+                _ => Ok(None),
+            };
+            match (known, first) {
+                (Ok(Some(k)), Ok(None)) if k == (actor.clone(), role) => {}
+                (Err(e), _) | (_, Err(e)) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+                (_, Ok(Some(first))) => {
+                    let _ = w.rollback();
+                    return first;
+                }
+                _ => {
+                    let _ = w.rollback();
+                    let r = Err(refuse(
+                        ErrorKind::Denied,
+                        "no valid key: it was revoked while the request was carried out",
+                        "",
+                    ));
+                    let _ = record(&w, &actor, verb, &args, idem, &r);
+                    return r;
+                }
+            }
+            (w, Some(look))
+        } else {
+            begin_as(&w, &label).map_err(internal)?;
+            (w, None)
+        };
         // A decided candidate's file, or a placed ledger, is written outside the transaction: its
         // old bytes (or its absence) come back when its record does not stand.
         let mut undo = Vec::new();
@@ -1764,6 +1801,7 @@ impl Door {
                 peeked.unwrap_or_else(|| Err(internal("peek is read by the door's handle")))
             }
             Verb::Config => config(&w, &actor, &args, left_out),
+            Verb::Suite => suite(&w, &actor, role, &args, look.as_ref()),
             _ => run(
                 &w,
                 &self.agent,
@@ -1828,6 +1866,15 @@ impl Door {
             };
             if let Some(task) = task {
                 super::suite::markers_agree(&w, task);
+            }
+            // Issue 749: the grant this may have ended goes to the first queued run.
+            let grant_over = match v {
+                Verb::Suite => args["state"] == json!("release"),
+                Verb::Report => role == Role::Worker && args["state"] != json!("start"),
+                _ => false,
+            };
+            if grant_over {
+                self.hand_suite_on(w);
             }
         }
         r
@@ -2469,7 +2516,8 @@ fn run(
             }
         }
         Verb::Report => report_saving(w, actor, role, args, undo),
-        Verb::Suite => suite(w, actor, role, args),
+        // An ask looks for running suites before the transaction (Issue 2795): `handle` calls it.
+        Verb::Suite => Err(internal("suite is handled by the door's handle")),
         Verb::Transfer => transfer(w, args, undo),
         Verb::Admit => admit(w, args),
         Verb::Rebuild => rebuild(w, args),

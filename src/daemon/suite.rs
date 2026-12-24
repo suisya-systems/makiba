@@ -25,9 +25,16 @@
 //! A run refused while another holds the grant waits in a first-come queue (Issue 749, line S-20,
 //! `queued`); when no run holds it, the door and makibad's pass hand it to the first queued run
 //! (`door::suite_hand_off`).
+//!
+//! The processes and folders of (b) are read before the write transaction that decides
+//! (`Folders`, `Look`, Issue 2795), and the transaction decides only from a fresh look.
 
 use rusqlite::{Connection, OptionalExtension};
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The marker folder under `<state>/git-hooks`: one file per task holding the grant (a).
 pub const SUITE_GRANT: &str = "suite-grant";
@@ -304,47 +311,204 @@ pub fn granted(conn: &Connection) -> rusqlite::Result<Vec<Holder>> {
     .collect()
 }
 
-/// Every holder: those of the ledger (a), then the runs not held under (a), whatever their status
-/// (a closed run's terminal is torn down after its status changes), in whose worktree a suite
-/// runs (b).
-pub fn holders(conn: &Connection) -> rusqlite::Result<Vec<Holder>> {
-    let mut all = granted(conn)?;
-    let cwds = suite_cwds();
-    if cwds.is_empty() {
-        return Ok(all);
+/// How old a look may be when a grant is decided from it.
+const LOOK_AGE: Duration = Duration::from_secs(30);
+
+/// What the ledger says before a look for running suites (Issue 2795): `read`, then `look`, which
+/// asks the system about processes and folders and takes no connection, so that neither happens
+/// under the write lock.
+pub struct Folders {
+    /// The newest event.
+    mark: i64,
+    /// The grants of the ledger (a): the task and the event of each.
+    granted: Vec<(String, i64)>,
+    /// Each run, ended ones too, and the folder of its newest launch.
+    runs: Vec<(String, PathBuf)>,
+}
+
+impl Folders {
+    pub fn read(conn: &Connection) -> rusqlite::Result<Folders> {
+        // The mark first: a grant made while this reads is above it, so the look is not fresh.
+        let mark = conn.query_row("SELECT coalesce(max(id), 0) FROM events", [], |r| r.get(0))?;
+        let granted = grants(conn)?;
+        let mut q = conn.prepare(
+            "SELECT r.task_id,
+                    (SELECT l.worktree FROM run_launch l WHERE l.run_id = r.id
+                      ORDER BY l.id DESC LIMIT 1)
+               FROM runs r
+              ORDER BY r.id",
+        )?;
+        let rows: Vec<(String, Option<String>)> = q
+            .query_map([], |r| r.try_into())?
+            .collect::<rusqlite::Result<_>>()?;
+        let runs = rows
+            .into_iter()
+            .filter_map(|(task, folder)| Some((task, folder.filter(|f| !f.is_empty())?.into())))
+            .collect();
+        Ok(Folders {
+            mark,
+            granted,
+            runs,
+        })
     }
-    let mut q = conn.prepare(
-        "SELECT r.task_id,
-                (SELECT max(g.id) FROM events g WHERE g.run_id = r.id AND g.kind = 'suite_granted'),
-                (SELECT l.worktree FROM run_launch l WHERE l.run_id = r.id ORDER BY l.id DESC LIMIT 1)
-           FROM runs r
-          ORDER BY r.id",
-    )?;
-    let rows: Vec<(String, Option<i64>, Option<String>)> = q
-        .query_map([], |r| r.try_into())?
-        .collect::<rusqlite::Result<_>>()?;
-    for (task, event, worktree) in rows {
-        if all.iter().any(|h| h.task == task) {
+
+    /// Looks for the suites that run now. Called with no write lock held.
+    pub fn look(self) -> Look {
+        let at = Instant::now();
+        let look = self.look_by(
+            &suite_cwds(),
+            &mut |folder| std::fs::canonicalize(folder),
+            &mut links_in,
+        );
+        super::crash::hold("suite_look");
+        Look { at, ..look }
+    }
+
+    /// `look`, with the working folders of the running suites and the two questions to the file
+    /// system given: a folder's real path, and the names in a folder that are symbolic links.
+    ///
+    /// Most runs ended long ago and their folders are gone, and a missing folder can be slow to
+    /// ask for (an automounted `/home` on macOS). So a run's folder is resolved only when it can
+    /// match: a working folder is a real path, and the real path of a run's folder ends in the
+    /// folder's own name unless that name is a link. Each distinct parent is listed once for its
+    /// links. The names are compared without case, and one that is not ASCII is always resolved,
+    /// for a file system that takes several spellings for one name. The real path decides.
+    pub fn look_by(
+        self,
+        cwds: &[PathBuf],
+        resolve: &mut dyn FnMut(&Path) -> io::Result<PathBuf>,
+        links: &mut dyn FnMut(&Path) -> io::Result<Vec<OsString>>,
+    ) -> Look {
+        let mut look = Look {
+            at: Instant::now(),
+            mark: self.mark,
+            granted: self.granted,
+            running: Vec::new(),
+        };
+        if cwds.is_empty() {
+            return look;
+        }
+        let names: HashSet<String> = cwds
+            .iter()
+            .flat_map(|c| c.components())
+            .map(|c| lower(c.as_os_str()))
+            .collect();
+        // The links of each parent; `None` where it cannot be listed, so that any may be one.
+        let mut linked: HashMap<PathBuf, Option<HashSet<String>>> = HashMap::new();
+        for (task, folder) in self.runs {
+            let may_match = match (folder.file_name(), folder.parent()) {
+                (Some(name), Some(parent)) if name.is_ascii() => {
+                    let name = lower(name);
+                    names.contains(&name)
+                        || linked
+                            .entry(parent.to_path_buf())
+                            .or_insert_with(|| match links(parent) {
+                                Ok(found) => Some(found.iter().map(|n| lower(n)).collect()),
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                                    ) =>
+                                {
+                                    Some(HashSet::new())
+                                }
+                                Err(_) => None,
+                            })
+                            .as_ref()
+                            .is_none_or(|l| l.contains(&name))
+                }
+                _ => true,
+            };
+            if may_match && resolve(&folder).is_ok_and(|f| cwds.iter().any(|c| c.starts_with(&f))) {
+                look.running.push(task);
+            }
+        }
+        look
+    }
+}
+
+fn lower(name: &OsStr) -> String {
+    name.to_string_lossy().to_lowercase()
+}
+
+/// The names in `folder` that are symbolic links.
+fn links_in(folder: &Path) -> io::Result<Vec<OsString>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_type()?.is_symlink() {
+            found.push(entry.file_name());
+        }
+    }
+    Ok(found)
+}
+
+/// What a look found (`Folders::look`): the runs in whose folder a suite ran, whatever their
+/// status (a closed run's terminal is torn down after its status changes).
+pub struct Look {
+    /// When the look began, before the processes were read.
+    at: Instant,
+    mark: i64,
+    granted: Vec<(String, i64)>,
+    running: Vec<String>,
+}
+
+impl Look {
+    /// The tasks in whose folder a suite ran.
+    pub fn running(&self) -> &[String] {
+        &self.running
+    }
+
+    /// Whether a grant may be decided from this look: no grant was made and none ended since, and
+    /// it is not older than `LOOK_AGE`. A run whose grant ended since may have started a suite
+    /// the look did not see. Asked in the transaction that writes the grant (`next`, `ask`).
+    pub fn fresh(&self, conn: &Connection) -> rusqlite::Result<bool> {
+        self.fresh_at(conn, Instant::now())
+    }
+
+    /// `fresh`, measured to `now`.
+    pub fn fresh_at(&self, conn: &Connection, now: Instant) -> rusqlite::Result<bool> {
+        if now.saturating_duration_since(self.at) > LOOK_AGE {
+            return Ok(false);
+        }
+        let made: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE id > ?1 AND kind = 'suite_granted')",
+            [self.mark],
+            |r| r.get(0),
+        )?;
+        Ok(!made && grants(conn)? == self.granted)
+    }
+}
+
+/// The task and the event of each grant of the ledger (a).
+fn grants(conn: &Connection) -> rusqlite::Result<Vec<(String, i64)>> {
+    Ok(granted(conn)?
+        .into_iter()
+        .map(|h| (h.task, h.event))
+        .collect())
+}
+
+/// Every holder: those of the ledger (a), read now, then the runs not held under (a) in whose
+/// folder `look` found a suite (b).
+pub fn holders(conn: &Connection, look: &Look) -> rusqlite::Result<Vec<Holder>> {
+    let mut all = granted(conn)?;
+    for task in &look.running {
+        if all.iter().any(|h| h.task == *task) {
             continue;
         }
-        let Some(worktree) = worktree.filter(|w| !w.is_empty()) else {
-            continue;
-        };
-        if !runs_in(&cwds, Path::new(&worktree)) {
-            continue;
-        }
-        let since = match event {
-            Some(id) => conn
-                .query_row("SELECT occurred_at FROM events WHERE id = ?1", [id], |r| {
-                    r.get(0)
-                })
-                .optional()?
-                .unwrap_or_default(),
-            None => String::new(),
-        };
+        let newest: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT e.id, e.occurred_at FROM events e JOIN runs r ON r.id = e.run_id
+                  WHERE r.task_id = ?1 AND e.kind = 'suite_granted'
+                  ORDER BY e.id DESC LIMIT 1",
+                [task],
+                |r| r.try_into(),
+            )
+            .optional()?;
+        let (event, since) = newest.unwrap_or_default();
         all.push(Holder {
-            task,
-            event: event.unwrap_or(0),
+            task: task.clone(),
+            event,
             since,
             granted: false,
         });
@@ -388,22 +552,32 @@ pub enum Ask {
     Grant,
     /// The asker holds it already (a).
     Held(Holder),
-    /// Another run holds it.
+    /// Another run holds it; or, with the asker itself named, the asker waits its turn: another
+    /// run is first in the queue while a suite still runs in the asker's own worktree, or the
+    /// look is not fresh.
     Refused(Holder),
 }
 
-/// What an ask of `task` gets.
-pub fn ask(conn: &Connection, task: &str) -> rusqlite::Result<Ask> {
-    let all = holders(conn)?;
+/// What an ask of `task` gets, by `look`.
+pub fn ask(conn: &Connection, task: &str, look: &Look) -> rusqlite::Result<Ask> {
+    let all = holders(conn, look)?;
     if let Some(other) = all.iter().find(|h| h.task != task) {
         return Ok(Ask::Refused(other.clone()));
     }
-    Ok(
-        match all.into_iter().find(|h| h.task == task && h.granted) {
-            Some(own) => Ask::Held(own),
-            None => Ask::Grant,
-        },
-    )
+    let own = all.into_iter().next();
+    if let Some(own) = own.clone().filter(|h| h.granted) {
+        return Ok(Ask::Held(own));
+    }
+    let first = queued(conn)?.into_iter().next();
+    if first.is_none_or(|f| f == task) && look.fresh(conn)? {
+        return Ok(Ask::Grant);
+    }
+    Ok(Ask::Refused(own.unwrap_or_else(|| Holder {
+        task: task.to_string(),
+        event: 0,
+        since: String::new(),
+        granted: false,
+    })))
 }
 
 /// The grant (a) `task` holds, if it holds one.
@@ -438,13 +612,13 @@ pub fn place(conn: &Connection, task: &str) -> rusqlite::Result<Option<usize>> {
     Ok(queued(conn)?.iter().position(|t| t == task).map(|i| i + 1))
 }
 
-/// The first queued run, when no run holds the grant (a or b): the run to hand it to. The queue
-/// is read first, so that `/proc` is read only while a run waits.
-pub fn next(conn: &Connection) -> rusqlite::Result<Option<String>> {
+/// The first queued run, when no run holds the grant (a, or b by `look`) and `look` is fresh: the
+/// run to hand it to.
+pub fn next(conn: &Connection, look: &Look) -> rusqlite::Result<Option<String>> {
     let Some(first) = queued(conn)?.into_iter().next() else {
         return Ok(None);
     };
-    Ok(holders(conn)?.is_empty().then_some(first))
+    Ok((holders(conn, look)?.is_empty() && look.fresh(conn)?).then_some(first))
 }
 
 #[cfg(test)]
