@@ -161,7 +161,14 @@ pub fn read_ranges_with(c: &Connection, words: &[Value]) -> rusqlite::Result<Vec
             let status = v["status"].as_str().unwrap_or_default().to_string();
             // Issue 1970: what a proposed range will change; what a stopped one changed.
             v["statement"] = crate::daemon::range_words::statement(c, id, &status, words)?;
-            v["report"] = crate::daemon::range_words::report(c, id, &status)?;
+            // Issue 2832: a report that cannot be read is said, so that it is not taken for none.
+            match crate::daemon::range_words::report(c, id, &status) {
+                Ok(report) => v["report"] = report,
+                Err(_) => {
+                    v["report"] = Value::Null;
+                    v["report_unread"] = json!(true);
+                }
+            }
             Ok(v)
         })
         .collect()

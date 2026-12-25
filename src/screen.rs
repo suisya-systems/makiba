@@ -47,6 +47,7 @@ use std::collections::{BTreeMap, HashSet};
 /// them; `alone` marks the one open blocker of a row that nothing else the scan reads holds back
 /// (no label, `Test only:` line, unreadable goal clause or missing goal ledger; a merged pull
 /// request that already built the Issue is not foreseen).
+/// 3, added (Issue 2832): `pages` and `ranges[].page_from`, for `makiba screen page`.
 /// Nothing else is renamed or removed.
 pub const INTERFACE: i64 = 3;
 
@@ -64,6 +65,21 @@ pub const PLACE_ORDER: [&str; 7] = [
 /// Issue 1831: the endings of a run with no pull request (`ranges[].items[].ended`), in the order
 /// their folded groups show them.
 const ENDINGS: [&str; 4] = ["decided", "declined", "backlog", "not_landed"];
+
+/// Whether the item `i` of `ranges[].items` is in the group `key` of `groups.folded`; `None` for a
+/// key no such group has.
+pub(crate) fn in_folded(key: &str, i: &Value) -> Option<bool> {
+    Some(match key {
+        "place.merged" => i["place"] == "landed",
+        "place.closed" => i["place"] == "closed" && i["ended"].is_null(),
+        "place.not_started" => i["place"] == "not_in",
+        "place.skipped" => i["place"] == "skipped" && i["ended"].is_null(),
+        _ => {
+            let e = key.strip_prefix("place.closed.")?;
+            ENDINGS.contains(&e).then(|| i["ended"] == e)?
+        }
+    })
+}
 
 /// The anomaly rules the screen has words for, and so the kinds a fixed sentence may name.
 const RULES: [(&str, &str); 14] = [
@@ -470,6 +486,8 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     let (mut ranges, others, others_more) = ranges(&c);
     // Issue 2482: the tokens and cost of each range's tasks, where the status read has usage.
     crate::screen_usage::add_to_ranges(status, &mut ranges, words);
+    // Issue 2832: where a page of each range's lists starts.
+    crate::screen_page::add_starts(status, &mut ranges);
     let ready = ready(&c);
     let one_off = one_off(&c);
     let pull_requests = pull_requests(&c);
@@ -550,6 +568,8 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         "projects": projects,
         "projects_words": projects_words,
     });
+    // Issue 2832: the lists `makiba screen page` reads, and its words.
+    model["pages"] = crate::screen_page::part(status, words);
     // Issue 1583: in every model, null where there is nothing to say.
     model["update"] = update(&c);
     model["build_words"] = build_words(&c);
@@ -854,15 +874,20 @@ fn unseen(c: &Ctx, slug: &str, list: &[Value]) -> Value {
             row
         })
         .collect();
-    let line = if slug_ok(slug) {
+    let line = seen_line(newest, slug);
+    json!({"count": rows.len(), "words": c.w.fill("unseen.count", &[n(rows.len())]),
+           "about": c.w.get("unseen.about"), "rows": rows, "mark": control(c, "unseen.mark", line)})
+}
+
+/// The line that marks the landings of project `slug` up to `newest`, a row's `mark`, as seen.
+pub(crate) fn seen_line(newest: i64, slug: &str) -> Value {
+    if slug_ok(slug) {
         json!(format!(
             "makiba config set phase_seen {newest} --project {slug}"
         ))
     } else {
         Value::Null
-    };
-    json!({"count": rows.len(), "words": c.w.fill("unseen.count", &[n(rows.len())]),
-           "about": c.w.get("unseen.about"), "rows": rows, "mark": control(c, "unseen.mark", line)})
+    }
 }
 
 /// The secretary's line, folded (screen.md 3.4): its terminal's state and age from the row of
@@ -2581,6 +2606,7 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
                 .collect();
             json!({"key": key, "words": c.w.get(key), "count": of.len(), "issues": of})
         };
+        let folded = |key: &str| group(key, &|i| in_folded(key, i) == Some(true));
         let mut groups = json!({
             "open": [
                 group("place.needs_you", &|i| i["place"] == "waiting_person"),
@@ -2589,19 +2615,19 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
                 group("place.working.long", &|i| i["place"] == "in_work" && i["did_not_start"] != true),
             ],
             "folded": [
-                group("place.merged", &|i| i["place"] == "landed"),
-                group("place.closed", &|i| i["place"] == "closed" && i["ended"].is_null()),
-                group("place.not_started", &|i| i["place"] == "not_in"),
-                group("place.skipped", &|i| i["place"] == "skipped" && i["ended"].is_null()),
+                folded("place.merged"),
+                folded("place.closed"),
+                folded("place.not_started"),
+                folded("place.skipped"),
             ],
         });
         // Issue 1831: one group per ending that holds an item, after "closed".
-        if let Some(folded) = groups["folded"].as_array_mut() {
+        if let Some(list) = groups["folded"].as_array_mut() {
             let endings = ENDINGS
                 .iter()
-                .map(|e| group(&format!("place.closed.{e}"), &|i| i["ended"] == *e))
+                .map(|e| folded(&format!("place.closed.{e}")))
                 .filter(|g| g["count"] != 0);
-            folded.splice(2..2, endings);
+            list.splice(2..2, endings);
         }
         let status = str_of(&r["status"]).unwrap_or("");
         let status_words = match status {

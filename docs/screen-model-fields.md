@@ -45,13 +45,76 @@ Every sum (day, range, clause, overhead) still counts every task.
   a pull request whose task's entry is in `usage.tasks` or has no recorded call. Each clause has
   `prs_total` and `prs_left_out`, and `words.more` where some are left out.
 
-The older entries are read with `makiba status --json`, which has the recorded usage whole, or with
-`--usage-from` and `--usage-to`, of a period.
+The older entries are read page by page with `makiba screen page` (below), with `makiba status
+--json`, which has the recorded usage whole, or with `--usage-from` and `--usage-to`, of a period.
 
 Still not bounded (a later change): the items of a range and what is made from them (`row.bar`,
 `groups[].issues`, `report`), `projects[].unseen.rows`, the rows of `usage.clauses`, and the lists
 of model names in a sum. What is open or listed now (questions, running tasks and the like) is
 given whole.
+
+## One page of a list
+
+A list that is read only when the person opens it is read by a call of its own (Issue 2832), so that
+no answer grows with the record:
+
+    makiba screen page --list <list> [--task <id>] [--range <id>] [--project <slug>]
+                       [--clause <n>|none] [--group <key>] [--limit <1..200>] [--from <cursor>]
+                       [--lang <code>] [--sample]
+
+It prints one JSON object. It works with makibad down and writes nothing; `--sample` pages the
+made-up status of `makiba screen model --sample` and reads no state.
+
+    {"page_interface": 1, "list": "tasks", "read_at": "2026-11-24T10:00:00.000Z",
+     "total": 1650, "entries": [], "next": "<cursor>", "about": null}
+
+`total` counts the whole list, `entries` is this page of it, at most `--limit` (50 when absent).
+`next` is null on the last page; else it is given back as `--from`, unread, with the same other
+arguments, for the page after. A call that needs a flag or takes none is refused with exit 2.
+
+| | `--list` | Needs | Order | An entry | `about` |
+|---|---|---|---|---|---|
+| 1 | `tasks` | | the newest call first, a task with no known time last | `usage.tasks[]` without `rounds` and `since_last_round` | null |
+| 2 | `rounds` | `--task` | the newest first | `usage.tasks[].rounds[]` | the task's entry without `rounds`; null where no call is recorded |
+| 3 | `days` | | the newest first, the unknown day last | `usage.days[]` | null |
+| 4 | `clauses` | | by number, then project; "no clause" last | `usage.clauses[]` without `prs` and `prs_left_out` | null |
+| 5 | `prs` | `--clause`, and `--project` unless it is `none` | the newest landed first | `{task_id, repo, pr}`, one that several tasks landed once, under the first of them | null |
+| 6 | `items` | `--range`, `--from`; `--group` takes one group, by its key in `groups.folded` | not started ones, then finished, the newest first | `ranges[].items[]`; not those at work, in review or waiting for the person | null |
+| 7 | `not_now` | `--range`, `--from` | as in the proposal | `ranges[].proposal.not_now[]` | null |
+| 8 | `report` | `--range`, `--from` | waiting, not landed, landed | `{part, issue, pr, text, note}`: `part` is `waiting`, `unlanded` or `landed`; `note` is what is asked or why it did not land, else null | `{at, trigger, reason, language, waiting_total, unlanded_total, landed_total}` |
+| 9 | `unseen` | `--project` | the oldest first | `projects[].unseen.rows[]` without `paths`, with `files_total` | `{count, words, about, mark}`: the line of `mark` marks the landings up to the last one of this page, no later one |
+| 10 | `history` | `--task` | the newest first | an entry of `makiba screen history` | null |
+
+**The size.** What is printed is at most 256,000 bytes, so a page may hold fewer entries than
+`--limit`. In a page a sum names at most 5 models, of at most 60 characters (`models_total` beside
+them), the `files` of a landing stop at 60,000 bytes, and a text that is read (a title, a reason)
+stops at 1,000 characters, with `…`. An id, a name or a command line is never shortened: an entry
+that does not fit is `{"too_large": true}` in its place, and the list goes on; an `about` that does
+not fit is the same. No `mark` of `unseen` reaches a landing that was too large to be shown: from
+that one on it is null.
+
+**A list that moves.** Where a new record only puts an entry nearer the first page, no entry is
+given twice. The lists of approved work (`items`, `not_now`, `report`) can change their order or be
+written anew: the model gives each entry of `ranges` the cursors of their first pages, in
+`page_from`, and a cursor of a list that changed since is refused with exit 7. `not_now` and
+`report` count as changed whenever the proposal was read again or the report written again, also with
+the same Issues; `items` when anything recorded of them changed (work under way is read again each
+ten minutes, and a read that found the same leaves the cursor good). Another language is a change of
+`items` and `not_now` too, where a page shows another text; an age that went on is none.
+
+**In the model**, `pages` is `{interface, sample, lists, words, unread}`: the lists this makiba
+reads by page, the words of a place that does (`more`, `reading`, `failed`, `again`), and in
+`unread` each list whose own read failed in this model, as `{list, project, range}`: it is not
+empty but unknown. `sample` is true in the sample model, whose pages are asked with `--sample`.
+
+A failure prints nothing on standard output and its reason on standard error:
+
+| Exit | When |
+|---|---|
+| 1 | the record, or the part of it the list is made from, cannot be read |
+| 2 | the call is out of form, or this makiba has no `page` |
+| 3 | there is no such task, approved work, project or clause in this read |
+| 7 | the list changed since the cursor: read the model again, then the first page |
 
 ## Answering the version that was shown
 

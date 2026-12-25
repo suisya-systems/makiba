@@ -266,6 +266,10 @@ fail.stuck_permission	許可の確認画面で停止
 gap.missing	欠落: {x}
 hist.blocked	行き詰まりを報告
 list.not_recorded	ほかに一覧にない {n} 件
+page.more	もっと見る
+page.reading	読み込み中…
+page.failed	ここは読めませんでした。ほかの表示はそのままです。
+page.again	もう一度読む
 pr.checks_passed	CI 通過
 pr.waiting	CI 通過・待機中
 pr.closed_outside	makiba の外で終了

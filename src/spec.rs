@@ -1885,7 +1885,7 @@ pub const VERBS: &[VerbSpec] = &[
     VerbSpec {
         verb: Verb::Screen,
         forms: &[
-            "model|history|confirm [--task <task_id>] [--control <json>] [--typed <text>] [--lang <code>] [--sample]",
+            "model|page|history|confirm [--task <task_id>] [--control <json>] [--typed <text>] [--lang <code>] [--sample] [--list <list>] [--range <id>] [--project <slug>] [--clause <n>] [--group <key>] [--limit <n>] [--from <cursor>]",
         ],
         roles: &[],
         tool: false,

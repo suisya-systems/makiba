@@ -3,9 +3,14 @@
 //! `screen::model`, the builder of the live model, so a frame can be tested against a model of
 //! the real shape without a live makiba. `tests/screen_sample_2388.rs` fails when a field or list
 //! the live model sends is missing from it.
+//!
+//! `makiba screen page --sample` (Issue 2832) pages the same status, and `events` as a history.
 
 use crate::screen::{self, Words};
 use serde_json::{Value, json};
+
+/// `NOW_MS` as a text.
+pub(crate) const NOW: &str = "2026-11-24T10:00:00.000Z";
 
 /// 2026-11-24T10:00:00Z in milliseconds: the time every moment of `status` is counted from, so
 /// the sample is the same each time it is printed.
@@ -188,18 +193,33 @@ pub fn status() -> Value {
         pull_request("sample-org/sample-a", 106, "r1-18", Value::Null, "closed"),
     ];
 
+    let mut sample_a = project("sample-a", Some("sample-org/sample-a"));
+    sample_a["unseen"] = json!([
+        {"repo": "sample-org/sample-a", "pr": 90, "mark": 300,
+         "pr_title": "Sample pull request 90", "paths": ["tests/sample_90.rs"],
+         "why": {"tests/sample_90.rs": "test_edited"}},
+        {"repo": "sample-org/sample-a", "pr": 105, "mark": 305,
+         "pr_title": "Sample pull request 105",
+         "paths": ["tests/common/sample.rs", "tests/sample_105.rs"],
+         "why": {"tests/common/sample.rs": "helper_changed"}}]);
+    // What a project looks like whose landings could not be read (`pages.unread`).
+    let mut sample_e = project("sample-e", None);
+    sample_e["unseen_unread"] = json!(true);
+
     json!({
-        "makibad": {"pid": 4242, "heartbeat_at": "2026-11-24T09:59:57.000Z",
+        "sample": true,
+        "usage": usage(),
+        "makibad": {"pid": 4242,"heartbeat_at": "2026-11-24T09:59:57.000Z",
                     "subscribed": true, "running": true},
         "merge_approval_mode": "human",
         "merge_approval_mode_here": "human",
         "organization": "sample-organization",
         "conversation_language": "en",
-        "projects": [project("sample-a", Some("sample-org/sample-a")),
+        "projects": [sample_a,
                      project("sample-b", Some("sample-org/sample-b")),
                      project("sample-c", Some("sample-org/sample-c")),
                      project("sample-d", Some("sample-org/sample-d")),
-                     project("sample-e", None),
+                     sample_e,
                      project("sample-f", Some("sample-org/sample-b"))],
         "runs": runs,
         "terminals": [{"role": "secretary", "name": "secretary", "state": "working",
@@ -220,6 +240,116 @@ pub fn status() -> Value {
         "settings": settings(&["sample-a", "sample-b", "sample-c", "sample-d", "sample-e",
                                "sample-f"]),
     })
+}
+
+/// `calls` model calls of one role; `partly`: of a model with no price, and with one kind not
+/// reported.
+fn calls(role: &str, calls: i64, partly: bool, newest_at: String) -> Value {
+    let (model, unknown) = match partly {
+        true => ("sample-model-b", json!(["cache_write"])),
+        false => ("sample-model-a", json!([])),
+    };
+    json!({"role": role, "model": model, "input": 1000 * calls, "output": 200 * calls,
+           "cache_write": 0, "cache_read": 9000 * calls, "calls": calls, "unknown": unknown,
+           "newest_at": newest_at})
+}
+
+/// The recorded tokens: tasks of two clauses and of none, one of them with review rounds, a task
+/// no other part names, the secretary's calls and two days with a quiet one between them. Every
+/// kind of sum has a complete one and one with calls that cannot be priced.
+fn usage() -> Value {
+    let task = |id: &str, by_role: Vec<Value>| json!({"task_id": id, "by_role": by_role});
+    let mut t10 = task(
+        "r1-10",
+        vec![
+            calls("worker", 8, false, at(200)),
+            calls("worker", 2, true, at(190)),
+            calls("reviewer", 3, false, at(180)),
+            calls("reviewer", 1, true, at(180)),
+            calls("secretary", 1, true, at(170)),
+        ],
+    );
+    let round = |mode: &str, verdict: Value, before: i64| {
+        json!({"mode": mode, "round": 1, "verdict": verdict, "running": verdict.is_null(),
+               "worker": [calls("worker", 3, false, at(before)),
+                          calls("worker", 1, true, at(before))],
+               "reviewer": [calls("reviewer", 2, false, at(before - 5)),
+                            calls("reviewer", 1, true, at(before - 5))]})
+    };
+    t10["rounds"] = json!([
+        round("design", json!("passed"), 240),
+        round("diff", json!("passed"), 210),
+        round("diff", Value::Null, 200),
+    ]);
+    t10["since_rounds"] = json!([calls("worker", 1, true, at(190))]);
+    let day = |day: &str| {
+        let newest = || format!("{day}T09:00:00.000Z");
+        let rows = |model: &str, partly: bool| {
+            let mut v = calls("", 6, partly, newest());
+            v["day"] = json!(day);
+            v["model"] = json!(model);
+            v["by_role"] = json!(
+                [
+                    "worker",
+                    "reviewer",
+                    "secretary",
+                    "curator",
+                    "words",
+                    "sample"
+                ]
+                .map(|role| calls(role, 1, partly, newest()))
+            );
+            v
+        };
+        [rows("sample-model-a", false), rows("sample-model-b", true)]
+    };
+    let days = [day("2026-11-22"), day("2026-11-24")].concat();
+    let landing =
+        |task: &str, repo: &str, pr: i64| json!({"task_id": task, "repo": repo, "pr": pr});
+    json!({
+        "tasks": [
+            task("o-1", vec![calls("worker", 4, false, at(3))]),
+            t10,
+            task("r1-11", vec![calls("worker", 5, false, at(20))]),
+            task("r4-20", vec![calls("worker", 7, true, at(400))]),
+            task("sample-old", vec![calls("worker", 9, false, at(500))]),
+        ],
+        "overhead": {"by_role": [calls("secretary", 6, false, at(2)),
+                                 calls("curator", 1, true, at(90))]},
+        "prices": {"sample-model-a": {"input": 1.0, "output": 5.0, "cache_write": 1.25,
+                                      "cache_read": 0.1}},
+        "days": days,
+        "period": null,
+        "task_clauses": {"r1-10": 1, "r1-11": 1, "r4-20": 2},
+        "task_projects": {"r1-10": "sample-a", "r1-11": "sample-a", "r4-20": "sample-b",
+                          "o-1": "sample-b", "sample-old": "sample-c"},
+        // The second task of a clause that landed one pull request does not list it again.
+        "landed": [landing("sample-old", "sample-org/sample-c", 70),
+                   landing("r4-20", "sample-org/sample-b", 80),
+                   landing("r1-10", "sample-org/sample-a", 90),
+                   landing("r1-10", "sample-org/sample-a", 105),
+                   landing("r1-11", "sample-org/sample-a", 105)],
+    })
+}
+
+/// The events of a made-up task, as `makiba events` gives them.
+pub(crate) fn events() -> Value {
+    let event = |id: i64, kind: &str, payload: Value| {
+        json!({"id": id, "occurred_at": at(400 - id), "actor": "secretary", "kind": kind,
+               "task_id": "sample", "payload": payload})
+    };
+    json!([
+        event(201, "delegate_sent", json!({})),
+        event(202, "worker_reported", json!({"state": "start"})),
+        event(203, "pr_opened", json!({"pr": 104})),
+        event(204, "ci_completed", json!({"status": "passed"})),
+        event(
+            205,
+            "worker_reported",
+            json!({"state": "done", "review": {"state": "found",
+                   "findings": {"blocker": 0, "major": 0, "minor": 1}}})
+        ),
+    ])
 }
 
 /// What a range reports when it pauses or ends: an Issue landed, one not, one waiting.
