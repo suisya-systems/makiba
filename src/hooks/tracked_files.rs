@@ -61,8 +61,9 @@
 //! Issue 2846: E holds, for each folder git ignored whole, the ignore file whose rule hid it and
 //! what that file was (`IgnoreFiles`). A new path under such a folder, shown because that file, one
 //! HEAD does not hold, was taken away or changed, is left as it is and not read: it gets no
-//! certificate, and the push refuses it. One in the index or in HEAD's tree, a nested repository,
-//! and a folder another source hid still stop the run.
+//! certificate, and the push refuses it. Only an ignore file among them is read, for what it was
+//! when its own loss is judged later. One in the index or in HEAD's tree, a nested repository, a
+//! folder another source hid, and a batch that moved HEAD still stop the run.
 //!
 //! Choices of the build, inside the approved design: a forbidden path stops the run when its own
 //! index or HEAD-tree entry changed during the batch (the change may have been staged or
@@ -3236,10 +3237,20 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     // the loss of an ignore file no commit holds showed it: then it is left, unjudged and with no
     // certificate, so that the push still refuses it.
     let any_writer = bash_recs.iter().any(|r| !r.b("git_only"));
-    let lost = match &e.ignore_files {
-        Some(files) => files.lost(&root),
-        None => BTreeSet::new(),
+    // Never once HEAD moved in the batch: a commit made in it may hold a shown file that neither
+    // HEAD's tree nor the index names any more. Nor for a folder with a gitlink the batch staged,
+    // which `new_paths` leaves out. Both are judged as before Issue 2846.
+    let mut lost = match &e.ignore_files {
+        Some(files) if c.head == e.head => files.lost(&root),
+        _ => BTreeSet::new(),
     };
+    lost.retain(|folder| {
+        !c.index.iter().any(|(rel, now)| {
+            rel.starts_with(folder.as_str())
+                && now.iter().any(|(mode, ..)| mode == "160000")
+                && e.index.get(rel) != Some(now)
+        })
+    });
     // The paths a kept patch of a git-only step names.
     let patched: BTreeSet<String> = git_recs
         .iter()

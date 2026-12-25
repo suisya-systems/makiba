@@ -164,6 +164,40 @@ fn a_shown_file_staged_and_then_removed_still_stops() {
     }
 }
 
+/// A shown file the call committed is in the branch, also when neither the index, the worktree nor
+/// HEAD's tree names it any more; the file shown beside it stops the run, as it did before.
+#[test]
+fn a_shown_file_committed_in_the_call_still_stops() {
+    let commit = "git -c user.name=t -c user.email=t@e commit -q --no-verify -m x";
+    let first = format!("rm -f .gitignore && git add build/a.o && {commit}");
+    let removed = format!("{first} && git rm -q build/a.o");
+    let twice = format!("{removed} && {commit}");
+    for (task, line) in [("committed", first), ("removed", removed), ("twice", twice)] {
+        let r = Run::new(task);
+        r.put("build/a.o", "a\n");
+        r.put("build/b.o", "b\n");
+        let (code, err) = r.bash(&line);
+        assert_eq!(code, 2, "{task}: {err:.400}");
+        assert_eq!(r.stopped().len(), 1, "{task}");
+    }
+}
+
+/// A nested repository the call staged is a gitlink, which is no new file; the file shown beside
+/// it stops the run, as it did before.
+#[test]
+fn a_nested_repository_staged_in_the_call_still_stops() {
+    let r = Run::new("gitlink");
+    r.put("build/b.o", "b\n");
+    r.put("build/repo/f", "f\n");
+    let nested = r.tree.join("build/repo");
+    git(&nested, &["init", "-q", "-b", "main"]);
+    git(&nested, &["add", "-A"]);
+    git(&nested, &["commit", "-q", "-m", "first"]);
+    let (code, err) = r.bash("rm -f .gitignore && git add build/repo");
+    assert_eq!(code, 2, "{err:.400}");
+    assert_eq!(r.stopped().len(), 1);
+}
+
 /// An ignore file under the folder comes to hide a folder of its own once it is shown.
 #[test]
 fn an_ignore_file_shown_under_the_folder_stops_nothing() {
