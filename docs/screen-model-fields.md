@@ -90,7 +90,8 @@ arguments, for the page after. A call that needs a flag or takes none is refused
 them), the `files` of a landing stop at 60,000 bytes, and a text that is read (a title, a reason)
 stops at 1,000 characters, with `…`. An id, a name or a command line is never shortened: an entry
 that does not fit is `{"too_large": true}` in its place, and the list goes on; an `about` that does
-not fit is the same.
+not fit is the same. No `mark` of `unseen` reaches a landing that was too large to be shown: from
+that one on it is null.
 
 **A list that moves.** Where a new record only puts an entry nearer the first page, no entry is
 given twice. The lists of approved work (`items`, `not_now`, `report`) can change their order or be

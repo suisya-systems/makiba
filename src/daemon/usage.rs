@@ -865,17 +865,22 @@ pub fn newest_calls(c: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, O
     .collect()
 }
 
-/// `tasks` and `prices` of `read_json` for the tasks `only`, reading no other task's calls (Issue
-/// 2832). Each round also has `started`, the id of the event that started it.
+/// `tasks` and `prices` of `read_json` for the tasks `only`, in that order, reading no other task's
+/// calls (Issue 2832). Each round also has `started`, the id of the event that started it.
 pub fn read_tasks(
     c: &rusqlite::Connection,
     only: &[String],
 ) -> rusqlite::Result<serde_json::Value> {
-    match read_calls(c, None, Some(only)) {
-        Ok(v) => Ok(v.unwrap_or_default()),
-        Err(ReadError::Sql(e)) => Err(e),
+    let mut v = match read_calls(c, None, Some(only)) {
+        Ok(v) => v.unwrap_or_default(),
+        Err(ReadError::Sql(e)) => return Err(e),
         Err(ReadError::Period(_)) => unreachable!("no period was asked"),
+    };
+    // In the order asked, so that a reader needs no id to tell them apart: an id may be masked.
+    if let Some(tasks) = v["tasks"].as_array_mut() {
+        tasks.sort_by_cached_key(|t| only.iter().position(|o| t["task_id"] == o.as_str()));
     }
+    Ok(v)
 }
 
 /// `task_clauses`, `task_projects` and `landed` of `read_json`, reading no call (Issue 2832). Each

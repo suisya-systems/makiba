@@ -111,11 +111,13 @@ fn at(i: usize) -> Key {
 // ---- the cursor ----------------------------------------------------------------------------------
 
 /// What a cursor says: the list with the arguments it was asked with, what the list was made from
-/// (`REVISED`), and the last entry given, none for a start the model gives.
+/// (`REVISED`), the last entry given, none for a start the model gives, and whether an entry up to
+/// it was too large to be shown.
 struct Cursor {
     of: String,
     revision: Option<String>,
     after: Option<Key>,
+    hid: bool,
 }
 
 /// What a cursor is bound to. The start the model gives is of a whole range, whatever the group.
@@ -126,16 +128,17 @@ fn asked(list: &str, f: &PageFlags, task: Option<&str>, start: bool) -> String {
 
 impl Cursor {
     fn text(&self) -> String {
-        json!([PAGE_INTERFACE, self.of, self.revision, self.after]).to_string()
+        json!([PAGE_INTERFACE, self.of, self.revision, self.after, self.hid]).to_string()
     }
 
     fn parse(text: &str) -> Option<Cursor> {
-        let (interface, of, revision, after): (i64, String, Option<String>, Option<Key>) =
-            serde_json::from_str(text).ok()?;
+        type Parts = (i64, String, Option<String>, Option<Key>, bool);
+        let (interface, of, revision, after, hid): Parts = serde_json::from_str(text).ok()?;
         (interface == PAGE_INTERFACE).then_some(Cursor {
             of,
             revision,
             after,
+            hid,
         })
     }
 }
@@ -188,6 +191,7 @@ pub(crate) fn add_starts(status: &Value, ranges: &mut Value) {
                     of: asked(list, &flags, None, true),
                     revision: Some(revision(list, read, r)),
                     after: None,
+                    hid: false,
                 }
                 .text()
             }));
@@ -198,12 +202,13 @@ pub(crate) fn add_starts(status: &Value, ranges: &mut Value) {
 
 /// What the list of a range was made from: `read` is the status read's range, `r` the model's.
 /// A proposal read again and a report written again are new ones though they name the same Issues:
-/// their time tells them apart.
+/// their time tells them apart. The items are what the read says of them: a range at work is read
+/// again and again, and a read that changed nothing of them leaves their pages as they are.
 fn revision(list: &str, read: &Value, r: &Value) -> String {
     let of = match list {
         "items" => listed_items(read, r)
             .into_iter()
-            .map(|i| json!([i["issue"], i["task_id"], i["place"], i["ended"]]))
+            .map(|i| i.0.clone())
             .collect(),
         "not_now" => {
             let left: Vec<Value> = arr(&read["candidates"])
@@ -212,6 +217,8 @@ fn revision(list: &str, read: &Value, r: &Value) -> String {
                 .map(|k| json!([k["issue"], k["title"], k["left_out_why"]]))
                 .collect();
             json!([
+                // Once it is approved it is a proposal no more.
+                read["status"],
                 read["read_id"],
                 read["read_at"],
                 read["read_complete"],
@@ -223,19 +230,20 @@ fn revision(list: &str, read: &Value, r: &Value) -> String {
     digest(&of)
 }
 
-/// The items of the model's range `r` that `active` does not hold: those not started in their
-/// order, then the finished ones, the newest first.
-fn listed_items<'a>(read: &Value, r: &'a Value) -> Vec<&'a Value> {
+/// The items that `active` of the model's range `r` does not hold, each as the status read has it
+/// and as the model does: those not started in their order, then the finished ones, the newest
+/// first.
+fn listed_items<'a>(read: &'a Value, r: &'a Value) -> Vec<(&'a Value, &'a Value)> {
     let (mut open, mut done) = (Vec::new(), Vec::new());
-    for (n, i) in arr(&r["items"]).iter().enumerate() {
+    for (read, i) in arr(&read["items"]).iter().zip(arr(&r["items"])) {
         match i["place"].as_str().unwrap_or("") {
             "waiting_person" | "in_work" | "review" => {}
             "landed" | "closed" | "skipped" => {
-                let since = read["items"][n]["since"].as_str();
+                let since = read["since"].as_str();
                 let since = since.and_then(crate::daemon::prwatch::parse_time);
-                done.push((Reverse(since.unwrap_or(0)), i));
+                done.push((Reverse(since.unwrap_or(0)), (read, i)));
             }
-            _ => open.push(i),
+            _ => open.push((read, i)),
         }
     }
     done.sort_by_key(|d| d.0);
@@ -391,19 +399,23 @@ impl Call {
         }
     }
 
-    /// The status read's `usage`, of the tasks `pick` takes where it is the live one.
+    /// `tasks` and `prices` of the status read's `usage`, of the tasks `pick` takes, in its order.
     fn usage_of(
         &self,
         pick: impl FnOnce(Vec<(String, Option<String>)>) -> Vec<String>,
     ) -> Result<Value, Fail> {
         let Some(path) = &self.path else {
-            let u = screen_sample::status()["usage"].clone();
-            let newest = arr(&u["tasks"])
+            let u = screen_sample::status()["usage"].take();
+            let all = arr(&u["tasks"]);
+            let newest = all
                 .iter()
                 .map(|t| (id_of(t), usage::newest_of(t).map(String::from)))
                 .collect();
-            pick(newest);
-            return Ok(u);
+            let tasks: Vec<&Value> = pick(newest)
+                .iter()
+                .filter_map(|id| all.iter().find(|t| id_of(t) == *id))
+                .collect();
+            return Ok(json!({"tasks": tasks, "prices": u["prices"]}));
         };
         Ok(status_local::usage_of(path, pick)?)
     }
@@ -417,7 +429,6 @@ impl Call {
 
     fn tasks(&self, w: &Words) -> Result<Page, Fail> {
         let mut page = self.cut(Vec::new());
-        let mut ids = Vec::new();
         let u = self.usage_of(|newest| {
             let mut all: Vec<(Key, String)> = newest
                 .into_iter()
@@ -433,17 +444,13 @@ impl Call {
             page.total = all.len();
             page.more = place.end < all.len();
             page.keys = keys[place.clone()].to_vec();
-            ids = all.drain(place).map(|a| a.1).collect();
-            ids.clone()
+            all.drain(place).map(|a| a.1).collect()
         })?;
-        page.entries = ids
+        page.entries = arr(&u["tasks"])
             .iter()
-            .map(|id| {
-                let t = arr(&u["tasks"]).iter().find(|t| id_of(t) == *id);
-                t.map_or(Value::Null, |t| {
-                    let entry = usage::task_entry(t, &u["prices"], w);
-                    without(entry, &["rounds", "since_last_round"])
-                })
+            .map(|t| {
+                let entry = usage::task_entry(t, &u["prices"], w);
+                without(entry, &["rounds", "since_last_round"])
             })
             .collect();
         Ok(page)
@@ -452,7 +459,7 @@ impl Call {
     fn rounds(&self, w: &Words) -> Result<Page, Fail> {
         let task = self.task.clone().unwrap_or_default();
         let u = self.usage_of(|_| vec![task.clone()])?;
-        let Some(t) = arr(&u["tasks"]).iter().find(|t| id_of(t) == task) else {
+        let Some(t) = arr(&u["tasks"]).first() else {
             self.known(&task)?;
             return Ok(self.cut(Vec::new()));
         };
@@ -566,9 +573,15 @@ impl Call {
     fn known(&self, task: &str) -> Result<(), Fail> {
         let known = match &self.path {
             Some(path) => status_local::has_run(path, task)?,
-            None => arr(&screen_sample::status()["runs"])
-                .iter()
-                .any(|r| r["task_id"] == task),
+            None => {
+                let s = screen_sample::status();
+                let items = arr(&s["ranges"]).iter().flat_map(|r| arr(&r["items"]));
+                arr(&s["runs"])
+                    .iter()
+                    .chain(arr(&s["usage"]["tasks"]))
+                    .chain(items)
+                    .any(|r| r["task_id"] == task)
+            }
         };
         known
             .then_some(())
@@ -622,6 +635,7 @@ impl Call {
         let entries: Vec<Value> = match self.list {
             "items" => listed_items(read, r)
                 .into_iter()
+                .map(|(_, i)| i)
                 .filter(|i| {
                     let group = self.flags.group.as_deref();
                     group.is_none_or(|g| screen::in_folded(g, i) == Some(true))
@@ -653,7 +667,8 @@ impl Call {
                 let mut row = without(row.clone(), &["paths"]);
                 row["files_total"] = json!(arr(&row["files"]).len());
                 if let Some(files) = row.get_mut("files").and_then(Value::as_array_mut) {
-                    let mut bytes = 0;
+                    // The list's brackets; the last entry has no comma.
+                    let mut bytes = 1;
                     files.retain(|f| {
                         bytes += f.to_string().len() + 1;
                         bytes <= FILES_BYTES
@@ -694,7 +709,9 @@ impl Call {
             v
         };
         let mut entries: Vec<Value> = page.entries.iter().cloned().map(shaped).collect();
+        let hid = self.from.as_ref().is_some_and(|c| c.hid);
         let render = |entries: &[Value], whole: bool| {
+            let shown = entries.iter().take_while(|e| **e != too_large).count();
             let last = entries.len().checked_sub(1).map(|n| &page.keys[n]);
             let more = page.more || entries.len() < page.keys.len();
             let next = last.filter(|_| more).map(|k| {
@@ -702,13 +719,15 @@ impl Call {
                     of: asked(self.list, &self.flags, self.task.as_deref(), false),
                     revision: page.revision.clone(),
                     after: Some(k.clone()),
+                    hid: hid || shown < entries.len(),
                 }
                 .text()
             });
             let about = if whole {
-                // The act of `about` reaches no entry the person was not shown.
-                let shown = entries.iter().take_while(|e| **e != too_large).count();
-                shaped((page.about)(shown.checked_sub(1).map(|n| &page.keys[n])))
+                // The act of `about` reaches no entry the person was not shown, on this page or on
+                // one before it.
+                let reached = shown.checked_sub(1).filter(|_| !hid);
+                shaped((page.about)(reached.map(|n| &page.keys[n])))
             } else {
                 too_large.clone()
             };
@@ -842,4 +861,141 @@ pub(crate) fn main(
 
 fn kind(k: ErrorKind) -> ExitCode {
     crate::cli::exit(k.exit_code())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(flags: PageFlags) -> Call {
+        Call::new(None, None, true, flags).unwrap()
+    }
+
+    /// The answer of page `unseen` for the landings `rows`, two to a page.
+    fn unseen(rows: &[(i64, Value)], from: Option<String>) -> Value {
+        let c = call(PageFlags {
+            list: Some("unseen".into()),
+            project: Some("p".into()),
+            limit: Some(2),
+            from,
+            ..Default::default()
+        });
+        let marks: Vec<Value> = rows.iter().map(|(m, _)| json!({"mark": m})).collect();
+        let shown: Vec<&Value> = rows.iter().map(|(_, r)| r).collect();
+        let read = json!({"slug": "p", "unseen": marks});
+        let p = json!({"slug": "p", "unseen": {"count": rows.len(), "rows": shown,
+                       "mark": {"key": "unseen.mark", "line": "a line"}}});
+        let page = c.unseen("p".into(), &read, &p);
+        serde_json::from_str(&c.answer(page, "", &Words::new("en"))).unwrap()
+    }
+
+    #[test]
+    fn no_later_page_marks_a_landing_that_was_too_large_to_show() {
+        let row = |title: &str| json!({"title": title});
+        let rows = [
+            (1, row("a")),
+            (2, row(&"b".repeat(MAX_BYTES))),
+            (3, row("c")),
+            (4, row("d")),
+            (5, row("e")),
+        ];
+        let mut from = None;
+        let mut given = Vec::new();
+        let mut lines = Vec::new();
+        loop {
+            let v = unseen(&rows, from);
+            given.extend(arr(&v["entries"]).to_vec());
+            lines.push(v["about"]["mark"]["line"].clone());
+            from = v["next"].as_str().map(String::from);
+            if from.is_none() {
+                break;
+            }
+        }
+        let many: Vec<bool> = given.iter().map(|e| e["too_large"] == true).collect();
+        assert_eq!(many, [false, true, false, false, false]);
+        // The first landing may be marked, and nothing past the one not shown, on any page.
+        assert_eq!(lines[0], screen::seen_line(1, "p"));
+        assert!(lines.len() > 1);
+        assert!(lines[1..].iter().all(Value::is_null), "{lines:?}");
+    }
+
+    #[test]
+    fn the_files_of_a_landing_are_held_to_their_bytes_as_printed() {
+        // Entries of 100 bytes with their comma: 600 of them would be 60,001 bytes as a list.
+        let path = "x".repeat(100 - 1 - json!({"path": ""}).to_string().len());
+        let files = vec![json!({"path": path}); 700];
+        let v = unseen(&[(1, json!({"title": "a", "files": files}))], None);
+        let e = &v["entries"][0];
+        assert_eq!(arr(&e["files"]).len(), 599);
+        assert!(e["files"].to_string().len() <= FILES_BYTES);
+        assert_eq!(e["files_total"], json!(700));
+    }
+
+    #[test]
+    fn what_a_page_shows_of_approved_work_is_in_its_revision() {
+        let read = json!({"status": "proposed", "read_id": 7, "read_at": "t", "read_complete": true,
+            "candidates": [{"issue": 1, "title": "One", "admitted": false, "left_out_why": "x"}],
+            "items": [{"issue": 2, "title": "Two", "place": "not_in", "why": "x", "task_id": null,
+                       "pr": null, "since": null, "ended": null}]});
+        let r = json!({"items": [{"issue": 2, "place": "not_in"}]});
+        let changed = |path: &str, v: Value| {
+            let mut read = read.clone();
+            *read.pointer_mut(path).unwrap() = v;
+            read
+        };
+        // Approved between two pages: there is no proposal to page any more.
+        let approved = changed("/status", json!("active"));
+        assert_ne!(
+            revision("not_now", &read, &r),
+            revision("not_now", &approved, &r)
+        );
+        for (path, v) in [
+            ("/items/0/title", json!("New")),
+            ("/items/0/why", json!("y")),
+            ("/items/0/pr", json!(3)),
+        ] {
+            let other = changed(path, v);
+            assert_ne!(
+                revision("items", &read, &r),
+                revision("items", &other, &r),
+                "{path}"
+            );
+        }
+        // Read again with nothing changed of the items: their pages go on.
+        let again = changed("/read_id", json!(8));
+        assert_eq!(revision("items", &read, &r), revision("items", &again, &r));
+    }
+
+    #[test]
+    fn a_task_whose_id_is_masked_has_its_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let w = crate::db::writer::StateWriter::open(&path).unwrap();
+        let key = crate::daemon::door::issue_key(
+            &w,
+            crate::spec::Role::Curator,
+            crate::spec::AGENT_CURATOR,
+            None,
+            None,
+        )
+        .unwrap();
+        let named = format!("t-{key}");
+        for (n, task) in [named.as_str(), "t-2"].into_iter().enumerate() {
+            w.conn()
+                .execute(
+                    "INSERT INTO usage_calls (call_id, task_id, role, model, at)
+                     VALUES (?1, ?2, 'worker', 'm', ?3)",
+                    rusqlite::params![format!("c{n}"), task, format!("2026-11-24T10:0{n}:00.000Z")],
+                )
+                .unwrap();
+        }
+        let mut c = call(PageFlags {
+            list: Some("tasks".into()),
+            ..Default::default()
+        });
+        c.path = Some(path);
+        let page = c.tasks(&Words::new("en")).unwrap();
+        let ids: Vec<&Value> = page.entries.iter().map(|e| &e["task_id"]).collect();
+        assert_eq!(ids, ["t-2", "t-<key>"]);
+    }
 }
