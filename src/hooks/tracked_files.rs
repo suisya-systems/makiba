@@ -1392,44 +1392,42 @@ fn next_seq(dir: &Path) -> u64 {
         + 1
 }
 
-/// Issue 2824: the error of a folder or a record of `inflight/` that cannot be read, which
-/// `read_recs` passes over. One that is read and holds no record says nothing of a call, now or
-/// later.
-fn all_readable(dir: &Path) -> Result<(), String> {
-    let failed = |e: std::io::Error| format!("a record of {INFLIGHT} cannot be read: {e}");
-    let files = match std::fs::read_dir(dir.join(INFLIGHT)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        files => files.map_err(failed)?,
-    };
-    for f in files {
-        let f = f.map_err(failed)?.path();
-        if f.extension().is_some_and(|x| x == "json") {
-            std::fs::read(&f).map_err(failed)?;
-        }
-    }
-    Ok(())
+/// The records of `sub` that can be read, in their order.
+fn read_recs(dir: &Path, sub: &str) -> Vec<Rec> {
+    let files = std::fs::read_dir(dir.join(sub)).into_iter().flatten();
+    in_order(files.filter_map(|f| rec_of(f).ok().flatten()).collect())
 }
 
-fn read_recs(dir: &Path, sub: &str) -> Vec<Rec> {
-    let mut out: Vec<Rec> = std::fs::read_dir(dir.join(sub))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|f| {
-            let name = f.file_name().to_string_lossy().into_owned();
-            let id = name.strip_suffix(".json")?.to_string();
-            if id.starts_with('.') {
-                return None;
-            }
-            let v = std::fs::read(f.path())
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .filter(Value::is_object)?;
-            Some(Rec { name: id, v })
-        })
-        .collect();
-    out.sort_by_key(|r| (r.at_order().unwrap_or((0, 0)), r.name.clone()));
-    out
+/// Issue 2824: every record of `sub`, or the error of a folder or a file that cannot be read,
+/// which `read_recs` passes over.
+fn read_every_rec(dir: &Path, sub: &str) -> Result<Vec<Rec>, String> {
+    let files = match std::fs::read_dir(dir.join(sub)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        files => files,
+    };
+    let recs: std::io::Result<Vec<Option<Rec>>> =
+        files.and_then(|files| files.map(rec_of).collect());
+    let recs = recs.map_err(|e| format!("a record of {sub} cannot be read: {e}"))?;
+    Ok(in_order(recs.into_iter().flatten().collect()))
+}
+
+/// The record in the file `f`; `None` for one that holds none, which says nothing of a call.
+fn rec_of(f: std::io::Result<std::fs::DirEntry>) -> std::io::Result<Option<Rec>> {
+    let f = f?;
+    let name = f.file_name().to_string_lossy().into_owned();
+    let Some(id) = name.strip_suffix(".json").filter(|id| !id.starts_with('.')) else {
+        return Ok(None);
+    };
+    let v = serde_json::from_slice::<Value>(&std::fs::read(f.path())?).ok();
+    Ok(v.filter(Value::is_object).map(|v| Rec {
+        name: id.to_string(),
+        v,
+    }))
+}
+
+fn in_order(mut recs: Vec<Rec>) -> Vec<Rec> {
+    recs.sort_by_key(|r| (r.at_order().unwrap_or((0, 0)), r.name.clone()));
+    recs
 }
 
 fn write_rec(dir: &Path, sub: &str, r: &Rec) -> Result<(), String> {
@@ -2338,8 +2336,7 @@ pub fn calls_ended(dir: &Path, ended: &BTreeSet<(String, u64)>) -> Result<(), St
 /// its own bytes, and it grants its own call nothing. An error while a record cannot be read: left
 /// unmarked, it would go with the old state. The caller holds `lock(dir)`.
 pub fn hold_over(dir: &Path) -> Result<(), String> {
-    all_readable(dir)?;
-    for mut r in read_recs(dir, INFLIGHT) {
+    for mut r in read_every_rec(dir, INFLIGHT)? {
         if r.b("ended") || refused(dir, &r) {
             remove_rec(dir, INFLIGHT, &r.name);
             continue;
@@ -3019,14 +3016,22 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             .iter()
             .all(|r| r.b("generator") || r.b("git_only"));
     // Issue 2824: nor is it the generator's when a file tool's call whose end was not seen is on
-    // it: the bytes may be that call's.
+    // it, by whatever name: the bytes may be that call's.
     let open_files: Vec<Rec> = read_recs(&p.dir, INFLIGHT)
         .into_iter()
         .filter(|r| r.is_file_tool() && !refused(&p.dir, r))
         .collect();
-    let open_on = |rel: &String| {
-        let rel = std::slice::from_ref(rel);
-        open_files.iter().any(|r| r.on_file(rel))
+    let inode = |rel: &str| {
+        let m = std::fs::metadata(p.tree.join(rel)).ok()?;
+        Some(format!("/inode/{}/{}", m.dev(), m.ino()))
+    };
+    let open_on = |rel: &str| {
+        let mut touches = vec![rel.to_string()];
+        touches.extend(inode(rel));
+        // What the call's own name leads to now, too: the file may be newer than the call.
+        open_files.iter().any(|r| {
+            r.on_file(&touches) || inode(r.s("file")).is_some_and(|i| touches.contains(&i))
+        })
     };
     // A path under a folder git listed whole at E as untracked (a nested repository) was there,
     // unseen, before the batch: what a generator shows of it is not what it wrote.

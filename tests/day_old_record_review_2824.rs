@@ -213,6 +213,32 @@ fn a_generator_does_not_vouch_for_the_file_of_an_open_write() {
     }
 }
 
+/// Nor for a new name of the file an open Edit is on: what the Edit writes through the old name is
+/// there under the new one too, with no source.
+#[test]
+fn a_generator_does_not_vouch_for_a_hard_link_to_the_file_of_an_open_edit() {
+    let r = Run::new();
+    let old = r.tree.join("a.txt");
+    let new = r.tree.join("new.txt");
+    let edit = json!({"file_path": old, "old_string": "one", "new_string": "two"});
+    r.pre("Edit", &edit, "toolu_old");
+    r.age(TWO_DAYS);
+    r.next();
+    let generate = json!({"command": GENERATOR});
+    r.pre("Bash", &generate, "toolu_generator");
+    std::fs::hard_link(&old, &new).unwrap();
+    // Written in place, so that both names show it.
+    std::fs::write(&old, "two\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&new).unwrap(), "two\n");
+    let (code, err) = r.post("Bash", &generate, "toolu_generator");
+    let two = blob_id(b"two\n");
+    assert!(
+        certified(&r.dir).iter().all(|c| c.raw != two),
+        "the generator vouched"
+    );
+    assert!(code == 2 && !new.exists(), "{code} {err}");
+}
+
 /// An id that is no file name is kept under a name that no other id has as it came.
 #[test]
 fn a_refused_call_shares_its_mark_with_no_other_id() {
