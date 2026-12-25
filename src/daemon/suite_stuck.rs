@@ -151,15 +151,8 @@ impl SuiteStuck {
                         .get(p)
                         .is_none_or(|s| now.duration_since(s.0) < self.wait)
             });
-            for path in over {
-                if waits && open.contains(&path) {
-                    continue;
-                }
-                let since = self.since.remove(&path);
-                if open.remove(&path) {
-                    self.owe(What::Cleared, path, since, &left);
-                }
-            }
+            // The raises are written before the clears: a makibad that ends between the two leaves
+            // one open in the ledger, whose clear tells of the end.
             for (path, why, is_folder) in failing {
                 let since = *self
                     .since
@@ -168,6 +161,15 @@ impl SuiteStuck {
                 if now.duration_since(since.0) >= self.wait && open.insert(path.clone()) {
                     let what = What::Raised(why.to_string(), is_folder);
                     self.owe(what, path, Some(since), &left);
+                }
+            }
+            for path in over {
+                if waits && open.contains(&path) {
+                    continue;
+                }
+                let since = self.since.remove(&path);
+                if open.remove(&path) {
+                    self.owe(What::Cleared, path, since, &left);
                 }
             }
         }
@@ -456,11 +458,11 @@ mod tests {
         for raised in &n[..2] {
             assert!(raised.contains("Stuck now: /s/a, /s/b."), "{raised}");
         }
-        for over in &n[2..4] {
+        assert!(n[2].contains("Stuck now: /s/c."), "{}", n[2]);
+        for over in &n[3..5] {
             assert!(over.contains("Still stuck: /s/c."), "{over}");
             assert!(!over.contains("given again"), "{over}");
         }
-        assert!(n[4].contains("Stuck now: /s/c."), "{}", n[4]);
         assert!(n[5].contains("given again"), "{}", n[5]);
 
         // One that is raised is left: its own clear tells of the end.
@@ -496,6 +498,36 @@ mod tests {
         assert_eq!(events(&w), [RAISED, CLEARED]);
         let n = notices(&w);
         assert!(n[1].contains("given again"), "{}", n[1]);
+    }
+
+    /// makibad ends in the pass that raises the new one and clears the old, before the first or
+    /// the second of the two is written, and the new one is gone by the restart.
+    #[test]
+    fn the_end_is_told_over_a_stop_between_a_raise_and_a_clear() {
+        let raise = "CREATE TRIGGER refuse_event BEFORE INSERT ON events
+                     WHEN NEW.kind = 'anomaly_raised'
+                     BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;";
+        let clear = "CREATE TRIGGER refuse_event BEFORE INSERT ON events
+                     WHEN NEW.kind = 'anomaly_cleared'
+                     BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;";
+        for refused in [raise, clear] {
+            let (_tmp, w) = ledger();
+            let start = Instant::now();
+            let at = |n: u64| start + Duration::from_secs(n);
+            let (a, c) = (Path::new("/s/a"), Path::new("/s/c"));
+            let mut s = SuiteStuck::new(WAIT);
+            s.pass(&w, &known(&[a]), at(0)).unwrap();
+            s.pass(&w, &known(&[a]), at(10)).unwrap();
+            s.pass(&w, &known(&[c]), at(11)).unwrap();
+            w.conn().execute_batch(refused).unwrap();
+            assert!(s.pass(&w, &known(&[c]), at(21)).is_err());
+            allow(&w);
+            let mut s = SuiteStuck::new(WAIT);
+            s.pass(&w, &known(&[]), at(22)).unwrap();
+            assert!(load_open(&w).unwrap().is_empty(), "{refused}");
+            let last = notices(&w).pop().unwrap();
+            assert!(last.contains("given again"), "{refused}: {last}");
+        }
     }
 
     fn prepare(state: &Path) -> Prepare {
