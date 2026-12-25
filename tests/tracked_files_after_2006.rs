@@ -1178,7 +1178,7 @@ fn a_range_runs_stop_is_asked_alike() {
     );
 }
 
-/// The person's no lifts the stop: the stop file, state, inflight and done go, certified stays;
+/// The person's no lifts the stop: the stop file, state and done go, certified stays;
 /// earlier uncertified content is still refused at the push; calls registered before the stop
 /// certify nothing after it.
 #[test]
@@ -1214,8 +1214,15 @@ fn the_persons_no_lifts_the_stop() {
     );
     r.pass();
     assert_eq!(r.stop_count(), 0);
-    for gone in ["state.json", "inflight", "done"] {
+    for gone in ["state.json", "done"] {
         assert!(!r.dir.join(gone).exists(), "{gone} is left");
+    }
+    // Issue 2824: the calls in flight go on, and their records with them, which grant nothing.
+    for id in [&late, &late_edit] {
+        let f = r.dir.join("inflight").join(format!("{id}.json"));
+        assert!(f.exists(), "the record of {id} is gone");
+        let v: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+        assert_eq!(v["held"], true, "{v}");
     }
     assert_eq!(r.certified_raw(), vec![blob_id(b"w\n")]);
     assert_eq!(

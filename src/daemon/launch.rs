@@ -769,6 +769,13 @@ impl Launch {
         let Some((role, agent_role)) = roles(&row.role) else {
             return Outcome::Down(format!("no launch role named {:?}", row.role));
         };
+        // Issue 2824: read before the list, so that the terminal of each is in it, or gone. A
+        // terminal a dead process asked for may start after the list, and its calls go on.
+        let hooks = self.settings.with_file_name("git-hooks");
+        let open = match &row.task {
+            Some(task) if row.relaunch => super::tracked_files::open_calls(&hooks, task),
+            _ => Default::default(),
+        };
         let Ok(terminals) = base.list() else {
             return Outcome::Later;
         };
@@ -804,6 +811,11 @@ impl Launch {
                     );
                     return Outcome::Later;
                 }
+            }
+            // Issue 2824: with them the calls they had in flight. Records left by a failure here
+            // only keep later calls careful, so the launch goes on.
+            if let Err(e) = super::tracked_files::calls_ended(&hooks, task, &open) {
+                eprintln!("makibad: the calls the earlier terminal of {task} left open: {e}");
             }
         }
         // The secretary's skills, on every launch of it, before its terminal exists (Issue 182).

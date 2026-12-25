@@ -26,7 +26,7 @@
 //!
 //! Known limits: a commit that fails after the bytes are in place leaves them and their record
 //! (bytes the person approved), unrecorded in the ledger; a call again writes the same bytes and
-//! records them. A call whose end the check never saw holds `place` back until its record lapses.
+//! records them. A call whose end the check never saw holds `place` back for a day after it began.
 
 use super::run_repo;
 use super::transfer;

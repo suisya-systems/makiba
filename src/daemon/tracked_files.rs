@@ -21,6 +21,7 @@
 //!   size, first commit), which the push records; a blob the person let through for the task
 //!   (`files_admitted`, `daemon::admit`; Issue 2187: `file_transferred`, `daemon::transfer`)
 //!   passes as a file tool's would.
+//! - `calls_ended` ends the calls in flight of a terminal makibad ended, at the run's next launch.
 //! - `remove` ends the folder with the run's close.
 
 use crate::db::Result;
@@ -67,6 +68,29 @@ pub fn remove(hooks: &Path, task: &str) -> std::result::Result<(), String> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", d.display())),
         _ => Ok(()),
     }
+}
+
+/// Issue 2824: the calls the check of `task` holds as in flight now; none for a task with no check.
+pub fn open_calls(hooks: &Path, task: &str) -> BTreeSet<(String, u64)> {
+    if !plain(task) {
+        return BTreeSet::new();
+    }
+    hook::open_calls(&dir(hooks, task))
+}
+
+/// Issue 2824: the launch ended the terminals of `task` that the calls `ended` ran in
+/// (`hook::calls_ended`).
+pub fn calls_ended(
+    hooks: &Path,
+    task: &str,
+    ended: &BTreeSet<(String, u64)>,
+) -> std::result::Result<(), String> {
+    if ended.is_empty() {
+        return Ok(());
+    }
+    let d = dir(hooks, task);
+    let _lock = hook::lock(&d, PASS_WAIT)?;
+    hook::calls_ended(&d, ended)
 }
 
 // --- The pass ---------------------------------------------------------------------------------
@@ -208,7 +232,9 @@ fn lift(d: &Path, stop: &str) -> std::result::Result<(), String> {
         _ => Ok(()),
     };
     gone(std::fs::remove_file(d.join(hook::STATE)), hook::STATE)?;
-    for sub in [hook::BLOBS, hook::INFLIGHT, hook::DONE] {
+    // Issue 2824: the terminal goes on, and with it the calls in flight.
+    hook::hold_over(d)?;
+    for sub in [hook::BLOBS, hook::DONE] {
         gone(std::fs::remove_dir_all(d.join(sub)), sub)?;
     }
     gone(std::fs::remove_file(&file), "the stop file")
