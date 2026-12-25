@@ -916,22 +916,52 @@ fn read_head(p: &Places) -> Result<Option<String>, String> {
     }
 }
 
-/// Issue 2846: a line for the branch HEAD is on and one for each local branch and its commit;
-/// `None` when git cannot tell.
-fn read_branches(p: &Places) -> Option<BTreeSet<String>> {
-    let on = match git(p, &["symbolic-ref", "-q", "HEAD"], None, false).ok()? {
-        (0, out) => String::from_utf8(out).ok()?,
-        (1, _) => "no branch".to_string(),
-        _ => return None,
+/// Issue 2846: what the index and the local branches hold, a line for each thing, so that anything
+/// brought into git is a line that was not there: HEAD's commit and branch, each local branch with
+/// its commit, each index entry, and each entry staged against HEAD. The last tells a staged empty
+/// file from one only marked with `git add -N`, which the index lists alike. A line is git's own
+/// bytes, escaped, so that two names never give one line. `None` when git cannot tell.
+fn read_in_git(p: &Places) -> Option<BTreeSet<String>> {
+    let mut lines = BTreeSet::new();
+    let mut add = |what: &str, bytes: &[u8]| {
+        lines.insert(format!("{what} {}", bytes.escape_ascii()));
     };
-    let args = [
+    add("commit", read_head(p).ok()??.as_bytes());
+    match git(p, &["symbolic-ref", "-q", "HEAD"], None, false).ok()? {
+        (0, out) => add("on", &out),
+        (1, _) => add("detached", b""),
+        _ => return None,
+    }
+    let refs = [
         "for-each-ref",
         "--format=%(objectname) %(refname)",
         "refs/heads",
     ];
-    let all = String::from_utf8(git_ok(p, &args).ok()?).ok()?;
-    let mut lines: BTreeSet<String> = all.lines().map(str::to_string).collect();
-    lines.insert(format!("HEAD {}", on.trim()));
+    let refs = git_ok(p, &refs).ok()?;
+    for line in refs.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        add("branch", line);
+    }
+    let index = git_ok(p, &["ls-files", "-s", "-z"]).ok()?;
+    for rec in index.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        add("entry", rec);
+    }
+    let staged = [
+        "diff-index",
+        "--cached",
+        "--ita-invisible-in-index",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        "-z",
+        "HEAD",
+    ];
+    let staged = git_ok(p, &staged).ok()?;
+    let fields: Vec<&[u8]> = staged.split(|b| *b == 0).collect();
+    // Two fields an entry: `:<old mode> <new mode> <old id> <new id> <status>`, and the path. One
+    // that only left the index is no line.
+    for f in fields.chunks_exact(2).filter(|f| !f[0].ends_with(b" D")) {
+        add("staged", &[f[0], b"\t", f[1]].concat());
+    }
     Some(lines)
 }
 
@@ -1261,8 +1291,9 @@ struct State {
     /// Issue 2846: whose rules hid the folders of `ignored`; `None` in a state an older binary
     /// saved, or when HEAD's tree could not be read.
     ignore_files: Option<IgnoreFiles>,
-    /// Issue 2846: `read_branches` at this state; `None` as `ignore_files`.
-    branches: Option<BTreeSet<String>>,
+    /// Issue 2846: `read_in_git` at this state; `None` in a state an older binary saved, or when git
+    /// could not tell.
+    in_git: Option<BTreeSet<String>>,
     /// Issue 2364: the names of `others` that are not UTF-8, as shown there; not saved.
     odd: BTreeSet<String>,
 }
@@ -1311,7 +1342,7 @@ impl State {
             others: strings(&v["others"]),
             ignored: strings(&v["ignored"]),
             ignore_files: IgnoreFiles::from_json(&v["ignore_files"]),
-            branches: strings(&v["branches"]),
+            in_git: strings(&v["in_git"]),
             odd: BTreeSet::new(),
         }))
     }
@@ -1332,7 +1363,7 @@ impl State {
             "keep_missing": self.keep_missing, "added": self.added, "others": self.others,
             "ignored": self.ignored,
             "ignore_files": self.ignore_files.as_ref().map(IgnoreFiles::json),
-            "branches": self.branches,
+            "in_git": self.in_git,
         });
         let part = dir.join(format!("{STATE}.part"));
         std::fs::write(&part, v.to_string()).map_err(|e| format!("{}: {e}", part.display()))?;
@@ -1385,7 +1416,7 @@ impl State {
             others: Some(others),
             ignored: Some(ignored),
             ignore_files,
-            branches: read_branches(p),
+            in_git: read_in_git(p),
             odd,
         })
     }
@@ -3324,12 +3355,9 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             }
             continue;
         }
-        // Issue 2846: only a patch's name could make a git step accept it, so it is not read: a
-        // build folder may be large, and hold files that cannot be opened.
-        if ignored_folder.is_some() && !held && !patched.contains(&rel) {
-            if any_writer && !by_loss {
-                untold.push(rel);
-            }
+        // Issue 2846: only a patch's name could make a git step accept it, so one that is left is
+        // not read: a build folder may be large, and hold files that cannot be opened.
+        if by_loss && !patched.contains(&rel) {
             continue;
         }
         let cf = match c.files.get(&rel) {
@@ -3518,19 +3546,12 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
 
 /// Issue 2846: whether nothing came into git between `e` and `c`: no index entry that `e` did not
 /// hold, HEAD on the same branch and commit, and no local branch added or moved. What left the
-/// index, or a branch deleted, adds nothing. Not when either state does not tell its branches.
+/// index, or a branch deleted, adds nothing. Not when either state does not tell.
 fn added_nothing(e: &State, c: &State) -> bool {
-    let branches = match (&e.branches, &c.branches) {
+    match (&e.in_git, &c.in_git) {
         (Some(before), Some(now)) => now.is_subset(before),
         _ => false,
-    };
-    branches
-        && c.head == e.head
-        && c.index.iter().all(|(rel, now)| {
-            let before = e.index.get(rel);
-            now.iter()
-                .all(|entry| before.is_some_and(|b| b.contains(entry)))
-        })
+    }
 }
 
 /// Issue 2364: the paths new since E, by the untracked files git lists and the index, that no

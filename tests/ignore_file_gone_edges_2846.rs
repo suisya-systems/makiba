@@ -235,6 +235,62 @@ fn a_shown_file_staged_and_then_removed_still_stops() {
     r.stops_over_b(out, "staged, then removed");
 }
 
+/// A file only marked with `git add -N` is in the index with an empty file's id; staged as an empty
+/// file it has the same line there, and is content no file tool wrote.
+#[test]
+fn a_marked_file_staged_empty_in_the_call_still_stops() {
+    let r = Run::new("marked");
+    r.put("build/b.o", "b\n");
+    assert_eq!(r.bash("git add -N .gitignore").0, 0);
+    let out = r.bash(": > .gitignore && git add .gitignore && rm -f .gitignore");
+    r.stops_over_b(out, "marked, then staged empty");
+}
+
+/// Two index names that are not UTF-8 are shown alike, and are not one.
+#[test]
+fn a_name_staged_beside_one_shown_alike_still_stops() {
+    let r = Run::new("alike");
+    r.put("build/b.o", "b\n");
+    let stage = |byte: &str| {
+        let blob = git(&r.tree, &["rev-parse", "HEAD:a.txt"]);
+        format!("git update-index --add --cacheinfo 100644,{blob},$'x\\{byte}'")
+    };
+    r.sh(&stage("xff"));
+    assert_eq!(r.bash("true").0, 0);
+    let out = r.bash(&format!("rm -f .gitignore && {}", stage("xfe")));
+    r.stops_over_b(out, "another name shown alike");
+}
+
+/// A branch's name is compared as it is, to its last character.
+#[test]
+fn a_switch_to_a_branch_named_almost_alike_still_stops() {
+    let r = Run::new("alike-branch");
+    let other = "topic\u{a0}";
+    git(&r.tree, &["branch", other]);
+    git(&r.tree, &["switch", "-q", "-c", "topic"]);
+    r.put("build/b.o", "b\n");
+    let out = r.overlapped(&format!("git switch -q '{other}'"), "rm -f .gitignore");
+    r.stops_over_b(out, "a branch named almost alike");
+}
+
+/// Files a git-only step shows by taking a committed ignore file away are read, as before: one
+/// that cannot be opened stops the run.
+#[test]
+fn an_unreadable_file_a_switch_of_branch_shows_still_stops() {
+    let r = Run::bare("switch-shows");
+    git(&r.tree, &["branch", "without"]);
+    r.put(".gitignore", "/build/\n");
+    git(&r.tree, &["add", "-A"]);
+    r.commit();
+    r.put("build/closed.o", "c\n");
+    let mode = std::fs::Permissions::from_mode(0o000);
+    std::fs::set_permissions(r.tree.join("build/closed.o"), mode).unwrap();
+    assert_eq!(r.bash("true").0, 0);
+    let (code, err) = r.bash("git switch -q without");
+    assert_eq!(code, 2, "{err:.400}");
+    assert_eq!(r.stopped().len(), 1);
+}
+
 /// The same of a file a Write made before the ignore file hid it, replaced by the call.
 #[test]
 fn a_written_file_replaced_and_staged_in_the_call_still_stops() {
