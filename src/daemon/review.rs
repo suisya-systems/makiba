@@ -1167,25 +1167,27 @@ pub fn snapshot(
 
 /// Issue 2783: the note as the reader finds it: `mark` at the end of its first line of prose or
 /// heading, so that every line keeps its number, and again on a line of its own after its last, so
-/// that an output cut at one end or in its middle still holds one of the two. A line whose form
-/// says something (`Files:`, `- <path>`, `Pending writers: none`, a table, a code block) is left as
-/// it is, and a list at the end is closed by a blank line before the mark.
+/// that an output cut at one end or in its middle still holds one of the two. Blank lines and lines
+/// whose form says something (`Files:`, `- <path>`, `Pending writers: none`) are left as they are
+/// and passed over; when the first other line is no prose (a code block, a table, a comment), the
+/// note is not read further for a place, and only the last mark is there. A list at the end is
+/// closed by a blank line before that mark.
 fn marked(note: &str, mark: &str) -> String {
     let mark = format!("<!-- makibad's mark of this round: {mark} -->");
     let mut out = String::new();
-    let (mut placed, mut in_code, mut last) = (false, false, "");
+    let (mut looking, mut last) = (true, "");
     for whole in note.split_inclusive('\n') {
         let line = whole.trim_end_matches(['\n', '\r']);
-        let fence = line.starts_with("```") || line.starts_with("~~~");
-        in_code ^= fence;
-        let prose = !in_code
-            && line.starts_with(|c: char| c == '#' || c.is_alphanumeric())
-            && !line.trim_end().ends_with(':')
-            && line.trim() != super::design_approval::NO_PENDING_WRITER;
+        let passed_over = line.trim().is_empty()
+            || line.starts_with("- ")
+            || line.trim_end().ends_with(':')
+            || line.trim() == super::design_approval::NO_PENDING_WRITER;
         out.push_str(line);
-        if prose && !placed {
-            out.push_str(&format!(" {mark}"));
-            placed = true;
+        if looking && !passed_over {
+            looking = false;
+            if line.starts_with(|c: char| c == '#' || c.is_alphanumeric()) && !line.contains('|') {
+                out.push_str(&format!(" {mark}"));
+            }
         }
         out.push_str(&whole[line.len()..]);
         last = line;
@@ -1865,9 +1867,10 @@ impl Targets {
     }
 
     /// Issue 2783: does the text of `command` hold the name of one of the files, as a whole path
-    /// from the tree (also written `./<name>` or in full), not as a part of another name?
+    /// from the tree (also written `./<name>` or in full), not as a part of another name? What may
+    /// stand beside it is a blank, a quote or a sign of the shell's between words.
     fn in_text(&self, command: &str) -> bool {
-        let part = |c: char| c.is_alphanumeric() || "_-./".contains(c);
+        let part = |c: char| !c.is_whitespace() && !"'\"`;|&()<>=".contains(c);
         let tree = format!("{}/", self.tree.display());
         self.files
             .iter()
@@ -5151,15 +5154,24 @@ mod tests {
     #[test]
     fn the_mark_leaves_the_declarations_of_a_note_as_they_are() {
         use super::super::design_approval::{NO_PENDING_WRITER, files_of};
+        const NONE: usize = usize::MAX;
         let files = "Files:\n- src/a.rs\n- tests/b.rs";
         for (note, at) in [
             (format!("{files}\n\nThe reason.\n"), 4),
             (format!("{NO_PENDING_WRITER}\n\n# Design\n\n{files}\n"), 2),
             (format!("# Design\r\n\r\nText\r\n\r\n{files}"), 0),
+            // No line of these is the place: a code block (indented, or with a shorter fence in
+            // it), a table, a comment.
+            (format!("  ```sh\nrun it\n  ```\n\n{files}\n"), NONE),
             (
-                format!("```sh\nrun it\n```\n| a | b |\nThe reason.\n\n{files}\n"),
-                4,
+                format!("````\n```\nrun it\n```\nand it\n````\n\n{files}\n"),
+                NONE,
             ),
+            (format!("~~~\nrun it\n~~~\n\n{files}\n"), NONE),
+            (format!("    run it\nand it\n\n{files}\n"), NONE),
+            (format!("| a | b |\nThe reason.\n\n{files}\n"), NONE),
+            (format!("a | b\n--- | ---\n1 | 2\n\n{files}\n"), NONE),
+            (format!("<!--\nhidden\n-->\n\n{files}\n"), NONE),
         ] {
             let found = marked(&note, "0f0f");
             let (own, lines): (Vec<&str>, Vec<&str>) =
@@ -5203,6 +5215,10 @@ mod tests {
             "cat x/a",
             "cat a.rs",
             "cat b.rs",
+            "cat a+backup",
+            "cat old@a",
+            "cat a~",
+            "git show HEAD:a",
         ] {
             assert!(!t.in_text(no), "{no}");
         }
