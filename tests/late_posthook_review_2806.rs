@@ -200,3 +200,31 @@ fn a_stale_call_whose_file_a_patch_took_is_told() {
         assert_eq!(r.read(), "added\n", "{tool}");
     }
 }
+
+/// A patch that took a file from a stale Update, which writes after it: the bytes there start from
+/// a source the later patch does not know, so it certifies nothing and is told, whichever ends
+/// first.
+#[test]
+fn a_patch_never_certifies_what_a_stale_update_wrote_after_it() {
+    let patch =
+        |lines: &str| json!({"command": format!("*** Begin Patch\n{lines}\n*** End Patch")});
+    let update = patch("*** Update File: a.txt\n@@\n+more");
+    let add = patch("*** Add File: a.txt\n+added");
+    for ended_first in [false, true] {
+        let r = Run::new();
+        // Bytes no file tool wrote, there before the run's first call.
+        r.put("stray\n");
+        r.pre("apply_patch", &update, "toolu_stale");
+        r.age();
+        r.pre("apply_patch", &add, "toolu_later");
+        r.put("added\n");
+        r.put("stray\nmore\n");
+        if ended_first {
+            r.post("apply_patch", &update, "toolu_stale");
+        }
+        let (code, err) = r.post("apply_patch", &add, "toolu_later");
+        assert!(certified(&r.dir).is_empty(), "ended first {ended_first}");
+        assert!(code == 2 && err.contains(AGAIN), "{code} {err}");
+        assert_eq!(r.read(), "stray\nmore\n", "ended first {ended_first}");
+    }
+}
