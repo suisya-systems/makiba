@@ -374,6 +374,11 @@ fn newest_days(mut days: Vec<Value>, room: usize) -> Vec<Value> {
     days.split_off(days.len() - fit.max(1).min(days.len()))
 }
 
+/// The repository of a landed pull request, as compared: the case of its name says nothing.
+fn repo_of(p: &Value) -> String {
+    p["repo"].as_str().unwrap_or("").to_lowercase()
+}
+
 /// Of the `prs` of all of `clauses`, keeps those whose task has its entry or has no recorded
 /// call (not in `left`), and of those the newest landed within `PRS_BYTES`; each clause says how
 /// many it has and how many are left out.
@@ -381,7 +386,7 @@ fn cut_prs(clauses: &mut [Value], u: &Value, left: &HashSet<&str>, w: &Words) {
     let key = |p: &Value| {
         (
             id_of(p).to_string(),
-            p["repo"].as_str().unwrap_or("").to_string(),
+            repo_of(p),
             p["pr"].as_i64().unwrap_or(0),
         )
     };
@@ -408,7 +413,7 @@ fn cut_prs(clauses: &mut [Value], u: &Value, left: &HashSet<&str>, w: &Words) {
         (
             clause,
             clause.and(u["task_projects"][task].as_str().map(str::to_string)),
-            p["repo"].as_str().unwrap_or("").to_string(),
+            repo_of(p),
             p["pr"].as_i64().unwrap_or(0),
         )
     };
@@ -542,7 +547,7 @@ fn clauses(u: &Value, w: &Words) -> Vec<Value> {
     let mut seen = HashSet::new();
     for p in u["landed"].as_array().into_iter().flatten() {
         let i = group(&mut groups, key_of(p["task_id"].as_str().unwrap_or("")));
-        if seen.insert((i, p["repo"].as_str(), p["pr"].as_i64())) {
+        if seen.insert((i, repo_of(p), p["pr"].as_i64())) {
             groups[i].3.push(p.clone());
         }
     }
@@ -660,6 +665,19 @@ mod tests {
         let prs = c[0]["prs"].as_array().unwrap();
         assert!(prs.iter().all(|p| p["pr"] != json!(1)), "{:?}", prs[0]);
         assert_eq!(prs.last(), Some(&pr("c", 4999)));
+    }
+
+    #[test]
+    fn a_repository_named_in_another_case_is_the_same_pull_request() {
+        let pr = |t: &str, repo: &str| json!({"task_id": t, "repo": repo, "pr": 5});
+        let u = json!({"prices": null, "tasks": [task("a"), task("b")],
+            "task_clauses": {"a": 1, "b": 1}, "task_projects": {"a": "loom", "b": "loom"},
+            "landed": [pr("a", "Org/Loom"), pr("b", "org/loom")]});
+        let w = Words::new("en");
+        let mut c = clauses(&u, &w);
+        cut_prs(&mut c, &u, &HashSet::from(["a"]), &w);
+        assert_eq!(c[0]["prs"], json!([pr("b", "org/loom")]), "{c:?}");
+        assert_eq!(c[0]["prs_total"], json!(1));
     }
 
     #[test]
