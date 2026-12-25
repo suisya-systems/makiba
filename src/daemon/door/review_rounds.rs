@@ -139,7 +139,9 @@ impl Lost {
 /// Its life: the start is committed before the reader runs, so nothing need be written when the
 /// answer is lost, and a round a stop of makibad cut off reads the same. A recorded answer is a
 /// `review` row and never an end alone: the row names its start, or, of a makibad older than that,
-/// has the round and head of a start whose own end holds the row's verdict.
+/// has the round and head of a start whose own end holds the row's verdict. Uncounted rounds share
+/// all three, so such a row is only that of the newest start before it: a task's rounds run one
+/// after the other, and the row is written at the round's end.
 pub(crate) fn lost_round(
     c: &rusqlite::Connection,
     task: &str,
@@ -148,7 +150,7 @@ pub(crate) fn lost_round(
     let mut starts = c.prepare(
         "SELECT id, coalesce(json_extract(payload_json, '$.round'), 0),
                 coalesce(json_extract(payload_json, '$.head'), ''),
-                coalesce(json_extract(payload_json, '$.ended_recorded'), 0) = 1
+                coalesce(json_extract(payload_json, '$.ended_recorded'), 0) = 1, occurred_at
            FROM events WHERE kind = 'codex_round_started'
             AND json_extract(payload_json, '$.task') = ?1
             AND coalesce(json_extract(payload_json, '$.mode'), 'diff') = 'diff'
@@ -162,6 +164,7 @@ pub(crate) fn lost_round(
                  OR (json_extract(a.result_json, '$.result.started') IS NULL
                      AND json_extract(a.result_json, '$.result.round') = ?3
                      AND json_extract(a.result_json, '$.result.head') = ?4
+                     AND a.received_at >= ?5 AND (?6 IS NULL OR a.received_at < ?6)
                      AND EXISTS (SELECT 1 FROM events e WHERE e.kind = 'codex_round_ended'
                            AND json_extract(e.payload_json, '$.started') = ?2
                            AND coalesce(json_extract(e.payload_json, '$.cause'), '')
@@ -173,13 +176,17 @@ pub(crate) fn lost_round(
     )?;
     let worker = crate::spec::worker_agent_id(task);
     let mut rows = starts.query([task])?;
+    // When the round after this one started.
+    let mut next: Option<String> = None;
     while let Some(s) = rows.next()? {
         let (start, round, head): (i64, i64, String) = (s.get(0)?, s.get(1)?, s.get(2)?);
+        let at: String = s.get(4)?;
+        let until = next.replace(at.clone());
         if running == Some(start) {
             continue;
         }
         let verdict: Option<Option<String>> = answer
-            .query_row(params![worker, start, round, head], |r| r.get(0))
+            .query_row(params![worker, start, round, head, at, until], |r| r.get(0))
             .optional()?;
         match verdict {
             Some(Some(v)) if v == "passed" => return Ok(None),
@@ -2338,6 +2345,66 @@ impl Door {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 2829: an answer of an older makibad, which names no start, is that of one round alone,
+    /// though uncounted rounds share their number, head and verdict: it hides neither the loss of
+    /// a later one nor that of an earlier one.
+    #[test]
+    fn an_answer_that_names_no_start_answers_one_round() {
+        let ledger = |answered: &[bool]| {
+            let c = rusqlite::Connection::open_in_memory().unwrap();
+            c.execute_batch(
+                "CREATE TABLE events (id INTEGER PRIMARY KEY, kind TEXT, occurred_at TEXT,
+                                      payload_json TEXT);
+                 CREATE TABLE commands (id INTEGER PRIMARY KEY, received_at TEXT, actor TEXT,
+                                        verb TEXT, status TEXT, result_json TEXT);",
+            )
+            .unwrap();
+            let event = |kind: &str, at: &str, p: Value| {
+                c.execute(
+                    "INSERT INTO events (kind, occurred_at, payload_json) VALUES (?1, ?2, ?3)",
+                    params![kind, at, p.to_string()],
+                )
+                .unwrap();
+                c.last_insert_rowid()
+            };
+            let mut starts = Vec::new();
+            for (n, answered) in answered.iter().enumerate() {
+                let at = |s: u8| format!("2026-01-01T00:0{n}:0{s}.000Z");
+                let start = event(
+                    "codex_round_started",
+                    &at(0),
+                    json!({"task": "t", "mode": "diff", "round": 1, "head": "h",
+                           "ended_recorded": true}),
+                );
+                event(
+                    "codex_round_ended",
+                    &at(5),
+                    json!({"task": "t", "mode": "diff", "round": 1, "head": "h",
+                           "started": start, "verdict": "unavailable", "counted": false}),
+                );
+                if *answered {
+                    let r = json!({"result": {"kind": "diff", "round": 1, "head": "h",
+                                              "verdict": "unavailable"}});
+                    c.execute(
+                        "INSERT INTO commands (received_at, actor, verb, status, result_json)
+                         VALUES (?1, ?2, 'review', 'done', ?3)",
+                        params![at(5), crate::spec::worker_agent_id("t"), r.to_string()],
+                    )
+                    .unwrap();
+                }
+                starts.push(start);
+            }
+            let lost = lost_round(&c, "t", None).unwrap().map(|l| l.start);
+            (starts, lost)
+        };
+        let (_, lost) = ledger(&[true, true]);
+        assert_eq!(lost, None);
+        let (starts, lost) = ledger(&[true, false]);
+        assert_eq!(lost, Some(starts[1]));
+        let (starts, lost) = ledger(&[false, true]);
+        assert_eq!(lost, Some(starts[0]));
+    }
 
     /// Issue 2814: what one round asks is bounded by the bytes the prompt holds, the name, the line
     /// end and a written-out NUL included; a finding that does not fit is passed over.
