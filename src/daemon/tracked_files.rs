@@ -755,6 +755,7 @@ pub fn push_check(
     // Each refused blob once, as a file and as a link: the first commit and path that hold it.
     let mut seen = BTreeSet::new();
     let mut bad: Vec<Refused> = Vec::new();
+    let mut bad_links: Vec<String> = Vec::new();
     for c in commits.lines().filter(|c| !c.is_empty()) {
         for (mode, b, p) in blobs(repo, c)? {
             let refused = match mode.as_str() {
@@ -772,6 +773,9 @@ pub fn push_check(
                 _ => false,
             };
             if refused {
+                if mode == LINK {
+                    bad_links.push(p.clone());
+                }
                 let size = String::from_utf8_lossy(&git(repo, &["cat-file", "-s", &b])?)
                     .trim()
                     .parse()
@@ -805,6 +809,21 @@ pub fn push_check(
         })
         .collect::<Vec<_>>()
         .join(", ");
+    let links_said = if bad_links.is_empty() {
+        String::new()
+    } else {
+        let shown: Vec<&str> = bad_links.iter().take(20).map(String::as_str).collect();
+        let rest = match bad_links.len() - shown.len() {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        format!(
+            ". Symbolic links among them: {}{rest}; no trusted commit held them as links, and \
+             writing the bytes with the Write tool does not clear a link: leave it out of the \
+             rebuilt commits, or report blocked for the person's yes",
+            shown.join(", ")
+        )
+    };
     let back = if pushed {
         format!("the last pushed commit (origin/{branch})")
     } else {
@@ -821,7 +840,7 @@ pub fn push_check(
              blocked naming these files, and the secretary puts them to the person with admit. \
              Anything else: rebuild the unpushed commits so that none holds it: for example `git \
              reset --soft` to {back}, write each named file you keep with the Write tool (or \
-             remove it), commit again, and push again"
+             remove it), commit again, and push again{links_said}"
         ),
         files: bad,
     })

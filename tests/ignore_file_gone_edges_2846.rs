@@ -1,11 +1,13 @@
-//! Issue 2846, beside tests/ignore_file_gone_2846.rs: what the review of the change found. A file
-//! shown by the loss of an ignore file, staged and then removed from the worktree in the same
-//! call, still stops the run; an ignore file shown under the folder stops nothing, whether or not
-//! it can be read, nor does its own loss later.
+//! Issue 2846, beside tests/ignore_file_gone_2846.rs: what the review of the change found. The
+//! files shown by the loss of an ignore file are left only when the calls added nothing to git;
+//! with anything new in the index or a branch, by whatever way, the run stops as it did before. An
+//! ignore file shown under the folder stops nothing, whether or not it can be read, nor does its
+//! own loss later. The push says what clears a symbolic link it refuses.
 //!
 //! The harness is a cut of that test's: the built hook driven around a Bash line this test runs.
 
 use makiba::daemon::run_repo;
+use makiba::daemon::tracked_files::{Ledger, push_refusal};
 use makiba::hooks::tracked_files::stops;
 use serde_json::{Value, json};
 use std::io::Write as _;
@@ -14,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-fn git(dir: &Path, args: &[&str]) {
+fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -29,7 +31,11 @@ fn git(dir: &Path, args: &[&str]) {
         "git {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
+
+/// A commit in a Bash line, which has no name of its own to commit by.
+const COMMIT: &str = "git -c user.name=t -c user.email=t@e commit -q --no-verify -m x";
 
 struct Run {
     root: tempfile::TempDir,
@@ -42,6 +48,13 @@ struct Run {
 impl Run {
     /// A run whose Write made the uncommitted `.gitignore` that hides `build/`.
     fn new(task: &str) -> Run {
+        let r = Run::bare(task);
+        r.write(".gitignore", "/build/\n");
+        r
+    }
+
+    /// A run with no call yet.
+    fn bare(task: &str) -> Run {
         let root = tempfile::tempdir().unwrap();
         let top = std::fs::canonicalize(root.path()).unwrap();
         let repo = top.join("repo");
@@ -60,17 +73,19 @@ impl Run {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::write(gitdir.join("info/exclude"), "/.makiba-keep/\n").unwrap();
-        let r = Run {
+        Run {
             root,
             gitdir,
             tree,
             dir,
             ids: AtomicU64::new(0),
-        };
-        let input = json!({"file_path": r.tree.join(".gitignore"), "content": "/build/\n"});
-        let (code, err) = r.call("Write", &input, || r.put(".gitignore", "/build/\n"));
+        }
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let input = json!({"file_path": self.tree.join(rel), "content": content});
+        let (code, err) = self.call("Write", &input, || self.put(rel, content));
         assert_eq!(code, 0, "{err}");
-        r
     }
 
     fn put(&self, rel: &str, content: &str) {
@@ -121,20 +136,71 @@ impl Run {
         self.hook("PostToolUse", tool, input, &id)
     }
 
+    /// `command` run in the worktree, outside the hook.
+    fn sh(&self, command: &str) {
+        let status = Command::new("bash")
+            .args(["-c", command])
+            .current_dir(&self.tree)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{command} failed");
+    }
+
     fn bash(&self, command: &str) -> (i32, String) {
-        self.call("Bash", &json!({"command": command}), || {
-            let status = Command::new("bash")
-                .args(["-c", command])
-                .current_dir(&self.tree)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .unwrap();
-            assert!(status.success(), "{command} failed");
-        })
+        self.call("Bash", &json!({"command": command}), || self.sh(command))
+    }
+
+    /// Two Bash calls at once: `outer` starts first and ends last, and its command runs once
+    /// `inner`'s has. The answer after the last one, which judges both.
+    fn overlapped(&self, outer: &str, inner: &str) -> (i32, String) {
+        let input = |command: &str| json!({"command": command});
+        for (id, command) in [("outer", outer), ("inner", inner)] {
+            let (code, err) = self.hook("PreToolUse", "Bash", &input(command), id);
+            assert_eq!(code, 0, "the pre-hook of {command}: {err:.400}");
+        }
+        self.sh(inner);
+        self.sh(outer);
+        let (code, err) = self.hook("PostToolUse", "Bash", &input(inner), "inner");
+        assert_eq!(code, 0, "the first to end: {err:.400}");
+        self.hook("PostToolUse", "Bash", &input(outer), "outer")
+    }
+
+    /// What is in the index committed by the test, outside every call.
+    fn commit(&self) {
+        git(&self.tree, &["commit", "-q", "--no-verify", "-m", "x"]);
+    }
+
+    /// What the push says of `rev` once no stop stands: the content check alone.
+    fn refusal(&self, rev: &str) -> String {
+        let stops = self.dir.join("stops");
+        if stops.exists() {
+            std::fs::remove_dir_all(stops).unwrap();
+        }
+        let task = self.dir.file_name().unwrap().to_str().unwrap();
+        push_refusal(
+            &self.root.path().join("git-hooks"),
+            &self.gitdir,
+            task,
+            &format!("makiba/{task}"),
+            &git(&self.root.path().join("repo"), &["rev-parse", "main"]),
+            &git(&self.tree, &["rev-parse", rev]),
+            &Ledger::default(),
+        )
+        .unwrap()
+        .expect("the push refuses it")
+    }
+
+    /// The call stopped the run over `build/b.o`, the file no call staged or committed.
+    fn stops_over_b(&self, (code, err): (i32, String), what: &str) {
+        assert_eq!(code, 2, "{what}: {err:.400}");
+        let causes = self.stopped();
+        assert_eq!(causes.len(), 1, "{what}: {causes:?}");
+        assert!(causes[0].contains("build/b.o"), "{what}: {causes:?}");
     }
 
     /// The causes of the stops that stand.
@@ -146,40 +212,89 @@ impl Run {
     }
 }
 
-/// The index still holds the file, with or without another shown beside it.
+/// What only leaves the index adds nothing to git: the files shown are left.
+#[test]
+fn an_ignore_file_taken_out_of_the_index_with_its_loss_stops_nothing() {
+    let r = Run::new("unstaged");
+    r.put("build/b.o", "b\n");
+    assert_eq!(r.bash("git add .gitignore").0, 0);
+    let (code, err) = r.overlapped("git reset -q -- .gitignore", "rm -f .gitignore");
+    assert_eq!(code, 0, "{err:.400}");
+    assert_eq!(r.bash("true").0, 0);
+    assert_eq!(r.stopped(), Vec::<String>::new());
+    assert!(r.tree.join("build/b.o").exists());
+}
+
+/// The index holds a shown file, though the worktree no longer does.
 #[test]
 fn a_shown_file_staged_and_then_removed_still_stops() {
-    for (task, beside) in [("alone", false), ("beside", true)] {
-        let r = Run::new(task);
-        r.put("build/a.o", "a\n");
-        if beside {
-            r.put("build/b.o", "b\n");
-        }
-        let (code, err) = r.bash("rm -f .gitignore && git add build/a.o && rm -f build/a.o");
-        assert_eq!(code, 2, "{task}: {err:.400}");
-        let causes = r.stopped();
-        assert_eq!(causes.len(), 1, "{task}: {causes:?}");
-        assert!(causes[0].contains("build/a.o"), "{task}: {causes:?}");
-        assert!(!causes[0].contains("build/b.o"), "{task}: {causes:?}");
-    }
+    let r = Run::new("staged");
+    r.put("build/a.o", "a\n");
+    r.put("build/b.o", "b\n");
+    let out = r.bash("rm -f .gitignore && git add build/a.o && rm -f build/a.o");
+    r.stops_over_b(out, "staged, then removed");
+}
+
+/// The same of a file a Write made before the ignore file hid it, replaced by the call.
+#[test]
+fn a_written_file_replaced_and_staged_in_the_call_still_stops() {
+    let r = Run::bare("written");
+    r.write("build/w.o", "w\n");
+    r.write(".gitignore", "/build/\n");
+    r.put("build/b.o", "b\n");
+    let out = r
+        .bash("rm -f .gitignore && echo other > build/w.o && git add build/w.o && rm -f build/w.o");
+    r.stops_over_b(out, "a written file");
+    r.commit();
+    let why = r.refusal("HEAD");
+    assert!(why.contains("build/w.o in commit"), "{why}");
+}
+
+/// A git-only call beside the one that stages the file vouches for nothing it did not do.
+#[test]
+fn a_shown_file_staged_beside_a_git_only_call_still_stops() {
+    let r = Run::new("beside-git");
+    r.put("build/a.o", "a\n");
+    r.put("build/b.o", "b\n");
+    let out = r.overlapped(
+        "git checkout -- a.txt",
+        "rm -f .gitignore && git add build/a.o",
+    );
+    r.stops_over_b(out, "beside git checkout");
+    r.commit();
+    let why = r.refusal("HEAD");
+    assert!(why.contains("build/a.o in commit"), "{why}");
 }
 
 /// A shown file the call committed is in the branch, also when neither the index, the worktree nor
-/// HEAD's tree names it any more; the file shown beside it stops the run, as it did before.
+/// HEAD's tree names it any more.
 #[test]
 fn a_shown_file_committed_in_the_call_still_stops() {
-    let commit = "git -c user.name=t -c user.email=t@e commit -q --no-verify -m x";
-    let first = format!("rm -f .gitignore && git add build/a.o && {commit}");
+    let first = format!("rm -f .gitignore && git add build/a.o && {COMMIT}");
     let removed = format!("{first} && git rm -q build/a.o");
-    let twice = format!("{removed} && {commit}");
+    let twice = format!("{removed} && {COMMIT}");
     for (task, line) in [("committed", first), ("removed", removed), ("twice", twice)] {
         let r = Run::new(task);
         r.put("build/a.o", "a\n");
         r.put("build/b.o", "b\n");
-        let (code, err) = r.bash(&line);
-        assert_eq!(code, 2, "{task}: {err:.400}");
-        assert_eq!(r.stopped().len(), 1, "{task}");
+        r.stops_over_b(r.bash(&line), task);
     }
+}
+
+/// The run's branch holds the file while HEAD is on another branch, at the commit it was at.
+#[test]
+fn a_shown_file_committed_before_a_switch_of_branch_still_stops() {
+    let r = Run::new("switched");
+    git(&r.tree, &["branch", "other"]);
+    r.put("build/a.o", "a\n");
+    r.put("build/b.o", "b\n");
+    let out = r.overlapped(
+        "git switch -q other",
+        &format!("rm -f .gitignore && git add build/a.o && {COMMIT}"),
+    );
+    r.stops_over_b(out, "HEAD back at its commit");
+    let why = r.refusal("refs/heads/makiba/switched");
+    assert!(why.contains("build/a.o in commit"), "{why}");
 }
 
 /// A nested repository the call staged is a gitlink, which is no new file; the file shown beside
@@ -193,9 +308,27 @@ fn a_nested_repository_staged_in_the_call_still_stops() {
     git(&nested, &["init", "-q", "-b", "main"]);
     git(&nested, &["add", "-A"]);
     git(&nested, &["commit", "-q", "-m", "first"]);
-    let (code, err) = r.bash("rm -f .gitignore && git add build/repo");
-    assert_eq!(code, 2, "{err:.400}");
-    assert_eq!(r.stopped().len(), 1);
+    let out = r.bash("rm -f .gitignore && git add build/repo");
+    r.stops_over_b(out, "a gitlink");
+}
+
+/// The way out for a file, to write it again with Write, clears no link: the refusal says so, and
+/// says nothing of links when it refuses none.
+#[test]
+fn the_push_says_what_clears_a_link() {
+    let r = Run::bare("link");
+    let refusal = || {
+        git(&r.tree, &["add", "-A"]);
+        r.commit();
+        r.refusal("HEAD")
+    };
+    r.put("made.txt", "m\n");
+    let why = refusal();
+    assert!(!why.contains("Symbolic links"), "{why}");
+    std::os::unix::fs::symlink("/etc/hosts", r.tree.join("l")).unwrap();
+    let why = refusal();
+    assert!(why.contains("Symbolic links among them: l;"), "{why}");
+    assert!(why.contains("does not clear a link"), "{why}");
 }
 
 /// An ignore file under the folder comes to hide a folder of its own once it is shown.

@@ -62,8 +62,9 @@
 //! what that file was (`IgnoreFiles`). A new path under such a folder, shown because that file, one
 //! HEAD does not hold, was taken away or changed, is left as it is and not read: it gets no
 //! certificate, and the push refuses it. Only an ignore file among them is read, for what it was
-//! when its own loss is judged later. One in the index or in HEAD's tree, a nested repository, a
-//! folder another source hid, and a batch that moved HEAD still stop the run.
+//! when its own loss is judged later. This holds only for a batch that added nothing to git
+//! (`added_nothing`); any other is judged as before. One in HEAD's tree, a nested repository and a
+//! folder another source hid still stop the run too.
 //!
 //! Choices of the build, inside the approved design: a forbidden path stops the run when its own
 //! index or HEAD-tree entry changed during the batch (the change may have been staged or
@@ -915,6 +916,25 @@ fn read_head(p: &Places) -> Result<Option<String>, String> {
     }
 }
 
+/// Issue 2846: a line for the branch HEAD is on and one for each local branch and its commit;
+/// `None` when git cannot tell.
+fn read_branches(p: &Places) -> Option<BTreeSet<String>> {
+    let on = match git(p, &["symbolic-ref", "-q", "HEAD"], None, false).ok()? {
+        (0, out) => String::from_utf8(out).ok()?,
+        (1, _) => "no branch".to_string(),
+        _ => return None,
+    };
+    let args = [
+        "for-each-ref",
+        "--format=%(objectname) %(refname)",
+        "refs/heads",
+    ];
+    let all = String::from_utf8(git_ok(p, &args).ok()?).ok()?;
+    let mut lines: BTreeSet<String> = all.lines().map(str::to_string).collect();
+    lines.insert(format!("HEAD {}", on.trim()));
+    Some(lines)
+}
+
 /// path -> (mode, blob) of every blob of `commit`'s tree.
 fn tree_of(p: &Places, commit: &str) -> Result<BTreeMap<String, (String, String)>, String> {
     let out = git_ok(p, &["ls-tree", "-r", "-z", "--full-tree", commit])?;
@@ -1241,6 +1261,8 @@ struct State {
     /// Issue 2846: whose rules hid the folders of `ignored`; `None` in a state an older binary
     /// saved, or when HEAD's tree could not be read.
     ignore_files: Option<IgnoreFiles>,
+    /// Issue 2846: `read_branches` at this state; `None` as `ignore_files`.
+    branches: Option<BTreeSet<String>>,
     /// Issue 2364: the names of `others` that are not UTF-8, as shown there; not saved.
     odd: BTreeSet<String>,
 }
@@ -1289,6 +1311,7 @@ impl State {
             others: strings(&v["others"]),
             ignored: strings(&v["ignored"]),
             ignore_files: IgnoreFiles::from_json(&v["ignore_files"]),
+            branches: strings(&v["branches"]),
             odd: BTreeSet::new(),
         }))
     }
@@ -1309,6 +1332,7 @@ impl State {
             "keep_missing": self.keep_missing, "added": self.added, "others": self.others,
             "ignored": self.ignored,
             "ignore_files": self.ignore_files.as_ref().map(IgnoreFiles::json),
+            "branches": self.branches,
         });
         let part = dir.join(format!("{STATE}.part"));
         std::fs::write(&part, v.to_string()).map_err(|e| format!("{}: {e}", part.display()))?;
@@ -1361,6 +1385,7 @@ impl State {
             others: Some(others),
             ignored: Some(ignored),
             ignore_files,
+            branches: read_branches(p),
             odd,
         })
     }
@@ -3237,20 +3262,12 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     // the loss of an ignore file no commit holds showed it: then it is left, unjudged and with no
     // certificate, so that the push still refuses it.
     let any_writer = bash_recs.iter().any(|r| !r.b("git_only"));
-    // Never once HEAD moved in the batch: a commit made in it may hold a shown file that neither
-    // HEAD's tree nor the index names any more. Nor for a folder with a gitlink the batch staged,
-    // which `new_paths` leaves out. Both are judged as before Issue 2846.
-    let mut lost = match &e.ignore_files {
-        Some(files) if c.head == e.head => files.lost(&root),
+    // Only in a batch that added nothing to git: any other may have brought a shown file into the
+    // index or a branch by a way this check does not list, and is judged as before Issue 2846.
+    let lost = match &e.ignore_files {
+        Some(files) if added_nothing(e, &c) => files.lost(&root),
         _ => BTreeSet::new(),
     };
-    lost.retain(|folder| {
-        !c.index.iter().any(|(rel, now)| {
-            rel.starts_with(folder.as_str())
-                && now.iter().any(|(mode, ..)| mode == "160000")
-                && e.index.get(rel) != Some(now)
-        })
-    });
     // The paths a kept patch of a git-only step names.
     let patched: BTreeSet<String> = git_recs
         .iter()
@@ -3319,10 +3336,7 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             Some(i) => i.clone(),
             None => probe(&root, &rel, None)?.0,
         };
-        // Issue 2846: one staged and then removed from the worktree is still in the index. The files
-        // shown beside it stop nothing, so it is judged here.
-        let staged_shown = held && ignored_folder.as_ref().is_some_and(|f| lost.contains(f));
-        if cf.kind == Kind::Absent && !staged_shown {
+        if cf.kind == Kind::Absent {
             continue;
         }
         let mut accepted = false;
@@ -3500,6 +3514,23 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         }
     }
     Err(Fail::Refuse(refusal(&matched, why)))
+}
+
+/// Issue 2846: whether nothing came into git between `e` and `c`: no index entry that `e` did not
+/// hold, HEAD on the same branch and commit, and no local branch added or moved. What left the
+/// index, or a branch deleted, adds nothing. Not when either state does not tell its branches.
+fn added_nothing(e: &State, c: &State) -> bool {
+    let branches = match (&e.branches, &c.branches) {
+        (Some(before), Some(now)) => now.is_subset(before),
+        _ => false,
+    };
+    branches
+        && c.head == e.head
+        && c.index.iter().all(|(rel, now)| {
+            let before = e.index.get(rel);
+            now.iter()
+                .all(|entry| before.is_some_and(|b| b.contains(entry)))
+        })
 }
 
 /// Issue 2364: the paths new since E, by the untracked files git lists and the index, that no
