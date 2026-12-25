@@ -27,6 +27,11 @@ pub const LINE: &str = "admit";
 /// The most files one entry puts to the person.
 pub const MAX_FILES: usize = 200;
 
+/// Issue 2846: whether a file of the list is a symbolic link (`tracked_files::refused_json`).
+fn is_link(file: &Value) -> bool {
+    file["link"] == true
+}
+
 /// One line of the card per file, and the secretary's reason last (`PendingContext::own`).
 pub fn shown(files: &[Value], reason: &str) -> Vec<String> {
     let short = |v: &Value| {
@@ -37,8 +42,9 @@ pub fn shown(files: &[Value], reason: &str) -> Vec<String> {
         .iter()
         .map(|f| {
             format!(
-                "{}: {} bytes, blob {}, commit {}",
+                "{}: {}{} bytes, blob {}, commit {}",
                 f["path"].as_str().unwrap_or_default(),
+                if is_link(f) { "symbolic link, " } else { "" },
                 f["size"].as_u64().unwrap_or_default(),
                 short(&f["blob"]),
                 short(&f["commit"]),
@@ -122,11 +128,18 @@ pub fn ask(
         )));
     }
     let n = files.len();
+    let (some, what) = match files.iter().filter(|f| is_link(f)).count() {
+        0 => (String::new(), ""),
+        k => (
+            format!(" ({k} of them symbolic links)"),
+            " A line that says \"symbolic link\" is a link and not a file: its bytes are the path it points to.",
+        ),
+    };
     let question = format!(
-        "Should the push send {n} files of task {task} that no file tool wrote (refusal {refusal})? The secretary says: {reason}"
+        "Should the push send {n} files{some} of task {task} that no file tool wrote (refusal {refusal})? The secretary says: {reason}"
     );
     let background = format!(
-        "makibad's push of task {task} refused these files, because no file tool of the run wrote them (an image, a build output). Each is named by its git blob id: your yes lets exactly these bytes leave with the task's pushes, at any path; a changed byte is refused again.\n{}",
+        "makibad's push of task {task} refused these files, because no file tool of the run wrote them (an image, a build output). Each is named by its git blob id: your yes lets exactly these bytes leave with the task's pushes, at any path; a changed byte is refused again.{what}\n{}",
         shown(&files, reason).join("\n")
     );
     let if_yes = format!(

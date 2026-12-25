@@ -446,10 +446,33 @@ pub struct Refused {
 }
 
 impl Refused {
-    /// As `push_content_refused` and `files_admitted` keep it.
-    pub fn json(&self) -> Value {
+    fn json(&self) -> Value {
         json!({"path": self.path, "blob": self.blob, "size": self.size, "commit": self.commit})
     }
+}
+
+/// `files` as `push_content_refused` and `files_admitted` keep them. Issue 2846: a symbolic link
+/// has `link` true too, so that the person is asked about a link and not about a file.
+pub fn refused_json(repo: &Path, files: &[Refused]) -> std::result::Result<Vec<Value>, String> {
+    let commits: BTreeSet<&str> = files.iter().map(|f| f.commit.as_str()).collect();
+    let mut links = BTreeSet::new();
+    for c in commits {
+        for (mode, blob, path) in blobs(repo, c)? {
+            if mode == LINK {
+                links.insert((c, blob, path));
+            }
+        }
+    }
+    Ok(files
+        .iter()
+        .map(|f| {
+            let mut v = f.json();
+            if links.contains(&(f.commit.as_str(), f.blob.clone(), f.path.clone())) {
+                v["link"] = json!(true);
+            }
+            v
+        })
+        .collect())
 }
 
 /// What the push check found (Issue 2185): nothing to refuse, a stop that holds the run, or

@@ -261,6 +261,34 @@ fn an_empty_file_of_head_marked_and_staged_in_the_call_still_stops() {
     r.stops_over_b(out, "marked, then staged as HEAD holds it");
 }
 
+/// Where a filesystem takes `.GITIGNORE` for `.gitignore`, git reads its rules from a file HEAD
+/// holds by the other name. Elsewhere the two are two files, and the loss of both stops too.
+#[test]
+fn a_committed_ignore_file_named_in_capitals_still_stops() {
+    let r = Run::bare("capitals");
+    r.put(".GITIGNORE", "/build/\n");
+    git(&r.tree, &["add", "-A"]);
+    r.commit();
+    r.write(".gitignore", "/build/\n");
+    r.put("build/b.o", "b\n");
+    let out = r.bash("rm -f .GITIGNORE .gitignore");
+    r.stops_over_b(out, "HEAD holds the ignore file by another name");
+}
+
+/// So may a file shown be one HEAD holds by another name.
+#[test]
+fn a_shown_file_head_holds_in_capitals_still_stops() {
+    let r = Run::bare("held");
+    r.put("Build/B.o", "b\n");
+    git(&r.tree, &["add", "-A"]);
+    r.commit();
+    git(&r.tree, &["rm", "-q", "-r", "Build"]);
+    r.write(".gitignore", "/build/\n");
+    r.put("build/b.o", "b\n");
+    let out = r.bash("rm -f .gitignore");
+    r.stops_over_b(out, "HEAD holds the file by another name");
+}
+
 /// Two index names that are not UTF-8 are shown alike, and are not one.
 #[test]
 fn a_name_staged_beside_one_shown_alike_still_stops() {

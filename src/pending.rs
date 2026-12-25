@@ -88,8 +88,8 @@ impl PendingContext {
     }
 
     /// What an admit's entry lets through (Issue 2185): `task`, `refusal` (the
-    /// `push_content_refused` event), `head`, `files` (each `path`, `blob`, `size`, `commit`)
-    /// and `reason`, as `daemon::admit::ask` wrote them.
+    /// `push_content_refused` event), `head`, `files` (each `path`, `blob`, `size`, `commit`, and
+    /// `link` true for a symbolic link) and `reason`, as `daemon::admit::ask` wrote them.
     pub fn admit(&self) -> Option<&Value> {
         Some(&self.0["admit"]).filter(|t| t.is_object())
     }

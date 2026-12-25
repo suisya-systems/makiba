@@ -903,12 +903,13 @@ enum Done {
         lines: Vec<String>,
     },
     /// Issue 2185: the push's check of the content leaving the run (S-27) refused `files` at
-    /// `head` against `base`, as it judged them; nothing was pushed. `why` is the refusal's words.
+    /// `head` against `base`, as it judged them (`tracked_files::refused_json`); nothing was pushed.
+    /// `why` is the refusal's words.
     ContentRefused {
         head: String,
         base: String,
         why: String,
-        files: Vec<super::tracked_files::Refused>,
+        files: Vec<serde_json::Value>,
     },
     /// Issue 2402: under `repository_mode` `limits`, `head` passed every check of the push and
     /// waits for the person's yes to it (`push_gate::wait`); nothing was sent. `base` is the base
@@ -3110,7 +3111,7 @@ fn tracked_check(
             head: head.to_string(),
             base: base.to_string(),
             why: format!("{why}; nothing was pushed"),
-            files,
+            files: super::tracked_files::refused_json(repo, &files)?,
         })),
     }
 }
@@ -4395,8 +4396,7 @@ fn finish(w: &StateWriter, j: &Job, outcome: &Outcome) -> Result<Option<Made>> {
                     Some(&j.task),
                     &json!({
                         "task_id": j.task, "command_id": j.command, "head": head, "base": base,
-                        "files": files.iter().map(super::tracked_files::Refused::json)
-                            .collect::<Vec<_>>(),
+                        "files": files,
                     }),
                 )?;
                 let told =

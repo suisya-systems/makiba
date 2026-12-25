@@ -757,9 +757,20 @@ fn askable(name: &[u8]) -> Option<&str> {
 const IGNORE_FILE: &str = ".gitignore";
 
 /// Whether `rel` is an ignore file's path in the worktree. Git names `info/exclude` and the
-/// person's global file by an absolute path.
+/// person's global file by an absolute path. HEAD may hold one by another name git reads as this
+/// one where the filesystem takes both for one file.
 fn is_ignore_file(rel: &str) -> bool {
-    !rel.starts_with('/') && rel.rsplit('/').next() == Some(IGNORE_FILE)
+    !rel.starts_with('/') && rel.rsplit('/').next().map(name_key).as_deref() == Some(IGNORE_FILE)
+}
+
+/// One key for all names a filesystem may take for `name`: by letter case, by how an accented
+/// letter is composed, or with characters it ignores. So only the ASCII of a name is in its key,
+/// in small letters. Names that are not one may share a key: use it only where that stops more.
+fn name_key(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
 }
 
 /// Issue 2846: per folder of `folders`, the ignore file of the worktree whose rule hides it, as
@@ -3347,12 +3358,18 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     };
     let mut generated: Vec<String> = Vec::new();
     let mut untold: Vec<String> = Vec::new();
+    // Issue 2846: what the index and HEAD hold, by `name_key`: no file they may hold is left.
+    let mut held: BTreeSet<String> = BTreeSet::new();
+    if !lost.is_empty() {
+        held.extend(c.index.keys().map(|rel| name_key(rel)));
+        let head = head_blobs(p, &c, &mut head_tree)?;
+        held.extend(head.keys().map(|rel| name_key(rel)));
+    }
     for (rel, ignored_folder) in new_paths(e, &c, &last) {
         // A nested repository is one entry, ending in `/`.
         let by_loss = ignored_folder.as_ref().is_some_and(|f| lost.contains(f))
             && !rel.ends_with('/')
-            && !c.index.contains_key(&rel)
-            && !head_blobs(p, &c, &mut head_tree)?.contains_key(&rel);
+            && !held.contains(&name_key(&rel));
         if c.odd.contains(&rel) {
             if !by_loss {
                 untold.push(rel);
