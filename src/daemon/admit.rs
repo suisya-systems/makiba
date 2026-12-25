@@ -32,7 +32,9 @@ fn is_link(file: &Value) -> bool {
     file["link"] == true
 }
 
-/// One line of the card per file, and the secretary's reason last (`PendingContext::own`).
+/// One line of the card per file, and the secretary's reason last (`PendingContext::own`). Issue
+/// 2867: a line begins with the kind, which the name after it cannot imitate: it is in quotes, a
+/// quote, a line break and what does not print in it escaped.
 pub fn shown(files: &[Value], reason: &str) -> Vec<String> {
     let short = |v: &Value| {
         let s = v.as_str().unwrap_or_default();
@@ -42,9 +44,9 @@ pub fn shown(files: &[Value], reason: &str) -> Vec<String> {
         .iter()
         .map(|f| {
             format!(
-                "{}: {}{} bytes, blob {}, commit {}",
+                "{} {:?}: {} bytes, blob {}, commit {}",
+                if is_link(f) { "symbolic link" } else { "file" },
                 f["path"].as_str().unwrap_or_default(),
-                if is_link(f) { "symbolic link, " } else { "" },
                 f["size"].as_u64().unwrap_or_default(),
                 short(&f["blob"]),
                 short(&f["commit"]),
@@ -132,14 +134,14 @@ pub fn ask(
         0 => (String::new(), ""),
         k => (
             format!(" ({k} of them symbolic links)"),
-            " A line that says \"symbolic link\" is a link and not a file: its bytes are the path it points to.",
+            " A line that begins with \"symbolic link\" is a link and not a file: its bytes are the path it points to.",
         ),
     };
     let question = format!(
         "Should the push send {n} files{some} of task {task} that no file tool wrote (refusal {refusal})? The secretary says: {reason}"
     );
     let background = format!(
-        "makibad's push of task {task} refused these files, because no file tool of the run wrote them (an image, a build output). Each is named by its git blob id: your yes lets exactly these bytes leave with the task's pushes, at any path; a changed byte is refused again.{what}\n{}",
+        "makibad's push of task {task} refused these files, because no file tool of the run wrote them (an image, a build output). Each is named by its git blob id: your yes lets exactly these bytes leave with the task's pushes, at any path; a changed byte is refused again. Each line below begins with \"file\" or \"symbolic link\", then gives the name in quotes; in a name, a line break, a quote mark, a backslash and some other special characters are written as codes that begin with a backslash.{what}\n{}",
         shown(&files, reason).join("\n")
     );
     let if_yes = format!(
