@@ -11,7 +11,7 @@ use common::makibad;
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAKIBA: &str = env!("CARGO_BIN_EXE_makiba");
 
@@ -158,6 +158,21 @@ fn row_to_subscription(dir: &Path) -> Duration {
     Duration::from_millis(u64::try_from(ms).unwrap_or(0))
 }
 
+/// When the subscription was recorded (`dispatcher_started`), by the time the database gave it.
+fn subscription_recorded_at(dir: &Path) -> SystemTime {
+    let conn = Connection::open_with_flags(dir.join("state.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    let ms: i64 = conn
+        .query_row(
+            "SELECT CAST(round((julianday(occurred_at) - 2440587.5) * 86400000.0) AS INTEGER)
+               FROM events WHERE kind = 'dispatcher_started'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).unwrap_or(0))
+}
+
 #[test]
 fn a_second_makibad_names_the_first_ones_pid() {
     let dir = tempfile::tempdir().unwrap();
@@ -192,8 +207,15 @@ fn subscribed_is_zero_until_the_subscription_exists() {
 
     // The row exists before the subscription does, and says it is not subscribed. How long the
     // start takes is not asked: the waits only end a hang.
+    // The last moment the test found no row: the row was committed after it.
+    let mut absent = SystemTime::now();
     let early = wait("the dispatcher row", Duration::from_secs(60), || {
-        row(dir.path())
+        let at = SystemTime::now();
+        let found = row(dir.path());
+        if found.is_none() {
+            absent = at;
+        }
+        found
     });
     let seen = began.elapsed();
     assert_eq!(early.pid, i64::from(daemon.pid()));
@@ -228,6 +250,18 @@ fn subscribed_is_zero_until_the_subscription_exists() {
         "the row must be written before the subscription is established: the subscription was \
          recorded {apart:?} after the row, and the stand-in answers only after {delay:?} (the row \
          was seen {seen:?} and subscribed = 1 {subscribed:?} after the start)"
+    );
+    // `started_at` is stamped before the row is committed, so ask of the commit too: the row was
+    // still absent at least `delay` before the subscription was recorded.
+    let since_absent = subscription_recorded_at(dir.path())
+        .duration_since(absent)
+        .unwrap_or_default();
+    assert!(
+        since_absent >= delay - Duration::from_millis(100),
+        "the row must be committed before the subscription is established: the subscription was \
+         recorded {since_absent:?} after the row was last absent, and the stand-in answers only \
+         after {delay:?} (the row was seen {seen:?} and subscribed = 1 {subscribed:?} after the \
+         start)"
     );
     let started = events(dir.path(), "dispatcher_started");
     assert_eq!(started.len(), 1, "dispatcher_started: {started:?}");
