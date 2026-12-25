@@ -1165,37 +1165,29 @@ pub fn snapshot(
     Ok(snap)
 }
 
-/// Issue 2783: the note as the reader finds it: `mark` at the end of its first line of prose or
-/// heading, so that every line keeps its number, and again on a line of its own after its last, so
-/// that an output cut at one end or in its middle still holds one of the two. Blank lines and lines
-/// whose form says something (`Files:`, `- <path>`, `Pending writers: none`) are left as they are
-/// and passed over; when the first other line is no prose (a code block, a table, a comment), the
-/// note is not read further for a place, and only the last mark is there. A list at the end is
-/// closed by a blank line before that mark.
+/// Issue 2783: the note as the reader finds it: `mark` at the end of its first line, so that every
+/// line keeps its number, and again on a line of its own after its last, so that an output cut at
+/// one end or in its middle still holds one of the two. Only the very first line is looked at,
+/// since no line before it can make it a part of something else (a code block, say), and it takes
+/// the mark only when it is a heading or prose: not a declaration (`Files:`, `Pending writers:
+/// none`), a list, a table, a fence, a comment or a blank line. Else only the last mark is there.
+/// A list at the end is closed by a blank line before that mark.
 fn marked(note: &str, mark: &str) -> String {
     let mark = format!("<!-- makibad's mark of this round: {mark} -->");
-    let mut out = String::new();
-    let (mut looking, mut last) = (true, "");
-    for whole in note.split_inclusive('\n') {
-        let line = whole.trim_end_matches(['\n', '\r']);
-        let passed_over = line.trim().is_empty()
-            || line.starts_with("- ")
-            || line.trim_end().ends_with(':')
-            || line.trim() == super::design_approval::NO_PENDING_WRITER;
-        out.push_str(line);
-        if looking && !passed_over {
-            looking = false;
-            if line.starts_with(|c: char| c == '#' || c.is_alphanumeric()) && !line.contains('|') {
-                out.push_str(&format!(" {mark}"));
-            }
-        }
-        out.push_str(&whole[line.len()..]);
-        last = line;
+    let first = note.lines().next().unwrap_or_default();
+    let takes = first.starts_with(|c: char| c == '#' || c.is_alphanumeric())
+        && !first.contains('|')
+        && !first.trim_end().ends_with(':')
+        && first.trim() != super::design_approval::NO_PENDING_WRITER;
+    let mut out = first.to_string();
+    if takes {
+        out.push_str(&format!(" {mark}"));
     }
+    out.push_str(&note[first.len()..]);
     if !out.ends_with('\n') {
         out.push('\n');
     }
-    if last.starts_with("- ") {
+    if note.lines().last().is_some_and(|l| l.starts_with("- ")) {
         out.push('\n');
     }
     out.push_str(&mark);
@@ -5157,11 +5149,24 @@ mod tests {
         const NONE: usize = usize::MAX;
         let files = "Files:\n- src/a.rs\n- tests/b.rs";
         for (note, at) in [
-            (format!("{files}\n\nThe reason.\n"), 4),
-            (format!("{NO_PENDING_WRITER}\n\n# Design\n\n{files}\n"), 2),
             (format!("# Design\r\n\r\nText\r\n\r\n{files}"), 0),
-            // No line of these is the place: a code block (indented, or with a shorter fence in
-            // it), a table, a comment.
+            (
+                format!("The design.\n\n```yaml:\nrun: it\n```\n\n{files}\n"),
+                0,
+            ),
+            // A declaration, a blank line, a list, a code block (indented, with a colon after its
+            // fence, or with a shorter fence in it), a table and a comment are left as they are.
+            (format!("{files}\n\nThe reason.\n"), NONE),
+            (
+                format!("{NO_PENDING_WRITER}\n\n# Design\n\n{files}\n"),
+                NONE,
+            ),
+            (format!("\n# Design\n\n{files}\n"), NONE),
+            (format!("- a point\n\n{files}\n"), NONE),
+            (
+                format!("  ```yaml:\nenabled: true\n  ```\n\n{files}\n"),
+                NONE,
+            ),
             (format!("  ```sh\nrun it\n  ```\n\n{files}\n"), NONE),
             (
                 format!("````\n```\nrun it\n```\nand it\n````\n\n{files}\n"),
