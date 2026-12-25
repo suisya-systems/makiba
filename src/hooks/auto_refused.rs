@@ -46,9 +46,10 @@ fn keep(payload: &Value, who: Option<&str>) -> Result<(), String> {
     if id.is_empty() || tool.is_empty() {
         return Err("no tool call is named".into());
     }
-    // Issue 2200: the call never ran; the tracked-files check takes its record for no call.
+    // Issue 2200: the call never ran; the tracked-files check takes its record for no call. By the
+    // id as it came (Issue 2824): without some characters it could be that of a call that runs.
     if who.is_none() {
-        super::tracked_files::mark_refused(&id);
+        super::tracked_files::mark_refused(&super::field(payload, "/tool_use_id"));
     }
     // The whole step (Issue 1496): a Bash command, to its last character (Issue 1855: a final
     // newline is kept), else the tool's input.

@@ -52,6 +52,12 @@
 //! batch judged while it was in flight may have put its file back; its late post-hook says so. So
 //! does a call ended by a post-hook with another input (`input`), which is another call's.
 //!
+//! Issue 2824: a record in flight stays until its call's post-hook, however old it is, since a call
+//! still alive may still write: a later call beside it certifies only its own bytes, and says so.
+//! The record of a call that never posts ends when makibad starts the run's next terminal, which it
+//! does once the earlier one is ended (`calls_ended`), with a rebuild, or with the run. The person's
+//! no to a stop ends no call: the records stay as `held` (`hold_over`).
+//!
 //! Choices of the build, inside the approved design: a forbidden path stops the run when its own
 //! index or HEAD-tree entry changed during the batch (the change may have been staged or
 //! committed), and is only restored otherwise; a post-hook with no record of the current
@@ -94,7 +100,8 @@ const REPORT: &str = "mcp__makiba__report";
 
 /// A record older than this no longer holds judging back.
 const STALE_MS: u64 = 60_000;
-/// A stale mark older than this is removed.
+/// Issue 2824: past this the record of a call that a mark says never ran is removed, and one whose
+/// end was not seen no longer holds back makibad's `place`, nor a patch's certificate.
 const DAY_MS: u64 = 86_400_000;
 /// How long an invocation waits for the lock before it stops the run.
 pub const LOCK_WAIT: Duration = Duration::from_secs(10);
@@ -1330,8 +1337,18 @@ impl Rec {
                 .as_array()
                 .is_some_and(|a| a.iter().any(|x| touches.iter().any(|t| x == t)))
     }
-    /// Issue 2794: how a refusal names a file-tool call.
+    /// Whether the call began more than `ms` before `now`.
+    fn older(&self, now: u64, ms: u64) -> bool {
+        now.saturating_sub(self.v["at_ms"].as_u64().unwrap_or(0)) > ms
+    }
+    /// Issue 2794: how a refusal names a file-tool call, or a Bash call by its first line.
     fn shown(&self) -> String {
+        if self.tool() == "Bash" {
+            return format!(
+                "Bash: {:?}",
+                first_line(&json!({"content": self.s("command")}))
+            );
+        }
         let of = format!("{} of {}", self.tool(), self.s("file"));
         match self.s("what") {
             "" => of,
@@ -1777,10 +1794,10 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
     let now = now_ms();
     // 2. Stale marks.
     for mut r in read_recs(&p.dir, INFLIGHT) {
-        let at = r.v["at_ms"].as_u64().unwrap_or(0);
-        if now.saturating_sub(at) > DAY_MS {
+        // Issue 2824: age ends no call. Only the record of one that a mark says never ran goes.
+        if r.older(now, DAY_MS) && refused(&p.dir, &r) {
             remove_rec(&p.dir, INFLIGHT, &r.name);
-        } else if !r.b("stale") && now.saturating_sub(at) > STALE_MS {
+        } else if !r.b("stale") && r.older(now, STALE_MS) {
             r.v["stale"] = json!(true);
             r.v["judged"] = json!(false);
             write_rec(&p.dir, INFLIGHT, &r)?;
@@ -1821,8 +1838,11 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
     if is_file {
         v["input"] = json!(input_id(p, payload));
     }
-    let inflight = read_recs(&p.dir, INFLIGHT);
+    let mut inflight = read_recs(&p.dir, INFLIGHT);
     if tool == apply_patch::TOOL {
+        // Issue 2824: no input gives a patch's bytes, so an open call would keep every patch
+        // without a certificate until the run's next terminal. A day bounds that (Issue 2823).
+        inflight.retain(|r| !r.older(now, DAY_MS));
         let recs = patch_recs(p, payload, call, &name, &v, &inflight)?;
         return register(p, &name, recs);
     }
@@ -1887,6 +1907,16 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
                 touches.push(format!("/inode/{}/{}", m.dev(), m.ino()));
             }
             v["beside"] = json!(note_beside(p, &touches, &inflight)?);
+            // Issue 2824: the calls whose end was not seen that keep bytes other than this call's
+            // own from being certified, for `open_words`. Not one of this call's id, whose record
+            // `register` replaces (Issue 2811).
+            let open: Vec<String> = inflight
+                .iter()
+                .filter(|r| r.b("stale") && r.call() != name)
+                .filter(|r| r.tool() == "Bash" || r.is_file_tool() && r.on_file(&touches))
+                .map(Rec::shown)
+                .collect();
+            v["open"] = json!(open);
             v["touches"] = json!(touches);
         }
         if let (Some(rel), true) = (&rel, tool == "Edit" || tool == "MultiEdit")
@@ -2162,7 +2192,9 @@ pub struct Placing<'a> {
 ///
 /// Refused, with nothing written, while a stop stands, while the check has no saved state E, when
 /// E does not hold `rel`, or while any call's record stands in `inflight/` that no mark names as
-/// refused: stale ones too, since such a call may still run. Else the bytes are kept in `blobs/`
+/// refused: stale ones too, since such a call may still run, until a day after it began, so that
+/// one never seen to end does not hold place back for good (Issue 2824; what it writes over the
+/// placed bytes is judged as beside a Write). Else the bytes are kept in `blobs/`
 /// and a posted Write record of them is written to `done/`, and only then `write` puts them in
 /// place; when `write` fails, the record is removed. An interruption between the two leaves the
 /// record, and the next judged batch puts the kept bytes at `rel` itself (`Target::After`).
@@ -2188,27 +2220,58 @@ pub fn placed(
             p.rel
         ));
     }
+    let now = now_ms();
     let running: Vec<Rec> = read_recs(dir, INFLIGHT)
         .into_iter()
-        .filter(|r| !refused(dir, r))
+        .filter(|r| !refused(dir, r) && !r.b("ended") && !r.older(now, DAY_MS))
         .collect();
     if !running.is_empty() {
         let stale = running.iter().all(|r| r.b("stale"));
         return Err(if stale {
-            "a call whose end the check never saw may still be running, and place runs alone; its record lapses a day after it began".to_string()
+            "a call whose end the check never saw may still be running, and place runs alone; it holds place back for a day after it began".to_string()
         } else {
             "another call is still running, and place runs alone: call place again when no other call runs".to_string()
         });
     }
+    // Issue 2824: a call passed over that is on the file may still write it, from what it read
+    // before: the approved bytes go before its own (`note_after`, `judge_batch`). Marked first, so
+    // that no interruption leaves placed bytes it may replace; taken back when nothing is placed.
+    let over: Vec<Rec> = read_recs(dir, INFLIGHT)
+        .into_iter()
+        .filter(|r| r.is_file_tool() && r.on_file(&[p.rel.to_string()]))
+        .collect();
+    let marked = over.iter().try_for_each(|r| {
+        let mut r = r.clone();
+        r.v["placed_over"] = json!(true);
+        r.v["stale"] = json!(true);
+        write_rec(dir, INFLIGHT, &r)
+    });
+    let done = marked.and_then(|()| place_now(dir, p, &e.generation, now, write));
+    if done.is_err() {
+        for r in &over {
+            // One left marked only certifies nothing.
+            let _ = write_rec(dir, INFLIGHT, r);
+        }
+    }
+    done
+}
+
+/// `placed`, once nothing stands against it: the bytes kept, their record, and the write.
+fn place_now(
+    dir: &Path,
+    p: &Placing,
+    generation: &str,
+    now: u64,
+    write: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let raw = blob_id(p.bytes);
     keep_blob(dir, &raw, p.bytes)?;
     let seq = next_seq(dir);
     let name = format!("place-{}", random_id());
-    let now = now_ms();
     let rec = Rec {
         name: name.clone(),
         v: json!({
-            "tool": "Write", "id": name, "gen": e.generation, "at_ms": now, "at_seq": seq,
+            "tool": "Write", "id": name, "gen": generation, "at_ms": now, "at_seq": seq,
             "posted_ms": now, "posted_seq": seq, "stale": false, "judged": false,
             "file": p.rel, "after": raw, "after_kind": if p.exec { "exec" } else { "file" },
             "matches": true, "bash_seen": false, "bash_open": false, "placed": p.from,
@@ -2222,13 +2285,78 @@ pub fn placed(
     Ok(())
 }
 
-/// Records of another generation are of a state the no answer removed: discarded.
+/// Issue 2824: the calls in flight now, each by its record's name and when it began.
+pub fn open_calls(dir: &Path) -> BTreeSet<(String, u64)> {
+    let recs = read_recs(dir, INFLIGHT);
+    recs.iter().map(open_call).collect()
+}
+
+fn open_call(r: &Rec) -> (String, u64) {
+    (r.name.clone(), r.v["at_ms"].as_u64().unwrap_or(0))
+}
+
+/// Issue 2824: makibad ended the terminals the calls `ended` ran in, so none of them writes any
+/// more. A record judged already, or of a call that never ran, is removed; any other is marked
+/// `ended`, judged at the next call and then removed (`finish`). The caller holds `lock(dir)`.
+pub fn calls_ended(dir: &Path, ended: &BTreeSet<(String, u64)>) -> Result<(), String> {
+    for mut r in read_recs(dir, INFLIGHT) {
+        if !ended.contains(&open_call(&r)) {
+            continue;
+        }
+        if r.b("judged") || refused(dir, &r) {
+            remove_rec(dir, INFLIGHT, &r.name);
+        } else {
+            r.v["stale"] = json!(true);
+            r.v["ended"] = json!(true);
+            write_rec(dir, INFLIGHT, &r)?;
+        }
+    }
+    Ok(())
+}
+
+/// Issue 2824: the person's no takes the state away while the calls in flight go on. Each record
+/// is left as `held`: it still says that its call may write, so that a later call certifies only
+/// its own bytes, and it grants its own call nothing. The caller holds `lock(dir)`.
+pub fn hold_over(dir: &Path) -> Result<(), String> {
+    for mut r in read_recs(dir, INFLIGHT) {
+        if r.b("ended") || refused(dir, &r) {
+            remove_rec(dir, INFLIGHT, &r.name);
+            continue;
+        }
+        for (k, v) in [
+            ("held", true),
+            ("stale", true),
+            ("judged", true),
+            ("git_only", false),
+            ("generator", false),
+        ] {
+            r.v[k] = json!(v);
+        }
+        write_rec(dir, INFLIGHT, &r)?;
+    }
+    // Only when it is empty.
+    let _ = std::fs::remove_dir(dir.join(INFLIGHT));
+    Ok(())
+}
+
+/// Records of another generation are of a state the no answer removed: discarded, but for those
+/// `hold_over` left, whose calls may still run.
 fn discard_other_generations(dir: &Path, generation: &str) {
     for sub in [INFLIGHT, DONE] {
         for r in read_recs(dir, sub) {
-            if r.s("gen") != generation {
+            if r.s("gen") != generation && !r.b("held") {
                 remove_rec(dir, sub, &r.name);
             }
+        }
+    }
+}
+
+/// Issue 2824: the records the call `name` has in flight removed, where its post-hook judges
+/// nothing by them: while a stop stands, and those `hold_over` left (`held`).
+fn drop_records(dir: &Path, name: &str, held: bool) {
+    for r in read_recs(dir, INFLIGHT) {
+        if r.call() == name && (!held || r.b("held")) {
+            remove_rec(dir, INFLIGHT, &r.name);
         }
     }
 }
@@ -2236,10 +2364,14 @@ fn discard_other_generations(dir: &Path, generation: &str) {
 // --- PostToolUse ------------------------------------------------------------------------------
 
 fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
-    // Nothing is judged while a stop stands: the person's answer decides.
+    let id = super::field(payload, "/tool_use_id");
+    let name = rec_name(&id);
+    // Nothing is judged while a stop stands: the person's answer decides. The call has ended.
     if !stops(&p.dir).is_empty() {
+        drop_records(&p.dir, &name, false);
         return Ok(());
     }
+    drop_records(&p.dir, &name, true);
     let Some(e) = State::load(&p.dir)? else {
         let s = State::take(p, None, &random_id(), &[])?;
         s.save(&p.dir)?;
@@ -2247,8 +2379,6 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
     };
     discard_other_generations(&p.dir, &e.generation);
     let tool = super::field(payload, "/tool_name");
-    let id = super::field(payload, "/tool_use_id");
-    let name = rec_name(&id);
     // Issue 2517: a patch has a record per path; every other call has one.
     let mut recs: Vec<Rec> = read_recs(&p.dir, INFLIGHT)
         .into_iter()
@@ -2277,12 +2407,20 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
         remove_rec(&p.dir, INFLIGHT, &rec.name);
     }
     let verdict = if busy(&p.dir) { Ok(()) } else { judge(p, &e) };
-    let late: Vec<&Rec> = recs.iter().filter(|r| succeeded && unsaid(r)).collect();
-    if late.is_empty() {
+    let shown = |told: fn(&Rec) -> bool| -> Vec<String> {
+        let told = recs.iter().filter(|r| succeeded && told(r));
+        told.map(Rec::shown).collect()
+    };
+    let (late, beside) = (shown(unsaid), shown(beside_open));
+    let (names, words) = if !late.is_empty() {
+        let words = late_words(&late, tool == apply_patch::TOOL);
+        (late, words)
+    } else if !beside.is_empty() {
+        let open = recs.iter().flat_map(|r| strings(&r.v["open"])).flatten();
+        (beside, open_words(&open.collect::<Vec<_>>()))
+    } else {
         return verdict;
-    }
-    let names: Vec<String> = late.iter().map(|r| r.shown()).collect();
-    let words = late_words(&names, tool == apply_patch::TOOL);
+    };
     Err(match verdict {
         Ok(()) => Fail::Refuse(refusal(
             &names.join("; "),
@@ -2319,6 +2457,26 @@ fn unsaid(r: &Rec) -> bool {
             || !r.b("given_up") && (r.b("writes") || r.v["after"].is_string()))
 }
 
+/// Issue 2824: whether the posted record `r` is of a call whose file holds bytes other than its
+/// input gives, beside a call whose end was not seen (`open`), so that the agent is told. Not a
+/// NotebookEdit, which certifies nothing in any case; a patch has no `open`.
+fn beside_open(r: &Rec) -> bool {
+    r.is_file_tool()
+        && r.tool() != "NotebookEdit"
+        && r.v["after"].is_string()
+        && !r.b("matches")
+        && strings(&r.v["open"]).is_some_and(|open| !open.is_empty())
+}
+
+/// Issue 2824: what the agent is told of a call beside the calls `open`. A Write's own bytes are
+/// certified whatever is open, so the way out does not wait for them.
+fn open_words(open: &[String]) -> String {
+    format!(
+        ". Its file does not hold the bytes the check can tell to be its own, and an earlier call whose end was not seen may have written them: {}. This check or a later one may put the file back. Look at the file: if the change is missing, make it again; if it is there, write the whole file with the Write tool, which counts also while that call is open, or the push refuses it",
+        open.join("; ")
+    )
+}
+
 /// Issue 2806: what the agent is told of the late calls `names`. A patch that leaves a file as it
 /// was vouches for nothing, so with `by_patch` the file is removed before it is added whole.
 fn late_words(names: &[String], by_patch: bool) -> String {
@@ -2350,10 +2508,12 @@ fn note_after(
         {
             rec.v["other"] = json!(rec.s("input") != input_id(p, payload));
             let now = regular_bytes(p, &rel)?;
-            let matches = now.as_ref().is_some_and(|(_, b)| {
-                expected_bytes(p, rec, payload).as_ref() == Some(b)
-                    || expected_by_forms(p, rec, payload).as_ref() == Some(b)
-            });
+            // Issue 2824: nothing is the call's own where `place` put approved bytes since it began.
+            let matches = !rec.b("placed_over")
+                && now.as_ref().is_some_and(|(_, b)| {
+                    expected_bytes(p, rec, payload).as_ref() == Some(b)
+                        || expected_by_forms(p, rec, payload).as_ref() == Some(b)
+                });
             match &now {
                 Some((kind, bytes)) => {
                     let raw = blob_id(bytes);
@@ -2376,7 +2536,10 @@ fn note_after(
                     // Issue 2806: nor once the call is stale. Judging runs only when every call in
                     // flight is, so any batch judged during this call may have put these bytes here.
                     // Nor when this post-hook is of another call, whose id the record's call took.
-                    let alone = !rec.b("stale") && !rec.b("other") && !rec.b("beside");
+                    let alone = !rec.b("stale")
+                        && !rec.b("other")
+                        && !rec.b("beside")
+                        && !rec.b("placed_over");
                     let own = matches || (alone && !bash_near);
                     if succeeded && own && tool != "NotebookEdit" && !untouched {
                         let clean = clean_id(p, &rel, bytes)?;
@@ -2712,11 +2875,12 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         .filter(|r| r.b("stale") && !r.b("judged") && !refused(&p.dir, r))
         .collect();
     let batch: Vec<&Rec> = done.iter().chain(stale.iter()).collect();
-    // The last file-tool call of the batch per path, by when its post-hook ran.
+    // The last file-tool call of the batch per path, by when its post-hook ran. Issue 2824: not one
+    // that began before `place` put approved bytes there, which stay.
     let mut last: BTreeMap<String, &Rec> = BTreeMap::new();
     for r in batch
         .iter()
-        .filter(|r| r.is_file_tool() && r.posted_order().is_some())
+        .filter(|r| r.is_file_tool() && r.posted_order().is_some() && !r.b("placed_over"))
     {
         if let Some(rel) = r.v["file"].as_str() {
             let newer = last.get(rel).is_none_or(|o| {
@@ -2824,8 +2988,12 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     // as for a new name that is not UTF-8, which cannot be probed or removed.
     let any_writer = bash_recs.iter().any(|r| !r.b("git_only"));
     // Issue 2365: a new file is a declared generator's only when every Bash call that may have
-    // written it is a declared generator or a git-only step, and one is a generator.
-    let by_generator = bash_recs.iter().any(|r| r.b("generator"))
+    // written it is a declared generator or a git-only step, and one is a generator. Issue 2824: one
+    // whose end was not seen vouches for a day, though its record stays.
+    let now = now_ms();
+    let vouches =
+        |r: &&Rec| r.b("generator") && (r.posted_order().is_some() || !r.older(now, DAY_MS));
+    let by_generator = bash_recs.iter().any(vouches)
         && bash_recs
             .iter()
             .all(|r| r.b("generator") || r.b("git_only"));
@@ -3104,6 +3272,11 @@ fn finish(p: &Places, s: State, done: &[Rec], stale: &[Rec]) -> Result<(), Fail>
         remove_rec(&p.dir, DONE, &r.name);
     }
     for r in stale {
+        // Issue 2824: nothing is left to wait for.
+        if r.b("ended") {
+            remove_rec(&p.dir, INFLIGHT, &r.name);
+            continue;
+        }
         let mut r = r.clone();
         r.v["judged"] = json!(true);
         write_rec(&p.dir, INFLIGHT, &r)?;
