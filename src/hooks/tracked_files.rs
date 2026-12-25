@@ -1406,49 +1406,77 @@ fn inode_of(p: &Places, rel: &str) -> Option<String> {
 
 /// The records of `sub` that can be read, in their order.
 fn read_recs(dir: &Path, sub: &str) -> Vec<Rec> {
-    let files = std::fs::read_dir(dir.join(sub)).into_iter().flatten();
-    in_order(files.filter_map(|f| rec_of(f).ok().flatten()).collect())
-}
-
-/// Issue 2824: every record of `sub`, or the error of a folder or a file that cannot be read,
-/// which `read_recs` passes over.
-fn read_every_rec(dir: &Path, sub: &str) -> Result<Vec<Rec>, String> {
-    let files = match std::fs::read_dir(dir.join(sub)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        files => files,
-    };
-    let recs: std::io::Result<Vec<Option<Rec>>> =
-        files.and_then(|files| files.map(rec_of).collect());
-    let recs = recs.map_err(|e| format!("a record of {sub} cannot be read: {e}"))?;
-    Ok(in_order(recs.into_iter().flatten().collect()))
+    scan(dir, sub).0
 }
 
 /// Issue 2824: the records of `sub` that can be read, and whether those are all: the call of one
 /// that cannot be read may be on any file, so nothing is certified on its absence.
 fn read_known(dir: &Path, sub: &str) -> (Vec<Rec>, bool) {
-    match read_every_rec(dir, sub) {
-        Ok(recs) => (recs, true),
-        Err(_) => (read_recs(dir, sub), false),
+    let (recs, unread) = scan(dir, sub);
+    (recs, unread.is_empty())
+}
+
+/// Issue 2824: the records of `sub`, or the error of one that cannot be read. An error counts for a
+/// day after the date of its file, as a call whose end was not seen does, so that none holds
+/// anything back for good.
+fn read_every_rec(dir: &Path, sub: &str) -> Result<Vec<Rec>, String> {
+    let (recs, unread) = scan(dir, sub);
+    let now = now_ms();
+    match unread
+        .iter()
+        .find(|(at, _)| now.saturating_sub(*at) <= DAY_MS)
+    {
+        Some((_, e)) => Err(format!(
+            "a record of {sub} cannot be read ({e}); it counts for a day after its file's date"
+        )),
+        None => Ok(recs),
     }
 }
 
-/// The record in the file `f`; `None` for one that holds none, which says nothing of a call.
-fn rec_of(f: std::io::Result<std::fs::DirEntry>) -> std::io::Result<Option<Rec>> {
-    let f = f?;
-    let name = f.file_name().to_string_lossy().into_owned();
-    let Some(id) = name.strip_suffix(".json").filter(|id| !id.starts_with('.')) else {
-        return Ok(None);
+/// The records of `sub` in their order, and for each that cannot be read, or whose file holds none,
+/// the date of its file (now, where that is not known) and the error.
+fn scan(dir: &Path, sub: &str) -> (Vec<Rec>, Vec<(u64, std::io::Error)>) {
+    let (mut recs, mut unread) = (Vec::new(), Vec::new());
+    let files = match std::fs::read_dir(dir.join(sub)) {
+        Ok(files) => files,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (recs, unread),
+        Err(e) => return (recs, vec![(now_ms(), e)]),
     };
-    let v = serde_json::from_slice::<Value>(&std::fs::read(f.path())?).ok();
-    Ok(v.filter(Value::is_object).map(|v| Rec {
-        name: id.to_string(),
-        v,
-    }))
+    for f in files {
+        let f = match f {
+            Ok(f) => f,
+            Err(e) => {
+                unread.push((now_ms(), e));
+                continue;
+            }
+        };
+        let name = f.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_suffix(".json").filter(|id| !id.starts_with('.')) else {
+            continue;
+        };
+        match read_object(&f.path()) {
+            Ok(v) => recs.push(Rec {
+                name: id.to_string(),
+                v,
+            }),
+            Err(e) => {
+                let date = f.metadata().and_then(|m| m.modified()).ok();
+                let at = date.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                unread.push((at.map_or_else(now_ms, |d| d.as_millis() as u64), e));
+            }
+        }
+    }
+    recs.sort_by_key(|r| (r.at_order().unwrap_or((0, 0)), r.name.clone()));
+    (recs, unread)
 }
 
-fn in_order(mut recs: Vec<Rec>) -> Vec<Rec> {
-    recs.sort_by_key(|r| (r.at_order().unwrap_or((0, 0)), r.name.clone()));
-    recs
+fn read_object(file: &Path) -> std::io::Result<Value> {
+    let v: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+    if v.is_object() {
+        Ok(v)
+    } else {
+        Err(std::io::Error::other("it holds no JSON object"))
+    }
 }
 
 fn write_rec(dir: &Path, sub: &str, r: &Rec) -> Result<(), String> {
@@ -2361,8 +2389,9 @@ pub fn calls_ended(dir: &Path, ended: &BTreeSet<(String, u64)>) -> Result<(), St
 
 /// Issue 2824: the person's no takes the state away while the calls in flight go on. Each record
 /// is left as `held`: it still says that its call may write, so that a later call certifies only
-/// its own bytes, and it grants its own call nothing. An error while a record cannot be read: left
-/// unmarked, it would go with the old state. The caller holds `lock(dir)`.
+/// its own bytes, and it grants its own call nothing. An error while a record cannot be read, for a
+/// day (`read_every_rec`): left unmarked, it would go with the old state. The caller holds
+/// `lock(dir)`.
 pub fn hold_over(dir: &Path) -> Result<(), String> {
     for mut r in read_every_rec(dir, INFLIGHT)? {
         if r.b("ended") || refused(dir, &r) {

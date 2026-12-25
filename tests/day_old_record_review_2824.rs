@@ -298,8 +298,12 @@ fn a_write_does_not_vouch_for_an_open_edit_whose_path_became_its_file() {
     assert!(code == 2 && err.contains("Edit of a.txt"), "{code} {err}");
 }
 
-/// A run with an Edit of a.txt whose end was not seen and whose record cannot be read.
-fn with_an_unreadable_record() -> Run {
+/// What stands where a record should: a folder, which cannot be read as a file by any user, or a
+/// file that holds no record (empty, cut off, not an object).
+const UNREADABLE: [Option<&str>; 4] = [None, Some(""), Some("{\"tool\":"), Some("[]")];
+
+/// A run with an Edit of a.txt whose end was not seen and with `instead` in its record's place.
+fn with_an_unreadable_record(instead: Option<&str>) -> Run {
     let r = Run::new();
     let a = r.tree.join("a.txt");
     let edit = json!({"file_path": a, "old_string": "one", "new_string": "two"});
@@ -308,54 +312,94 @@ fn with_an_unreadable_record() -> Run {
     r.next();
     let record = r.dir.join("inflight/toolu_edit.json");
     std::fs::rename(&record, r.dir.join("aside.json")).unwrap();
-    std::fs::create_dir(&record).unwrap();
+    match instead {
+        Some(text) => std::fs::write(&record, text).unwrap(),
+        None => std::fs::create_dir(&record).unwrap(),
+    }
     r
 }
 
+/// Dates what stands in the place of the record of `with_an_unreadable_record` `ms` back.
+fn date_back(r: &Run, ms: u64) {
+    let then = std::time::SystemTime::now() - std::time::Duration::from_millis(ms);
+    let record = std::fs::File::open(r.dir.join("inflight/toolu_edit.json")).unwrap();
+    record.set_modified(then).unwrap();
+}
+
 /// While a record cannot be read, its call may be on any file: a Write vouches only for its own
-/// bytes, which count all the same, so that no file is held.
+/// bytes, which count all the same, so that no file is held. That does not end with a day.
 #[test]
 fn a_write_beside_a_record_that_cannot_be_read_vouches_for_its_own_bytes_alone() {
-    let r = with_an_unreadable_record();
-    let a = r.tree.join("a.txt");
-    let write = json!({"file_path": a, "content": "mine\n"});
-    r.pre("Write", &write, "toolu_write");
-    std::fs::write(&a, "two\n").unwrap();
-    let (code, err) = r.post("Write", &write, "toolu_write");
-    assert!(!r.sourceless("two\n"), "the Write vouched");
-    assert!(code == 2 && err.contains("cannot be read"), "{code} {err}");
-    r.pre("Write", &write, "toolu_again");
-    std::fs::write(&a, "mine\n").unwrap();
-    let (code, err) = r.post("Write", &write, "toolu_again");
-    assert_eq!(code, 0, "{err}");
-    assert!(r.sourceless("mine\n"));
+    for instead in UNREADABLE {
+        let r = with_an_unreadable_record(instead);
+        date_back(&r, TWO_DAYS);
+        let a = r.tree.join("a.txt");
+        let write = json!({"file_path": a, "content": "mine\n"});
+        r.pre("Write", &write, "toolu_write");
+        std::fs::write(&a, "two\n").unwrap();
+        let (code, err) = r.post("Write", &write, "toolu_write");
+        assert!(!r.sourceless("two\n"), "{instead:?}: the Write vouched");
+        let told = code == 2 && err.contains("cannot be read");
+        assert!(told, "{instead:?}: {code} {err}");
+        r.pre("Write", &write, "toolu_again");
+        std::fs::write(&a, "mine\n").unwrap();
+        let (code, err) = r.post("Write", &write, "toolu_again");
+        assert_eq!(code, 0, "{instead:?}: {err}");
+        assert!(r.sourceless("mine\n"), "{instead:?}");
+    }
 }
 
 /// A generator vouches for nothing then.
 #[test]
 fn a_generator_beside_a_record_that_cannot_be_read_vouches_for_nothing() {
-    let r = with_an_unreadable_record();
-    let generate = json!({"command": GENERATOR});
-    r.pre("Bash", &generate, "toolu_generator");
-    let new = r.tree.join("new.txt");
-    std::fs::write(&new, "whose\n").unwrap();
-    let (code, err) = r.post("Bash", &generate, "toolu_generator");
-    assert!(!r.sourceless("whose\n"), "the generator vouched");
-    assert!(code == 2 && !new.exists(), "{code} {err}");
+    for instead in UNREADABLE {
+        let r = with_an_unreadable_record(instead);
+        let generate = json!({"command": GENERATOR});
+        r.pre("Bash", &generate, "toolu_generator");
+        let new = r.tree.join("new.txt");
+        std::fs::write(&new, "whose\n").unwrap();
+        let (code, err) = r.post("Bash", &generate, "toolu_generator");
+        assert!(!r.sourceless("whose\n"), "{instead:?}: a generator vouched");
+        assert!(code == 2 && !new.exists(), "{instead:?}: {code} {err}");
+    }
 }
 
-/// Nor is anything placed.
-#[test]
-fn nothing_is_placed_beside_a_record_that_cannot_be_read() {
-    let r = with_an_unreadable_record();
+/// Places bytes at a.txt, with a write that only says it did.
+fn place(r: &Run) -> Result<(), String> {
     let placing = Placing {
         rel: "a.txt",
         bytes: b"placed\n",
         exec: false,
         from: json!({}),
     };
-    let done = placed(&r.dir, &placing, || Ok(()));
-    assert!(done.is_err_and(|why| why.contains("cannot be read")));
+    placed(&r.dir, &placing, || Ok(()))
+}
+
+/// Nor is anything placed.
+#[test]
+fn nothing_is_placed_beside_a_record_that_cannot_be_read() {
+    for instead in UNREADABLE {
+        let r = with_an_unreadable_record(instead);
+        let refused = place(&r).is_err_and(|why| why.contains("cannot be read"));
+        assert!(refused, "{instead:?}");
+    }
+}
+
+/// That lasts a day from the date of what stands there, as for a call whose end was not seen: no
+/// record holds place back for good, nor the person's no to a stop.
+#[test]
+fn a_record_that_cannot_be_read_holds_place_and_a_no_back_for_a_day() {
+    for instead in UNREADABLE {
+        let r = with_an_unreadable_record(instead);
+        r.no_to_a_stop();
+        r.pass();
+        assert_eq!(stops(&r.dir).len(), 1, "{instead:?}: the stop was lifted");
+        date_back(&r, TWO_DAYS);
+        r.pass();
+        assert!(stops(&r.dir).is_empty(), "{instead:?}: the stop stands");
+        r.next();
+        assert_eq!(place(&r), Ok(()), "{instead:?}");
+    }
 }
 
 /// An id that is no file name is kept under a name that no other id has as it came.
