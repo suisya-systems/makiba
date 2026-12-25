@@ -2010,9 +2010,6 @@ fn patch_recs(
     let bash_open = inflight.iter().any(|r| r.tool() == "Bash");
     let mut out = Vec::new();
     let mut given_up = Vec::new();
-    // Issue 2806: whether one that gave a file up made it from another's bytes. It may still write
-    // there, so this whole patch certifies nothing; an Add's text is its own patch's, as a Write's.
-    let mut took = false;
     for (n, t) in targets.iter().enumerate() {
         let (Some(stands), Some(lands), Some(file)) =
             (rel(&t.stands), rel(&t.lands), rel(t.file()))
@@ -2046,7 +2043,6 @@ fn patch_recs(
                 )));
             }
             given_up.push(r.call());
-            took |= r.b("derived");
         }
         let mut v = base.clone();
         v["call"] = json!(name);
@@ -2084,7 +2080,6 @@ fn patch_recs(
     let beside = note_beside(p, &touched, &others)?;
     for r in &mut out {
         r.v["beside"] = json!(beside);
-        r.v["took"] = json!(took);
     }
     // The whole call: what it wrote elsewhere may start from the file it gave up.
     for r in inflight.iter().filter(|r| given_up.contains(&r.call())) {
@@ -2311,13 +2306,13 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
     })
 }
 
-/// Issue 2806: whether the posted record `r` is of a file-tool call that went stale, that another
-/// call's post-hook ended, or that took a file from a stale patch (`took`), and whose path does not hold the bytes its input gives, so that the
+/// Issue 2806: whether the posted record `r` is of a file-tool call that went stale, or that another
+/// call's post-hook ended, and whose path does not hold the bytes its input gives, so that the
 /// agent is told. Not a file a patch only removes and that is gone, nor a patch that gave a file up
 /// to a later one.
 fn unsaid(r: &Rec) -> bool {
     r.is_file_tool()
-        && (r.b("stale") || r.b("other") || r.b("took"))
+        && (r.b("stale") || r.b("other"))
         && r.v["file"].is_string()
         && !r.b("matches")
         && (r.tool() != apply_patch::TOOL
@@ -2333,7 +2328,7 @@ fn late_words(names: &[String], by_patch: bool) -> String {
         "write the whole file with the Write tool"
     };
     format!(
-        ". This call ended more than a minute after it began, or not with the input it began with, or it began while an older patch of the same file had not ended, and its file does not hold the bytes the check can tell to be its own: {}. An earlier check may have undone it. Look at the file: if the change is missing, make it again; if it is there, {whole}, or the push refuses it",
+        ". This call ended more than a minute after it began, or not with the input it began with, and its file does not hold the bytes the check can tell to be its own: {}. An earlier check may have undone it. Look at the file: if the change is missing, make it again; if it is there, {whole}, or the push refuses it",
         names.join("; ")
     )
 }
@@ -2382,7 +2377,7 @@ fn note_after(
                     // flight is, so any batch judged during this call may have put these bytes here.
                     // Nor when this post-hook is of another call, whose id the record's call took.
                     let alone = !rec.b("stale") && !rec.b("other") && !rec.b("beside");
-                    let own = matches || (alone && !bash_near && !rec.b("took"));
+                    let own = matches || (alone && !bash_near);
                     if succeeded && own && tool != "NotebookEdit" && !untouched {
                         let clean = clean_id(p, &rel, bytes)?;
                         let is_edit = tool == "Edit" || tool == "MultiEdit" || rec.b("derived");
