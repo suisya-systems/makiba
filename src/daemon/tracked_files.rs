@@ -503,6 +503,38 @@ fn blobs(repo: &Path, commit: &str) -> std::result::Result<Vec<(String, String, 
         .collect())
 }
 
+/// git's mode of a symbolic link.
+const LINK: &str = "120000";
+
+/// Issue 2846: whether a commit `trees` reach held `blob` as a link: the base may have moved the
+/// link on since the branch left it.
+fn was_link(repo: &Path, trees: &[String], blob: &str) -> std::result::Result<bool, String> {
+    let find = format!("--find-object={blob}");
+    let mut args = vec![
+        "-c",
+        "log.showRoot=true",
+        "log",
+        "--format=",
+        "--raw",
+        "--no-abbrev",
+        "--no-color",
+        "--no-renames",
+        "-m",
+        &find,
+    ];
+    args.extend(trees.iter().map(String::as_str));
+    args.push("--");
+    // `:<old mode> <new mode> <old id> <new id> <status>`, then the path.
+    Ok(String::from_utf8_lossy(&git(repo, &args)?)
+        .lines()
+        .filter_map(|l| l.strip_prefix(':'))
+        .any(|l| {
+            let f: Vec<&str> = l.split_whitespace().take(4).collect();
+            matches!(f.as_slice(), [om, nm, old, new]
+                if (*om == LINK && *old == blob) || (*nm == LINK && *new == blob))
+        }))
+}
+
 /// Whether `rev` names a commit in the clone.
 fn commit(repo: &Path, rev: &str) -> bool {
     git(
@@ -627,7 +659,8 @@ pub fn push_refusal(
 /// `repo` the project's clone, where `base` and `head` are; `branch` the run's branch. A task with
 /// no folder is not checked (a launch before this check). Issue 2185: a blob the person let
 /// through for the task (`ledger.approved`) passes as a file tool's would, and refused content
-/// comes with its list.
+/// comes with its list. Issue 2846: a symbolic link passes only when a trusted commit held that
+/// blob as a link, or the person let the blob through.
 pub fn push_check(
     hooks: &Path,
     repo: &Path,
@@ -673,8 +706,15 @@ pub fn push_check(
         trees.push(origin.clone());
     }
     trees.extend(ledger.heads.iter().filter(|h| commit(repo, h)).cloned());
+    // Issue 2846: the blobs a trusted tree holds as links.
+    let mut links = BTreeSet::new();
     for t in &trees {
-        trusted.extend(blobs(repo, t)?.into_iter().map(|(_, b, _)| b));
+        for (mode, b, _) in blobs(repo, t)? {
+            if mode == LINK {
+                links.insert(b.clone());
+            }
+            trusted.insert(b);
+        }
     }
     // Issue 2145 (B1): an Edit's source is trusted when a trusted commit's history holds it, not
     // only its tree: the base may have moved the file on since the Edit.
@@ -712,16 +752,26 @@ pub fn push_check(
         .map(str::to_string)
         .collect();
     let ok = with_merges(repo, &certs, trusted, &commits, &new)?;
-    // Each refused blob once: the first commit and path that hold it.
+    // Each refused blob once, as a file and as a link: the first commit and path that hold it.
     let mut seen = BTreeSet::new();
     let mut bad: Vec<Refused> = Vec::new();
     for c in commits.lines().filter(|c| !c.is_empty()) {
         for (mode, b, p) in blobs(repo, c)? {
-            if (mode == "100644" || mode == "100755")
-                && new.contains(&b)
-                && !ok.contains(&b)
-                && seen.insert(b.clone())
-            {
+            let refused = match mode.as_str() {
+                "100644" | "100755" => {
+                    new.contains(&b) && !ok.contains(&b) && seen.insert((false, b.clone()))
+                }
+                // Issue 2846: no file tool writes a link, so no certificate speaks for one, nor
+                // does a regular file with the bytes of its target, which has the same id.
+                LINK => {
+                    !links.contains(&b)
+                        && !ledger.approved.contains(&b)
+                        && seen.insert((true, b.clone()))
+                        && (new.contains(&b) || !was_link(repo, &trees, &b)?)
+                }
+                _ => false,
+            };
+            if refused {
                 let size = String::from_utf8_lossy(&git(repo, &["cat-file", "-s", &b])?)
                     .trim()
                     .parse()
