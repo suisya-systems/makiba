@@ -569,6 +569,149 @@ pub(super) fn all_left(answer: &Value) -> (i64, Vec<String>) {
     (n, left)
 }
 
+/// Issue 1835: every finding the diff review `answer` left open, each line whole, in its order; or
+/// why they cannot all be read, for a reader that lets something through on them. Unlike `open_of`
+/// it passes over nothing: an answer that did not pass, that names no full head, that records no
+/// list or an item that is not whole, or that counts more than it lists gives the reason.
+pub(super) fn open_lines(answer: &Value) -> Result<Vec<String>, String> {
+    let unread = |what: &str| Err(format!("its findings cannot be read whole: {what}"));
+    if answer["verdict"] != "passed" {
+        return Err("it did not pass".into());
+    }
+    if !answer["head"].as_str().is_some_and(full_id) {
+        return unread("it names no full head");
+    }
+    if ["blocker", "major"]
+        .iter()
+        .any(|k| answer["findings"][k].as_u64().is_none())
+    {
+        return unread("its counts are not numbers");
+    }
+    let Some(open) = answer["open"].as_array() else {
+        return unread("it records no list of open findings");
+    };
+    let mut lines = Vec::new();
+    for o in open {
+        let asked = &o["asked"];
+        match o["finding"].as_str() {
+            Some(f)
+                if (f.starts_with("[Blocker]") || f.starts_with("[Major]"))
+                    && !f.chars().any(char::is_control)
+                    && o["round"].is_i64()
+                    && (asked.is_null() || asked.is_i64()) =>
+            {
+                lines.push(f.to_string());
+            }
+            _ => return unread("an open finding is not one whole line"),
+        }
+    }
+    if all_left(answer).0 != lines.len() as i64 {
+        return unread("it counts more findings than it lists");
+    }
+    Ok(lines)
+}
+
+/// Issue 1835: the person's standing yes to every finding a task's last diff review left open.
+pub(super) struct Accepted {
+    /// The entry they answered.
+    pub(super) pending: i64,
+    /// The `review` command it is about.
+    pub(super) review: i64,
+    pub(super) head: String,
+    pub(super) findings: Vec<String>,
+}
+
+/// Issue 1835: the person's yes that stands over the last diff review of `task`, or why there is
+/// none. It is read from the newest answered entry of the task that names findings of that very
+/// review (`accepts_limit`), by the door's record of the answers: a later no, or another's yes,
+/// decides over an earlier yes. A review recorded later, and a round started later whose answer
+/// is not recorded (it runs, or its answer was lost), leave none standing. Read by `report done`
+/// and by the close.
+pub(super) fn accepted_findings(
+    c: &rusqlite::Connection,
+    task: &str,
+) -> Result<Result<Accepted, String>, DoorError> {
+    let Some((review, answer)) = newest_diff_review(c, task, false).map_err(internal)? else {
+        return Ok(Err("the last diff review cannot be read".into()));
+    };
+    let findings = match open_lines(&answer) {
+        Ok(lines) => lines,
+        Err(why) => return Ok(Err(why)),
+    };
+    let head = answer["head"].as_str().unwrap_or_default().to_string();
+    if let Some(lost) = lost_round(c, task, Now::Runs(None)).map_err(internal)? {
+        return Ok(Err(lost.words()));
+    }
+    let entry: Option<(i64, bool, PendingContext)> = c
+        .query_row(
+            &format!(
+                "SELECT p.id, coalesce(p.answer = 'yes' AND p.answered_by = ?4, 0), p.context_json
+                   FROM pending p JOIN runs r ON r.id = p.run_id
+                  WHERE r.task_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
+                    AND json_array_length(p.context_json, '$.accepts_limit.findings') > 0
+                    AND json_extract(p.context_json, '$.accepts_limit.task') = ?1
+                    AND json_extract(p.context_json, '$.accepts_limit.head') = ?2
+                    AND json_extract(p.context_json, '$.accepts_limit.review') = ?3
+                  ORDER BY {} LIMIT 1",
+                super::NEWEST_ANSWER_FIRST
+            ),
+            params![task, head, review, crate::spec::AGENT_PERSON],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, PendingContext>(2)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((pending, yes, context)) = entry else {
+        return Ok(Err("the person has accepted no finding of it".into()));
+    };
+    if !yes {
+        return Ok(Err(format!(
+            "the newest answer about it (pending entry {pending}) is not the person's own yes"
+        )));
+    }
+    let named: Vec<&str> = context
+        .accepts_limit()
+        .and_then(|l| l["findings"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !same_lines(&named, &findings) {
+        return Ok(Err(format!(
+            "pending entry {pending} does not name every finding it left open"
+        )));
+    }
+    if !context.part("why").is_some_and(one_line) {
+        return Ok(Err(format!(
+            "pending entry {pending} gives no reason of one line, which the close needs"
+        )));
+    }
+    Ok(Ok(Accepted {
+        pending,
+        review,
+        head,
+        findings,
+    }))
+}
+
+/// Whether `given` and `lines` hold the same texts, each as often, in any order.
+pub(super) fn same_lines(given: &[&str], lines: &[String]) -> bool {
+    let mut given = given.to_vec();
+    let mut lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    given.sort_unstable();
+    lines.sort_unstable();
+    given == lines
+}
+
+/// Whether `text` is one line and not blank, as the close takes its reason.
+pub(super) fn one_line(text: &str) -> bool {
+    !text.trim().is_empty() && !text.contains(['\n', '\r'])
+}
+
+/// A full commit id: 40 lowercase hexadecimal digits.
+fn full_id(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Issue 2414: the reader's verdict on the carried finding `name` in its answer `text`:
 /// `answered` or `open` from its one line `FIX <name>: ...`; `none` when it wrote no such line,
 /// more than one, or another word.
@@ -1126,13 +1269,17 @@ pub(super) fn review_allowance(w: &StateWriter, actor: &str, args: &Value) -> Re
 }
 
 /// `report done` is refused while the worker's last diff review found a blocker (Issue 135),
-/// unless that review read a head no longer on the branch (Issue 2171).
+/// unless that review read a head no longer on the branch (Issue 2171), or the person accepted
+/// every finding it left open (Issue 1835): then with what they accepted, and only when `named`,
+/// the head the report names, and `tip`, the commit the worktree is at, are both the head that
+/// review read.
 pub(super) fn last_review_clear(
     w: &StateWriter,
     actor: &str,
     task: &str,
-    text: &str,
-) -> Result<(), DoorError> {
+    named: Option<&str>,
+    tip: Option<&str>,
+) -> Result<Option<Accepted>, DoorError> {
     let last: Option<(Option<i64>, Option<String>)> = w
         .conn()
         .query_row(
@@ -1149,27 +1296,47 @@ pub(super) fn last_review_clear(
     let (blockers, reviewed) = last.unwrap_or_default();
     if let Some(reviewed) = reviewed
         && blockers.is_some_and(|n| n > 0)
-        && reviewed_off_branch(w, task, text, &reviewed)
+        && reviewed_off_branch(w, task, named, tip, &reviewed)
     {
-        return Ok(());
+        return Ok(None);
     }
-    match blockers {
-        Some(n) if n > 0 => Err(refuse(
-            ErrorKind::Conflict,
-            format!("your last diff review found {n} blocker(s)"),
-            "fix them, commit, and call review again; or report blocked with the findings",
-        )),
-        _ => Ok(()),
-    }
+    let Some(n) = blockers.filter(|n| *n > 0) else {
+        return Ok(None);
+    };
+    let why = match accepted_findings(w.conn(), task)? {
+        Ok(a) if named != Some(a.head.as_str()) => format!(
+            "the person accepted its findings for head {}, and this report names {}",
+            a.head,
+            named.unwrap_or("no head")
+        ),
+        Ok(a) if tip != Some(a.head.as_str()) => format!(
+            "the person accepted its findings for head {}, and the worktree is at {}",
+            a.head,
+            tip.unwrap_or("a commit that cannot be read")
+        ),
+        Ok(a) => return Ok(Some(a)),
+        Err(why) => why,
+    };
+    Err(refuse(
+        ErrorKind::Conflict,
+        format!("your last diff review found {n} blocker(s): {why}"),
+        "fix them, commit, and call review again; or report blocked with the findings: the \
+         secretary can ask the person to accept every one of them for this head (pending add with \
+         limit, head and findings), and after the person's own yes, report done naming that head",
+    ))
 }
 
 /// Issue 2171: whether the commit `reviewed` is off the task's branch: an ancestor of neither the
-/// worktree's HEAD nor the head the report names. Only git's own "not an ancestor" (exit 1) counts
-/// as off; a run with no repository of its own, an unreadable HEAD or any other failure of git
-/// answers false, so the findings still refuse the report.
-fn reviewed_off_branch(w: &StateWriter, task: &str, text: &str, reviewed: &str) -> bool {
-    let full_id =
-        |s: &str| s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+/// commit the worktree is at (`tip`) nor the head the report names (`named`). Only git's own "not
+/// an ancestor" (exit 1) counts as off; a run with no repository of its own, an unreadable HEAD or
+/// any other failure of git answers false, so the findings still refuse the report.
+fn reviewed_off_branch(
+    w: &StateWriter,
+    task: &str,
+    named: Option<&str>,
+    tip: Option<&str>,
+    reviewed: &str,
+) -> bool {
     if !full_id(reviewed) {
         return false;
     }
@@ -1183,15 +1350,11 @@ fn reviewed_off_branch(w: &StateWriter, task: &str, text: &str, reviewed: &str) 
     if run.kind != "code" || !super::run_repo::is_run(&gitdir, &run.workplace) {
         return false;
     }
-    let Some(head) = super::run_repo::commit(&gitdir, &run.workplace, "HEAD") else {
+    let Some(tip) = tip else {
         return false;
     };
-    let mut tips = vec![head];
-    if let Some((named, _)) = reported_head(w, task, text)
-        && !tips.iter().any(|t| t == named)
-    {
-        tips.push(named.to_string());
-    }
+    let mut tips = vec![tip];
+    tips.extend(named.filter(|n| *n != tip));
     tips.iter().all(|tip| {
         let mut c = super::run_repo::git(&gitdir, &run.workplace);
         c.args(["merge-base", "--is-ancestor", reviewed, tip])
@@ -1201,13 +1364,14 @@ fn reviewed_off_branch(w: &StateWriter, task: &str, text: &str, reviewed: &str) 
     })
 }
 
-/// The review state of a code task's reported head: `passed`, `not-established`, `none` (no diff
-/// review) or `stale` (the last one read an older head), with the reader and the heads. `None` for
-/// a task that is not a code run with a repository of its own.
+/// The review state of a code task at `head`, the commit its worktree is at: `passed`,
+/// `not-established`, `none` (no diff review) or `stale` (the last one read an older head), with
+/// the reader and the heads. `None` for a task that is not a code run with a repository of its own.
 pub(super) fn review_state(
     w: &StateWriter,
     actor: &str,
     task: &str,
+    head: Option<&str>,
 ) -> Result<Option<Value>, DoorError> {
     let Ok(run) = review_run(w, task) else {
         return Ok(None);
@@ -1222,7 +1386,6 @@ pub(super) fn review_state(
     if run.kind != "code" || !super::run_repo::is_run(&gitdir, &run.workplace) {
         return Ok(None);
     }
-    let head = super::run_repo::commit(&gitdir, &run.workplace, "HEAD");
     let last: Option<String> = w
         .conn()
         .query_row(
@@ -1241,7 +1404,7 @@ pub(super) fn review_state(
         None => "none",
         // Stale only when the review names a head and it is another; a review that ran on no
         // head (no reader could start) keeps its own verdict and reason.
-        Some(l) if l["head"].is_string() && l["head"].as_str() != head.as_deref() => "stale",
+        Some(l) if l["head"].is_string() && l["head"].as_str() != head => "stale",
         Some(l) => l["verdict"].as_str().unwrap_or("not-established"),
     };
     let mut r = json!({"state": state, "head": head});

@@ -467,6 +467,11 @@ own.landed_limit.if_yes	タスク {task} のヘッド {head} があなた自身�
 own.landed_limit.if_no	何も記録しません。タスクは開いたままで、指摘は受け入れられません。
 own.landed_limit.recommend	推奨はありません。
 own.landed_limit.why	レビューの指摘をタスクの既知の制約として受け入れられるのは、あなただけです。
+own.landed_limit_findings.question	下に示すレビューの指摘をすべて、タスク {task} のヘッド {head} の既知の制約として受け入れ、そのヘッドがあなた自身のマージで取り込まれたら、タスクを完了として閉じますか?
+own.landed_limit_findings.if_yes	下に示すのは、ヘッド {head} の最後のレビューが残した指摘のすべてです。今はこの指摘のためにタスク {task} の完了を報告できませんが、受け入れると、ワーカーはそのヘッドで完了を報告できます。新しいコミットや新しいレビューには、改めて回答が必要です。そのヘッドがあなた自身のマージで取り込まれると、制約を記録してタスクを完了として閉じ、改めて尋ねることはありません。別のヘッドが取り込まれたとき、または makibad がマージしたときは、改めて尋ねます。
+own.landed_limit_findings.if_no	指摘は受け入れられません。タスクは開いたままで、ワーカーはそのヘッドで完了を報告できないままです。
+own.landed_limit_findings.recommend	推奨はありません。
+own.landed_limit_findings.why	レビューの指摘をタスクの既知の制約として受け入れられるのは、あなただけです。
 setup.approve	このリポジトリを承認
 setup.owner	窓口は {x} のすべてのリポジトリを登録して取得できるようになります
 setup.host.npm	{path} がここからパッケージを取得します({n}件)

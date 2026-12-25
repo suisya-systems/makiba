@@ -687,12 +687,15 @@ pub(super) fn newest_answered_sql(run_id: &str, question: &str) -> String {
     format!(
         "(SELECT p.id FROM pending p WHERE p.run_id = {run_id} AND p.kind = 'question'
             AND p.status = 'answered' AND p.question = {question}
-          ORDER BY (SELECT max(c.id) FROM commands c
-                     WHERE c.status IN ('accepted', 'done') AND c.verb = 'answer'
-                       AND json_extract(c.args_json, '$.id') = p.id) DESC NULLS FIRST,
-                   p.id DESC LIMIT 1)"
+          ORDER BY {NEWEST_ANSWER_FIRST} LIMIT 1)"
     )
 }
+
+/// The order of the answered entries `p` that `newest_answered_sql` describes, as SQL.
+const NEWEST_ANSWER_FIRST: &str = "(SELECT max(c.id) FROM commands c
+                     WHERE c.status IN ('accepted', 'done') AND c.verb = 'answer'
+                       AND json_extract(c.args_json, '$.id') = p.id) DESC NULLS FIRST,
+                   p.id DESC";
 
 /// Issue 2045: why `actor` may not answer the entry `args` names, the abandon question of its
 /// run's task, or `None`. Only the person's own answer counts for the close, so any other answer
@@ -3172,13 +3175,16 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             }
             // Issue 2491: the known limit a yes accepts, for the head it names; makibad words
             // such an entry itself.
-            let limit = accepts_limit_arg(args, task)?;
+            let mut limit = accepts_limit_arg(args, task)?;
+            // Issue 1835: the findings of that head's last diff review that the yes accepts.
+            limit_findings(c, args, task, limit.as_mut())?;
             limit_words_kept(c, task, q, limit.as_ref(), context.get("plain").is_some())?;
             if let Some(limit) = limit
                 && let Value::Object(m) = &mut context
             {
                 m.insert("accepts_limit".into(), limit);
             }
+            findings_alone(c, task, q, &context)?;
             // Issue 2029: with covers of a raised unasked question, an entry that already holds
             // the question is linked to the turn, neither refused nor made a second time.
             let linking = covering(c, role, args)?;
@@ -3897,6 +3903,19 @@ fn close(w: &StateWriter, actor: &str, role: Role, args: &Value) -> Response {
              merged run with a limit the person accepted closes with --limit",
         ));
     }
+    // Issue 1835: a done report that went through on findings the person accepted is no plain
+    // completion, makibad's own close at the landing included.
+    if !closed && !abandon && limit.is_none() && accepted_done(w.conn(), run)?.is_some() {
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "task {task:?} was reported done with review findings the person accepted as \
+                 known limits"
+            ),
+            "close it with --limit, --reason and --pending of the entry they answered yes, which \
+             the done report names",
+        ));
+    }
     // Issue 2177: a pull request closed without a merge landed nothing of the task, so its close
     // is no completion. A retry of a failed teardown keeps the outcome the first close recorded.
     if !abandon && !closed && limit.is_none() {
@@ -4208,6 +4227,75 @@ fn abandon_yes(
     ))
 }
 
+/// Issue 1835: the `accepted_limit` of the newest done report of the run `run`: what the person
+/// had accepted when it went through with findings its last diff review left open. `None` when it
+/// is a plain done report, or none.
+fn accepted_done(c: &Connection, run: i64) -> Result<Option<Value>, DoorError> {
+    let mark: Option<Option<String>> = c
+        .query_row(
+            "SELECT json_extract(payload_json, '$.accepted_limit') FROM events
+              WHERE run_id = ?1 AND kind = 'worker_reported'
+                AND json_extract(payload_json, '$.state') = 'done'
+              ORDER BY id DESC LIMIT 1",
+            [run],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    mark.flatten()
+        .map(|t| serde_json::from_str(&t).map_err(internal))
+        .transpose()
+}
+
+/// Issue 1835: refuses the entry `id`, which the person answered yes, as the word for a close of
+/// the run `run` of `task` when it no longer decides. One that names a review's findings
+/// (`names`) counts only as their standing answer over the task's last diff review
+/// (`accepted_findings`). After a done report that went through on such findings, any other entry
+/// counts only when it asks `limit_question` (`second`), was added after that report, and is the
+/// newest answer to that question.
+fn still_decides(
+    c: &Connection,
+    task: &str,
+    run: i64,
+    id: i64,
+    names: bool,
+    second: bool,
+) -> Result<(), DoorError> {
+    let why = if names {
+        match accepted_findings(c, task)? {
+            Ok(a) if a.pending == id => return Ok(()),
+            Ok(a) => format!("the person's newest answer over it is entry {}", a.pending),
+            Err(why) => why,
+        }
+    } else {
+        let Some(mark) = accepted_done(c, run)? else {
+            return Ok(());
+        };
+        let after = mark["pending_max"].as_i64().is_some_and(|max| id > max);
+        let newest: bool = c
+            .query_row(
+                &format!(
+                    "SELECT coalesce((SELECT question FROM pending WHERE id = ?1) IS NOT NULL
+                       AND {} = ?1, 0)",
+                    newest_answered_sql("?2", "(SELECT question FROM pending WHERE id = ?1)")
+                ),
+                params![id, run],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if second && after && newest {
+            return Ok(());
+        }
+        "the done report went through on the findings another entry names".to_string()
+    };
+    Err(refuse(
+        ErrorKind::Conflict,
+        format!("pending entry {id} does not decide the close of {task}: {why}"),
+        "close with the entry the done report names, or ask the person the limit's question again \
+         and close with that entry",
+    ))
+}
+
 /// The record of a limit the person accepted for the run `run` of `task` (Issue 320), or the
 /// refusal: the person's word (the person's own key, or the pending entry `pending` of the run
 /// that the person answered yes, asking `limit_question` with `reason` as its `why`, made at or
@@ -4255,11 +4343,13 @@ fn accepted_limit(
         None if role == Role::Person => None,
         None => return Err(no_word()),
         Some(id) => {
-            let entry: Option<(String, String, Option<String>)> = c
+            let entry: Option<(String, String, Option<String>, bool)> = c
                 .query_row(
                     "SELECT created_at, answered_at,
                             CASE WHEN question = ?4 THEN NULL
-                                 ELSE json_extract(context_json, '$.accepts_limit.head') END
+                                 ELSE json_extract(context_json, '$.accepts_limit.head') END,
+                            coalesce(json_array_length(context_json,
+                                                       '$.accepts_limit.findings'), 0) > 0
                      FROM pending
                      WHERE id = ?1 AND run_id = ?2 AND kind = 'question' AND status = 'answered'
                        AND answer = 'yes' AND answered_by = ?3
@@ -4276,13 +4366,14 @@ fn accepted_limit(
                         reason,
                         finding
                     ],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| r.try_into(),
                 )
                 .optional()
                 .map_err(internal)?;
-            let Some((created, answered, head)) = entry else {
+            let Some((created, answered, head, names)) = entry else {
                 return Err(no_word());
             };
+            still_decides(c, task, run, id, names, head.is_none())?;
             for_head = head;
             if review.as_ref().is_some_and(|(_, at, _)| created < *at) {
                 return Err(refuse(

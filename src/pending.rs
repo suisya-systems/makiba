@@ -96,10 +96,20 @@ impl PendingContext {
 
     /// What an entry that accepts a known limit for one head binds (Issue 2491): `task`, `finding`
     /// and `head` (40 hexadecimal digits), as `pending add` wrote them; `None` for any other entry
-    /// and for one whose field is not whole.
+    /// and for one whose field is not whole. Issue 1835: one that accepts every finding a diff
+    /// review of that head left open holds `findings` too, the lines as written and never empty,
+    /// and `review`, the id of the `review` command that listed them.
     pub fn accepts_limit(&self) -> Option<&Value> {
         let l = &self.0["accepts_limit"];
-        let whole = l["task"].is_string()
+        let findings = match &l["findings"] {
+            Value::Null => true,
+            Value::Array(f) => {
+                !f.is_empty() && f.iter().all(Value::is_string) && l["review"].is_i64()
+            }
+            _ => false,
+        };
+        let whole = findings
+            && l["task"].is_string()
             && l["finding"].is_string()
             && l["head"]
                 .as_str()
@@ -250,11 +260,19 @@ impl PendingContext {
             && let Some(l) = self.accepts_limit()
         {
             let head = l["head"].as_str()?;
+            let mut shown = vec![l["finding"].as_str()?, head];
+            // Issue 1835: every finding the yes accepts, whole.
+            let findings = l["findings"].as_array();
+            shown.extend(findings.into_iter().flatten().filter_map(Value::as_str));
+            let case = match findings {
+                Some(_) => "landed_limit_findings",
+                None => "landed_limit",
+            };
             return Some(serde_json::json!({
-                "fixed": {"case": "landed_limit", "task": l["task"].as_str()?,
+                "fixed": {"case": case, "task": l["task"].as_str()?,
                           "head": &head[..7], "n": null, "pr": null, "id": id},
                 "tests": [],
-                "shown": [l["finding"].as_str()?, head],
+                "shown": shown,
             }));
         }
         let case = match self.str("by")? {

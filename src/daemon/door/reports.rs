@@ -552,37 +552,51 @@ fn save_handed(
 /// Issue 1768: the head a done report of `task` names, among its full ids (40 lowercase hex
 /// digits standing alone). Issue 1902: the commit the run's worktree is at, when the text names
 /// it and no commit that descends from it, so a base, a test commit or a tree written after the
-/// head is not taken for it; else the last one. With it, the last one.
-pub(super) fn reported_head<'a>(
+/// head is not taken for it; else the last one. With it, the last one. `tip` is that commit
+/// (`worktree_tip`), read once by the report: git's HEAD may move between two reads.
+fn reported_head<'a>(
     w: &StateWriter,
     task: &str,
     text: &'a str,
+    tip: Option<&str>,
 ) -> Option<(&'a str, &'a str)> {
     let ids: Vec<&str> = text
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| t.len() == 40 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
         .collect();
     let last = ids.last().copied()?;
-    let head = named_tip(w, task, &ids).unwrap_or(last);
+    let head = tip
+        .and_then(|tip| named_tip(w, task, &ids, tip))
+        .unwrap_or(last);
     Some((head, last))
 }
 
-/// The commit the run's worktree is at, when it is one of `ids` and none of the others descends
-/// from it. `None` too for a run with no repository of its own and for a read that fails.
-fn named_tip<'a>(w: &StateWriter, task: &str, ids: &[&'a str]) -> Option<&'a str> {
+/// The git folder and the worktree of the code run of `task`; `None` for a run with no repository
+/// of its own.
+fn code_repo(w: &StateWriter, task: &str) -> Option<(PathBuf, PathBuf)> {
     let run = review_run(w, task).ok().filter(|r| r.kind == "code")?;
     let state = w.conn().path().and_then(|p| Path::new(p).parent())?;
     let gitdir = super::run_repo::dir(&super::prepare::Places::from_env(state).settings, task);
-    if !super::run_repo::is_run(&gitdir, &run.workplace) {
-        return None;
-    }
-    let head = super::run_repo::commit(&gitdir, &run.workplace, "HEAD")?;
+    super::run_repo::is_run(&gitdir, &run.workplace).then_some((gitdir, run.workplace))
+}
+
+/// The commit the run's worktree is at. `None` too for a run with no repository of its own and for
+/// a read that fails.
+fn worktree_tip(w: &StateWriter, task: &str) -> Option<String> {
+    let (gitdir, workplace) = code_repo(w, task)?;
+    super::run_repo::commit(&gitdir, &workplace, "HEAD")
+}
+
+/// `head`, the commit the run's worktree is at, when it is one of `ids` and none of the others
+/// descends from it. `None` too for a read that fails.
+fn named_tip<'a>(w: &StateWriter, task: &str, ids: &[&'a str], head: &str) -> Option<&'a str> {
     let tip = ids.iter().copied().find(|id| *id == head)?;
+    let (gitdir, workplace) = code_repo(w, task)?;
     let later = ids.iter().any(|id| {
         *id != tip
             && super::run_repo::read(
                 &gitdir,
-                &run.workplace,
+                &workplace,
                 &["merge-base", "--is-ancestor", tip, id],
             )
             .is_ok()
@@ -934,9 +948,18 @@ pub(super) fn report_saving(
     // Issue 1908: a done report at a head whose latest CI failed is refused before it is stored;
     // not when every red check is known not to be required (Issue 2566): the report names them.
     let mut red_unrequired = None;
-    if state == "done"
-        && role == Role::Worker
-        && let Some((head, _)) = reported_head(w, task, text)
+    // The commit the worktree is at, and the head a worker's done report names (Issue 1768) with
+    // the last id it holds. Issue 1835: read once, so that every check, the event and the push are
+    // of one head.
+    let tip = (state == "done" && role == Role::Worker)
+        .then(|| worktree_tip(w, task))
+        .flatten();
+    let reported = (state == "done" && role == Role::Worker)
+        .then(|| reported_head(w, task, text, tip.as_deref()))
+        .flatten();
+    let last = reported.map_or("", |r| r.1);
+    let reported = reported.map(|r| r.0);
+    if let Some(head) = reported
         && let Some(ci) = failed_ci_at(w, task, head)?
     {
         let (repo, pr) = (ci.repo, ci.pr);
@@ -964,11 +987,12 @@ pub(super) fn report_saving(
         ));
     }
     // A code task's done report carries the state of its review, recorded by the door (Issue 135).
-    let review = if state == "done" && role == Role::Worker {
-        last_review_clear(w, actor, task, text)?;
-        review_state(w, actor, task)?
+    // Issue 1835: with it, the findings of that review the person accepted for this head.
+    let (review, accepted) = if state == "done" && role == Role::Worker {
+        let accepted = last_review_clear(w, actor, task, reported, tip.as_deref())?;
+        (review_state(w, actor, task, tip.as_deref())?, accepted)
     } else {
-        None
+        (None, None)
     };
     // A design-only run waiting for a landing (Issue 284): its worker's `blocked` is its design;
     // its `done`, whoever reports it, waits for the landing (else `close` could end it first).
@@ -990,6 +1014,18 @@ pub(super) fn report_saving(
     if let Some(r) = &review {
         body.push_str(&format!("\n\n[makiba] {}", review_line(r)));
     }
+    if let Some(a) = &accepted {
+        body.push_str(&format!(
+            "\n\n[makiba] The person accepted every finding that review left open as known limits \
+             of head {} (pending entry {}). Once that head landed by their own merge, close the \
+             task with that entry's limit, its why as reason, and pending {}: a close without \
+             the limit is refused.\n- {}",
+            a.head,
+            a.pending,
+            a.pending,
+            a.findings.join("\n- ")
+        ));
+    }
     if let Some(line) = &red_unrequired {
         body.push_str(&format!("\n\n[makiba] {line}"));
     }
@@ -1006,17 +1042,16 @@ pub(super) fn report_saving(
     let kind = format!("report_{state}");
     // Issue 1768: the command of makibad's own push, numbered before the report is stored so that
     // the report can name it; the report's message id goes in after.
-    // Issue 1768: the head a worker's done report names.
-    let reported = (state == "done" && role == Role::Worker)
-        .then(|| reported_head(w, task, text))
-        .flatten();
-    let last = reported.map_or("", |r| r.1);
-    let reported = reported.map(|r| r.0);
     // Issue 1980: a head that is the base, or held by a head already at origin, is not unpushed.
     // A push makibad makes of it (Issue 1873's lone test commit) is still made; only the refusal
     // of one it would not make is dropped, and the head is not owed.
     let covered = reported.is_some_and(|head| head_covered(w, task, head));
     let auto = match (state, role, reported) {
+        // Issue 1835: a lone test commit is pushed with no look at its review, which the refusal
+        // of the report stopped until the person accepted what that review found.
+        _ if accepted.is_some() => Auto::Refused(
+            "its last diff review left findings, which the person accepted as known limits".into(),
+        ),
         ("done", Role::Worker, Some(head)) => auto_push(w, task, head, last)?,
         _ => Auto::Not,
     };
@@ -1085,6 +1120,17 @@ pub(super) fn report_saving(
             if covered {
                 payload["head_covered"] = json!(true);
             }
+        }
+        // Issue 1835: read by the close, which then asks for the limit. `pending_id` keeps the
+        // answer from being changed after this use of it (Issue 2398).
+        if let Some(a) = &accepted {
+            let max: i64 = w
+                .conn()
+                .query_row("SELECT coalesce(max(id), 0) FROM pending", [], |r| r.get(0))
+                .map_err(internal)?;
+            payload["accepted_limit"] = json!({"pending": a.pending, "review": a.review,
+                "head": a.head, "findings": a.findings, "pending_max": max});
+            payload["pending_id"] = json!(a.pending);
         }
         // Issue 1808: a fast-forward line is no new work: the landing's close reads past it.
         if state == "done"
