@@ -352,8 +352,8 @@ impl Case {
         self.conn().query_row(sql, [], |r| r.get(0)).unwrap()
     }
 
-    /// The person passes the newest stop of the gate.
-    fn pass(&self) {
+    /// The newest stop of the gate, still the person's to answer: its number and its context.
+    fn stop(&self) -> (i64, Value) {
         let (id, context): (i64, String) = self
             .conn()
             .query_row(
@@ -364,19 +364,13 @@ impl Case {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        let context: Value = serde_json::from_str(&context).unwrap();
-        let args = json!({"id": id, "shown": context["pass"]["case_sum"]});
-        let v = self
-            .door
-            .handle(Some(&self.person), "pass", args, None, false)
-            .unwrap_or_else(|e| panic!("pass: {e:?}"));
-        assert_eq!(v["status"], json!("passed"), "{v}");
+        (id, serde_json::from_str(&context).unwrap())
     }
 }
 
 /// Whatever the round before left, a finding of the round that ends meanwhile is named, and the
-/// round before no more. No approval is promised after a pass: the next request is judged anew,
-/// with another reason, and there the finding waits for the merge entry.
+/// round before no more. The next request is judged anew: there the finding waits for the merge
+/// entry.
 #[test]
 fn a_finding_of_a_round_that_ends_while_the_gate_runs_is_named() {
     for (name, before) in [("glr-found", vec![]), ("glr-other", vec![BLOCKER])] {
@@ -423,19 +417,41 @@ fn a_finding_a_round_clears_while_the_gate_runs_is_not_named() {
     }
 }
 
-/// The person's pass of such a refusal is of the record it named: not of a later one, whose round
-/// ended while the gate ran again.
+/// Such a refusal is only to be asked again: its question offers no pass, which no later judgment
+/// would match, and `makiba pass` of it is refused. The next request, with no round between, is
+/// refused for what the newest round found, by a question of its own that can be passed.
 #[test]
-fn a_pass_of_one_changed_review_lets_no_other_one_through() {
-    let c = Case::new("glr-pass");
-    c.round(&[]);
-    c.ends_during(Some(&[]));
-    let first = c.refused();
-    c.pass();
-    c.ends_during(None);
-    let second = c.refused();
-    assert!(second.contains(CHANGED), "{second}");
-    assert_ne!(first, second);
+fn a_refusal_to_be_asked_again_offers_no_pass() {
+    for (name, during) in [
+        ("glr-pass-blocker", Some(&[BLOCKER][..])),
+        ("glr-pass-none", None),
+    ] {
+        let c = Case::new(name);
+        c.round(&[]);
+        c.ends_during(during);
+        let reason = c.refused();
+        assert!(reason.contains(CHANGED), "{reason}");
+        let (first, context) = c.stop();
+        assert!(context["pass"].is_null(), "{context}");
+        let args = json!({"id": first, "shown": "0"});
+        let v = c
+            .door
+            .handle(Some(&c.person), "pass", args, None, false)
+            .map(|v| v.to_string());
+        assert!(v.is_err(), "{v:?}");
+
+        let reason = c.refused();
+        assert!(!reason.contains(CHANGED), "{reason}");
+        let found = during.map_or("not established", |_| "1 blocker(s) found");
+        assert!(reason.contains(found), "{reason}");
+        let (second, context) = c.stop();
+        assert_ne!(first, second);
+        assert!(context["pass"].is_object(), "{context}");
+        assert_eq!(
+            c.count("SELECT count(*) FROM events WHERE kind = 'merge_attempted'"),
+            0
+        );
+    }
 }
 
 /// No round has started at the new head: makibad asks the worker for one, not the person, and the

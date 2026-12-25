@@ -4653,7 +4653,7 @@ impl Door {
                 }
                 // Issue 2848: a review that ended meanwhile refuses the head (`ask_again`), and the
                 // state judged from the older rows stands no longer: the review counts as not read.
-                // The reason names the newest record, so that a pass is bound to it.
+                // The reason names the newest record.
                 let reviews_changed = now.review != rows.review;
                 if reviews_changed {
                     v.reason = format!("{}; {}", v.reason, newest_review_line(&now.review));
@@ -5198,7 +5198,10 @@ impl Door {
         // failed, edited tests, the Issue 513 lines, the language question and an acceptance that
         // failed by construction keep their own ways: a refusal that still waits for one of them,
         // whatever its verdict, is no case to pass, and its stop carries none.
+        // Issue 2848: nor is one that is only to be asked again: the next judgment has another
+        // reason, which no pass of this one would match.
         let passable = !allow
+            && !asked_again
             && range.is_some()
             && verdict != "unavailable"
             && verdict != "tests_edited"
@@ -5213,10 +5216,8 @@ impl Door {
         // Issue 2848: the reason the case of a passable refusal is of, for the stop below.
         let mut passed_later: Option<String> = None;
         if passable {
-            // Issue 2848: with something left, the refusal says that its pass lands nothing yet. One
-            // that is only to be asked again does not: the next judgment has another reason, which
-            // no pass of this one matches.
-            let refusal = if warnings.is_empty() || asked_again {
+            // Issue 2848: with something left, the refusal says that its pass lands nothing yet.
+            let refusal = if warnings.is_empty() {
                 reason.clone()
             } else {
                 format!(
