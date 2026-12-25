@@ -118,6 +118,8 @@ pub struct Shown {
 
 /// A published record and the lock that keeps other writers out of it.
 struct Slot {
+    /// The one the claim is in, also where another has taken its name since.
+    folder: OwnedFd,
     n: usize,
     _record: File,
     _claim: File,
@@ -131,35 +133,52 @@ impl Slot {
             _ => {}
         }
         let folder = folder(git)?;
-        Ok((0..SLOTS).find_map(|n| Slot::publish(&folder, n, state).ok()))
+        let got = (0..SLOTS).find_map(|n| Some((n, Slot::publish(&folder, n, state).ok()?)));
+        Ok(got.map(|(n, (_record, _claim))| Slot {
+            folder,
+            n,
+            _record,
+            _claim,
+        }))
     }
 
-    fn publish(folder: &OwnedFd, n: usize, state: &State) -> io::Result<Slot> {
+    /// Publish `state` as the record `n`: its file and its claim.
+    fn publish(folder: &OwnedFd, n: usize, state: &State) -> io::Result<(File, File)> {
         let how = OFlags::RDWR | OFlags::CREATE;
         let claim = open(folder, &format!("{n}.claim"), how)?;
         claim.try_lock()?;
-        // Only a record nobody has locked is replaced; what else is there under its name stays.
+        // Only a record that does not live is replaced: nobody has the lock on it that counts. A
+        // reader may ask for its shared one just now. What else is there under its name stays.
         match open(folder, &n.to_string(), OFlags::RDONLY) {
             Ok(old) => old.try_lock_shared()?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        Ok(Slot {
-            n,
-            _record: put(folder, n, state)?,
-            _claim: claim,
-        })
+        Ok((put(folder, n, state)?, claim))
     }
 
     /// Publish `state` in the place of the present record, which goes after it, or when it fails.
-    fn replaced(self, git: &Path, state: &State) -> io::Result<Slot> {
-        let _record = put(&folder(git)?, self.n, state)?;
+    fn replaced(self, state: &State) -> io::Result<Slot> {
+        let _record = put(&self.folder, self.n, state)?;
         Ok(Slot { _record, ..self })
+    }
+}
+
+/// Whether this process may write a file as long as a record. To write one over its limit ends a
+/// process by SIGXFSZ, so this is asked before.
+fn may_write() -> bool {
+    // SAFETY: an all-zero `rlimit` is a valid value, and the call writes only to it.
+    unsafe {
+        let mut most: libc::rlimit = std::mem::zeroed();
+        libc::getrlimit(libc::RLIMIT_FSIZE, &mut most) == 0 && most.rlim_cur >= BYTES as _
     }
 }
 
 /// Publish `state` as the record `n`, for one that has its claim; the file, which keeps the lock.
 fn put(folder: &OwnedFd, n: usize, state: &State) -> io::Result<File> {
+    if !may_write() {
+        return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+    }
     let new = format!("{n}.new");
     match fs::unlinkat(folder, &new, AtFlags::empty()) {
         Ok(()) | Err(rustix::io::Errno::NOENT) => {}
@@ -220,7 +239,7 @@ impl Shown {
             return;
         };
         self.slot = match self.slot.take() {
-            Some(slot) => slot.replaced(git, state).ok(),
+            Some(slot) => slot.replaced(state).ok(),
             None => Slot::take(git, state).ok().flatten(),
         };
     }
@@ -283,6 +302,19 @@ mod tests {
         next.holding(3);
         assert!(text(record).starts_with("waiting 1000 2 "));
         assert_eq!(read(git.path()).unwrap().places, 3);
+    }
+
+    #[test]
+    fn a_turn_that_comes_after_the_folder_was_replaced_touches_no_other_commands_record() {
+        let git = tempfile::tempdir().unwrap();
+        let mut one = shown(git.path());
+        one.waiting(1000, 2);
+        std::fs::rename(git.path().join(FOLDER), git.path().join("moved")).unwrap();
+        let mut other = shown(git.path());
+        other.waiting(2000, 2);
+        one.holding(3);
+        let said = read(git.path()).unwrap();
+        assert_eq!((said.kind, said.since), (Kind::Waiting, 2000));
     }
 
     #[test]
