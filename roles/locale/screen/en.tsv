@@ -202,6 +202,10 @@ list.more	{n} more
 list.close	close
 row.review_extensions	review extended by makibad {n}×
 list.not_recorded	{n} more entries not listed
+page.more	Show more
+page.reading	Reading…
+page.failed	This could not be read. The rest of the screen is as it was.
+page.again	Try again
 shared.also	also under {x}
 shared.heading	{repo}, shared with {x}
 shared.ask_for	for {x}

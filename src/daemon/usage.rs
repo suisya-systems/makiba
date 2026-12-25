@@ -690,6 +690,15 @@ fn process_is_there(pid: i64) -> bool {
 /// run is not closed and the `makibad` that started it still serves: a stop cuts a round off
 /// without a record until the task's next one.
 fn rounds(c: &rusqlite::Connection, p: &Bounds) -> rusqlite::Result<HashMap<String, Vec<Round>>> {
+    rounds_of(c, p, None)
+}
+
+/// `rounds` of the tasks `only` names, a JSON list; `None` is every task.
+fn rounds_of(
+    c: &rusqlite::Connection,
+    p: &Bounds,
+    only: Option<&str>,
+) -> rusqlite::Result<HashMap<String, Vec<Round>>> {
     let serving = serving_since(c)?;
     let mut ends: HashMap<i64, Option<String>> = HashMap::new();
     let mut q = c.prepare(
@@ -716,10 +725,13 @@ fn rounds(c: &rusqlite::Connection, p: &Bounds) -> rusqlite::Result<HashMap<Stri
                 ?1 IS NULL OR (julianday(e.occurred_at) >= julianday(?1)
                                AND julianday(e.occurred_at) < julianday(?2))
          FROM events e LEFT JOIN runs r ON r.task_id = json_extract(e.payload_json, '$.task')
-         WHERE e.kind = 'codex_round_started' ORDER BY e.id",
+         WHERE e.kind = 'codex_round_started'
+           AND (?4 IS NULL
+                OR json_extract(e.payload_json, '$.task') IN (SELECT value FROM json_each(?4)))
+         ORDER BY e.id",
     )?;
     let mut tasks: HashMap<String, Vec<Round>> = HashMap::new();
-    let mut rows = q.query(params![p.0, p.1, serving])?;
+    let mut rows = q.query(params![p.0, p.1, serving, only])?;
     while let Some(r) = rows.next()? {
         let (Some(task), Some(at)) = (r.get::<_, Option<String>>(1)?, r.get(4)?) else {
             continue;
@@ -826,26 +838,87 @@ pub fn read_json_in(
     c: &rusqlite::Connection,
     period: Option<&PeriodAsk>,
 ) -> std::result::Result<Option<serde_json::Value>, ReadError> {
-    use serde_json::{Value, json};
+    read_calls(c, period, None)
+}
+
+/// Whether this ledger records calls at all: an older one has no table for them.
+fn recorded(c: &rusqlite::Connection) -> rusqlite::Result<bool> {
     let has: i64 = c.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'usage_calls'",
         [],
         |r| r.get(0),
     )?;
-    if has == 0 {
+    Ok(has > 0)
+}
+
+/// Every task with a recorded call and the time of its newest one, in the form (`STAMP`) that
+/// sorts as its time does; `None` where no call's time can be read (Issue 2832).
+pub fn newest_calls(c: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, Option<String>)>> {
+    if !recorded(c)? {
+        return Ok(Vec::new());
+    }
+    c.prepare(&format!(
+        "SELECT task_id, max(strftime('{STAMP}', at)) FROM usage_calls
+         WHERE task_id IS NOT NULL GROUP BY task_id"
+    ))?
+    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    .collect()
+}
+
+/// `tasks` and `prices` of `read_json` for the tasks `only`, reading no other task's calls (Issue
+/// 2832). Each round also has `started`, the id of the event that started it.
+pub fn read_tasks(
+    c: &rusqlite::Connection,
+    only: &[String],
+) -> rusqlite::Result<serde_json::Value> {
+    match read_calls(c, None, Some(only)) {
+        Ok(v) => Ok(v.unwrap_or_default()),
+        Err(ReadError::Sql(e)) => Err(e),
+        Err(ReadError::Period(_)) => unreachable!("no period was asked"),
+    }
+}
+
+/// `task_clauses`, `task_projects` and `landed` of `read_json`, reading no call (Issue 2832). Each
+/// entry of `landed` also has `id`, that of its `pr_merged` event.
+pub fn read_landings(c: &rusqlite::Connection) -> rusqlite::Result<serde_json::Value> {
+    let (task_clauses, landed) = clause_parts(c, true)?;
+    Ok(
+        serde_json::json!({"task_clauses": task_clauses, "task_projects": task_projects(c)?,
+                              "landed": landed}),
+    )
+}
+
+/// `read_json_in`, or with `only` what `read_tasks` says.
+fn read_calls(
+    c: &rusqlite::Connection,
+    period: Option<&PeriodAsk>,
+    only: Option<&[String]>,
+) -> std::result::Result<Option<serde_json::Value>, ReadError> {
+    use serde_json::{Value, json};
+    if !recorded(c)? {
         return Ok(None);
     }
     let bounds = resolve(c, period)?;
-    let mut by_task = rounds(c, &bounds)?;
+    let named = only.map(|tasks| json!(tasks).to_string());
+    let mut by_task = match &named {
+        None => rounds(c, &bounds)?,
+        Some(tasks) => rounds_of(c, &bounds, Some(tasks))?,
+    };
     // One pass over the calls: each is counted to its task's role and model, and, where the task
     // has review rounds, to a round (a reader's by its id, the worker's by its time).
-    let mut q = c.prepare(
+    // With `only`, the condition stands alone, so that the index of the tasks answers it.
+    let whose = match only {
+        Some(_) => "task_id IN (SELECT value FROM json_each(?3))",
+        None => "?3 IS NULL",
+    };
+    let mut q = c.prepare(&format!(
         "SELECT task_id, role, model, input, output, cache_write, cache_read,
                 strftime('%Y-%m-%dT%H:%M:%fZ', at), julianday(at), call_id,
                 date(at, 'localtime')
          FROM usage_calls
-         WHERE (?1 IS NULL OR (julianday(at) >= julianday(?1) AND julianday(at) < julianday(?2)))",
-    )?;
+         WHERE {whose}
+           AND (?1 IS NULL OR (julianday(at) >= julianday(?1) AND julianday(at) < julianday(?2)))",
+    ))?;
     // Per task (None: overhead).
     #[derive(Default)]
     struct Part {
@@ -855,7 +928,7 @@ pub fn read_json_in(
     }
     let mut parts: std::collections::BTreeMap<Option<String>, Part> = Default::default();
     let mut days = Days::new();
-    let mut rows = q.query(params![bounds.0, bounds.1])?;
+    let mut rows = q.query(params![bounds.0, bounds.1, named])?;
     while let Some(r) = rows.next()? {
         let task: Option<String> = r.get(0)?;
         let role: String = r.get(1)?;
@@ -943,9 +1016,13 @@ pub fn read_json_in(
             .flatten()
             .filter(|r| r.in_period || !r.worker.is_empty() || !r.reviewer.is_empty())
             .map(|r| {
-                json!({"mode": r.mode, "round": r.round, "verdict": r.verdict,
+                let mut v = json!({"mode": r.mode, "round": r.round, "verdict": r.verdict,
                        "running": r.running, "worker": model_rows(&r.worker),
-                       "reviewer": model_rows(&r.reviewer)})
+                       "reviewer": model_rows(&r.reviewer)});
+                if only.is_some() {
+                    v["started"] = json!(r.started);
+                }
+                v
             })
             .collect();
         if !listed.is_empty() {
@@ -955,9 +1032,12 @@ pub fn read_json_in(
         v["task_id"] = json!(t);
         tasks.push(v);
     }
+    if only.is_some() {
+        return Ok(Some(json!({"tasks": tasks, "prices": prices(c)?})));
+    }
     // Issue 2482: the person's prices and the calls by day, for the screen's cost.
     // Issue 2483: the clause each task's Issue named at dispatch and the pull requests that landed.
-    let (mut task_clauses, mut landed) = clause_parts(c)?;
+    let (mut task_clauses, mut landed) = clause_parts(c, false)?;
     let mut task_projects = task_projects(c)?;
     if period.is_some() {
         // Only the tasks with a call in the period: the clauses and pull requests of a quiet
@@ -995,9 +1075,10 @@ fn task_projects(c: &rusqlite::Connection) -> rusqlite::Result<serde_json::Value
 
 /// `usage.task_clauses` (`{task_id: clause}` of each task whose `delegate_sent` records a goal
 /// clause) and `usage.landed` (`[{task_id, repo, pr}]`, each merged pull request once per task, oldest
-/// first) of the status read (Issue 2483).
+/// first) of the status read (Issue 2483). With `ids`, each of `landed` also names its event's `id`.
 fn clause_parts(
     c: &rusqlite::Connection,
+    ids: bool,
 ) -> rusqlite::Result<(serde_json::Value, Vec<serde_json::Value>)> {
     let mut clauses = serde_json::Map::new();
     let mut q = c.prepare(
@@ -1018,7 +1099,8 @@ fn clause_parts(
     let mut seen = std::collections::HashSet::new();
     let mut q = c.prepare(
         "SELECT coalesce(r.task_id, json_extract(e.payload_json, '$.task_id')),
-                json_extract(e.payload_json, '$.repo'), json_extract(e.payload_json, '$.pr')
+                json_extract(e.payload_json, '$.repo'), json_extract(e.payload_json, '$.pr'),
+                e.id
          FROM events e LEFT JOIN runs r ON r.id = e.run_id
          WHERE e.kind = 'pr_merged' ORDER BY e.id",
     )?;
@@ -1031,7 +1113,11 @@ fn clause_parts(
         };
         // Once per task: a pull request several runs merged under belongs to each of their clauses.
         if seen.insert((repo.to_lowercase(), pr, task.clone())) {
-            landed.push(serde_json::json!({"task_id": task, "repo": repo, "pr": pr}));
+            let mut landing = serde_json::json!({"task_id": task, "repo": repo, "pr": pr});
+            if ids {
+                landing["id"] = serde_json::json!(r.get::<_, i64>(3)?);
+            }
+            landed.push(landing);
         }
     }
     Ok((serde_json::Value::Object(clauses), landed))

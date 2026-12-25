@@ -11,7 +11,7 @@ use crate::db::Result;
 #[cfg(test)]
 use crate::db::writer::NewEvent;
 use crate::db::writer::{StateWriter, write_event};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 
 const EN: &str = include_str!("../../roles/locale/report/en.tsv");
@@ -118,7 +118,7 @@ pub fn report(c: &Connection, id: i64, status: &str) -> rusqlite::Result<Value> 
             [id],
             |r| r.try_into(),
         )
-        .ok();
+        .optional()?;
     let Some((at, payload)) = row else {
         return Ok(Value::Null);
     };

@@ -333,7 +333,71 @@ pub fn read(path: &Path) -> Result<Value, String> {
 /// door `makibad`'s own. `conversation_language` is the organization's setting, else this
 /// process's environment: through the door the one the secretary's launch resolves (Issue 770).
 pub fn read_as(path: &Path, reader: Reader) -> Result<Value, String> {
-    read_as_in(path, reader, None)
+    read_as_in(path, reader, None, true)
+}
+
+/// The person's read without `usage`, whose size and time grow with the record (Issue 2832).
+pub fn read_without_usage(path: &Path) -> Result<Value, String> {
+    read_as_in(path, Reader::Person, None, false)
+}
+
+/// `read(..)["conversation_language"]` (English where none is known) and the time of this read,
+/// with nothing else read (Issue 2832).
+pub fn language_and_now(path: &Path) -> Result<(String, String), String> {
+    let conn = open(path)?;
+    let sql = |e: rusqlite::Error| format!("cannot read {}: {e}", path.display());
+    let lang = crate::daemon::language::conversation_language(&conn).map_err(sql)?;
+    let now = conn
+        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| {
+            r.get(0)
+        })
+        .map_err(sql)?;
+    Ok((lang.unwrap_or_else(|| "en".into()), now))
+}
+
+/// Whether `task` has a run (Issue 2832).
+pub fn has_run(path: &Path, task: &str) -> Result<bool, String> {
+    open(path)?
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM runs WHERE task_id = ?1)",
+            [task],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
+/// `read(..)["usage"]` alone, null when no call is recorded (Issue 2832).
+pub fn usage(path: &Path) -> Result<Value, String> {
+    masked(path, |conn| {
+        Ok(crate::daemon::usage::read_json(conn)?.unwrap_or_default())
+    })
+}
+
+/// `daemon::usage::read_tasks` of the tasks `pick` takes from `daemon::usage::newest_calls`, both
+/// of one state of the ledger (Issue 2832).
+pub fn usage_of(
+    path: &Path,
+    pick: impl FnOnce(Vec<(String, Option<String>)>) -> Vec<String>,
+) -> Result<Value, String> {
+    masked(path, |conn| {
+        let tasks = pick(crate::daemon::usage::newest_calls(conn)?);
+        crate::daemon::usage::read_tasks(conn, &tasks)
+    })
+}
+
+/// `daemon::usage::read_landings` (Issue 2832).
+pub fn landings(path: &Path) -> Result<Value, String> {
+    masked(path, crate::daemon::usage::read_landings)
+}
+
+fn masked(
+    path: &Path,
+    read: impl FnOnce(&Connection) -> rusqlite::Result<Value>,
+) -> Result<Value, String> {
+    let conn = open(path)?;
+    let mut v = read(&conn).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Mask::new(&conn).value(&mut v);
+    Ok(v)
 }
 
 /// The person's read with `usage` of the calls in a period (Issue 2506): `None` is all time.
@@ -342,13 +406,14 @@ pub fn read_period(
     path: &Path,
     period: Option<&crate::daemon::usage::PeriodAsk>,
 ) -> Result<Value, String> {
-    read_as_in(path, Reader::Person, period)
+    read_as_in(path, Reader::Person, period, true)
 }
 
 fn read_as_in(
     path: &Path,
     reader: Reader,
     period: Option<&crate::daemon::usage::PeriodAsk>,
+    with_usage: bool,
 ) -> Result<Value, String> {
     let conn = open(path)?;
     let row = conn.query_row(
@@ -388,9 +453,11 @@ fn read_as_in(
                     &conn, &slug, crate::daemon::settings::REPOSITORY_MODE_KEY).unwrap_or_default(),
                 "phase": crate::daemon::door::project_phase(&conn, &slug).unwrap_or_default()});
             // Issue 1545: absent when there is nothing the person has not looked at.
-            let unseen = crate::daemon::door::phase_unseen(&conn, &slug).unwrap_or_default();
-            if !unseen.is_empty() {
-                project["unseen"] = unseen.into();
+            // Issue 2832: a read that failed is said, so that it is not taken for "nothing".
+            match crate::daemon::door::phase_unseen(&conn, &slug) {
+                Ok(unseen) if unseen.is_empty() => {}
+                Ok(unseen) => project["unseen"] = unseen.into(),
+                Err(_) => project["unseen_unread"] = json!(true),
             }
             project
         })
@@ -435,10 +502,13 @@ fn read_as_in(
     }
     // Issue 2407: the tokens of each task's sessions and the overhead, absent when none.
     // Issue 2506: of a period's calls when one is asked.
-    if let Some(usage) = crate::daemon::usage::read_json_in(&conn, period).map_err(|e| match e {
-        crate::daemon::usage::ReadError::Period(m) => m,
-        crate::daemon::usage::ReadError::Sql(e) => sql(e),
-    })? {
+    if with_usage
+        && let Some(usage) =
+            crate::daemon::usage::read_json_in(&conn, period).map_err(|e| match e {
+                crate::daemon::usage::ReadError::Period(m) => m,
+                crate::daemon::usage::ReadError::Sql(e) => sql(e),
+            })?
+    {
         v["usage"] = usage;
     }
     // Issue 2393: the task the secretary marked as under way, absent when none.

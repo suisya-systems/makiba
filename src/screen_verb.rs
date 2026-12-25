@@ -6,6 +6,7 @@
 //!   this process's clock.
 //!   `model --sample` (Issue 2388) is `screen::model` of the made-up status of
 //!   `screen_sample`, read from no `state.db`.
+//! - `page --list <list>` (Issue 2832): one page of a list of the model, in `screen_page`.
 //! - `history --task <t>`: `{"interface", "task", "history"}`, `screen::history` of every event of
 //!   the task, read through `makiba events --json` page by page.
 //! - `confirm --control <json> --typed <text>`: `{"interface", "line"}`, `screen::confirmed` of
@@ -20,6 +21,7 @@
 //! with every call (Issue 980). It reads `state.db` read-only through `status_local`, writes nothing, needs no key, works when
 //! `makibad` is down, and acts on nothing: no line carries `--via` (P17 outcome B).
 
+use crate::cli::PageFlags;
 use crate::screen::{self, INTERFACE, Words};
 use crate::spec::ErrorKind;
 use serde_json::{Value, json};
@@ -48,7 +50,12 @@ pub enum Ask {
     },
 }
 
-/// The call of `part` with its flags, or why it is a usage error.
+/// `--lang` read as makibad reads its environment's language, a tag's `-` cut as well (Issue 986).
+fn code_of(lang: String) -> String {
+    crate::daemon::language::code(lang.split('-').next().unwrap_or(""))
+}
+
+/// The call of `part` (`page` is `screen_page`'s) with its flags, or why it is a usage error.
 pub fn ask(
     part: &str,
     task: Option<String>,
@@ -61,8 +68,7 @@ pub fn ask(
     if sample && part != "model" {
         return Err(not_for("--sample"));
     }
-    // Read as makibad reads its environment's language, a tag's `-` cut as well (Issue 986).
-    let lang = lang.map(|l| crate::daemon::language::code(l.split('-').next().unwrap_or("")));
+    let lang = lang.map(code_of);
     match part {
         "model" => {
             if task.is_some() {
@@ -101,12 +107,14 @@ pub fn ask(
             }
             Ok(Ask::Confirm { control, typed })
         }
-        other => Err(format!("no part {other:?}: model, history or confirm")),
+        other => Err(format!(
+            "no part {other:?}: model, page, history or confirm"
+        )),
     }
 }
 
 /// Every event of `task`, oldest first, through `status_local::events`.
-fn events_of(path: &Path, task: &str) -> Result<Vec<Value>, String> {
+pub(crate) fn events_of(path: &Path, task: &str) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     let mut after = 0;
     loop {
@@ -129,15 +137,12 @@ fn events_of(path: &Path, task: &str) -> Result<Vec<Value>, String> {
 fn words(path: &Path, lang: Option<String>) -> Result<Words, String> {
     let lang = match lang {
         Some(l) => l,
-        None => crate::status_local::read(path)?["conversation_language"]
-            .as_str()
-            .unwrap_or("en")
-            .to_string(),
+        None => crate::status_local::language_and_now(path)?.0,
     };
     Ok(Words::new(&lang))
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
@@ -177,7 +182,8 @@ pub fn answer(path: &Path, a: Ask) -> Result<Value, String> {
     })
 }
 
-/// `makiba screen`: usage is exit 2; a `state.db` that cannot be read is exit 1.
+/// `makiba screen`: usage is exit 2; a `state.db` that cannot be read is exit 1. `page` has more
+/// (`screen_page`).
 pub fn main(
     part: &str,
     task: Option<String>,
@@ -185,8 +191,19 @@ pub fn main(
     typed: Option<String>,
     lang: Option<String>,
     sample: bool,
+    page: PageFlags,
 ) -> ExitCode {
-    let a = match ask(part, task, control, typed, lang, sample) {
+    let asked = if part == "page" {
+        if control.is_none() && typed.is_none() {
+            return crate::screen_page::main(task, lang.map(code_of), sample, page);
+        }
+        Err("page takes no --control or --typed".into())
+    } else if page != PageFlags::default() {
+        Err(format!("{part} takes no flag of page"))
+    } else {
+        ask(part, task, control, typed, lang, sample)
+    };
+    let a = match asked {
         Ok(a) => a,
         Err(e) => {
             eprintln!("makiba screen: usage: {e}");

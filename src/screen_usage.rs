@@ -76,49 +76,103 @@ fn sums(rows: &[&Value], prices: &Value, w: &Words) -> Value {
             .iter()
             .any(|k| kinds.contains(k));
     let share = share_known.then(|| total[3] as f64 / shared as f64);
-    let cost_words = match cost {
-        Some(c) => w.fill("usage.cost", &[("cost", format!("{c:.2}"))]),
-        None => {
-            let mut why: Vec<String> = models.clone();
-            why.extend(kinds.iter().map(|k| k.to_string()));
-            w.fill("usage.cost_unknown", &[("why", why.join(", "))])
-        }
-    };
     // Issue 2520: the cost of the priced calls beside what was left out; null, never zero, where
     // no call is priced.
     let cost_priced = (priced_rows > 0).then(|| (priced_cost * 1e6).round() / 1e6);
-    let cost_priced_words = match cost_priced {
-        Some(c) if cost.is_none() => {
-            let mut why: Vec<String> = models.clone();
-            why.extend(kinds.iter().map(|k| k.to_string()));
-            Some(w.fill(
-                "usage.cost_priced",
-                &[
-                    ("cost", format!("{c:.2}")),
-                    ("left", left_calls.to_string()),
-                    ("calls", calls.to_string()),
-                    ("why", why.join(", ")),
-                ],
-            ))
-        }
-        _ => None,
-    };
     // Issue 2788: up to when the sum holds.
     let newest = rows.iter().filter_map(|r| r["newest_at"].as_str()).max();
-    json!({
+    let mut v = json!({
         "newest_at": newest,
         "input": total[0], "output": total[1], "cache_write": total[2], "cache_read": total[3],
         "calls": calls, "cost": cost, "cost_unknown": {"models": models, "kinds": kinds},
-        "cost_priced": cost_priced, "cost_priced_words": cost_priced_words,
+        "cost_priced": cost_priced, "cost_priced_words": null,
         "left_out": {"calls": left_calls, "input": left[0], "output": left[1],
                      "cache_write": left[2], "cache_read": left[3],
                      "models": models, "kinds": kinds},
         "cache_share": share,
-        "cost_words": cost_words,
+        "cost_words": null,
         "price_basis_words": w.get("usage.price_basis"),
         "cache_share_words": share.map(|s| w.fill("usage.cache_share",
             &[("n", format!("{:.0}", s * 100.0))])),
-    })
+    });
+    say_cost(&mut v, false, w);
+    v
+}
+
+/// Sets `cost_words` and `cost_priced_words` of the sum `v` from its numbers and the models and
+/// kinds it names; `more`: some models are not named in it.
+fn say_cost(v: &mut Value, more: bool, w: &Words) {
+    let names = |key: &str| {
+        list_of(&v["cost_unknown"][key])
+            .into_iter()
+            .filter_map(Value::as_str)
+    };
+    let why: Vec<&str> = names("models")
+        .chain(more.then_some("\u{2026}"))
+        .chain(names("kinds"))
+        .collect();
+    let why = why.join(", ");
+    let cost = v["cost"].as_f64();
+    let words = match cost {
+        Some(c) => w.fill("usage.cost", &[("cost", format!("{c:.2}"))]),
+        None => w.fill("usage.cost_unknown", &[("why", why.clone())]),
+    };
+    let priced = match v["cost_priced"].as_f64() {
+        Some(c) if cost.is_none() => Some(w.fill(
+            "usage.cost_priced",
+            &[
+                ("cost", format!("{c:.2}")),
+                ("left", count(&v["left_out"], "calls").to_string()),
+                ("calls", count(v, "calls").to_string()),
+                ("why", why),
+            ],
+        )),
+        _ => None,
+    };
+    v["cost_words"] = json!(words);
+    v["cost_priced_words"] = json!(priced);
+}
+
+/// The most model names a sum of a page has, and the most characters of one (Issue 2832).
+const MODELS_NAMED: usize = 5;
+const MODEL_CHARS: usize = 60;
+
+/// Holds every sum in `v` to `MODELS_NAMED` model names, its words made from those; `models_total`
+/// beside a list of them counts them all.
+pub(crate) fn name_few_models(v: &mut Value, w: &Words) {
+    if v["cost_unknown"]["models"].is_array() {
+        let all = list_of(&v["cost_unknown"]["models"]).len();
+        let mut cut = all > MODELS_NAMED;
+        for part in ["cost_unknown", "left_out"] {
+            v[part]["models_total"] = json!(all);
+            if let Some(models) = v[part]["models"].as_array_mut() {
+                models.truncate(MODELS_NAMED);
+                for m in models {
+                    cut |= cut_text(m, MODEL_CHARS);
+                }
+            }
+        }
+        // A sum that names every model whole keeps its words, those of a day with no call too.
+        if cut {
+            say_cost(v, all > MODELS_NAMED, w);
+        }
+    }
+    match v {
+        Value::Object(o) => o.values_mut().for_each(|v| name_few_models(v, w)),
+        Value::Array(a) => a.iter_mut().for_each(|v| name_few_models(v, w)),
+        _ => {}
+    }
+}
+
+/// Holds the text `v` to `most` characters, the last one then `…`; whether it was longer.
+pub(crate) fn cut_text(v: &mut Value, most: usize) -> bool {
+    let Some(t) = v.as_str().filter(|t| t.chars().count() > most) else {
+        return false;
+    };
+    let mut kept: String = t.chars().take(most - 1).collect();
+    kept.push('\u{2026}');
+    *v = json!(kept);
+    true
 }
 
 fn rows_of(part: &Value) -> Vec<&Value> {
@@ -228,7 +282,7 @@ const QUIET_DAYS_MAX: usize = 3660;
 /// `usage.days`: an entry for each day of the status read's `days` (in their order, the unknown
 /// day last), and one with no calls for each day between two that have some, unless more than
 /// `QUIET_DAYS_MAX` lie between them.
-fn days(all: &[&Value], prices: &Value, w: &Words) -> Vec<Value> {
+pub(crate) fn days(all: &[&Value], prices: &Value, w: &Words) -> Vec<Value> {
     let mut names: Vec<&Value> = all.iter().map(|d| &d["day"]).collect();
     names.dedup();
     let mut days = Vec::new();
@@ -254,13 +308,13 @@ fn days(all: &[&Value], prices: &Value, w: &Words) -> Vec<Value> {
     days
 }
 
-fn list_of(v: &Value) -> Vec<&Value> {
+pub(crate) fn list_of(v: &Value) -> Vec<&Value> {
     v.as_array().into_iter().flatten().collect()
 }
 
 /// One entry of `usage.tasks`: the task's sum, its parts by role, each review round with the
 /// worker's sum before it, and the worker's sum since the last round (Issue 2788).
-fn task_entry(t: &Value, prices: &Value, w: &Words) -> Value {
+pub(crate) fn task_entry(t: &Value, prices: &Value, w: &Words) -> Value {
     let rows = rows_of(t);
     let rounds: Vec<Value> = list_of(&t["rounds"])
         .into_iter()
@@ -330,6 +384,14 @@ fn id_of(t: &Value) -> &str {
     t["task_id"].as_str().unwrap_or("")
 }
 
+/// The time of the newest call of the task `t` of the status read's `usage`, where one is known.
+pub(crate) fn newest_of(t: &Value) -> Option<&str> {
+    rows_of(t)
+        .into_iter()
+        .filter_map(|r| r["newest_at"].as_str())
+        .max()
+}
+
 /// The entries of `usage.tasks`, in the read's order: those of `listed`, whatever their size,
 /// then those with the newest calls while all of them stay within `TASKS_BYTES`.
 fn task_entries(tasks: &[&Value], listed: &HashSet<&str>, prices: &Value, w: &Words) -> Vec<Value> {
@@ -342,11 +404,7 @@ fn task_entries(tasks: &[&Value], listed: &HashSet<&str>, prices: &Value, w: &Wo
             total += bytes(&entry);
             kept[i] = Some(entry);
         } else {
-            let newest = rows_of(t)
-                .iter()
-                .filter_map(|r| r["newest_at"].as_str())
-                .max();
-            others.push((newest, i));
+            others.push((newest_of(t), i));
         }
     }
     // Newest first, a task with no known time last, one time's tasks in the read's order.
@@ -515,7 +573,7 @@ pub fn part(status: &Value, model: &Value, w: &Words) -> Option<Value> {
 /// landed pull requests of the clause's tasks, in the order they landed. A clause is one of a
 /// project's ledger, so it is summed per project (`project`, from `task_projects`; null for "no
 /// clause", which sums over all projects). Clauses go by number, the null one last.
-fn clauses(u: &Value, w: &Words) -> Vec<Value> {
+pub(crate) fn clauses(u: &Value, w: &Words) -> Vec<Value> {
     type Group<'a> = (Option<String>, Option<u64>, Vec<&'a Value>, Vec<Value>);
     let key_of = |task: &str| -> (Option<String>, Option<u64>) {
         match u["task_clauses"][task].as_u64() {

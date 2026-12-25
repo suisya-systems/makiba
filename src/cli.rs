@@ -396,6 +396,32 @@ pub struct Makiba {
     pub verb: Command,
 }
 
+/// The flags only `makiba screen page` takes (Issue 2832, `src/screen_page.rs`).
+#[derive(clap::Args, Debug, Clone, Default, PartialEq)]
+pub struct PageFlags {
+    /// The list a page is read of (`page`): one of the model's `pages.lists`.
+    #[arg(long)]
+    pub list: Option<String>,
+    /// The approved work whose list is read (`page`).
+    #[arg(long)]
+    pub range: Option<i64>,
+    /// The project whose list is read (`page`).
+    #[arg(long)]
+    pub project: Option<String>,
+    /// The goal clause whose pull requests are read, or `none` (`page`).
+    #[arg(long)]
+    pub clause: Option<String>,
+    /// The folded group whose Issues are read (`page`).
+    #[arg(long)]
+    pub group: Option<String>,
+    /// At most this many entries, 1 to 200; 50 when absent (`page`).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+    pub limit: Option<u32>,
+    /// The cursor the page before, or the model, gave (`page`).
+    #[arg(long)]
+    pub from: Option<String>,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Start the base if needed, makibad and the secretary. From a login shell.
@@ -486,12 +512,13 @@ pub enum Command {
         action: String,
         file: PathBuf,
     },
-    /// The screen's model, one task's history, or the line of a typed confirmation, as JSON
-    /// with an interface version (Issue 939). Read from state.db without makibad; acts on nothing.
+    /// The screen's model, one page of a list of it, one task's history, or the line of a typed
+    /// confirmation, as JSON with an interface version (Issue 939). Read from state.db without
+    /// makibad; acts on nothing.
     Screen {
-        #[arg(value_parser = ["model", "history", "confirm"])]
+        #[arg(value_parser = ["model", "page", "history", "confirm"])]
         part: String,
-        /// The task whose history is read (`history`).
+        /// The task whose history or rounds are read (`history`, `page`).
         #[arg(long)]
         task: Option<String>,
         /// The control the frame showed, as JSON (`confirm`).
@@ -500,13 +527,15 @@ pub enum Command {
         /// The text the person typed (`confirm`).
         #[arg(long, allow_hyphen_values = true)]
         typed: Option<String>,
-        /// The display language (`model`, `history`); else the conversation language.
+        /// The display language (`model`, `page`, `history`); else the conversation language.
         #[arg(long)]
         lang: Option<String>,
-        /// Print the model of a made-up status with no name of anyone's work, read from no
-        /// state (`model`; Issue 2388).
+        /// Print the model, or a page, of a made-up status with no name of anyone's work, read
+        /// from no state (`model`, `page`; Issue 2388).
         #[arg(long)]
         sample: bool,
+        #[command(flatten)]
+        page: PageFlags,
     },
     /// Create a queued run and its first launch. --project is required for code.
     Dispatch {
