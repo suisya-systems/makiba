@@ -208,13 +208,12 @@ pub(super) fn lost_round(
         let (start, round, head): (i64, i64, String) = (s.get(0)?, s.get(1)?, s.get(2)?);
         let at: String = s.get(4)?;
         let until = next.replace(at.clone());
-        let runs = match now {
+        let may_run = match now {
             Now::Runs(running) => running == Some(start),
-            Now::Unknown => {
-                until.is_none() && !ended.query_row([start], |r| r.get::<_, bool>(0))?
-            }
+            Now::Unknown => until.is_none(),
         };
-        if runs {
+        // A round's end is committed before the round is taken out of the running ones.
+        if may_run && !ended.query_row([start], |r| r.get::<_, bool>(0))? {
             continue;
         }
         let verdict: Option<Option<String>> = answer
@@ -2433,16 +2432,18 @@ mod tests {
                 }
                 starts.push(start);
             }
-            let lost = lost_round(&c, "t", Now::Runs(None)).unwrap();
-            let lost = lost.map(|l| l.start);
+            let lost = move |now| lost_round(&c, "t", now).unwrap().map(|l| l.start);
             (starts, lost)
         };
         let (_, lost) = ledger(&[true, true]);
-        assert_eq!(lost, None);
+        assert_eq!(lost(Now::Runs(None)), None);
         let (starts, lost) = ledger(&[true, false]);
-        assert_eq!(lost, Some(starts[1]));
+        assert_eq!(lost(Now::Runs(None)), Some(starts[1]));
+        // The other door reads the end before the round is taken out of the running ones.
+        assert_eq!(lost(Now::Runs(Some(starts[1]))), Some(starts[1]));
+        assert_eq!(lost(Now::Unknown), Some(starts[1]));
         let (starts, lost) = ledger(&[false, true]);
-        assert_eq!(lost, Some(starts[0]));
+        assert_eq!(lost(Now::Runs(None)), Some(starts[0]));
     }
 
     /// Issue 2814: what one round asks is bounded by the bytes the prompt holds, the name, the line

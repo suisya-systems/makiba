@@ -536,8 +536,13 @@ pub(super) struct ReviewRows {
 }
 
 /// The review rows of `task`, as the gate reads them; `now` is what is known of its round that
-/// runs now.
+/// runs now. Issue 2829: read from one state of the ledger, the caller's transaction or one of its
+/// own, so that no answer committed meanwhile clears a loss and is not itself among the rows.
 fn review_rows(c: &Connection, task: &str, now: Now) -> rusqlite::Result<ReviewRows> {
+    let _one = c
+        .is_autocommit()
+        .then(|| c.unchecked_transaction())
+        .transpose()?;
     Ok(ReviewRows {
         kind: c
             .query_row(
