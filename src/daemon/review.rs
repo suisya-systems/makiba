@@ -1165,22 +1165,40 @@ pub fn snapshot(
     Ok(snap)
 }
 
-/// Issue 2783: the note as the reader finds it: `mark` at the end of its first line, so that every
-/// line keeps its number, and again on a line of its own after its last, so that an output cut at
-/// one end or in its middle still holds one of the two.
+/// Issue 2783: the note as the reader finds it: `mark` at the end of its first line of prose or
+/// heading, so that every line keeps its number, and again on a line of its own after its last, so
+/// that an output cut at one end or in its middle still holds one of the two. A line whose form
+/// says something (`Files:`, `- <path>`, `Pending writers: none`, a table, a code block) is left as
+/// it is, and a list at the end is closed by a blank line before the mark.
 fn marked(note: &str, mark: &str) -> String {
     let mark = format!("<!-- makibad's mark of this round: {mark} -->");
-    let (first, rest) = note.split_once('\n').unwrap_or((note, ""));
-    let (first, end) = match first.strip_suffix('\r') {
-        Some(f) => (f, "\r\n"),
-        None => (first, "\n"),
-    };
-    let gap = if rest.is_empty() || rest.ends_with('\n') {
-        ""
-    } else {
-        "\n"
-    };
-    format!("{first} {mark}{end}{rest}{gap}{mark}\n")
+    let mut out = String::new();
+    let (mut placed, mut in_code, mut last) = (false, false, "");
+    for whole in note.split_inclusive('\n') {
+        let line = whole.trim_end_matches(['\n', '\r']);
+        let fence = line.starts_with("```") || line.starts_with("~~~");
+        in_code ^= fence;
+        let prose = !in_code
+            && line.starts_with(|c: char| c == '#' || c.is_alphanumeric())
+            && !line.trim_end().ends_with(':')
+            && line.trim() != super::design_approval::NO_PENDING_WRITER;
+        out.push_str(line);
+        if prose && !placed {
+            out.push_str(&format!(" {mark}"));
+            placed = true;
+        }
+        out.push_str(&whole[line.len()..]);
+        last = line;
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if last.starts_with("- ") {
+        out.push('\n');
+    }
+    out.push_str(&mark);
+    out.push('\n');
+    out
 }
 
 /// Issue 2814: the line the prompt gives of the finding `line`, named `name`: whole, a NUL byte
@@ -1846,12 +1864,24 @@ impl Targets {
             .unwrap_or(false)
     }
 
-    /// Issue 2783: does the text of `command` hold the name of one of the files?
+    /// Issue 2783: does the text of `command` hold the name of one of the files, as a whole path
+    /// from the tree (also written `./<name>` or in full), not as a part of another name?
     fn in_text(&self, command: &str) -> bool {
+        let part = |c: char| c.is_alphanumeric() || "_-./".contains(c);
+        let tree = format!("{}/", self.tree.display());
         self.files
             .iter()
             .filter_map(|f| f.strip_prefix(&self.tree).ok()?.to_str())
-            .any(|name| command.contains(name))
+            .any(|name| {
+                command.match_indices(name).any(|(i, _)| {
+                    let before = &command[..i];
+                    let before = before
+                        .strip_suffix(tree.as_str())
+                        .or_else(|| before.strip_suffix("./"))
+                        .unwrap_or(before);
+                    !before.ends_with(part) && !command[i + name.len()..].starts_with(part)
+                })
+            })
     }
 }
 
@@ -5115,6 +5145,67 @@ mod tests {
                 .symlink_metadata()
                 .is_ok_and(|m| m.file_type().is_symlink())
         );
+    }
+
+    /// Issue 2783: the mark changes no line whose form the design's readers go by.
+    #[test]
+    fn the_mark_leaves_the_declarations_of_a_note_as_they_are() {
+        use super::super::design_approval::{NO_PENDING_WRITER, files_of};
+        let files = "Files:\n- src/a.rs\n- tests/b.rs";
+        for (note, at) in [
+            (format!("{files}\n\nThe reason.\n"), 4),
+            (format!("{NO_PENDING_WRITER}\n\n# Design\n\n{files}\n"), 2),
+            (format!("# Design\r\n\r\nText\r\n\r\n{files}"), 0),
+            (
+                format!("```sh\nrun it\n```\n| a | b |\nThe reason.\n\n{files}\n"),
+                4,
+            ),
+        ] {
+            let found = marked(&note, "0f0f");
+            let (own, lines): (Vec<&str>, Vec<&str>) =
+                (note.lines().collect(), found.lines().collect());
+            for (i, line) in own.iter().enumerate() {
+                if i == at {
+                    assert!(lines[i].starts_with(line), "{found}");
+                    assert!(lines[i].contains("round: 0f0f -->"), "{found}");
+                } else {
+                    assert_eq!(lines[i], *line, "{found}");
+                }
+            }
+            assert!(lines.last().unwrap().contains("round: 0f0f -->"), "{found}");
+            assert!(files_of(&note).is_some(), "{note}");
+            assert_eq!(files_of(&found), files_of(&note), "{found}");
+        }
+        // A note with no line for the first mark still ends with one.
+        assert_eq!(marked(files, "0f0f").matches("0f0f").count(), 1);
+    }
+
+    /// Issue 2783: a file's name inside another name is not the file.
+    #[test]
+    fn a_command_names_a_file_only_by_its_whole_path() {
+        let tree = PathBuf::from("/round/tree");
+        let t = Targets {
+            files: vec![tree.join("a"), tree.join("src/b.rs")],
+            tree,
+        };
+        for yes in [
+            "cat a",
+            "/bin/zsh -lc 'cat a'",
+            "cat ./a;ls",
+            "cat /round/tree/a",
+            "nl \"src/b.rs\"",
+        ] {
+            assert!(t.in_text(yes), "{yes}");
+        }
+        for no in [
+            "cat README.md",
+            "ls data",
+            "cat x/a",
+            "cat a.rs",
+            "cat b.rs",
+        ] {
+            assert!(!t.in_text(no), "{no}");
+        }
     }
 
     #[test]
