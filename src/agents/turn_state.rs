@@ -227,10 +227,16 @@ impl Shown {
 
     /// Publish `state` in a slot taken now, and let the former one go after it. The former one is not
     /// written again: the worker may have cleared the folder since, and another command may have a
-    /// slot of the same number there.
+    /// slot of the same number there. Where no slot is to be had beside it, it goes first.
     fn say(&mut self, state: &State) {
-        if let Some(git) = &self.git {
-            self.slot = Slot::take(git, state).ok().flatten();
+        let Some(git) = &self.git else {
+            return;
+        };
+        let take = || Slot::take(git, state).ok().flatten();
+        let had = self.slot.is_some();
+        self.slot = take();
+        if had && self.slot.is_none() {
+            self.slot = take();
         }
     }
 }
@@ -326,6 +332,18 @@ mod tests {
                 std::fs::remove_file(file.unwrap().path()).unwrap();
             }
         });
+    }
+
+    #[test]
+    fn a_turn_shows_also_where_waiting_commands_have_every_slot() {
+        let git = tempfile::tempdir().unwrap();
+        let mut all: Vec<Shown> = (0..SLOTS).map(|_| shown(git.path())).collect();
+        for (n, one) in all.iter_mut().enumerate() {
+            one.waiting(n as i64, 2);
+            assert!(one.slot.is_some(), "{n}");
+        }
+        all[SLOTS / 2].holding(2);
+        assert_eq!(read(git.path()).unwrap().kind, Kind::Holding);
     }
 
     #[test]
