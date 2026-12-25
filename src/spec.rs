@@ -943,6 +943,10 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
         "a listed task makibad extended review rounds for by itself",
     ),
     (
+        "runs[].build_turn",
+        "a heavy command that waits for a place or holds one, by the worker's own word: state (waiting or holding), since, and places, how many there are; null when none",
+    ),
+    (
         "runs[].failed_reason",
         "why the newest launch failed, null unless it did",
     ),
