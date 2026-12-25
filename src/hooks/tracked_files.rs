@@ -2315,8 +2315,8 @@ fn unsaid(r: &Rec) -> bool {
         && (r.b("stale") || r.b("other"))
         && r.v["file"].is_string()
         && !r.b("matches")
-        && !r.b("given_up")
-        && (r.tool() != apply_patch::TOOL || r.b("writes") || r.v["after"].is_string())
+        && (r.tool() != apply_patch::TOOL
+            || !r.b("given_up") && (r.b("writes") || r.v["after"].is_string()))
 }
 
 /// Issue 2806: what the agent is told of the late calls `names`. A patch that leaves a file as it
