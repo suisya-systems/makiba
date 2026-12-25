@@ -71,6 +71,7 @@ pub(crate) mod setup_requirements;
 pub mod shell_step;
 pub mod snapshot;
 pub mod suite;
+pub mod suite_stuck;
 mod tick;
 pub mod tracked_files;
 pub mod transfer;
@@ -444,6 +445,18 @@ fn open_state(path: &Path) -> Result<StateWriter, String> {
     }
 }
 
+/// The full-suite markers made to agree with the ledger, and one that cannot be removed raised as
+/// an anomaly (Issue 2797).
+fn mend_suite_markers(w: &StateWriter, prepare: &Prepare, stuck: &mut suite_stuck::SuiteStuck) {
+    let mended = prepare.mend_suite_markers(w);
+    if let Err(e) = mended.result() {
+        eprintln!("makibad: suite markers: {e}");
+    }
+    if let Err(e) = stuck.pass(w, &mended, Instant::now()) {
+        eprintln!("makibad: a stuck suite marker: {e}");
+    }
+}
+
 fn serve_until(
     dir: &Path,
     connect: &dyn Fn() -> Box<dyn Base>,
@@ -524,6 +537,11 @@ fn serve_until(
     }
     let (tx, rx) = channel();
     let events_base = Arc::<dyn Base>::from(base);
+    let prepare = Prepare::new(Places::from_env(dir), events_base.worker_denies());
+    let mut suite_stuck = suite_stuck::SuiteStuck::new(suite_stuck::WAIT);
+    // Issue 2797: before the door answers, so that the marker of a run that ended while makibad
+    // was stopped keeps no first ask waiting.
+    mend_suite_markers(&w, &prepare, &mut suite_stuck);
     let _door = match door {
         Some((cfg, hub)) => Some(door::start(
             &cfg,
@@ -580,7 +598,6 @@ fn serve_until(
     let mut anomalies = Anomalies::new().with_holding(Arc::clone(&failing));
     let dispatch =
         Dispatch::new(dispatch::capacity_from_env()).with_repos(Places::from_env(dir).repos);
-    let prepare = Prepare::new(Places::from_env(dir), events_base.worker_denies());
     if let Err(e) = prepare.sweep(&w) {
         eprintln!("makibad: the temporary folders of launches that are over: {e}");
     }
@@ -751,6 +768,11 @@ fn serve_until(
             if let Err(e) = launch.watch_agent_shell(&w) {
                 eprintln!("makibad: the agents' shell: {e}");
             }
+        });
+        // Needs only state.db and the folder of the markers (Issue 2797): the door answers asks
+        // before the reconcile too, and a marker left there keeps every grant back.
+        clock.time("suite_markers", || {
+            mend_suite_markers(&w, &prepare, &mut suite_stuck);
         });
         // Needs only state.db as well (Issue 629): an answer's entry left answered with no key
         // pressed is reopened on the first tick that gets the write lock.
@@ -956,11 +978,6 @@ fn serve_until(
             clock.time("design_markers", || {
                 if let Err(e) = prepare.design_markers(&w) {
                     eprintln!("makibad: design markers: {e}");
-                }
-            });
-            clock.time("suite_markers", || {
-                if let Err(e) = prepare.suite_markers(&w) {
-                    eprintln!("makibad: suite markers: {e}");
                 }
             });
             // Issue 749: the full-suite grant handed to the first queued run once no run holds

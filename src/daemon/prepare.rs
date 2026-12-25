@@ -22,6 +22,7 @@
 //!   it, for the dispatch verb to use when it makes the row.
 
 use super::run_repo;
+use super::suite_stuck::Mended;
 use crate::agents::{self, Agent, Role, TaskSettings};
 use crate::base::BaseDenies;
 use crate::db::Result;
@@ -884,64 +885,64 @@ impl Prepare {
     /// agree under that lock after its commit, comes wholly before or after and is not undone by a
     /// stale read.
     pub fn suite_markers(&self, w: &StateWriter) -> std::result::Result<(), String> {
-        // Issue 727: without the lock the read may be stale, so nothing is written this pass.
-        w.begin_as("suite markers")
-            .map_err(|e| format!("the write lock: {e}"))?;
-        let r = self.suite_markers_locked(w);
-        let _ = w.rollback();
-        r
+        self.mend_suite_markers(w).result()
     }
 
-    fn suite_markers_locked(&self, w: &StateWriter) -> std::result::Result<(), String> {
+    /// `suite_markers`, with what could not be mended path by path, for the anomaly of a marker
+    /// that cannot be removed (`suite_stuck`, Issue 2797).
+    pub fn mend_suite_markers(&self, w: &StateWriter) -> Mended {
+        // Issue 727: without the lock the read may be stale, so nothing is written this pass.
+        if let Err(e) = w.begin_as("suite markers") {
+            return Mended::Unknown(format!("the write lock: {e}"));
+        }
+        let r = self.suite_markers_locked(w);
+        let _ = w.rollback();
+        r.unwrap_or_else(Mended::Unknown)
+    }
+
+    fn suite_markers_locked(&self, w: &StateWriter) -> std::result::Result<Mended, String> {
         let holders = super::suite::granted(w.conn()).map_err(|e| format!("the grants: {e}"))?;
         let dir = self.hooks_dir()?.join(super::suite::SUITE_GRANT);
-        let at = |e: std::io::Error, p: &Path| format!("{}: {e}", p.display());
         // Issue 1253: the strays go first, and every marker is tried: a write that fails (a full
         // disk, a non-file at a holder's path) leaves no ended grant allowed, nor another
         // holder's marker unwritten. Every failure is returned, for the caller to log.
-        let mut failed = Vec::new();
-        match std::fs::read_dir(&dir) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = match entry {
-                        Ok(entry) => entry,
-                        Err(e) => {
-                            failed.push(at(e, &dir));
-                            continue;
+        let (mut unlisted, mut stuck, mut unwritten) = (None, Vec::new(), Vec::new());
+        // The folder is held open: what is listed is removed from the folder that was listed.
+        let markers = super::suite::Markers::open(&dir).unwrap_or_else(|e| {
+            unlisted = Some(e.to_string());
+            None
+        });
+        if let Some(markers) = &markers {
+            let names = markers.list().unwrap_or_else(|e| vec![Err(e)]);
+            super::crash::hold("suite_markers_listed");
+            for name in names {
+                match name {
+                    Err(e) => unlisted = Some(e.to_string()),
+                    Ok(name) if holders.iter().any(|h| name == *h.task) => {}
+                    Ok(name) => {
+                        if let Err(e) = markers.remove(&name) {
+                            stuck.push((dir.join(name), e.to_string()));
                         }
-                    };
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if holders.iter().any(|h| h.task == name) {
-                        continue;
-                    }
-                    let path = entry.path();
-                    match std::fs::remove_file(&path) {
-                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                            failed.push(at(e, &path));
-                        }
-                        _ => {}
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => failed.push(at(e, &dir)),
         }
         for h in &holders {
-            let marker = dir.join(&h.task);
-            let want = format!("{}\n", h.event);
-            if std::fs::read_to_string(&marker).ok().as_deref() != Some(want.as_str()) {
-                let written = std::fs::create_dir_all(&dir)
-                    .map_err(|e| at(e, &dir))
-                    .and_then(|()| std::fs::write(&marker, &want).map_err(|e| at(e, &marker)));
-                if let Err(e) = written {
-                    failed.push(e);
-                }
+            let written = match &markers {
+                Some(markers) if markers.names(&h.task, h.event) => Ok(()),
+                Some(markers) => markers.write(&h.task, h.event),
+                None => super::suite::write_marker(&dir, &h.task, h.event),
+            };
+            if let Err(e) = written {
+                unwritten.push(format!("{}: {e}", dir.join(&h.task).display()));
             }
         }
-        match failed.is_empty() {
-            true => Ok(()),
-            false => Err(failed.join("; ")),
-        }
+        Ok(Mended::Known {
+            dir,
+            unlisted,
+            stuck,
+            unwritten,
+        })
     }
 
     /// The marker of `task` made to agree with the ledger (`design_markers`).
