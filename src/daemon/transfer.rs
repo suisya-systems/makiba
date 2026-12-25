@@ -5,7 +5,10 @@
 //! whose yes widens the project's `read_paths` for every later worker. Here no read list changes:
 //!
 //! - `ask` (the secretary's `transfer`, in the door's transaction): the run exists, is open and
-//!   has a launch with a worktree; the file lies under the secretary's folder (`<state>/secretary`)
+//!   has a launch with a worktree, and is no longer `queued` (Issue 2835: a queued run's worktree
+//!   may not be there yet, and an entry waiting for the person would keep the run from being
+//!   taken, `belt::WAITING`; so nothing is asked, and the secretary asks again after the start);
+//!   the file lies under the secretary's folder (`<state>/secretary`)
 //!   and is opened part by part without following a link (`openat` with `O_NOFOLLOW`), and
 //!   without blocking (`O_NONBLOCK`), so a FIFO cannot hold the door; it is a regular file of at
 //!   most `MAX_BYTES`, and no more than that is read even if it grows. Its bytes are staged in
@@ -222,8 +225,8 @@ fn read_source(secretary: &Path, file: &str) -> std::result::Result<(String, Vec
     }
 }
 
-/// An open run: its newest launch's id, that launch's worktree, its range.
-type OpenRun = (i64, String, Option<i64>);
+/// An open run: its newest launch's id, that launch's worktree, its range, its status.
+type OpenRun = (i64, String, Option<i64>, String);
 
 /// A run's row as `open_run` reads it: its status, its range, its newest launch and worktree.
 type RunRow = (String, Option<i64>, Option<i64>, Option<String>);
@@ -246,8 +249,8 @@ fn open_run(c: &Connection, task: &str) -> Result<std::result::Result<OpenRun, S
         Some((status, ..)) if ["completed", "abandoned"].contains(&status.as_str()) => {
             Err(format!("the run of {task} is closed"))
         }
-        Some((_, range, Some(launch), Some(worktree))) if !worktree.is_empty() => {
-            Ok((launch, worktree, range))
+        Some((status, range, Some(launch), Some(worktree))) if !worktree.is_empty() => {
+            Ok((launch, worktree, range, status))
         }
         Some(_) => Err(format!(
             "the run of {task} has no launch with a worktree yet"
@@ -303,10 +306,17 @@ pub fn ask(
     reason: &str,
     undo: &mut Vec<(PathBuf, Option<Vec<u8>>)>,
 ) -> Result<std::result::Result<Value, String>> {
-    let (launch, worktree, range) = match open_run(w.conn(), task)? {
+    let (launch, worktree, range, status) = match open_run(w.conn(), task)? {
         Ok(r) => r,
         Err(why) => return Ok(Err(why)),
     };
+    // Issue 2835: by the status, not the disk. Not in `granted`: the yes to an entry asked before
+    // this check is judged as it was.
+    if status == "queued" {
+        return Ok(Err(format!(
+            "task {task} is still queued: ask again once its status is in_use or review"
+        )));
+    }
     let Some(state) = state_dir(w.conn()) else {
         return Ok(Err("the state folder is not known".into()));
     };
@@ -525,7 +535,7 @@ pub fn granted(w: &StateWriter, id: i64) -> Result<std::result::Result<(), Strin
             "pending entry {id} does not hold what a transfer needs"
         )));
     };
-    let (now_launch, now_worktree, _) = match open_run(w.conn(), &task)? {
+    let (now_launch, now_worktree, ..) = match open_run(w.conn(), &task)? {
         Ok(r) => r,
         Err(why) => return Ok(Err(why)),
     };
