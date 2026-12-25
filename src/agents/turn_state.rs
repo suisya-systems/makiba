@@ -113,14 +113,13 @@ fn open(folder: &OwnedFd, name: &str, how: OFlags) -> io::Result<File> {
 /// The turn program's own record, which is there until this is dropped or the program ends.
 pub struct Shown {
     git: Option<PathBuf>,
+    /// Whether it was tried to say that the command waits.
+    waited: bool,
     slot: Option<Slot>,
 }
 
 /// A published record and the lock that keeps other writers out of it.
 struct Slot {
-    /// The one the claim is in, also where another has taken its name since.
-    folder: OwnedFd,
-    n: usize,
     _record: File,
     _claim: File,
 }
@@ -133,17 +132,10 @@ impl Slot {
             _ => {}
         }
         let folder = folder(git)?;
-        let got = (0..SLOTS).find_map(|n| Some((n, Slot::publish(&folder, n, state).ok()?)));
-        Ok(got.map(|(n, (_record, _claim))| Slot {
-            folder,
-            n,
-            _record,
-            _claim,
-        }))
+        Ok((0..SLOTS).find_map(|n| Slot::publish(&folder, n, state).ok()))
     }
 
-    /// Publish `state` as the record `n`: its file and its claim.
-    fn publish(folder: &OwnedFd, n: usize, state: &State) -> io::Result<(File, File)> {
+    fn publish(folder: &OwnedFd, n: usize, state: &State) -> io::Result<Slot> {
         let how = OFlags::RDWR | OFlags::CREATE;
         let claim = open(folder, &format!("{n}.claim"), how)?;
         claim.try_lock()?;
@@ -154,13 +146,10 @@ impl Slot {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        Ok((put(folder, n, state)?, claim))
-    }
-
-    /// Publish `state` in the place of the present record, which goes after it, or when it fails.
-    fn replaced(self, state: &State) -> io::Result<Slot> {
-        let _record = put(&self.folder, self.n, state)?;
-        Ok(Slot { _record, ..self })
+        Ok(Slot {
+            _record: put(folder, n, state)?,
+            _claim: claim,
+        })
     }
 }
 
@@ -205,13 +194,15 @@ impl Shown {
             git: std::env::var_os(RUN_GIT)
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
+            waited: false,
             slot: None,
         }
     }
 
-    /// The command waits for one of `places` places since `since`; said once.
+    /// The command waits for one of `places` places since `since`. Only the first call says so, also
+    /// where that failed: the calls come at each look for a place, and none is to be held up.
     pub fn waiting(&mut self, since: i64, places: usize) {
-        if self.slot.is_none() {
+        if !std::mem::replace(&mut self.waited, true) {
             self.say(&State {
                 kind: Kind::Waiting,
                 since,
@@ -234,14 +225,13 @@ impl Shown {
         self.slot = None;
     }
 
+    /// Publish `state` in a slot taken now, and let the former one go after it. The former one is not
+    /// written again: the worker may have cleared the folder since, and another command may have a
+    /// slot of the same number there.
     fn say(&mut self, state: &State) {
-        let Some(git) = &self.git else {
-            return;
-        };
-        self.slot = match self.slot.take() {
-            Some(slot) => slot.replaced(state).ok(),
-            None => Slot::take(git, state).ok().flatten(),
-        };
+        if let Some(git) = &self.git {
+            self.slot = Slot::take(git, state).ok().flatten();
+        }
     }
 }
 
@@ -249,10 +239,14 @@ impl Shown {
 /// place before one that waits, then the oldest.
 pub fn read(git: &Path) -> Option<State> {
     let folder = folder(git).ok()?;
-    (0..SLOTS)
-        // Once more where it did not live: it may have been replaced after it was opened.
-        .filter_map(|n| living(&folder, n).or_else(|| living(&folder, n)))
-        .min_by_key(|s| (s.kind == Kind::Waiting, s.since))
+    let look = || {
+        (0..SLOTS)
+            .filter_map(|n| living(&folder, n))
+            .min_by_key(|s| (s.kind == Kind::Waiting, s.since))
+    };
+    // Once more where none lives: a command whose turn came may have gone from a slot not yet looked
+    // at to one already looked at.
+    look().or_else(look)
 }
 
 fn living(folder: &OwnedFd, n: usize) -> Option<State> {
@@ -273,6 +267,7 @@ mod tests {
     fn shown(git: &Path) -> Shown {
         Shown {
             git: Some(git.to_path_buf()),
+            waited: false,
             slot: None,
         }
     }
@@ -304,17 +299,33 @@ mod tests {
         assert_eq!(read(git.path()).unwrap().places, 3);
     }
 
-    #[test]
-    fn a_turn_that_comes_after_the_folder_was_replaced_touches_no_other_commands_record() {
+    /// `one` waits, `lose` does away with what it wrote, `other` waits, and the turn of `one` comes.
+    fn a_turn_after(lose: impl Fn(&Path)) {
         let git = tempfile::tempdir().unwrap();
         let mut one = shown(git.path());
         one.waiting(1000, 2);
-        std::fs::rename(git.path().join(FOLDER), git.path().join("moved")).unwrap();
+        lose(&git.path().join(FOLDER));
         let mut other = shown(git.path());
         other.waiting(2000, 2);
         one.holding(3);
+        assert!(text(opened(git.path())).starts_with("waiting 2000 2 "));
+        one.end();
         let said = read(git.path()).unwrap();
         assert_eq!((said.kind, said.since), (Kind::Waiting, 2000));
+    }
+
+    #[test]
+    fn a_turn_that_comes_after_the_folder_was_replaced_touches_no_other_commands_record() {
+        a_turn_after(|folder| std::fs::rename(folder, folder.with_file_name("moved")).unwrap());
+    }
+
+    #[test]
+    fn a_turn_that_comes_after_the_folder_was_cleared_touches_no_other_commands_record() {
+        a_turn_after(|folder| {
+            for file in std::fs::read_dir(folder).unwrap() {
+                std::fs::remove_file(file.unwrap().path()).unwrap();
+            }
+        });
     }
 
     #[test]
