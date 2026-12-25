@@ -192,7 +192,7 @@ pub(crate) fn add_starts(status: &Value, ranges: &mut Value) {
             from[list] = json!((flags.range.is_some() && there).then(|| {
                 Cursor {
                     of: asked(list, &flags, None, true, status["sample"] == true),
-                    revision: Some(revision(list, status, read, r)),
+                    revision: Some(revision(list, read, r)),
                     after: None,
                     hid: false,
                 }
@@ -205,54 +205,40 @@ pub(crate) fn add_starts(status: &Value, ranges: &mut Value) {
 
 /// What the list of a range was made from: `read` is the status read's range, `r` the model's.
 /// A proposal read again and a report written again are new ones though they name the same Issues:
-/// their time tells them apart. The items are what the read says of them: a range at work is read
-/// again and again (each ten minutes, and when a task of it closes), and a read that changed nothing
-/// of them leaves their pages as they are. The words kept for an Issue are shown for its title.
-fn revision(list: &str, status: &Value, read: &Value, r: &Value) -> String {
-    let project = arr(&status["projects"])
-        .iter()
-        .find(|p| p["slug"] == read["project"]);
-    let repo = project.and_then(|p| p["repo"].as_str()).unwrap_or("");
-    let words = |issue: &Value| -> Vec<&Value> {
-        arr(&status["issue_words"])
-            .iter()
-            .filter(|w| w["issue"] == *issue && !issue.is_null())
-            .filter(|w| {
-                let of = w["repo"].as_str();
-                of.is_some_and(|of| of.eq_ignore_ascii_case(repo))
-            })
-            .collect()
-    };
+/// their time tells them apart. The items are what the read says of them and what a page shows of
+/// them: a range at work is read again and again (each ten minutes, and when a task of it closes),
+/// and a read that changed nothing of them leaves their pages as they are.
+fn revision(list: &str, read: &Value, r: &Value) -> String {
     let of = match list {
         "items" => listed_items(read, r)
             .into_iter()
-            .map(|(i, _)| json!([i, words(&i["issue"])]))
+            .map(|(i, shown)| json!([i, ageless(shown.clone())]))
             .collect(),
-        "not_now" => {
-            let left: Vec<Value> = arr(&read["candidates"])
-                .iter()
-                .filter(|k| k["admitted"] != true)
-                .map(|k| {
-                    json!([
-                        k["issue"],
-                        k["title"],
-                        k["left_out_why"],
-                        words(&k["issue"])
-                    ])
-                })
-                .collect();
-            json!([
-                // Once it is approved it is a proposal no more.
-                read["status"],
-                read["read_id"],
-                read["read_at"],
-                read["read_complete"],
-                left
-            ])
-        }
+        "not_now" => json!([
+            // Once it is approved it is a proposal no more.
+            read["status"],
+            read["read_id"],
+            read["read_at"],
+            read["read_complete"],
+            ageless(r["proposal"]["not_now"].clone())
+        ]),
         _ => read["report"].clone(),
     };
     digest(&of)
+}
+
+/// `v` without the ages the model counts from its own time: they change with no change of the list.
+fn ageless(mut v: Value) -> Value {
+    match &mut v {
+        Value::Object(o) => {
+            o.remove("age_s");
+            o.remove("age_words");
+            o.values_mut().for_each(|e| *e = ageless(e.take()));
+        }
+        Value::Array(a) => a.iter_mut().for_each(|e| *e = ageless(e.take())),
+        _ => {}
+    }
+    v
 }
 
 /// The items that `active` of the model's range `r` does not hold, each as the status read has it
@@ -599,14 +585,16 @@ impl Call {
     fn task_named(&self) -> Result<String, Fail> {
         let shown = self.task.clone().unwrap_or_default();
         Ok(match &self.path {
-            Some(path) => status_local::task_shown_as(path, &shown)?,
+            Some(path) => status_local::task_shown_as(path, &shown)?.ok_or_else(|| {
+                Fail::Missing(format!("no task, or more than one, is shown as {shown:?}"))
+            })?,
             None => shown,
         })
     }
 
     fn known(&self, task: &str) -> Result<(), Fail> {
         let known = match &self.path {
-            Some(path) => status_local::has_run(path, task)?,
+            Some(path) => status_local::has_task(path, task)?,
             None => {
                 let s = screen_sample::status();
                 let items = arr(&s["ranges"]).iter().flat_map(|r| arr(&r["items"]));
@@ -662,7 +650,7 @@ impl Call {
                 read["id"]
             )));
         }
-        let made_from = revision(self.list, &status, read, r);
+        let made_from = revision(self.list, read, r);
         let given = self.from.as_ref().and_then(|c| c.revision.as_deref());
         if given != Some(&made_from) {
             return Err(Fail::Changed);
@@ -975,53 +963,63 @@ mod tests {
 
     #[test]
     fn what_a_page_shows_of_approved_work_is_in_its_revision() {
-        let read = json!({"status": "proposed", "read_id": 7, "read_at": "t", "read_complete": true,
-            "project": "p", "candidates": [{"issue": 1, "title": "One", "admitted": false, "left_out_why": "x"}],
-            "items": [{"issue": 2, "title": "Two", "place": "not_in", "why": "x", "task_id": null,
-                       "pr": null, "since": null, "ended": null}]});
-        let r = json!({"items": [{"issue": 2, "place": "not_in"}]});
-        let changed = |path: &str, v: Value| {
-            let mut read = read.clone();
-            *read.pointer_mut(path).unwrap() = v;
-            read
+        // The sample's first range has the landed #10 of task r1-10, its second one the left out #51.
+        let start = |status: &Value, list: &str, now_ms: i64, lang: &str| {
+            let range = if list == "items" { 0 } else { 1 };
+            let model = screen::model(status, now_ms, &Words::new(lang));
+            model["ranges"][range]["page_from"][list].clone()
         };
-        let of = |list: &str, read: &Value, words: Value| {
-            let status = json!({"projects": [{"slug": "p", "repo": "example-org/widget"}],
-                                "issue_words": words});
-            super::revision(list, &status, read, &r)
+        let now = screen_sample::NOW_MS;
+        let words = |issue: i64, title: &str| {
+            json!([{"repo": "Sample-Org/sample-a", "issue": issue, "language": "en",
+                    "for_title": title, "title": "In my words", "summary": "s"},
+                   {"repo": "Sample-Org/sample-b", "issue": issue, "language": "en",
+                    "for_title": title, "title": "In my words", "summary": "s"}])
         };
-        let revision = |list: &str, read: &Value, _: &Value| of(list, read, json!([]));
-        // Approved between two pages: there is no proposal to page any more.
-        let approved = changed("/status", json!("active"));
-        assert_ne!(
-            revision("not_now", &read, &r),
-            revision("not_now", &approved, &r)
-        );
-        // The words kept for an Issue are shown for its title, those of another Issue are not.
-        for (list, shown, other) in [("not_now", 1, 2), ("items", 2, 1)] {
-            let words = |issue: i64| {
-                json!([{"repo": "Example-Org/widget", "issue": issue,
-                                             "title": "In my words"}])
-            };
-            let none = of(list, &read, json!([]));
-            assert_ne!(of(list, &read, words(shown)), none, "{list}");
-            assert_eq!(of(list, &read, words(other)), none, "{list}");
-        }
-        for (path, v) in [
-            ("/items/0/title", json!("New")),
-            ("/items/0/why", json!("y")),
-            ("/items/0/pr", json!(3)),
+        let states = json!([{"task_id": "r1-10", "states": ["in_progress", "failed"]}]);
+        let extended = json!([{"task_id": "r1-10", "count": 1}]);
+        let first = json!({"items": "/ranges/0", "not_now": "/ranges/1"});
+        for (list, at, v, stale) in [
+            ("items", "/items/0/title", json!("New"), true),
+            ("items", "/items/0/why", json!("y"), true),
+            ("items", "/items/0/pr", json!(3), true),
+            // An event that came late to a finished task changes no item, but the row of one.
+            ("items", "task_states", states, true),
+            ("items", "review_extensions", extended, true),
+            ("items", "issue_words", words(10, "Sample issue 10"), true),
+            // The words of an Issue no page of the list shows, and a read that changed nothing.
+            ("items", "issue_words", words(99, "Sample issue 99"), false),
+            ("items", "/read_id", json!(8), false),
+            ("not_now", "/read_id", json!(8), true),
+            ("not_now", "issue_words", words(51, "Sample issue 51"), true),
+            // Approved between two pages: there is no proposal to page any more.
+            ("not_now", "/status", json!("active"), true),
         ] {
-            let other = changed(path, v);
-            assert_ne!(
-                revision("items", &read, &r),
-                revision("items", &other, &r),
-                "{path}"
-            );
+            let mut status = screen_sample::status();
+            let before = start(&status, list, now, "en");
+            assert!(before.is_string());
+            if at.starts_with('/') {
+                let of = first[list].as_str().unwrap();
+                *status.pointer_mut(&format!("{of}{at}")).unwrap() = v;
+            } else {
+                status[at] = v;
+            }
+            let after = start(&status, list, now, "en");
+            assert_eq!(before != after, stale, "{list} {at}");
         }
-        // Read again with nothing changed of the items: their pages go on.
-        let again = changed("/read_id", json!(8));
-        assert_eq!(revision("items", &read, &r), revision("items", &again, &r));
+        let status = screen_sample::status();
+        for list in ["items", "not_now"] {
+            let before = start(&status, list, now, "en");
+            assert_eq!(before, start(&status, list, now + 7_200_000, "en"));
+        }
+        // The words of the places are in the language of the screen.
+        let before = start(&status, "items", now, "en");
+        assert_ne!(before, start(&status, "items", now, "ja"));
+        // A title shown in one language only.
+        let mut status = screen_sample::status();
+        status["issue_words"] = words(51, "Sample issue 51");
+        let before = start(&status, "not_now", now, "en");
+        assert_ne!(before, start(&status, "not_now", now, "ja"));
     }
 
     #[test]
@@ -1077,6 +1075,39 @@ mod tests {
         assert_eq!(about["calls"], json!(1));
         assert_eq!(c.history(&words).unwrap().total, 1);
         c.task = Some("u-<key>".into());
+        assert!(matches!(c.history(&words), Err(Fail::Missing(_))));
+        // A task with recorded calls and no run has no event, and is a task all the same.
+        c.task = Some("t-2".into());
+        assert_eq!(c.history(&words).unwrap().total, 0);
+        // Its calls and its landing are its clause's.
+        for (kind, payload) in [
+            ("delegate_sent", r#"{"goal_clause": 7}"#),
+            ("pr_merged", r#"{"repo": "example-org/widget", "pr": 9}"#),
+        ] {
+            w.conn()
+                .execute(
+                    "INSERT INTO events (kind, actor, run_id, payload_json)
+                     VALUES (?1, 'makibad', (SELECT id FROM runs), ?2)",
+                    [kind, payload],
+                )
+                .unwrap();
+        }
+        let all = c.clauses(&words).unwrap().entries;
+        let of = all.iter().find(|e| e["clause"] == 7).unwrap();
+        assert_eq!((&of["calls"], &of["prs_total"]), (&json!(1), &json!(1)));
+        c.flags.clause = Some("7".into());
+        c.flags.project = Some("p".into());
+        assert_eq!(c.prs(&words).unwrap().total, 1);
+        // Two tasks shown by one id: neither is taken for the other.
+        w.conn()
+            .execute(
+                "INSERT INTO usage_calls (call_id, task_id, role, model, at)
+                 VALUES ('c9', 't-<key>', 'worker', 'm', '2026-11-24T11:00:00.000Z')",
+                [],
+            )
+            .unwrap();
+        c.task = Some("t-<key>".into());
+        assert!(matches!(c.rounds(&words), Err(Fail::Missing(_))));
         assert!(matches!(c.history(&words), Err(Fail::Missing(_))));
     }
 

@@ -99,7 +99,8 @@ written anew: the model gives each entry of `ranges` the cursors of their first 
 `page_from`, and a cursor of a list that changed since is refused with exit 7. `not_now` and
 `report` count as changed whenever the proposal was read again or the report written again, also with
 the same Issues; `items` when anything recorded of them changed (work under way is read again each
-ten minutes, and a read that found the same leaves the cursor good).
+ten minutes, and a read that found the same leaves the cursor good). Another language is a change of
+`items` and `not_now` too, where a page shows another text; an age that went on is none.
 
 **In the model**, `pages` is `{interface, sample, lists, words, unread}`: the lists this makiba
 reads by page, the words of a place that does (`more`, `reading`, `failed`, `again`), and in

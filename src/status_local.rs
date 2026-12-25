@@ -355,11 +355,12 @@ pub fn language_and_now(path: &Path) -> Result<(String, String), String> {
     Ok((lang.unwrap_or_else(|| "en".into()), now))
 }
 
-/// Whether `task` has a run (Issue 2832).
-pub fn has_run(path: &Path, task: &str) -> Result<bool, String> {
+/// Whether `task` has a run or a recorded call (Issue 2832): the list of tasks names both.
+pub fn has_task(path: &Path, task: &str) -> Result<bool, String> {
     open(path)?
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM runs WHERE task_id = ?1)",
+            "SELECT EXISTS (SELECT 1 FROM runs WHERE task_id = ?1)
+                 OR EXISTS (SELECT 1 FROM usage_calls WHERE task_id = ?1)",
             [task],
             |r| r.get(0),
         )
@@ -367,10 +368,10 @@ pub fn has_run(path: &Path, task: &str) -> Result<bool, String> {
 }
 
 /// The id of the task a read shows as `shown` (Issue 2832): itself, but where a key was masked in
-/// it. Itself too where no task, or more than one, is shown so.
-pub fn task_shown_as(path: &Path, shown: &str) -> Result<String, String> {
+/// it. `None` where no task, or more than one, is shown so.
+pub fn task_shown_as(path: &Path, shown: &str) -> Result<Option<String>, String> {
     if !shown.contains(MASKED) {
-        return Ok(shown.to_string());
+        return Ok(Some(shown.to_string()));
     }
     let sql = |e: rusqlite::Error| format!("cannot read {}: {e}", path.display());
     let conn = open(path)?;
@@ -387,10 +388,8 @@ pub fn task_shown_as(path: &Path, shown: &str) -> Result<String, String> {
     ids.sort();
     ids.dedup();
     let mut of = ids.into_iter().filter(|id| mask.text(id) == shown);
-    Ok(match (of.next(), of.next()) {
-        (Some(id), None) => id,
-        _ => shown.to_string(),
-    })
+    let first = of.next();
+    Ok(first.filter(|_| of.next().is_none()))
 }
 
 /// `read(..)["usage"]` alone, null when no call is recorded (Issue 2832).
@@ -2281,7 +2280,16 @@ impl Mask {
         match v {
             Value::String(s) => *s = self.text(s),
             Value::Array(a) => a.iter_mut().for_each(|x| self.value(x)),
-            Value::Object(m) => m.values_mut().for_each(|x| self.value(x)),
+            Value::Object(m) => {
+                m.values_mut().for_each(|x| self.value(x));
+                // A key of the map may be of the record too, as a task's id is.
+                if m.keys().any(|k| self.text(k) != *k) {
+                    *m = std::mem::take(m)
+                        .into_iter()
+                        .map(|(k, x)| (self.text(&k), x))
+                        .collect();
+                }
+            }
             _ => {}
         }
     }
