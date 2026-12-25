@@ -1,7 +1,7 @@
 //! Issue 2846 (line S-27): the person is asked about a symbolic link as a link. The push refuses a
 //! link no trusted commit held; the record of the refusal says which of its files are links, and
 //! the secretary's `admit` puts them to the person in those words, on the card too. An ordinary
-//! file is recorded and shown as before.
+//! file is recorded as before and shown as a file.
 //!
 //! The harness is a cut of that of tests/push_admitted_files_2185.rs: makibad, the door and the
 //! push run in this process, and nothing certified what the test commits.
@@ -178,8 +178,8 @@ fn a_refused_link_is_put_to_the_person_as_a_link() {
     let background = context["background"].as_str().unwrap();
     assert!(
         background.contains("is a link and not a file")
-            && background.contains("\nl: symbolic link, 10 bytes")
-            && background.contains("\nsame.txt: 10 bytes"),
+            && background.contains("\nsymbolic link \"l\": 10 bytes")
+            && background.contains("\nfile \"same.txt\": 10 bytes"),
         "{background}"
     );
     // The card shows the same lines, under words that say what the mark means.
@@ -187,12 +187,17 @@ fn a_refused_link_is_put_to_the_person_as_a_link() {
         .own(id, "question", &question)
         .unwrap();
     let shown = own["shown"].as_array().unwrap();
-    assert!(shown[0].as_str().unwrap().starts_with("l: symbolic link, "));
+    assert!(
+        shown[0]
+            .as_str()
+            .unwrap()
+            .starts_with("symbolic link \"l\": ")
+    );
     assert!(
         shown[1]
             .as_str()
             .unwrap()
-            .starts_with("made.bin: 5 bytes, ")
+            .starts_with("file \"made.bin\": 5 bytes, ")
     );
     for lang in ["en", "ja"] {
         let q = Words::new(lang).get("own.admit.question").to_string();
