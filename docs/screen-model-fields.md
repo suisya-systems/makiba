@@ -167,7 +167,7 @@ Paths are from `model`; `[]` stands for each entry of a list.
 | `usage.days[].left_out` | as `usage.tasks[].left_out`, of the day |
 | `usage.days[].cost_words` | the day's cost in words; on a day with no recorded call, that there is none |
 | `usage.days[].price_basis_words` | the words "at API prices, not what was paid"; every sum has it |
-| `usage.days[].parts` | the day's sum in parts, one per group and always all of them, in one fixed order: `worker`, `reviews`, `secretary`, `curator`, `makibad`, `other`. Each is a sum as the day is, and they add up to it (Issue 2789) |
+| `usage.days[].parts` | the day's sum in parts, one per group and always all of them, in one fixed order: `worker`, `reviews`, `secretary`, `curator`, `makibad`, `other`. Each is a sum as the day is, and they add up to it (Issue 2789). Tokens and calls add up exactly; each cost is rounded to 6 decimals on its own, so the parts' costs add up to the day's within that rounding |
 | `usage.days[].parts[].group` | the group's key: `worker`; `reviews` (the review rounds' readers); `secretary`; `curator`; `makibad` (makibad's own model calls); `other` (every other role, and a call whose role is not known) |
 | `usage.days[].parts[].words.label` | the group's name in the person's language |
 | `usage.days[].parts[].calls` | the part's calls; 0 where the group has none that day |
