@@ -391,7 +391,7 @@ fn rounds_within_the_allowance_are_no_extension_and_the_cap_still_refuses() {
 }
 
 #[test]
-fn an_older_finding_is_not_carried_past_a_round_with_no_passed_answer() {
+fn an_older_finding_is_carried_past_a_round_with_no_passed_answer() {
     let o = org("rx5");
     let h = o.commit("a.txt");
     assert!(!h.is_empty());
@@ -414,10 +414,14 @@ fn an_older_finding_is_not_carried_past_a_round_with_no_passed_answer() {
     assert_eq!(r["round"], 4, "{r}");
     let e = o.extended();
     assert_eq!(e.len(), 1, "{e:?}");
-    assert_eq!(e[0]["form"], "unread-head", "{e:?}");
-    assert_eq!(e[0]["carried"], json!([]), "{e:?}");
+    assert_eq!(e[0]["form"], "carried-findings", "{e:?}");
+    assert_eq!(
+        e[0]["carried"],
+        json!([{"name": "F1", "finding": MAJOR}]),
+        "{e:?}"
+    );
     assert_eq!(e[0]["fix"]["from"], json!(h3), "{e:?}");
-    assert!(!o.prompt().contains("FIX "), "{}", o.prompt());
+    assert!(o.prompt().contains("FIX F1:"), "{}", o.prompt());
 }
 
 #[test]

@@ -329,7 +329,7 @@ impl Org {
     fn to_the_cap(&self) -> String {
         self.commit("a.txt");
         self.round(&format!("{OLD}\nFINDINGS: blocker=1 major=0 minor=0"));
-        self.round(CLEAN);
+        self.round(&format!("FIX F1: answered\n{CLEAN}"));
         self.round(CLEAN);
         self.commit("b.txt");
         let r = self.round(&format!("{B4}\nFINDINGS: blocker=1 major=0 minor=0"));
@@ -429,7 +429,7 @@ fn a_clean_last_round_asks_for_nothing() {
     let o = org("rd4");
     o.commit("a.txt");
     o.round(&format!("{OLD}\nFINDINGS: blocker=1 major=0 minor=0"));
-    o.round(CLEAN);
+    o.round(&format!("FIX F1: answered\n{CLEAN}"));
     o.round("[Minor] a.txt:1 - small - leave\nFINDINGS: blocker=0 major=0 minor=1");
     let message = Org::denial(o.diff());
     assert!(!message.contains(OLD), "{message}");
