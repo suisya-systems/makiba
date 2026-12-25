@@ -117,6 +117,7 @@ fn worded(t: &'static str, part: &Value) -> Option<String> {
         "review_left" => &["head", "reader", "n", "review", "findings"],
         "review_left_unlisted" => &["head", "reader", "n", "review"],
         "review_not_established" => &["head", "reason"],
+        "review_lost" => &["head", "round", "of", "start"],
         "tests_edited" | "no_ci_publish" => &["files"],
         "helpers_changed" | "merged_tests" => {
             let files = changes(t, part)?;

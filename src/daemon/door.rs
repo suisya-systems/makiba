@@ -72,6 +72,8 @@ pub use prompt_answer::*;
 pub(super) use pull_request::*;
 pub use questions::*;
 use reports::*;
+pub use review_rounds::Rounds;
+pub(crate) use review_rounds::lost_ended_round;
 use review_rounds::*;
 use run_verbs::*;
 pub use setup_proposal::*;
@@ -1175,8 +1177,10 @@ pub struct Door {
     review: super::review::Programs,
     /// Issue 2214: the waits before each retry of a round whose reader was unavailable.
     review_waits: Vec<std::time::Duration>,
-    /// The tasks whose review runs now: one at a time per task.
-    reviewing: Mutex<std::collections::HashSet<String>>,
+    /// The tasks whose review runs now, one at a time per task, each with its round's start. Issue
+    /// 2829: taken while `w` is held, never the other way round.
+    /// Shared with makibad's other door (`with_rounds`).
+    reviewing: Rounds,
     /// The turn of an edit of an Issue or a pull request: one at a time (Issues 2723, 2733). Never
     /// taken while `w` is held.
     issue_edits: Mutex<()>,
@@ -1199,9 +1203,36 @@ impl Door {
             state,
             review: super::review::Programs::from_env(),
             review_waits: super::review::RETRY_WAITS.to_vec(),
-            reviewing: Mutex::new(Default::default()),
+            reviewing: Rounds::default(),
             issue_edits: Mutex::new(()),
             reopens,
+        }
+    }
+
+    /// Issue 2829: the rounds this door runs, for another door of the same makibad.
+    pub fn rounds(&self) -> Rounds {
+        self.reviewing.clone()
+    }
+
+    /// Issue 2829: the rounds another door of the same makibad runs: without them this door would
+    /// take each for one whose answer was lost.
+    pub fn with_rounds(mut self, rounds: Rounds) -> Door {
+        self.reviewing = rounds;
+        self
+    }
+
+    /// The gate's rows with the rounds that run now. Issue 2829: a round of the other door can
+    /// start or end meanwhile, so they are read again until those rounds are the same before and
+    /// after.
+    fn gate_rows(&self, w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows> {
+        let mut running = self.reviewing.lock().clone();
+        loop {
+            let rows = gate_rows(w, repo, pr, &running)?;
+            let after = self.reviewing.lock().clone();
+            if after == running {
+                return Ok(rows);
+            }
+            running = after;
         }
     }
 
@@ -4432,7 +4463,7 @@ impl Door {
             Ok(a) => a,
             Err(e) => return fail(&w, Err(e)),
         };
-        let rows = match gate_rows(&w, &repo, pr) {
+        let rows = match self.gate_rows(&w, &repo, pr) {
             Ok(r) => r,
             Err(e) => return fail(&w, Err(internal(e))),
         };
@@ -4503,7 +4534,7 @@ impl Door {
         (actor, args, idem): (&str, &Value, Option<&str>),
         (repo, pr, head): (&str, i64, &str),
     ) -> Result<(MutexGuard<'a, StateWriter>, GateRows, Found), Response> {
-        let mut rows = match gate_rows(&w, repo, pr) {
+        let mut rows = match self.gate_rows(&w, repo, pr) {
             Ok(r) => r,
             Err(e) => {
                 let r = Err(internal(e));
@@ -4535,7 +4566,7 @@ impl Door {
                 if open_others(w.conn(), repo, pr)? == rows.others {
                     return Ok(None);
                 }
-                let now = gate_rows(&w, repo, pr)?;
+                let now = self.gate_rows(&w, repo, pr)?;
                 Ok(only_open_prs_changed(&mut rows, &now, v).then_some(now))
             })();
             match again {
@@ -4572,7 +4603,7 @@ impl Door {
         via: &str,
     ) -> Result<Judged, DoorError> {
         let (repo, head) = (repo.to_string(), head.to_string());
-        let now = match gate_rows(w, &repo, pr) {
+        let now = match self.gate_rows(w, &repo, pr) {
             Ok(r) => r,
             Err(e) => {
                 let _ = w.rollback();
@@ -4700,6 +4731,11 @@ impl Door {
                 parts.push(part);
                 warnings.push(line.clone());
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
+                if let Some(Warned { line, part }) = lost_warning(rv, now.review.lost.as_ref()) {
+                    parts.push(part);
+                    reason = format!("{reason}; WARNING {line}: the person decides this landing");
+                    warnings.push(line);
+                }
             } else {
                 reason = format!("{reason}; {line}");
             }
@@ -4710,10 +4746,30 @@ impl Door {
         // what the task's last one left. Beside a Blocker the head stays refused, and its reason
         // names what is left, so that a pass is bound to it; only a change of the lists alone has
         // the person's entry then. Under human every head has one.
+        // Issue 2829: a review round whose answer was lost is named in every refusal, so that no
+        // pass the person gave before it, or for another one, is bound to this reason. A docs-only
+        // change needs no review and is judged as before. While a round is lost, what the last
+        // passed one left is shown under human too: the state no longer holds its Blockers.
+        let lost = now
+            .review
+            .lost
+            .as_ref()
+            .filter(|_| {
+                review
+                    .as_ref()
+                    .is_none_or(|rv| rv["state"] != json!("not-required"))
+            })
+            .map(Lost::words);
+        if let Some(words) = &lost
+            && verdict != "unavailable"
+            && !reason.contains(words)
+        {
+            reason = format!("{reason}; {words}");
+        }
         let unread = (review.is_none() && verdict != "unavailable")
-            .then(|| now.review.row.as_ref().map(left_of_row))
+            .then(|| left_of_rows(&now.review))
             .flatten();
-        if mode == "acceptance"
+        if (mode == "acceptance" || lost.is_some())
             && let Some(rv) = review.as_ref().or(unread.as_ref())
             && let Some(Warned { line, part }) = left_warning(rv)
         {
