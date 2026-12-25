@@ -944,6 +944,66 @@ fn a_refused_fix_is_told_without_what_its_test_printed() {
     o.keeps_no_mark();
 }
 
+/// A declared test that is refused a port until flag.txt says "fixed": it runs `says`, and fails
+/// with words of its own.
+fn hides(says: &str) -> String {
+    format!(
+        "def test_flag():\n    if open(\"flag.txt\").read().strip() != \"fixed\":\n        {says}\n        \
+         raise AssertionError(\"{MARK}: no port\")\n"
+    )
+}
+
+/// Issue 2777: the words are looked for in the whole output of the failed test, not in its end.
+#[test]
+fn a_refusal_far_above_the_last_lines_is_no_judgement() {
+    let far = "print(\"[Errno 1] Operation not permitted\"); print(\"line\\n\" * 40)";
+    goes_unjudged("far", &[], &hides(far), "operation not permitted");
+}
+
+/// Issue 2777: one test's refusal does not excuse another's failure.
+#[test]
+fn a_test_that_fails_for_its_own_reason_is_refused_beside_a_refused_one() {
+    let one = alone(false);
+    if !pytest_here() {
+        return;
+    }
+    let mut o = org(one, "beside", &[]);
+    let own = "tests/test_own.py";
+    let m = commit_in(
+        &o.worktree,
+        &format!("Flags are fixed (#7)\n\nAcceptance-Test: {FLAG_PY}\nAcceptance-Test: {own}"),
+        &[(FLAG_PY, TEST_REFUSED), (own, TEST_FLAG)],
+    );
+    o.opens_at(&m);
+    o.failed_at_origin(&m);
+    let wrong = o.fix("other");
+    o.start();
+    assert_eq!(o.push(), "failed", "{:?}", o.unjudged());
+    assert_eq!(o.at_origin(), Some(m), "nothing goes to origin");
+    let told = o.told_worker(&wrong);
+    assert_eq!(told.len(), 1, "{told:?}");
+    let line = format!("{own}: fails at head");
+    assert!(told[0].contains(&line), "{}", told[0]);
+    o.keeps_no_mark();
+}
+
+/// Issue 2777: a test that prints no word of its refusal is refused, and its worker is told what
+/// would leave it to CI.
+#[test]
+fn a_refusal_that_the_test_hides_is_refused_and_the_worker_told_why() {
+    let one = alone(false);
+    if !pytest_here() {
+        return;
+    }
+    let mut o = org(one, "hidden", &[]);
+    judges_a_fix(&mut o, FLAG_PY, &hides("pass"));
+    let told = o.told_worker("may refuse a test something");
+    assert_eq!(told.len(), 1, "{told:?}");
+    let when = "only when every failed test prints the system's \"Operation not permitted\"";
+    assert!(told[0].contains(when), "{}", told[0]);
+    o.keeps_no_mark();
+}
+
 /// The boundary can make a test fail at its test commit and pass with a fix that only removes the
 /// refused act. So the failure is no proof: the test commit goes to CI, and where it does not go
 /// (`limits`) the person is asked.

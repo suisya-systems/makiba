@@ -2268,16 +2268,29 @@ const SAID_OF_ENVIRONMENT: [&str; 6] = [
     "left to CI",
 ];
 
+/// Issue 2777: what the checker says under `--side` of the failures that no approval lifts: whether
+/// the whole output of each failed test held the system's "Operation not permitted". What a test
+/// prints is indented there, so neither line can be a test's.
+const EACH_MET_A_REFUSAL: &str = "acceptance-check: each failure met a refused operation";
+const ONE_MET_NO_REFUSAL: &str = "acceptance-check: a failure met no refused operation";
+
 /// Issue 2533: `read_checker_line` for a run whose output is withheld: the same judgement, told in
 /// makibad's words. No byte of what the run printed is in the answer, only which of the fixed words
 /// it held, beside the `declared` paths, which makibad read from git, and the exit status. A
-/// refusal whose output holds the system's "Operation not permitted" may be the boundary's own, so
-/// it is unjudged.
+/// refusal whose every failed test met a refused act may be the boundary's own, so it is unjudged
+/// (Issue 2777). A base's older checker says neither line: there the words are looked for in what
+/// it shows, the last lines of each failed test.
 fn withheld(side: &'static str, declared: &[String], ran: &super::review::Ran) -> (Local, String) {
-    let refused_act = ran
-        .out
-        .to_ascii_lowercase()
-        .contains("operation not permitted");
+    let says = |line: &str| ran.out.lines().any(|l| l == line);
+    let refused_act = if says(ONE_MET_NO_REFUSAL) {
+        false
+    } else {
+        says(EACH_MET_A_REFUSAL)
+            || ran
+                .out
+                .to_ascii_lowercase()
+                .contains("operation not permitted")
+    };
     let local = read_checker_only(side, ran.code, ran.timed_out, &ran.out, &ran.err);
     let last = ran.out.lines().rev().find(|l| !l.trim().is_empty());
     let last = ["pass", "none", "fail", "unjudged"]
@@ -2298,6 +2311,9 @@ fn withheld(side: &'static str, declared: &[String], ran: &super::review::Ran) -
         .out
         .lines()
         .filter_map(|l| l.strip_prefix("acceptance-check: "));
+    let refusals = [EACH_MET_A_REFUSAL, ONE_MET_NO_REFUSAL]
+        .map(|r| r.strip_prefix("acceptance-check: ").unwrap_or(r));
+    let lines = lines.filter(|l| !refusals.contains(l));
     for l in lines.filter(|l| !l.ends_with("(expected)") && !l.ends_with(" passes at head")) {
         let path = declared.iter().filter(|p| l.contains(p.as_str()));
         let path = path.max_by_key(|p| p.len());
@@ -2324,10 +2340,18 @@ fn withheld(side: &'static str, declared: &[String], ran: &super::review::Ran) -
             if others {
                 add("the checker said more, which is not shown on macOS".to_string());
             }
-            said.push(
+            let mut end =
                 "What the tests printed is not shown on macOS: run them in your worktree."
-                    .to_string(),
-            );
+                    .to_string();
+            // An older checker does not judge by this rule.
+            if says(ONE_MET_NO_REFUSAL) {
+                end.push_str(
+                    " The sandbox of this check may refuse a test something (a local port, the \
+                     shared temporary folder). That is left to CI only when every failed test \
+                     prints the system's \"Operation not permitted\".",
+                );
+            }
+            said.push(end);
             Local::Refused { side, lines: said }
         }
         Local::Unjudged(_) => {
