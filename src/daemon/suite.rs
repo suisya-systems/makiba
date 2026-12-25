@@ -34,7 +34,8 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::io;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -49,23 +50,63 @@ pub fn marker_dir(state: &Path) -> PathBuf {
 
 /// Writes the marker of `task`'s grant `event` in `dir` at once, so that the worker's hook does
 /// not wait for makibad's next pass; the pass makes the folder agree with the ledger again. What
-/// is there and is not a regular file is left as it is, an error: a pipe with no reader would
-/// block the writer (Issue 2797).
-pub fn write_marker(dir: &Path, task: &str, event: i64) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let marker = dir.join(task);
-    if std::fs::symlink_metadata(&marker).is_ok_and(|m| !m.is_file()) {
-        return Err(std::io::Error::other("what is there is no regular file"));
+/// is there and is not a regular file is left as it is, an error (`open_marker`).
+pub fn write_marker(dir: &Path, task: &str, event: i64) -> io::Result<()> {
+    if !own_folder(dir)? {
+        std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(marker, format!("{event}\n"))
+    let mut file = open_marker(
+        std::fs::OpenOptions::new().write(true).create(true),
+        &dir.join(task),
+    )?;
+    file.set_len(0)?;
+    file.write_all(format!("{event}\n").as_bytes())
 }
 
-/// Whether the marker of `task` in `dir` names the grant `event`. Only a regular file is read: a
-/// pipe with no writer would block the reader (Issue 2797).
+/// Whether the marker of `task` in `dir` names the grant `event`.
 pub(crate) fn marker_names(dir: &Path, task: &str, event: i64) -> bool {
-    let marker = dir.join(task);
-    std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file())
-        && std::fs::read_to_string(&marker).is_ok_and(|s| s == format!("{event}\n"))
+    let read = || -> io::Result<bool> {
+        let mut text = String::new();
+        own_folder(dir)?;
+        open_marker(std::fs::OpenOptions::new().read(true), &dir.join(task))?
+            .take(64)
+            .read_to_string(&mut text)?;
+        Ok(text == format!("{event}\n"))
+    };
+    read().unwrap_or(false)
+}
+
+/// Opens a marker only where it is a regular file, and without waiting (Issue 2797): a pipe there
+/// would block makibad's loop or its door, and a link would lead to a file that is no marker.
+fn open_marker(how: &mut std::fs::OpenOptions, marker: &Path) -> io::Result<std::fs::File> {
+    let file = how
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(marker)?;
+    match file.metadata()?.is_file() {
+        true => Ok(file),
+        false => Err(io::Error::other("what is there is no regular file")),
+    }
+}
+
+/// Whether the marker folder `dir` is there. A link or a file in its place is an error (Issue
+/// 2797): what a link leads to holds no markers, and nothing there is read, written or removed.
+fn own_folder(dir: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => Ok(true),
+        Ok(_) => Err(io::Error::other(
+            "what is there is a link or a file, not a folder",
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The entries of the marker folder `dir`, none where it does not exist.
+pub(crate) fn markers_in(dir: &Path) -> io::Result<Option<std::fs::ReadDir>> {
+    match own_folder(dir)? {
+        true => std::fs::read_dir(dir).map(Some),
+        false => Ok(None),
+    }
 }
 
 /// The state folder of the database of `conn`; none for a database in memory.
@@ -79,9 +120,10 @@ fn state_of(conn: &Connection) -> rusqlite::Result<Option<PathBuf>> {
 }
 
 /// Removes the marker of `task` from `dir` at once, if it is there.
-pub fn remove_marker(dir: &Path, task: &str) -> std::io::Result<()> {
+pub fn remove_marker(dir: &Path, task: &str) -> io::Result<()> {
+    own_folder(dir)?;
     match std::fs::remove_file(dir.join(task)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
 }
@@ -350,9 +392,8 @@ pub enum InTheWay {
 
 /// What of the markers in `dir` is in the way of a grant when `granted` hold it.
 fn in_the_way(dir: &Path, granted: &[(String, i64)]) -> Option<InTheWay> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+    let entries = match markers_in(dir) {
+        Ok(entries) => entries?,
         Err(_) => return Some(InTheWay::Unlisted),
     };
     for entry in entries {
@@ -422,7 +463,8 @@ impl Folders {
     }
 
     /// `look` for the suites alone, with their working folders and the two questions to the file
-    /// system given: a folder's real path, and the names in a folder that are symbolic links.
+    /// system given: a folder's real path, and the names in a folder that are symbolic links. The
+    /// markers are not listed here, so no grant is given from its answer alone.
     ///
     /// Most runs ended long ago and their folders are gone, and a missing folder can be slow to
     /// ask for (an automounted `/home` on macOS). So a run's folder is resolved only when it can
@@ -441,7 +483,7 @@ impl Folders {
             mark: self.mark,
             granted: self.granted,
             running: Vec::new(),
-            in_the_way: None,
+            in_the_way: Some(InTheWay::Unlisted),
         };
         if cwds.is_empty() {
             return look;

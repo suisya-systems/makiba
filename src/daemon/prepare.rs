@@ -907,9 +907,9 @@ impl Prepare {
         // disk, a non-file at a holder's path) leaves no ended grant allowed, nor another
         // holder's marker unwritten. Every failure is returned, for the caller to log.
         let (mut unlisted, mut stuck, mut unwritten) = (None, Vec::new(), Vec::new());
-        match std::fs::read_dir(&dir) {
+        match super::suite::markers_in(&dir) {
             Ok(entries) => {
-                for entry in entries {
+                for entry in entries.into_iter().flatten() {
                     let entry = match entry {
                         Ok(entry) => entry,
                         Err(e) => {
@@ -929,7 +929,6 @@ impl Prepare {
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => unlisted = Some(e.to_string()),
         }
         for h in &holders {

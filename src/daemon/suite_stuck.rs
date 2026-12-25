@@ -81,8 +81,8 @@ struct Owed {
     /// When it was seen, and since when the path failed: seconds since the epoch.
     at: f64,
     since: f64,
-    /// Every path raised and not cleared, once this is written.
-    open: Vec<String>,
+    /// Every path that kept grants back when this was seen, raised or not yet.
+    left: Vec<String>,
 }
 
 pub struct SuiteStuck {
@@ -133,10 +133,18 @@ impl SuiteStuck {
                 .filter(|p| !failing.iter().any(|(f, _, _)| f == *p))
                 .cloned()
                 .collect();
+            // What keeps grants back after this repair, whether it is raised yet or not: every
+            // notice of this pass names it whole.
+            let left: BTreeSet<String> = open
+                .iter()
+                .filter(|p| !over.contains(*p))
+                .chain(failing.iter().map(|(p, _, _)| p))
+                .cloned()
+                .collect();
             for path in over {
                 let since = self.since.remove(&path);
                 if open.remove(&path) {
-                    self.owe(What::Cleared, path, since, &open);
+                    self.owe(What::Cleared, path, since, &left);
                 }
             }
             for (path, why, is_folder) in failing {
@@ -146,7 +154,7 @@ impl SuiteStuck {
                     .or_insert_with(|| (now, epoch()));
                 if now.duration_since(since.0) >= self.wait && open.insert(path.clone()) {
                     let what = What::Raised(why.to_string(), is_folder);
-                    self.owe(what, path, Some(since), &open);
+                    self.owe(what, path, Some(since), &left);
                 }
             }
         }
@@ -160,7 +168,7 @@ impl SuiteStuck {
         what: What,
         path: String,
         since: Option<(Instant, f64)>,
-        open: &BTreeSet<String>,
+        left: &BTreeSet<String>,
     ) {
         match &what {
             What::Raised(why, _) => eprintln!("makibad: anomaly {RULE}: {path}: {why}"),
@@ -172,7 +180,7 @@ impl SuiteStuck {
             path,
             at,
             since: since.map_or(at, |s| s.1),
-            open: open.iter().cloned().collect(),
+            left: left.iter().cloned().collect(),
         });
     }
 
@@ -252,13 +260,13 @@ fn write(w: &StateWriter, o: &Owed) -> Result<()> {
     if !super::notify_gate::decide(RULE).send {
         return Ok(());
     }
-    let open = o.open.join(", ");
+    let left = o.left.join(", ");
     const AGAIN: &str =
         "makibad tries again on every tick, with no restart, and tells you when it is over.";
     let body = match &o.what {
         What::Raised(why, false) => format!(
             "Anomaly {RULE}: {path} lets a run start the full suite though its grant is over, and \
-             makibad has not been able to remove it since {since}: {why}. Stuck now: {open}. No \
+             makibad has not been able to remove it since {since}: {why}. Stuck now: {left}. No \
              run is given the full-suite grant while one is there; the runs that asked keep their \
              places. Tell the person: give the folder it lies in back to the user makibad runs \
              as, with read, write and search permission; where that is right already, move what \
@@ -274,12 +282,12 @@ fn write(w: &StateWriter, o: &Owed) -> Result<()> {
              use, and make it a folder again that the user makibad runs as owns and can read, \
              write and search. {AGAIN}"
         ),
-        What::Cleared if o.open.is_empty() => format!(
+        What::Cleared if o.left.is_empty() => format!(
             "Anomaly {RULE}, over: {path} is no longer in the way, seen at {at}. The full-suite \
              grant is given again; nobody has to do anything else."
         ),
         What::Cleared => format!(
-            "Anomaly {RULE}, over for {path}, seen at {at}. Still stuck: {open}. No run is given \
+            "Anomaly {RULE}, over for {path}, seen at {at}. Still stuck: {left}. No run is given \
              the full-suite grant until that is over too."
         ),
     };
@@ -289,7 +297,11 @@ fn write(w: &StateWriter, o: &Owed) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::prepare::{Places, Prepare};
+    use super::super::suite;
     use super::*;
+    use crate::base::BaseDenies;
+    use crate::db::writer::RunUpsert;
     use std::ffi::OsStr;
 
     fn known(stuck: &[&Path]) -> Mended {
@@ -396,6 +408,156 @@ mod tests {
             events(&w)[2..],
             ["anomaly_cleared /s".to_string(), CLEARED.to_string()]
         );
+    }
+
+    fn notices(w: &StateWriter) -> Vec<String> {
+        let mut q = w
+            .conn()
+            .prepare("SELECT body FROM messages WHERE kind = 'notice' ORDER BY id")
+            .unwrap();
+        q.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn each_notice_names_every_path_that_keeps_grants_back() {
+        let (_tmp, w) = ledger();
+        let mut s = SuiteStuck::new(WAIT);
+        let start = Instant::now();
+        let at = |n: u64| start + Duration::from_secs(n);
+        let (a, b, c) = (Path::new("/s/a"), Path::new("/s/b"), Path::new("/s/c"));
+        s.pass(&w, &known(&[a, b]), at(0)).unwrap();
+        // Raised together: the first names the second too.
+        s.pass(&w, &known(&[a, b]), at(10)).unwrap();
+        // The raised ones go while a new one, not raised yet, is in the way.
+        s.pass(&w, &known(&[c]), at(11)).unwrap();
+        s.pass(&w, &known(&[c]), at(21)).unwrap();
+        s.pass(&w, &known(&[]), at(22)).unwrap();
+        let n = notices(&w);
+        assert_eq!(n.len(), 6, "{n:?}");
+        for raised in &n[..2] {
+            assert!(raised.contains("Stuck now: /s/a, /s/b."), "{raised}");
+        }
+        for over in &n[2..4] {
+            assert!(over.contains("Still stuck: /s/c."), "{over}");
+            assert!(!over.contains("given again"), "{over}");
+        }
+        assert!(n[4].contains("Stuck now: /s/c."), "{}", n[4]);
+        assert!(n[5].contains("given again"), "{}", n[5]);
+    }
+
+    fn prepare(state: &Path) -> Prepare {
+        Prepare::new(
+            Places {
+                workers: state.join("workers"),
+                docs: state.join("docs"),
+                repos: state.join("repos"),
+                settings: state.join("settings"),
+                state_db: state.join("state.db"),
+            },
+            BaseDenies::default(),
+        )
+    }
+
+    /// The run `task` in `w`, holding the grant.
+    fn holder(w: &StateWriter, task: &str) {
+        w.upsert_run(&RunUpsert {
+            task_id: task,
+            project_slug: "p",
+            status: Some("in_use"),
+            ..Default::default()
+        })
+        .unwrap();
+        w.append_event(&NewEvent {
+            kind: "suite_granted",
+            actor: Some("makibad"),
+            payload: Some(&json!({"task_id": task})),
+            run_task_id: Some(task),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
+    /// A link in the place of the marker folder: nothing in the folder it leads to is touched, by
+    /// the repair or by the door, and no grant is decided.
+    #[test]
+    fn a_linked_marker_folder_is_not_followed() {
+        let (tmp, w) = ledger();
+        let state = std::fs::canonicalize(tmp.path()).unwrap();
+        let other = state.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        for file in ["mine", "h"] {
+            std::fs::write(other.join(file), "kept").unwrap();
+        }
+        let dir = suite::marker_dir(&state);
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&other, &dir).unwrap();
+
+        let look = || suite::Folders::read(w.conn()).unwrap().look();
+        let r = suite::ask(w.conn(), "x", &look()).unwrap();
+        assert!(
+            matches!(r, suite::Ask::Kept(suite::InTheWay::Unlisted)),
+            "{r:?}"
+        );
+        assert!(suite::remove_marker(&dir, "h").is_err());
+        holder(&w, "h");
+        let mended = prepare(&state).mend_suite_markers(&w);
+        assert!(
+            matches!(&mended, Mended::Known { unlisted: Some(_), stuck, .. } if stuck.is_empty()),
+            "{:?}",
+            mended.result()
+        );
+        suite::markers_agree(&w, "h");
+        for file in ["mine", "h"] {
+            let text = std::fs::read_to_string(other.join(file)).unwrap();
+            assert_eq!(text, "kept", "{file}");
+        }
+    }
+
+    /// A pipe or a link at a holder's marker path neither blocks nor is written through. The pipe
+    /// has no other end, so a plain open of it would wait for good.
+    #[test]
+    fn a_holders_marker_that_is_no_regular_file_is_left_and_does_not_block() {
+        use std::os::unix::fs::FileTypeExt;
+        let (tmp, w) = ledger();
+        let state = std::fs::canonicalize(tmp.path()).unwrap();
+        for task in ["pipe", "link"] {
+            holder(&w, task);
+        }
+        let dir = suite::marker_dir(&state);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pipe = dir.join("pipe");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a C string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let target = state.join("target");
+        std::fs::write(&target, "kept").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("link")).unwrap();
+
+        let mended = prepare(&state).mend_suite_markers(&w);
+        assert!(
+            matches!(&mended, Mended::Known { unwritten, .. } if unwritten.len() == 2),
+            "{:?}",
+            mended.result()
+        );
+        suite::markers_agree(&w, "pipe");
+        let kind = std::fs::symlink_metadata(&pipe).unwrap().file_type();
+        assert!(kind.is_fifo());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+    }
+
+    /// A look that did not list the markers gives no grant.
+    #[test]
+    fn a_look_for_the_suites_alone_gives_no_grant() {
+        let (_tmp, w) = ledger();
+        let read = || suite::Folders::read(w.conn()).unwrap();
+        let look = read().look_by(&[], &mut |p| Ok(p.into()), &mut |_| Ok(Vec::new()));
+        let r = suite::ask(w.conn(), "x", &look).unwrap();
+        assert!(matches!(r, suite::Ask::Kept(_)), "{r:?}");
+        let r = suite::ask(w.conn(), "x", &read().look()).unwrap();
+        assert!(matches!(r, suite::Ask::Grant), "{r:?}");
     }
 
     #[test]
