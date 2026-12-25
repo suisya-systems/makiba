@@ -4635,6 +4635,8 @@ impl Door {
         let mut warnings: Vec<String> = Vec::new();
         // Issue 1603: beside each, in the same order, the parts it was made of.
         let mut parts: Vec<Value> = Vec::new();
+        // Issue 2848: the head is refused only because the rows changed while the gate ran.
+        let mut asked_again = false;
         let (mut verdict, reason, mut allow, event) = match found {
             Found::Before(why) => ("rejected".to_string(), why, false, None),
             Found::Unavailable(why) => (
@@ -4647,6 +4649,7 @@ impl Door {
                 // What changed while the gate ran: a new CI result, or a first pin of another test.
                 if let Some(why) = changed_while_gate_ran(rows, &now, &v) {
                     ask_again(&mut v, why);
+                    asked_again = true;
                 }
                 // Issue 2848: a review that ended meanwhile refuses the head (`ask_again`), and the
                 // state judged from the older rows stands no longer: the review counts as not read.
@@ -5207,9 +5210,13 @@ impl Door {
             && now.latest_ci.as_ref() == Some(&("passed".to_string(), head.clone()));
         let mut pass: Option<(i64, i64, String)> = None;
         let mut pass_waits: Option<i64> = None;
+        // Issue 2848: the reason the case of a passable refusal is of, for the stop below.
+        let mut passed_later: Option<String> = None;
         if passable {
-            // Issue 2848: with something left, the refusal says that its pass lands nothing yet.
-            let refusal = if warnings.is_empty() {
+            // Issue 2848: with something left, the refusal says that its pass lands nothing yet. One
+            // that is only to be asked again does not: the next judgment has another reason, which
+            // no pass of this one matches.
+            let refusal = if warnings.is_empty() || asked_again {
                 reason.clone()
             } else {
                 format!(
@@ -5236,9 +5243,7 @@ impl Door {
                     pass_waits = Some(event);
                 }
             }
-            if !allow {
-                reason = refusal;
-            }
+            passed_later = Some(refusal);
         }
         if let Some((id, range_mode)) = &range {
             let approved = range_mode.as_deref().unwrap_or("human");
@@ -5422,6 +5427,12 @@ impl Door {
             reason = format!(
                 "{reason}; nobody is asked: makibad asks again once CI has finished at that head"
             );
+        }
+        // Issue 2848: only a refusal that is put to the person speaks of their pass.
+        if let Some(refusal) = passed_later
+            && !(allow || waits || asked_back || held || waits_for_ci)
+        {
+            reason = refusal;
         }
         // Every answer is a record: a refusal decided before the git checks too (no base, no
         // manifest: it is never the PR's pin).

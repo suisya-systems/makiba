@@ -319,15 +319,33 @@ impl Case {
         std::fs::write(self.gh.join("hook"), hook.to_string()).unwrap();
     }
 
+    fn request(&self) -> Value {
+        let args = json!({"action": "request", "repo": self.repo, "pr": 7, "head": self.head});
+        self.door
+            .handle(Some(&self.secretary), "merge", args, None, false)
+            .unwrap_or_else(|e| panic!("merge: {e:?}"))
+    }
+
     /// The secretary's request, which the gate refuses: its reason.
     fn refused(&self) -> String {
-        let args = json!({"action": "request", "repo": self.repo, "pr": 7, "head": self.head});
-        let v = self
-            .door
-            .handle(Some(&self.secretary), "merge", args, None, false)
-            .unwrap_or_else(|e| panic!("merge: {e:?}"));
+        let v = self.request();
         assert_eq!(v["status"], json!("refused"), "{v}");
-        v["reason"].as_str().unwrap().to_string()
+        let reason = v["reason"].as_str().unwrap().to_string();
+        // The state of the older round is in neither the answer nor the record.
+        let recorded: String = self
+            .conn()
+            .query_row(
+                "SELECT payload_json FROM events WHERE kind = 'acceptance_gate'
+                 ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let recorded: Value = serde_json::from_str(&recorded).unwrap();
+        for of in [&v, &recorded] {
+            assert_eq!(of["review"].is_null(), reason.contains(CHANGED), "{of}");
+        }
+        reason
     }
 
     fn count(&self, sql: &str) -> i64 {
@@ -356,8 +374,9 @@ impl Case {
     }
 }
 
-/// Whatever the round before left, a finding of the round that ends meanwhile is named, and a
-/// pass of the refusal is said to lead to the merge entry; the round before is named no more.
+/// Whatever the round before left, a finding of the round that ends meanwhile is named, and the
+/// round before no more. No approval is promised after a pass: the next request is judged anew,
+/// with another reason, and there the finding waits for the merge entry.
 #[test]
 fn a_finding_of_a_round_that_ends_while_the_gate_runs_is_named() {
     for (name, before) in [("glr-found", vec![]), ("glr-other", vec![BLOCKER])] {
@@ -372,8 +391,21 @@ fn a_finding_of_a_round_that_ends_while_the_gate_runs_is_named() {
             &c.head[..12]
         );
         assert!(reason.contains(&line), "{reason}");
-        assert!(reason.contains(FOLLOWS), "{reason}");
+        assert!(!reason.contains(FOLLOWS), "{reason}");
         assert!(!reason.contains("findings {"), "{reason}");
+        let v = c.request();
+        assert_eq!(v["status"], json!("pending"), "{v}");
+        let context: String = c
+            .conn()
+            .query_row(
+                "SELECT context_json FROM pending WHERE id = ?1",
+                [v["pending_id"].as_i64().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let context: Value = serde_json::from_str(&context).unwrap();
+        let warnings = context["warnings"].as_array().unwrap();
+        assert!(warnings.contains(&json!(line)), "{context}");
     }
 }
 
@@ -420,8 +452,11 @@ fn what_is_left_is_named_at_a_head_for_which_no_round_has_started() {
         &read[..12]
     );
     assert!(reason.contains(&line), "{reason}");
-    assert_eq!(
-        c.count("SELECT count(*) FROM events WHERE kind = 'merge_attempted'"),
-        0
-    );
+    assert!(!reason.contains(FOLLOWS), "{reason}");
+    for none in [
+        "SELECT count(*) FROM events WHERE kind = 'merge_attempted'",
+        "SELECT count(*) FROM pending",
+    ] {
+        assert_eq!(c.count(none), 0, "{none}");
+    }
 }
