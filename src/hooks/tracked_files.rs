@@ -796,7 +796,8 @@ struct IgnoreFiles {
     rules: BTreeMap<String, String>,
     /// The ignore files in the tree of the state's HEAD.
     committed: BTreeSet<String>,
-    /// What each file named above was; one that could not be read is not in it.
+    /// What each file named above was; one that could not be read is not in it. An ignore file is
+    /// read for this, one just shown under a folder too, as git reads it for its rules.
     was: BTreeMap<String, Info>,
 }
 
@@ -848,9 +849,17 @@ impl IgnoreFiles {
         if self.committed.iter().any(|rel| kept(rel) != Some(true)) {
             return BTreeSet::new();
         }
+        // Each file is looked at once, however many folders it hid.
+        let gone: BTreeSet<&String> = self
+            .rules
+            .values()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|rel| !self.committed.contains(*rel) && kept(rel) == Some(false))
+            .collect();
         self.rules
             .iter()
-            .filter(|(_, rel)| !self.committed.contains(*rel) && kept(rel) == Some(false))
+            .filter(|(_, rel)| gone.contains(rel))
             .map(|(folder, _)| folder.clone())
             .collect()
     }
@@ -3299,7 +3308,10 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             Some(i) => i.clone(),
             None => probe(&root, &rel, None)?.0,
         };
-        if cf.kind == Kind::Absent {
+        // Issue 2846: one staged and then removed from the worktree is still in the index. The files
+        // shown beside it stop nothing, so it is judged here.
+        let staged_shown = held && ignored_folder.as_ref().is_some_and(|f| lost.contains(f));
+        if cf.kind == Kind::Absent && !staged_shown {
             continue;
         }
         let mut accepted = false;
