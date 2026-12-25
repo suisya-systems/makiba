@@ -3,6 +3,7 @@ test is a failure of its own, whatever words it printed. Beside
 tests/test_acceptance_refused_operation_2777.py, whose stand-ins it uses."""
 
 import json
+import shutil
 
 import pytest
 
@@ -173,6 +174,30 @@ def test_what_cargo_printed_before_the_tests_ran_is_not_the_tests(repo, tmp_path
     rc, out = check(repo, "--side", "head", **env)
     assert "tests/b.rs fails at head" in out and WORDS in out, out
     failed_for(rc, out, line)
+
+
+# A sed that notes in FAKE_CUTS each call that cuts Cargo's own output off.
+SED = f"""import os, sys
+if any(a.startswith("/^running ") for a in sys.argv[1:]):
+    with open(os.environ["FAKE_CUTS"], "a") as f:
+        f.write("cut\\n")
+os.execv({shutil.which("sed")!r}, sys.argv)
+"""
+
+
+def test_cargos_output_is_cut_only_to_judge_a_failure(repo, tmp_path):  # noqa: F811
+    """A run that ends as it should has no use for it, so a cut that failed there would go unread
+    (tests/test_acceptance_tool_status_2549.py)."""
+    branch(repo, {"tests/b.rs": "#[test]\nfn b() {}\n"}, ["Acceptance-Test: tests/b.rs"])
+    cuts = tmp_path / "cuts"
+    ran = f"running 1 test\n{WORDS}\ntest result: FAILED. 0 passed; 1 failed; 0 ignored"
+    env = {**on_path(tmp_path, cargo=CARGO, sed=SED), "FAKE_FETCH": "", "FAKE_CARGO": ran, "FAKE_CUTS": str(cuts)}
+    rc, out = check(repo, "--side", "test-commit", head="HEAD^", **env)
+    assert (rc, "tests/b.rs fails at the test commit (expected)" in out) == (0, True), out
+    assert not cuts.exists(), out
+    rc, out = check(repo, "--side", "head", **env)
+    failed_for(rc, out, EACH)
+    assert cuts.read_text(encoding="utf-8") == "cut\n", out
 
 
 def test_a_pytest_file_that_collects_nothing_at_head(repo):  # noqa: F811

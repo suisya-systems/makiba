@@ -663,11 +663,18 @@ no() { echo "acceptance-check: $*"; bad=1; other=1; own=1; }
 # failed <text>: no() for a test that ran and failed; one that ran nothing, or skipped, was refused
 # nothing. The test's own whole output is in the file $searched, which each run sets: $work/out
 # less what the runner's tools or another test file printed there. An output that cannot be read
-# holds no such words.
+# holds no such words. For a Cargo run it is $work/rs-ran, made here, so that a run that is no
+# failure does not need it: before "running N tests" it is Cargo and the compiler that print; with
+# no such line nothing was built, and that output is all there is.
 searched=
 failed() {
   local was=$own
   no "$@"
+  if [ -n "$side" ] && [ "$searched" = "$work/rs-ran" ]; then
+    if ! LC_ALL=C sed -n '/^running [0-9][0-9]* tests\{0,1\}$/,$p' "$work/out" >"$searched"; then searched=
+    elif [ ! -s "$searched" ]; then searched=$work/out
+    fi
+  fi
   if [ -n "$side" ] && [ -n "$searched" ] && LC_ALL=C grep -q '[Oo]peration not permitted' "$searched"; then own=$was; fi
 }
 # Issue 2001: under --side, a failure of the environment, not of a test, is unjudged: printed as
@@ -1051,7 +1058,6 @@ kept_tests=${kept_tests%$NL}
 # other's sources (Issue #232). Python tests get no target folder from the checker at all.
 unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
 run_rs() { # run_rs <tree> <name> <where>: output in $work/out, Cargo's exit status returned
-  local st
   echo "acceptance-check: building $2 at $3 in target folder $1/target"
   if [ -z "$side" ]; then
     (cd "$1" && export CARGO_TERM_COLOR=never CARGO_TARGET_DIR="$1/target" CARGO_BUILD_BUILD_DIR="$1/target" &&
@@ -1059,17 +1065,9 @@ run_rs() { # run_rs <tree> <name> <where>: output in $work/out, Cargo's exit sta
   else
     # Issue 2777: what a fetch that succeeded printed is dropped: it is not what the test did. The
     # run appends, so that the test's output then starts at the file's start.
-    : >"$work/out"
+    : >"$work/out"; searched=$work/rs-ran
     (cd "$1" && export CARGO_TERM_COLOR=never CARGO_TARGET_DIR="$1/target" CARGO_BUILD_BUILD_DIR="$1/target" &&
       cargo fetch --locked && : >"$work/out" && cargo test --locked --test "$2") </dev/null >>"$work/out" 2>&1
-    st=$?
-    # Before "running N tests" it is Cargo and the compiler that print; with no such line nothing
-    # was built, and that output is all there is.
-    searched=$work/out
-    if ! LC_ALL=C sed -n '/^running [0-9][0-9]* tests\{0,1\}$/,$p' "$work/out" >"$work/rs-ran"; then searched=
-    elif [ -s "$work/rs-ran" ]; then searched=$work/rs-ran
-    fi
-    return "$st"
   fi
 }
 # pytest looks above the worktree too: for a config file (whose folder then becomes the rootdir,
