@@ -1416,17 +1416,19 @@ fn read_known(dir: &Path, sub: &str) -> (Vec<Rec>, bool) {
     (recs, unread.is_empty())
 }
 
-/// Issue 2824: the records of `sub`, or the error of one that cannot be read. An error counts for a
-/// day after the date of its file, as a call whose end was not seen does, so that none holds
-/// anything back for good.
+/// Issue 2824: the error of a record that cannot be read, of those `scan` gave as `unread`, which
+/// counts for a day after the date of its file, as a call whose end was not seen does, so that
+/// none holds place, a patch or a no to a stop back for good.
+fn lately_unread(unread: &[(u64, std::io::Error)], now: u64) -> Option<&std::io::Error> {
+    let lately = |at: u64| now.saturating_sub(at) <= DAY_MS;
+    unread.iter().find(|(at, _)| lately(*at)).map(|(_, e)| e)
+}
+
+/// Issue 2824: the records of `sub`, or the error of one that cannot be read (`lately_unread`).
 fn read_every_rec(dir: &Path, sub: &str) -> Result<Vec<Rec>, String> {
     let (recs, unread) = scan(dir, sub);
-    let now = now_ms();
-    match unread
-        .iter()
-        .find(|(at, _)| now.saturating_sub(*at) <= DAY_MS)
-    {
-        Some((_, e)) => Err(format!(
+    match lately_unread(&unread, now_ms()) {
+        Some(e) => Err(format!(
             "a record of {sub} cannot be read ({e}); it counts for a day after its file's date"
         )),
         None => Ok(recs),
@@ -1904,13 +1906,16 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
     if is_file {
         v["input"] = json!(input_id(p, payload));
     }
-    let (mut inflight, all) = read_known(&p.dir, INFLIGHT);
+    let (mut inflight, unread) = scan(&p.dir, INFLIGHT);
+    let all = unread.is_empty();
     if tool == apply_patch::TOOL {
         // Issue 2824: no input gives a patch's bytes, so an open call would keep every patch
-        // without a certificate until the run's next terminal. A day bounds that (Issue 2823).
+        // without a certificate until the run's next terminal. A day bounds that (Issue 2823), for
+        // a record that cannot be read too.
         inflight.retain(|r| !r.older(now, DAY_MS));
+        let held = lately_unread(&unread, now).is_some();
         let mut recs = patch_recs(p, payload, call, &name, &v, &inflight)?;
-        for r in recs.iter_mut().filter(|_| !all) {
+        for r in recs.iter_mut().filter(|_| held) {
             r.v["beside"] = json!(true);
         }
         return register(p, &name, recs);
@@ -2369,14 +2374,20 @@ fn open_call(r: &Rec) -> (String, u64) {
 }
 
 /// Issue 2824: makibad ended the terminals the calls `ended` ran in, so none of them writes any
-/// more. A record judged already, or of a call that never ran, is removed; any other is marked
-/// `ended`, judged at the next call and then removed (`finish`). The caller holds `lock(dir)`.
+/// more. The record of a call that never ran is removed; any other counts in the next check, which
+/// judges what the call may have written and removes it (`finish`). One not judged yet is marked
+/// `ended`. One judged already goes to `done/`, so that no other call is certified the file it
+/// wrote since; a git-only step's accepts nothing a second time. The caller holds `lock(dir)`.
 pub fn calls_ended(dir: &Path, ended: &BTreeSet<(String, u64)>) -> Result<(), String> {
     for mut r in read_recs(dir, INFLIGHT) {
         if !ended.contains(&open_call(&r)) {
             continue;
         }
-        if r.b("judged") || refused(dir, &r) {
+        if refused(dir, &r) {
+            remove_rec(dir, INFLIGHT, &r.name);
+        } else if r.b("judged") {
+            r.v["git_only"] = json!(false);
+            write_rec(dir, DONE, &r)?;
             remove_rec(dir, INFLIGHT, &r.name);
         } else {
             r.v["stale"] = json!(true);

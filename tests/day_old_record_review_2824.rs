@@ -4,7 +4,9 @@
 use makiba::daemon::run_repo;
 use makiba::daemon::tracked_files::TrackedFiles;
 use makiba::db::writer::{RunUpsert, StateWriter};
-use makiba::hooks::tracked_files::{Placing, blob_id, certified, placed, stops, write_stop};
+use makiba::hooks::tracked_files::{
+    Placing, blob_id, calls_ended, certified, open_calls, placed, stops, write_stop,
+};
 use serde_json::{Value, json};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -399,6 +401,56 @@ fn a_record_that_cannot_be_read_holds_place_and_a_no_back_for_a_day() {
         assert!(stops(&r.dir).is_empty(), "{instead:?}: the stop stands");
         r.next();
         assert_eq!(place(&r), Ok(()), "{instead:?}");
+    }
+}
+
+/// For a day it keeps a patch from being certified as well, as every record of a call whose end was
+/// not seen does; no longer.
+#[test]
+fn a_record_that_cannot_be_read_holds_a_patch_back_for_a_day() {
+    for instead in UNREADABLE {
+        for (age, vouched) in [(0, false), (TWO_DAYS, true)] {
+            let case = format!("{instead:?} {age}");
+            let r = with_an_unreadable_record(instead);
+            date_back(&r, age);
+            let patch = json!({"command":
+                "*** Begin Patch\n*** Update File: a.txt\n@@\n-one\n+patched\n*** End Patch"});
+            r.pre("apply_patch", &patch, "toolu_patch");
+            std::fs::write(r.tree.join("a.txt"), "patched\n").unwrap();
+            let (code, err) = r.post("apply_patch", &patch, "toolu_patch");
+            assert_eq!(code, 0, "{case}: {err}");
+            let raw = blob_id(b"patched\n");
+            let has = certified(&r.dir).iter().any(|c| c.raw == raw);
+            assert_eq!(has, vouched, "{case}");
+        }
+    }
+}
+
+/// A command that a check has judged may write until its terminal is ended: the first check after
+/// a relaunch still counts it among those that may have made a new file, so that no generator of
+/// that terminal vouches for the file. Then its record goes.
+#[test]
+fn a_relaunch_leaves_no_judged_calls_file_to_a_generator() {
+    for age in [MINUTES, TWO_DAYS] {
+        let r = Run::new();
+        r.pre("Bash", &json!({"command": "./other"}), "toolu_other");
+        r.age(age);
+        r.next();
+        r.pre("Bash", &json!({"command": GENERATOR}), "toolu_generator");
+        let new = r.tree.join("new.txt");
+        std::fs::write(&new, "the other's\n").unwrap();
+        // As makibad does at a relaunch, once the terminal is ended.
+        calls_ended(&r.dir, &open_calls(&r.dir)).unwrap();
+        let (code, err) = r.hook("tracked-files", "PreToolUse", "Read", &json!({}), "toolu_1");
+        assert!(!r.sourceless("the other's\n"), "{age}: a generator vouched");
+        assert!(code == 2 && !new.exists(), "{age}: {code} {err}");
+        assert_eq!(r.records(), Vec::<String>::new(), "{age}");
+        // A generator of the next terminal vouches as ever.
+        let generate = json!({"command": GENERATOR});
+        r.pre("Bash", &generate, "toolu_next_generator");
+        std::fs::write(&new, "generated\n").unwrap();
+        let (code, err) = r.post("Bash", &generate, "toolu_next_generator");
+        assert!(code == 0 && r.sourceless("generated\n"), "{age}: {err}");
     }
 }
 
