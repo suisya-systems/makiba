@@ -1807,7 +1807,10 @@ impl Door {
         // where the worker's proposed fix lives, in the snapshot already written at the head the
         // admission recorded.
         let asked: &[(String, String)] = asks.as_ref().map_or(&[], |a| &a.carried);
-        let words = asks.as_ref().filter(|a| !a.carried.is_empty()).map(|a| {
+        let open = asks
+            .as_ref()
+            .filter(|a| !a.carried.is_empty() || a.waiting > 0);
+        let words = open.map(|a| {
             super::review::extend(
                 &snap,
                 &places,
@@ -2025,5 +2028,37 @@ impl Door {
             }
         }
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue 2814: what one round asks is bounded by the bytes the prompt holds, the name, the line
+    /// end and a written-out NUL included; a finding that does not fit is passed over.
+    #[test]
+    fn a_round_asks_about_what_fits_its_bytes_and_passes_over_what_does_not() {
+        let asked = |findings: &[String]| {
+            let open = findings.iter().map(|f| Open {
+                finding: f.clone(),
+                round: 1,
+                asked: None,
+            });
+            to_ask(open.collect())
+        };
+        // `F1: ` before the finding, and the line end after it.
+        let fits = "x".repeat(CARRIED_BYTES - 5);
+        let all = asked(std::slice::from_ref(&fits));
+        assert_eq!(all, (vec![("F1".into(), fits)], 0));
+        let over = "x".repeat(CARRIED_BYTES - 4);
+        assert_eq!(asked(std::slice::from_ref(&over)), (vec![], 1));
+        let nul = format!("{}\0", "x".repeat(CARRIED_BYTES - 6));
+        assert_eq!(asked(&[nul]), (vec![], 1));
+        let small = "small".to_string();
+        assert_eq!(
+            asked(&[over, small.clone()]),
+            (vec![("F1".into(), small)], 1)
+        );
     }
 }

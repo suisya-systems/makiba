@@ -1157,7 +1157,7 @@ pub fn asked_line(name: &str, line: &str) -> String {
 /// (`snapshot` took out any of its name). Returns the reader's words: they name the findings, the
 /// commits and where the fix lives, ask a `FIX <name>:` verdict on each, and say how many more
 /// findings wait (`waiting`) and, with `past`, that the round is an extension past the allowance.
-/// A git failure writes no fix file and says so; it does not refuse the round, which is admitted
+/// With nothing to ask (no open finding fits a prompt) they say only how many wait. A git failure writes no fix file and says so; it does not refuse the round, which is admitted
 /// already.
 #[allow(clippy::too_many_arguments)]
 pub fn extend(
@@ -1170,6 +1170,11 @@ pub fn extend(
     waiting: usize,
     past: bool,
 ) -> String {
+    if carried.is_empty() {
+        return format!(
+            " Earlier rounds left {waiting} finding(s) no reader has answered; each is too long to be given here, and none is asked about in this round.\n\n"
+        );
+    }
     let gitdir = run_repo::dir(&places.settings, task);
     let short = |c: &str| c.chars().take(12).collect::<String>();
     let commits = format!("{}..{}", short(from), short(&snap.head));
@@ -1740,6 +1745,9 @@ struct Stream {
     ran: Vec<(String, i64)>,
     /// The messages of the reader's final turn, in order (Issue 743).
     messages: Vec<String>,
+    /// Issue 2814: the reader's final message, whole. `messages` holds each text block of the fresh
+    /// session's apart, and one message may have several.
+    last: String,
     error: Option<String>,
     /// Issue 2214: what the reader program itself said of an error, in order: codex's `error` and
     /// `turn.failed` messages, the text of the fresh session's error result. Never a
@@ -1961,6 +1969,7 @@ fn read_other(out: &str, t: &Targets) -> Stream {
             _ => {}
         }
     }
+    r.last = r.messages.last().cloned().unwrap_or_default();
     r
 }
 
@@ -1971,6 +1980,8 @@ fn read_same(out: &str, t: &Targets) -> Stream {
     let mut r = Stream::default();
     // tool_use id -> whether the call opened a file of `t`
     let mut calls: std::collections::HashMap<String, bool> = Default::default();
+    // Issue 2814: the text blocks of the last message that has any, and its id.
+    let (mut last, mut last_id): (Vec<String>, Option<String>) = (Vec::new(), None);
     for v in out
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -1979,13 +1990,22 @@ fn read_same(out: &str, t: &Targets) -> Stream {
         match v["type"].as_str() {
             Some("assistant") => {
                 let blocks: Vec<&Value> = blocks.collect();
-                r.messages.extend(
-                    blocks
-                        .iter()
-                        .filter(|c| c["type"] == "text")
-                        .filter_map(|c| c["text"].as_str())
-                        .map(String::from),
-                );
+                let texts: Vec<String> = blocks
+                    .iter()
+                    .filter(|c| c["type"] == "text")
+                    .filter_map(|c| c["text"].as_str())
+                    .map(String::from)
+                    .collect();
+                if !texts.is_empty() {
+                    // One message may come in several events of its id, a block in each.
+                    let id = v["message"]["id"].as_str().map(String::from);
+                    if id.is_none() || id != last_id {
+                        last.clear();
+                    }
+                    last_id = id;
+                    last.extend(texts.iter().cloned());
+                }
+                r.messages.extend(texts);
                 for c in blocks.into_iter().filter(|c| c["type"] == "tool_use") {
                     let (name, input) = (c["name"].as_str().unwrap_or("?"), &c["input"]);
                     let path = match name {
@@ -2009,8 +2029,9 @@ fn read_same(out: &str, t: &Targets) -> Stream {
             Some("result") => {
                 // The result is the last assistant text: kept only when no message was seen.
                 if r.messages.is_empty() {
-                    r.messages
-                        .push(v["result"].as_str().unwrap_or_default().to_string());
+                    let result = v["result"].as_str().unwrap_or_default().to_string();
+                    last = vec![result.clone()];
+                    r.messages.push(result);
                 }
                 if v["is_error"] == json!(true) {
                     // An error Claude Code names no kind for (a refused sign-in, Issue 1748) has
@@ -2036,6 +2057,7 @@ fn read_same(out: &str, t: &Targets) -> Stream {
             _ => {}
         }
     }
+    r.last = last.join("\n\n");
     r
 }
 
@@ -4099,7 +4121,7 @@ fn judge(reader: String, ran: &Ran, read: Stream) -> Answer {
             .then(|| !read.messages.last().is_some_and(|m| said_no_words(m))),
         text: read.messages.join("\n\n"),
         whole: String::new(),
-        last: read.messages.last().cloned().unwrap_or_default(),
+        last: read.last,
         unavailable: reason.is_some() && unavailable_at.is_some(),
         attempts: 1,
         cut,
@@ -4471,6 +4493,57 @@ mod tests {
             head.len() + 300,
             "bounded"
         );
+    }
+
+    /// Issue 2814: a fresh session's final message is one whose text is in several blocks, in one
+    /// event or in several of one message id; an earlier message is not part of it.
+    #[test]
+    fn a_sessions_final_message_holds_all_its_text_blocks() {
+        let targets = Targets {
+            tree: PathBuf::from("/nowhere"),
+            files: vec![],
+        };
+        let said = |id: &str, texts: &[&str]| {
+            let content: Vec<Value> = texts
+                .iter()
+                .map(|t| json!({"type": "text", "text": t}))
+                .collect();
+            json!({"type": "assistant", "message": {"id": id, "content": content}}).to_string()
+        };
+        let clean = "FINDINGS: blocker=0 major=0 minor=0";
+        let last = |events: &[String]| read_same(&events.join("\n"), &targets).last;
+        let whole = format!("FIX F2: answered\n\n{clean}");
+        let first = said("m1", &["FIX F1: answered"]);
+        assert_eq!(
+            last(&[first.clone(), said("m2", &["FIX F2: answered", clean])]),
+            whole
+        );
+        assert_eq!(
+            last(&[
+                first,
+                said("m2", &["FIX F2: answered"]),
+                said("m2", &[clean])
+            ]),
+            whole
+        );
+        let result = json!({"type": "result", "subtype": "success", "result": clean});
+        assert_eq!(last(&[result.to_string()]), clean);
+    }
+
+    /// Issue 2814: a round none of whose open findings fits the prompt says how many wait, and asks
+    /// no verdict.
+    #[test]
+    fn a_round_that_can_ask_about_no_open_finding_says_how_many_wait() {
+        let top = tempfile::tempdir().unwrap();
+        let snap = Snapshot::empty(top.path().to_path_buf(), "r").unwrap();
+        let places = Places::from_env(top.path());
+        let words = extend(&snap, &places, "t", top.path(), &[], "", 2, false);
+        let prompt = snap.round_prompt(false, None, Some(&words));
+        assert!(
+            prompt.contains("left 2 finding(s) no reader has answered"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("FIX F"), "{prompt}");
     }
 
     /// Issue 2431: a short round on comments of code asks its reader about a line read through
