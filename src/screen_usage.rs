@@ -390,7 +390,16 @@ fn cut_prs(clauses: &mut [Value], u: &Value, left: &HashSet<&str>, w: &Words) {
         .enumerate()
         .map(|(at, p)| (key(p), at))
         .collect();
-    let at = |p: &Value| landed.get(&key(p)).copied().unwrap_or(0);
+    // Where each listed pull request first landed, taken before another task may stand for it.
+    let places: Vec<Vec<usize>> = clauses
+        .iter()
+        .map(|c| {
+            list_of(&c["prs"])
+                .into_iter()
+                .map(|p| landed.get(&key(p)).copied().unwrap_or(0))
+                .collect()
+        })
+        .collect();
     // A pull request that several tasks of one clause landed is listed once (`clauses`), under
     // the first of them: where that one is left out, under one that is not.
     let shared = |p: &Value| {
@@ -420,9 +429,9 @@ fn cut_prs(clauses: &mut [Value], u: &Value, left: &HashSet<&str>, w: &Words) {
     }
     let mut newest: Vec<(usize, &Value)> = clauses
         .iter()
-        .flat_map(|c| list_of(&c["prs"]))
-        .filter(|p| !left.contains(id_of(p)))
-        .map(|p| (at(p), p))
+        .zip(&places)
+        .flat_map(|(c, at)| at.iter().copied().zip(list_of(&c["prs"])))
+        .filter(|(_, p)| !left.contains(id_of(p)))
         .collect();
     newest.sort_by_key(|p| std::cmp::Reverse(p.0));
     let mut total = 0;
@@ -434,10 +443,14 @@ fn cut_prs(clauses: &mut [Value], u: &Value, left: &HashSet<&str>, w: &Words) {
         })
         .map(|(at, _)| at)
         .collect();
-    for c in clauses {
+    for (c, places) in clauses.iter_mut().zip(places) {
         let all = c["prs"].as_array().map_or(0, Vec::len);
         if let Some(prs) = c["prs"].as_array_mut() {
-            prs.retain(|p| !left.contains(id_of(p)) && fits.contains(&at(p)));
+            let mut at = places.into_iter();
+            prs.retain(|p| {
+                let fit = at.next().is_some_and(|at| fits.contains(&at));
+                fit && !left.contains(id_of(p))
+            });
         }
         let out = all - c["prs"].as_array().map_or(0, Vec::len);
         c["prs_total"] = json!(all);
@@ -629,6 +642,24 @@ mod tests {
         assert_eq!(c[0]["prs"], json!([pr("b")]), "{c:?}");
         assert_eq!(c[0]["prs_total"], json!(1));
         assert_eq!(c[0]["prs_left_out"], json!(0));
+    }
+
+    #[test]
+    fn a_shared_pull_request_is_as_old_as_its_first_landing() {
+        let pr = |t: &str, n: usize| json!({"task_id": t, "repo": "o/loom", "pr": n});
+        // Pull request 1 is the oldest and is shared; more than fit the budget landed after it.
+        let mut landed = vec![pr("a", 1)];
+        landed.extend((2..5000).map(|n| pr("c", n)));
+        landed.push(pr("b", 1));
+        let u = json!({"prices": null, "tasks": [task("a"), task("b"), task("c")],
+            "task_clauses": {"a": 1, "b": 1, "c": 1},
+            "task_projects": {"a": "loom", "b": "loom", "c": "loom"}, "landed": landed});
+        let w = Words::new("en");
+        let mut c = clauses(&u, &w);
+        cut_prs(&mut c, &u, &HashSet::from(["a"]), &w);
+        let prs = c[0]["prs"].as_array().unwrap();
+        assert!(prs.iter().all(|p| p["pr"] != json!(1)), "{:?}", prs[0]);
+        assert_eq!(prs.last(), Some(&pr("c", 4999)));
     }
 
     #[test]
