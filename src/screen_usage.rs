@@ -312,11 +312,13 @@ fn bytes(entry: &Value) -> usize {
     entry.to_string().len() + 1
 }
 
-/// Every text under a key `task_id` anywhere in `v`.
+/// Every text under a key `task_id`, or `task` (a shell step's), anywhere in `v`.
 fn named_tasks<'a>(v: &'a Value, out: &mut HashSet<&'a str>) {
     match v {
         Value::Object(o) => {
-            out.extend(o.get("task_id").and_then(Value::as_str));
+            for key in ["task_id", "task"] {
+                out.extend(o.get(key).and_then(Value::as_str));
+            }
             o.values().for_each(|v| named_tasks(v, out));
         }
         Value::Array(a) => a.iter().for_each(|v| named_tasks(v, out)),
@@ -678,6 +680,23 @@ mod tests {
         cut_prs(&mut c, &u, &HashSet::from(["a"]), &w);
         assert_eq!(c[0]["prs"], json!([pr("b", "org/loom")]), "{c:?}");
         assert_eq!(c[0]["prs_total"], json!(1));
+    }
+
+    #[test]
+    fn a_task_only_a_shell_step_names_keeps_its_entry() {
+        // The newer tasks alone pass the budget; "a" has no time, so it is the oldest.
+        let mut tasks = vec![task("a")];
+        tasks.extend((0..3000).map(|i| {
+            let mut t = task(&format!("n{i}"));
+            t["by_role"][0]["newest_at"] = json!("2026-01-01T00:00:00.000Z");
+            t
+        }));
+        let status = json!({"usage": {"prices": null, "tasks": tasks}});
+        let model = json!({"answers": [{"task_id": null, "shell": {"task": "a"}}]});
+        let u = part(&status, &model, &Words::new("en")).unwrap();
+        assert!(u["tasks_left_out"].as_u64().unwrap() > 0);
+        let kept = u["tasks"].as_array().unwrap();
+        assert!(kept.iter().any(|t| t["task_id"] == "a"));
     }
 
     #[test]
