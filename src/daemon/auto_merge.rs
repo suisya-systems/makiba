@@ -554,6 +554,15 @@ pub(super) fn ci_due(
     ci_due_in(c, &follows, (repo, pr, head), Some(gate))
 }
 
+/// Issue 2810: whether the pass asks for `head` of `repo#pr`, now or once a pause or its CI ends:
+/// the three ways it reads, for a notice.
+pub(super) fn will_ask(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
+    let follows = super::prwatch::followed(c, None)?;
+    Ok(waiting(c, repo, pr, head, None)?.is_some()
+        || ci_due_in(c, &follows, (repo, pr, head), None)?.is_some()
+        || failed_waiting(c, repo, pr, head)?.is_some())
+}
+
 /// Issue 2657: whether makibad is to ask again for `head` of `repo#pr` after the gate refused it
 /// for an unfinished run or check: the head's newest judgement that is not `unavailable` (`record`,
 /// when given) has `waits_for_ci`, makibad has not asked after it, and nothing keeps makibad from
@@ -1044,7 +1053,7 @@ const NOT_COUNTED: &str = "EXISTS (SELECT 1 FROM events h
 /// Whether a merge request for `head` of `repo#pr` was made, by anyone (makibad included), but a
 /// request refused for a hold (Issue 1976), for a head never told ready (Issue 2021) or for an
 /// `update` or `hold` readiness (Issue 2042).
-fn requested(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
+pub(super) fn requested(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bool> {
     Ok(c.query_row(
         &format!(
             "SELECT EXISTS (SELECT 1 FROM commands m WHERE verb = 'merge'

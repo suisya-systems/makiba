@@ -210,6 +210,7 @@ impl Crosscheck {
                     merged.as_deref(),
                     &tasks,
                     took,
+                    &self.places.repos.join(&job.due.slug),
                 )?,
                 Found::Wait | Found::Cancelled => {
                     self.not_before
@@ -1062,7 +1063,74 @@ fn run_with(
     }
 }
 
+/// Issue 2810: the notice's last sentence, what makibad does with P's head now: it does not ask
+/// while a question waits for the person (step S-29) or when the head waits for no request, else
+/// it asks, and `review`, the state the gate will read, says whether the gate then refuses it or
+/// puts it to the person.
+fn what_next(c: &Connection, d: &Due, review: Option<&Value>) -> Result<String> {
+    let of = (d.repo.as_str(), d.pr, d.head.as_str());
+    let settle = " Settle the order before it lands: makibad";
+    if let Some(a) = super::auto_merge::answer_waits(c, of.0, of.1)? {
+        let why = if a.answered {
+            "was answered other than yes, and no new head was pushed since"
+        } else {
+            "waits for the person's answer"
+        };
+        return Ok(format!(
+            "{settle} does not ask for its merge now, because pending entry {} of {} {why}.",
+            a.entry, a.task
+        ));
+    }
+    if super::serial::push_held(c, &d.task)? || !super::auto_merge::will_ask(c, of.0, of.1, of.2)? {
+        return Ok(format!(
+            "{settle} does not ask for its merge now (a hold, a push or an update of it stands, or \
+             a merge request for this head was made already)."
+        ));
+    }
+    // A landing or a candidate's push during the check: the ask waits for the next one.
+    if pending(c, &d.task, of.0, of.1, of.2)? {
+        return Ok(format!(
+            "{settle} does not ask for its merge now: this check is due again first."
+        ));
+    }
+    // A head asked for before is asked for again only after a pause, its CI or an answer.
+    let when = if super::auto_merge::requested(c, of.0, of.1, of.2)? {
+        "asks for its merge again by itself (after a pause, or once its CI has ended)"
+    } else {
+        "asks for its merge now"
+    };
+    let asks = format!("{settle} {when}, unless you hold it (merge action hold)");
+    let mode = super::gate::project_mode(c, Some(&d.slug))?;
+    let Some(r) = review.filter(|r| r["unread_error"].is_null()) else {
+        return Ok(format!("{asks}."));
+    };
+    let state = r["state"].as_str().unwrap_or_default();
+    let acceptance = mode == "acceptance";
+    // As the gate judges it: a stale review is refused under either mode, another bad one under
+    // acceptance, where the person decides a change of makiba's lists alone.
+    let bad = acceptance && ["none", "not-established", "blockers"].contains(&state);
+    let line = super::door::review_warning(r).line;
+    let left = if bad {
+        line.clone()
+    } else {
+        format!("its diff review left {} finding(s) to fix", r["left"]["n"])
+    };
+    Ok(
+        if state == "stale" || bad && r["lists_only"] != json!(true) {
+            format!("{asks}, and the merge gate will refuse it: {line}.")
+        } else if bad || acceptance && !r["left"].is_null() {
+            format!(
+                "{asks}, and it lands only once the person approves its merge entry (makiba merge \
+             approve <id>): {left}."
+            )
+        } else {
+            format!("{asks}.")
+        },
+    )
+}
+
 /// The job's record and notice, in one transaction.
+#[allow(clippy::too_many_arguments)]
 fn write(
     w: &StateWriter,
     d: &Due,
@@ -1071,7 +1139,22 @@ fn write(
     merged: Option<&str>,
     tasks: &[Checked],
     took: Duration,
+    clone: &Path,
 ) -> Result<()> {
+    // Issue 2810: read before the transaction, since it runs git; only a notice needs it.
+    let told = tasks
+        .iter()
+        .any(|t| t.outcome.is_some_and(|o| NAMED.contains(&o)));
+    let review = match base_tip {
+        Some(base) if told => Some(super::door::review_at(
+            w.conn(),
+            clone,
+            base,
+            &d.head,
+            &d.task,
+        )?),
+        _ => None,
+    };
     w.transaction(|w| {
         // A current check of the record written meanwhile (not by this pass: it runs one job at a
         // time) leaves nothing to write.
@@ -1139,10 +1222,7 @@ fn write(
                 ));
             }
         }
-        body.push_str(
-            " Settle the order before it lands: makibad asks for its merge now, unless you hold \
-             it (merge action hold).",
-        );
+        body.push_str(&what_next(w.conn(), d, review.as_ref())?);
         super::door::notice(w, AGENT_SECRETARY, &d.task, &body)?;
         Ok(())
     })

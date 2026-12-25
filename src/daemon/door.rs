@@ -4704,6 +4704,28 @@ impl Door {
                 reason = format!("{reason}; {line}");
             }
         }
+        // Issue 2810: a finding left to fix holds the head for the person's approval of its merge
+        // entry, which accepts what is left for that head; also on a head refused here that a gate
+        // pass (Issue 948) lets through below. A refusal before the gate read the review is held to
+        // what the task's last one left. Beside a Blocker the head stays refused, and its reason
+        // names what is left, so that a pass is bound to it; only a change of the lists alone has
+        // the person's entry then. Under human every head has one.
+        let unread = (review.is_none() && verdict != "unavailable")
+            .then(|| now.review.row.as_ref().map(left_of_row))
+            .flatten();
+        if mode == "acceptance"
+            && let Some(rv) = review.as_ref().or(unread.as_ref())
+            && let Some(Warned { line, part }) = left_warning(rv)
+        {
+            if rv["state"] == json!("blockers") && !lists_only {
+                reason = format!("{reason}; {line}");
+            } else {
+                warn = true;
+                parts.push(part);
+                reason = format!("{reason}; WARNING {line}: the person decides this landing");
+                warnings.push(line);
+            }
+        }
         // Issue 282: a test that was there before the test commit, is not declared and differs at
         // head (belt.md section 5, line 5); Issue 1233: or is declared and the test commit itself
         // changed it. Under acceptance no person is asked, so it is refused; under human the hook
@@ -8428,7 +8450,8 @@ impl Door {
                     let c = &e.context;
                     if c.head() == Some(head.as_str()) && c.method() == Some(method.as_str()) {
                         // Issue 592: an entry whose approval text is not the reading's (none
-                        // before and one now, or another set) takes the new reading in place.
+                        // before and one now, or another set) takes the new reading in place, and
+                        // so does one whose warnings are not the reading's (Issue 2810).
                         let by = c.requested_by().unwrap_or(actor).to_string();
                         let fresh = merge_entry_context(
                             &w,
@@ -8441,7 +8464,7 @@ impl Door {
                             &by,
                             Some(e.id),
                         )?;
-                        if fresh["approval"] != *c.approval_raw() {
+                        if fresh["approval"] != *c.approval_raw() || j.warnings != c.warnings() {
                             w.conn().execute(
                                 "UPDATE pending SET context_json = ?1
                                  WHERE id = ?2 AND kind = 'merge' AND status = 'open'

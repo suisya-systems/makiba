@@ -270,6 +270,75 @@ pub(crate) fn review_warning(r: &Value) -> Warned {
     }
 }
 
+/// Issue 2810: the warning of a `passed` review state that left findings to fix (`left`: a Major,
+/// or a finding an extension carried and its reader did not answer), else `None`.
+pub(crate) fn left_warning(r: &Value) -> Option<Warned> {
+    let left = &r["left"];
+    let n = left["n"].as_i64()?;
+    let head = r["head"].as_str().unwrap_or_default();
+    let head = &head[..head.len().min(12)];
+    let reader = r["reader"].as_str().unwrap_or("?");
+    let id = left["review"].to_string();
+    let lines: Vec<&str> = left["findings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let line = format!(
+        "review of {head}: passed by {reader} but it left {n} finding(s) to fix (review {id})"
+    );
+    let mut part = json!({"key": "review_left_unlisted", "head": head, "reader": reader,
+                          "n": n.to_string(), "review": id});
+    if lines.is_empty() {
+        let line = format!("{line}, which its answer does not list");
+        return Some(Warned { line, part });
+    }
+    let findings = lines.join("; ");
+    part["key"] = json!("review_left");
+    part["findings"] = json!(findings);
+    let line = format!("{line}: {findings}");
+    Some(Warned { line, part })
+}
+
+/// Issue 2810: `left` of a review state: what the passed round `l`, recorded as `id`, left to fix.
+/// Null for none, or a round that did not pass.
+fn left_of(id: i64, l: &Value) -> Value {
+    match left_findings(l) {
+        Some((n, lines)) if l["verdict"] == json!("passed") => {
+            json!({"n": n, "findings": lines, "review": id})
+        }
+        _ => Value::Null,
+    }
+}
+
+/// Issue 2810: what the task's last diff review `row` left, for a refusal before the gate read the
+/// review: in the form `left_warning` takes, with the head that round read.
+pub(super) fn left_of_row((id, l): &(i64, Value)) -> Value {
+    json!({"head": l["head"], "reader": l["reader"], "left": left_of(*id, l)})
+}
+
+/// Issue 2810: the review state the gate will read for `head` of `task`'s pull request, for a
+/// notice: `gate_review` on the task's rows now, against the fetched `base` in `clone`, and
+/// `lists_only` true for a change of makiba's lists alone, which the person decides (Issue 2331).
+pub(in crate::daemon) fn review_at(
+    c: &Connection,
+    clone: &Path,
+    base: &str,
+    head: &str,
+    task: &str,
+) -> rusqlite::Result<Value> {
+    let rows = GateRows {
+        task: Some(task.to_string()),
+        review: review_rows(c, task)?,
+        ..Default::default()
+    };
+    let docs = super::gate::docs_only(clone, base, head);
+    let mut r = gate_review(&rows, clone, base, head, docs);
+    r["lists_only"] = json!(super::gate::lists_only(clone, base, head).is_some());
+    Ok(r)
+}
+
 /// The warning of Issue 282: the existing tests `edited`.
 pub(crate) fn edited_warning(edited: &[String]) -> Warned {
     let files = edited.join(", ");
@@ -419,6 +488,22 @@ pub(super) struct ReviewRows {
     pub(super) kind: Option<String>,
     pub(super) row: Option<(i64, Value)>,
     pub(super) read: Option<(i64, Value)>,
+}
+
+/// The review rows of `task`, as the gate reads them.
+fn review_rows(c: &Connection, task: &str) -> rusqlite::Result<ReviewRows> {
+    Ok(ReviewRows {
+        kind: c
+            .query_row(
+                "SELECT l.kind FROM runs r JOIN run_launch l ON l.run_id = r.id
+                 WHERE r.task_id = ?1 ORDER BY l.id DESC LIMIT 1",
+                [task],
+                |r| r.get(0),
+            )
+            .optional()?,
+        row: newest_diff_review(c, task, false)?,
+        read: newest_diff_review(c, task, true)?,
+    })
 }
 
 fn same_pr(p: &Value, repo: &str, pr: i64) -> bool {
@@ -620,19 +705,10 @@ pub(super) fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Resul
             |r| r.get(0),
         )
         .optional()?;
-    let mut review = ReviewRows::default();
-    if let Some(t) = &task {
-        review.kind = c
-            .query_row(
-                "SELECT l.kind FROM runs r JOIN run_launch l ON l.run_id = r.id
-                 WHERE r.task_id = ?1 ORDER BY l.id DESC LIMIT 1",
-                [t],
-                |r| r.get(0),
-            )
-            .optional()?;
-        review.row = newest_diff_review(c, t, false)?;
-        review.read = newest_diff_review(c, t, true)?;
-    }
+    let review = match &task {
+        Some(t) => review_rows(c, t)?,
+        None => ReviewRows::default(),
+    };
     let others = open_others(c, repo, pr)?;
     let sent_first = sent_first_of(c, &others)?;
     // Issue 338: the merge orders the person set on this pull request, from the ledger only.
@@ -1303,7 +1379,7 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
             return r;
         }
     }
-    let Some((_, l)) = &rv.row else {
+    let Some((id, l)) = &rv.row else {
         r["state"] = json!("none");
         return r;
     };
@@ -1333,6 +1409,13 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
         Some("passed") => "passed",
         _ => "not-established",
     });
+    // Issue 2810: what the round left to fix, for the warning the person approves; `review` is the
+    // round's own record, so that the approval holds for no other round. Blockers alone are the
+    // state `blockers`, with its own warning; with more beside them, all are listed.
+    let left = left_of(*id, l);
+    if !left.is_null() {
+        r["left"] = left;
+    }
     // Issue 1849: a carry over a resolved merge vouches for no test edit and no refactor claim.
     let resolved = !r["resolved"].is_null();
     // Issue 1694: the verdict is the round's whose head the state was judged from.

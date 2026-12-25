@@ -114,6 +114,8 @@ fn worded(t: &'static str, part: &Value) -> Option<String> {
     let slots: &[&str] = match key {
         "review_none" => &["head"],
         "review_blockers" => &["head", "reader", "n"],
+        "review_left" => &["head", "reader", "n", "review", "findings"],
+        "review_left_unlisted" => &["head", "reader", "n", "review"],
         "review_not_established" => &["head", "reason"],
         "tests_edited" | "no_ci_publish" => &["files"],
         "helpers_changed" | "merged_tests" => {

@@ -483,7 +483,7 @@ impl Case {
         self.review(
             "passed",
             Some(head),
-            json!({"blocker": 0, "major": 1, "minor": 0}),
+            json!({"blocker": 0, "major": 0, "minor": 0}),
             None,
         );
     }
