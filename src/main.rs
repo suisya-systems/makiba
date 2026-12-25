@@ -6,8 +6,13 @@ fn main() -> ExitCode {
     // Started by an agent's Claude Code, by the name of a link (Issue 2724). Before the arguments
     // are read as text: a command need not be UTF-8.
     let mut given = std::env::args_os();
-    if makiba::agents::agent_shell::called(given.next().as_deref()) {
+    let name = given.next();
+    if makiba::agents::agent_shell::called(name.as_deref()) {
         return makiba::agents::agent_shell::main(&given.collect::<Vec<_>>());
+    }
+    // Started by a worker's shell under the name of a build or test program (Issue 2793).
+    if let Some(program) = makiba::agents::turn::called(name.as_deref()) {
+        return makiba::agents::turn::main(program, &given.collect::<Vec<_>>());
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Not the person's verbs: started by makiba itself and by Claude Code (spec section 14).

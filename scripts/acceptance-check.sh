@@ -655,7 +655,28 @@ bad=0
 # Every failure goes through no() (not approvable) unless its site calls approvable().
 other=0
 records=()
-no() { echo "acceptance-check: $*"; bad=1; other=1; }
+# Issue 2777: own=1 once a failure that is not approvable is not that of a run which printed the
+# system's words for a refused act. finish says it under --side, for makibad on macOS, whose sandbox
+# may be what refused.
+own=0
+no() { echo "acceptance-check: $*"; bad=1; other=1; own=1; }
+# failed <text>: no() for a test that ran and failed; one that ran nothing, or skipped, was refused
+# nothing. The test's own whole output is in the file $searched, which each run sets: $work/out
+# less what the runner's tools or another test file printed there. An output that cannot be read
+# holds no such words. For a Cargo run it is $work/rs-ran, made here, so that a run that is no
+# failure does not need it: before "running N tests" it is Cargo and the compiler that print; with
+# no such line nothing was built, and that output is all there is.
+searched=
+failed() {
+  local was=$own
+  no "$@"
+  if [ -n "$side" ] && [ "$searched" = "$work/rs-ran" ]; then
+    if ! LC_ALL=C sed -n '/^running [0-9][0-9]* tests\{0,1\}$/,$p' "$work/out" >"$searched"; then searched=
+    elif [ ! -s "$searched" ]; then searched=$work/out
+    fi
+  fi
+  if [ -n "$side" ] && [ -n "$searched" ] && LC_ALL=C grep -q '[Oo]peration not permitted' "$searched"; then own=$was; fi
+}
 # Issue 2001: under --side, a failure of the environment, not of a test, is unjudged: printed as
 # no() prints it, and the last line is "ACCEPTANCE: unjudged" unless another failure was found.
 # In the main mode it is no().
@@ -703,7 +724,7 @@ env_failed() {
 }
 approvable() { # approvable <record> <path> <text>: a failure the owner may approve for this head
   echo "acceptance-check: $3"; bad=1
-  if plain "$2"; then records+=("$1"); else other=1; fi
+  if plain "$2"; then records+=("$1"); else other=1; own=1; fi
 }
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1; }
 # carries <signed>: 0 when the head carries the approval signed at the earlier head <signed>
@@ -805,11 +826,16 @@ finish() {
     if sorted=$(set -o pipefail; printf '%s\n' ${records[@]+"${records[@]}"} | LC_ALL=C sort -u); then
       records=()
       while IFS= read -r r; do records+=("$r"); done <<<"$sorted"
-    else other=1
+    else other=1 own=1
     fi
     for r in ${records[@]+"${records[@]}"}; do echo "acceptance-check: approvable $r"; done
   fi
   [ "$other" -eq 0 ] || echo "acceptance-check: not approvable"
+  if [ -n "$side" ] && [ "$other" -ne 0 ]; then
+    if [ "$own" -eq 0 ]; then echo "acceptance-check: each failure met a refused operation"
+    else echo "acceptance-check: a failure met no refused operation"
+    fi
+  fi
   if [ -n "$approvals" ] && approved; then echo "ACCEPTANCE: pass"; exit 0; fi
   echo "ACCEPTANCE: fail"; exit 1
 }
@@ -1033,8 +1059,16 @@ kept_tests=${kept_tests%$NL}
 unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
 run_rs() { # run_rs <tree> <name> <where>: output in $work/out, Cargo's exit status returned
   echo "acceptance-check: building $2 at $3 in target folder $1/target"
-  (cd "$1" && export CARGO_TERM_COLOR=never CARGO_TARGET_DIR="$1/target" CARGO_BUILD_BUILD_DIR="$1/target" &&
-    cargo fetch --locked && cargo test --locked --test "$2") </dev/null >"$work/out" 2>&1
+  if [ -z "$side" ]; then
+    (cd "$1" && export CARGO_TERM_COLOR=never CARGO_TARGET_DIR="$1/target" CARGO_BUILD_BUILD_DIR="$1/target" &&
+      cargo fetch --locked && cargo test --locked --test "$2") </dev/null >"$work/out" 2>&1
+  else
+    # Issue 2777: what a fetch that succeeded printed is dropped: it is not what the test did. The
+    # run appends, so that the test's output then starts at the file's start.
+    : >"$work/out"; searched=$work/rs-ran
+    (cd "$1" && export CARGO_TERM_COLOR=never CARGO_TARGET_DIR="$1/target" CARGO_BUILD_BUILD_DIR="$1/target" &&
+      cargo fetch --locked && : >"$work/out" && cargo test --locked --test "$2") </dev/null >>"$work/out" 2>&1
+  fi
 }
 # pytest looks above the worktree too: for a config file (whose folder then becomes the rootdir,
 # and conftest.py files up to it are loaded) when the worktree has none. Above the worktree is the
@@ -1071,6 +1105,7 @@ own_config() { # own_config <tree> <config file or empty>: the file lies inside 
   [ -n "$f" ] && f=$(cd -P "${f%/*}/" 2>/dev/null && pwd -P)/${f##*/} && under "$f" "$1"
 }
 run_py() { # run_py <tree> <test path> <config file or empty>: output in $work/out, pytest's exit status returned
+  searched=$work/out
   if own_config "$1" "$3"; then
     (cd "$1" && python3 -m pytest -q -p no:cacheprovider --confcutdir="$1" "$2") </dev/null >"$work/out" 2>&1
   else
@@ -1078,7 +1113,12 @@ run_py() { # run_py <tree> <test path> <config file or empty>: output in $work/o
   fi
 }
 cannot_ask() { envfail "cannot ask pytest which config file $1 uses at $2: $(tail -1 "$work/py-err")"; }
-tail_out() { LC_ALL=C sed 's/^/  /' "$work/out" | LC_ALL=C tail -20; }
+# Issue 2777: under --side an empty line ends it, so that a last line with no newline does not take
+# the checker's next line into itself.
+tail_out() {
+  LC_ALL=C sed 's/^/  /' "$work/out" | LC_ALL=C tail -20
+  [ -z "$side" ] || echo
+}
 # Go and JS/TS tests (Issue 2308). lang_run <tree> <go|js> <path> <dir> runs the declared test
 # <path> of <tree> from its module or package folder <dir> and judges it on the runner's structured
 # result for that file alone, never on its exit status or on another file it ran. It sets res to
@@ -1249,9 +1289,10 @@ GO
   (cd "$work/golist-src" && GOWORK=off go build -o "$work/golist" .) </dev/null >"$work/golist-build" 2>&1 || return 1
   golist=$work/golist
 }
+notrun_failed=0 # beside a res of "notrun <name>": how many of the file's tests failed
 go_run() { # go_run <tree> <path> <module dir>
   local names st n a p=0 f=0 s=0 nr=0 total=0 first_nr= rel pkg nl=() any=
-  runner="go test"; rc=0; : >"$work/out"
+  runner="go test"; rc=0; : >"$work/out"; searched=$work/out
   command -v go >/dev/null 2>&1 || { res="env go is not on PATH"; return; }
   go_lister || { res="env the checker's Go test lister did not build: $(tail -1 "$work/golist-build" 2>/dev/null)"; return; }
   # A file go/parser cannot read does not build either.
@@ -1267,6 +1308,7 @@ go_run() { # go_run <tree> <path> <module dir>
   st=$("$golist" events ${nl[@]+"${nl[@]}"} <"$work/go-events" 2>>"$work/out") || { res="env the checker's Go test lister could not read go test's events"; return; }
   cat "$work/go-events" >>"$work/out"
   [ "$st" != "build failed" ] || { res=broken; return; }
+  searched=$work/go-events # what the tests printed; the rest is the go command's own
   while read -r n a; do
     [ -n "$n" ] || continue
     total=$((total + 1))
@@ -1278,7 +1320,7 @@ go_run() { # go_run <tree> <path> <module dir>
     esac
   done <<<"$st"
   if [ "$total" -eq 0 ] || [ "$nr" -eq "$total" ]; then res=absent
-  elif [ "$nr" -gt 0 ]; then res="notrun $first_nr"
+  elif [ "$nr" -gt 0 ]; then res="notrun $first_nr"; notrun_failed=$f
   else res="counts $p $f $s"
   fi
 }
@@ -1295,7 +1337,7 @@ js_bin() {
 npm_done=() # the folders npm ci was run in
 js_run() { # js_run <tree> <path> <package dir>
   local choice bin lock rel v= j= report=$work/js-report.json
-  runner=js; rc=0; : >"$work/out"
+  runner=js; rc=0; : >"$work/out"; searched=$work/out
   # The runner the package names among its dependencies. The JSON is read with python3, which the
   # checker needs anyway, so which runner a package names, and that it names none, is judged also
   # where node is missing; node is needed only to run the runner.
@@ -1330,11 +1372,13 @@ print("both" if v and j else "vitest" if v else "jest" if j else "neither")
     if ! one_of "$1/$lock" ${npm_done[@]+"${npm_done[@]}"}; then
       npm_done+=("$1/$lock")
       (cd "$1/$lock" && npm ci) </dev/null >>"$work/out" 2>&1 || { res="env no node_modules/.bin/$runner and npm ci failed in $lock"; return; }
+      # Issue 2777: what an install printed is not what the test did.
+      [ -z "$side" ] || : >"$work/out"
     fi
     bin=$(js_bin "$1" "$3" "$runner") || { res="env no node_modules/.bin/$runner after npm ci in $lock"; return; }
   fi
   if [ "$3" = . ]; then rel=$2; else rel=${2#"$3"/}; fi
-  rm -f "$report"
+  rm -f "$report" "$work/js-own"
   if [ "$runner" = vitest ]; then
     (cd "$1/$3" && CI=1 NO_COLOR=1 FORCE_COLOR=0 "$bin" run --reporter=json --outputFile="$report" "$rel") </dev/null >>"$work/out" 2>&1; rc=$?
   else
@@ -1376,7 +1420,18 @@ for e in mine:
     if e.get("status") == "failed" and ef == 0:
         broken = True
 print("broken" if broken else "counts %d %d %d" % (p, f, s))
-' "$report" "$1/$2" </dev/null 2>>"$work/out") || res=absent
+# Issue 2777: the error of a failed test may be in the report alone. The words are those of failed().
+# When the runner took another file too, no line it printed says which file it is of: then what the
+# report says of the declared file is all that is searched (js-own).
+if sys.argv[3]:
+    met = any(w + "peration not permitted" in json.dumps(mine) for w in "Oo")
+    said = "Operation not permitted (in the JSON report of the runner)\n" if met else ""
+    sys.stderr.write(said)
+    if len(mine) != len(results):
+        with open(sys.argv[4], "w", encoding="utf-8") as f:
+            f.write(said)
+' "$report" "$1/$2" "$side" "$work/js-own" </dev/null 2>>"$work/out") || res=absent
+  [ ! -f "$work/js-own" ] || searched=$work/js-own
 }
 # judge_tc <path>: judges $res at the test commit; returns 1 when the path cannot be run here at
 # all (nothing is then run at head).
@@ -1391,7 +1446,7 @@ judge_tc() {
       else
         no "$t was not run by $runner at $w; it must fail before the fix"; tail_out
       fi ;;
-    "notrun "*) no "${res#notrun } of $t was not run by $runner at $w" ;;
+    "notrun "*) lang_no "${res#notrun } of $t was not run by $runner at $w" ;;
     broken) echo "acceptance-check: $t fails at the test commit (expected)" ;;
     *)
       read -r _ p f s <<<"$res"
@@ -1415,16 +1470,27 @@ judge_head() {
       else
         no "$t was not run by $runner at $w"; tail_out
       fi ;;
-    "notrun "*) no "${res#notrun } of $t was not run by $runner at $w" ;;
-    broken) no "$t fails at $w: it does not build or load:"; tail_out ;;
+    "notrun "*) lang_no "${res#notrun } of $t was not run by $runner at $w" ;;
+    broken) failed "$t fails at $w: it does not build or load:"; tail_out ;;
     *)
       read -r _ p f s <<<"$res"
-      if [ "$f" -gt 0 ]; then no "$t fails at $w:"; tail_out
+      if [ "$f" -gt 0 ]; then failed "$t fails at $w:"; tail_out
       elif [ $((p + s)) -eq 0 ]; then no "$t runs no test at $w"
       elif [ "$s" -gt 0 ]; then no "$t skips a test at $w"
       else echo "acceptance-check: $t passes at head"
       fi ;;
   esac
+}
+# lang_no <text>: failed() when $res holds a test that ran and failed, or that did not build or
+# load; no() when no test failed.
+lang_no() {
+  local f=0
+  case $res in
+    broken) f=1 ;;
+    "notrun "*) f=$notrun_failed ;;
+    "counts "*) read -r _ _ f _ <<<"$res" ;;
+  esac
+  if [ "$f" -gt 0 ]; then failed "$@"; else no "$@"; fi
 }
 # kept_passes: $res is a kept test's pass at the test commit (at least one test, all passed).
 kept_passes() {
@@ -1501,8 +1567,10 @@ at_head() {
       echo "acceptance-check: $t passes at head"
     elif env_failed py "$rc"; then
       envfail "could not run $t at head $head:"; tail_out
-    else
+    elif [ "$rc" -eq 5 ]; then # it collected no test
       no "$t fails at head $head:"; tail_out
+    else
+      failed "$t fails at head $head:"; tail_out
     fi
     return 0
   fi
@@ -1511,7 +1579,7 @@ at_head() {
   if [ "$rc" -ne 0 ] && env_failed rs "$rc"; then
     envfail "could not run $t at head $head:"; tail_out
   elif [ "$rc" -ne 0 ]; then
-    no "$t fails at head $head:"; tail_out
+    failed "$t fails at head $head:"; tail_out
   elif [ "$count" = 0 ] || [ -z "$res" ]; then
     no "$t runs no test at head $head"
   elif [ "${res#*; 0 ignored;}" = "$res" ]; then
@@ -1583,7 +1651,7 @@ while IFS= read -r line; do
   elif env_failed rs "$rc"; then
     envfail "could not run $t at the test commit $first:"; tail_out
   else
-    no "could not run $t at the test commit $first:"; tail_out
+    failed "could not run $t at the test commit $first:"; tail_out
   fi
   at_head "$kind" "$t" "$n"
 done <<<"$tests"
@@ -1606,7 +1674,7 @@ while IFS= read -r line; do
         if kept_passes; then
           echo "acceptance-check: $t (kept) passes at the test commit (expected)"
         else
-          no "$t is declared Acceptance-Kept but does not pass at the test commit $first ($res); a kept test must pass there (one that proves the change is declared Acceptance-Test):"
+          lang_no "$t is declared Acceptance-Kept but does not pass at the test commit $first ($res); a kept test must pass there (one that proves the change is declared Acceptance-Test):"
           tail_out
         fi ;;
     esac
@@ -1630,7 +1698,10 @@ while IFS= read -r line; do
   elif env_failed "$kind" "$rc"; then
     envfail "could not run $t (kept) at the test commit $first:"; tail_out
   else
-    no "$t is declared Acceptance-Kept but fails at the test commit $first; a kept test must pass there (one that proves the change is declared Acceptance-Test):"
+    # Cargo that exits 0 failed no test, and pytest that exits 5 collected none.
+    say=failed
+    if [ "$rc" -eq 0 ] || { [ "$kind" = py ] && [ "$rc" -eq 5 ]; }; then say=no; fi
+    "$say" "$t is declared Acceptance-Kept but fails at the test commit $first; a kept test must pass there (one that proves the change is declared Acceptance-Test):"
     tail_out
   fi
   at_head "$kind" "$t" "$n"
