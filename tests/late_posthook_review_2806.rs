@@ -228,3 +228,41 @@ fn a_patch_never_certifies_what_a_stale_update_wrote_after_it() {
         assert_eq!(r.read(), "stray\nmore\n", "ended first {ended_first}");
     }
 }
+
+/// The same of a stale Move, whose destination the later patch takes; and of another file the later
+/// patch writes in the same call: the whole patch certifies nothing, and both files are named.
+#[test]
+fn a_patch_that_took_a_file_certifies_none_of_its_files() {
+    let patch =
+        |lines: &str| json!({"command": format!("*** Begin Patch\n{lines}\n*** End Patch")});
+    for (stale, taken) in [
+        ("*** Update File: a.txt\n@@\n+more", "a.txt"),
+        (
+            "*** Update File: a.txt\n*** Move to: moved.txt\n@@\n+more",
+            "moved.txt",
+        ),
+    ] {
+        let r = Run::new();
+        r.put("stray\n");
+        r.pre("apply_patch", &patch(stale), "toolu_stale");
+        r.age();
+        let later = patch(&format!(
+            "*** Add File: {taken}\n+added\n*** Add File: other.txt\n+other"
+        ));
+        r.pre("apply_patch", &later, "toolu_later");
+        std::fs::write(r.tree.join("other.txt"), "other\n").unwrap();
+        std::fs::write(r.tree.join(taken), "added\n").unwrap();
+        // The stale patch writes last.
+        std::fs::write(r.tree.join(taken), "stray\nmore\n").unwrap();
+        if taken != "a.txt" {
+            std::fs::remove_file(r.tree.join("a.txt")).unwrap();
+        }
+        let (code, err) = r.post("apply_patch", &later, "toolu_later");
+        let certs = certified(&r.dir);
+        assert!(certs.is_empty(), "{taken}: {certs:?}");
+        assert!(code == 2 && err.contains(AGAIN), "{taken}: {code} {err}");
+        for name in [taken, "other.txt"] {
+            assert!(err.contains(&format!("apply_patch of {name}")), "{err}");
+        }
+    }
+}
