@@ -72,6 +72,7 @@ pub use prompt_answer::*;
 pub(super) use pull_request::*;
 pub use questions::*;
 use reports::*;
+pub(crate) use review_rounds::lost_round;
 use review_rounds::*;
 use run_verbs::*;
 pub use setup_proposal::*;
@@ -1175,8 +1176,9 @@ pub struct Door {
     review: super::review::Programs,
     /// Issue 2214: the waits before each retry of a round whose reader was unavailable.
     review_waits: Vec<std::time::Duration>,
-    /// The tasks whose review runs now: one at a time per task.
-    reviewing: Mutex<std::collections::HashSet<String>>,
+    /// The tasks whose review runs now, one at a time per task, each with its round's start. Issue
+    /// 2829: taken while `w` is held, never the other way round.
+    reviewing: Mutex<RunningRounds>,
     /// The turn of an edit of an Issue or a pull request: one at a time (Issues 2723, 2733). Never
     /// taken while `w` is held.
     issue_edits: Mutex<()>,
@@ -1203,6 +1205,15 @@ impl Door {
             issue_edits: Mutex::new(()),
             reopens,
         }
+    }
+
+    /// Issue 2829: the rounds that run now, read while the writer is held, so that they fit the
+    /// ledger the caller reads.
+    fn running(&self) -> RunningRounds {
+        self.reviewing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// The entries this door's answers could not reopen (Issue 629): the tick's to reopen.
@@ -4432,7 +4443,7 @@ impl Door {
             Ok(a) => a,
             Err(e) => return fail(&w, Err(e)),
         };
-        let rows = match gate_rows(&w, &repo, pr) {
+        let rows = match gate_rows(&w, &repo, pr, &self.running()) {
             Ok(r) => r,
             Err(e) => return fail(&w, Err(internal(e))),
         };
@@ -4503,7 +4514,7 @@ impl Door {
         (actor, args, idem): (&str, &Value, Option<&str>),
         (repo, pr, head): (&str, i64, &str),
     ) -> Result<(MutexGuard<'a, StateWriter>, GateRows, Found), Response> {
-        let mut rows = match gate_rows(&w, repo, pr) {
+        let mut rows = match gate_rows(&w, repo, pr, &self.running()) {
             Ok(r) => r,
             Err(e) => {
                 let r = Err(internal(e));
@@ -4535,7 +4546,7 @@ impl Door {
                 if open_others(w.conn(), repo, pr)? == rows.others {
                     return Ok(None);
                 }
-                let now = gate_rows(&w, repo, pr)?;
+                let now = gate_rows(&w, repo, pr, &self.running())?;
                 Ok(only_open_prs_changed(&mut rows, &now, v).then_some(now))
             })();
             match again {
@@ -4572,7 +4583,7 @@ impl Door {
         via: &str,
     ) -> Result<Judged, DoorError> {
         let (repo, head) = (repo.to_string(), head.to_string());
-        let now = match gate_rows(w, &repo, pr) {
+        let now = match gate_rows(w, &repo, pr, &self.running()) {
             Ok(r) => r,
             Err(e) => {
                 let _ = w.rollback();
@@ -4710,10 +4721,30 @@ impl Door {
         // what the task's last one left. Beside a Blocker the head stays refused, and its reason
         // names what is left, so that a pass is bound to it; only a change of the lists alone has
         // the person's entry then. Under human every head has one.
+        // Issue 2829: a review round whose answer was lost is named in every refusal, so that no
+        // pass the person gave before it, or for another one, is bound to this reason. A docs-only
+        // change needs no review and is judged as before. While a round is lost, what the last
+        // passed one left is shown under human too: the state no longer holds its Blockers.
+        let lost = now
+            .review
+            .lost
+            .as_ref()
+            .filter(|_| {
+                review
+                    .as_ref()
+                    .is_none_or(|rv| rv["state"] != json!("not-required"))
+            })
+            .map(Lost::words);
+        if let Some(words) = &lost
+            && verdict != "unavailable"
+            && !reason.contains(words)
+        {
+            reason = format!("{reason}; {words}");
+        }
         let unread = (review.is_none() && verdict != "unavailable")
-            .then(|| now.review.row.as_ref().map(left_of_row))
+            .then(|| left_of_rows(&now.review))
             .flatten();
-        if mode == "acceptance"
+        if (mode == "acceptance" || lost.is_some())
             && let Some(rv) = review.as_ref().or(unread.as_ref())
             && let Some(Warned { line, part }) = left_warning(rv)
         {

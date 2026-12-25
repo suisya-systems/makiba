@@ -1487,11 +1487,12 @@ fn waits_for(
         // Heads, not record order: a passed review of this head ends the reason for good.
         let mut reviewed = false;
         for f in runs {
+            // Issue 2829: unless a later round's answer was lost.
             reviewed |= door::newest_diff_review(c, &f.task, true)?.is_some_and(|(_, r)| {
                 r["head"]
                     .as_str()
                     .is_some_and(|h| h.eq_ignore_ascii_case(head))
-            });
+            }) && door::lost_round(c, &f.task, None)?.is_none();
         }
         if !reviewed {
             out.push(json!({"what": "review", "state": state}));

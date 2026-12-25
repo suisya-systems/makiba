@@ -4,6 +4,7 @@ warning.review_blockers	{head} のレビュー: {reader} は合格としまし�
 warning.review_left	{head} のレビュー: {reader} は合格としましたが、直すべき指摘が {n} 件残っています（レビュー {review}）: {findings}
 warning.review_left_unlisted	{head} のレビュー: {reader} は合格としましたが、直すべき指摘が {n} 件残っています（レビュー {review}）。回答に指摘の一覧はありません
 warning.review_not_established	{head} のレビュー: 結果が出ていません（{reason}）
+warning.review_lost	{head} のレビュー: {of} を読んだ {round} 回目の差分レビュー（開始の記録 {start}）は、結果を記録できませんでした。この後の差分レビューが通る必要があります
 warning.tests_edited	テストコミットより前からあるテストが書き換えられています（テストコミットの後に宣言なしで、またはテストコミット自体で）: {files}
 warning.helpers_changed	テストコミットの後でテストの補助ファイルが変わっています。直したのか弱めたのかは、規則では見分けられません: {files}
 warning.merged_tests	宣言したテストが、最新コミットではテストコミットとベースを git が衝突なく統合した内容になっています: {files}

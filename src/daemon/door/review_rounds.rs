@@ -69,15 +69,13 @@ fn tell_login_trouble(w: &StateWriter, task: &str, why: &str) {
     if told {
         return;
     }
-    let _ = super::super::verify::notify_secretary(
-        w,
-        Some(task),
-        &format!(
-            "{LOGIN_NOTICE_HEAD} of task {task}: the other model's program could not log in ({why}). \
-             Its login needs renewing; until then no round has the second model's reading. \
-             This notice is not sent again within an hour."
-        ),
+    let body = format!(
+        "{LOGIN_NOTICE_HEAD} of task {task}: the other model's program could not log in ({why}). \
+         Its login needs renewing; until then no round has the second model's reading. \
+         This notice is not sent again within an hour."
     );
+    // Issue 2829: in a transaction of its own, after the round's answer was committed.
+    let _ = w.transaction(|w| super::super::verify::notify_secretary(w, Some(task), &body));
 }
 
 /// The rounds of `mode` (`diff` or `design`) a task has started; a row without a mode is `diff`.
@@ -103,15 +101,100 @@ fn free_cuts(w: &StateWriter, task: &str, mode: &str) -> rusqlite::Result<i64> {
            AND json_extract(payload_json, '$.task') = ?1
            AND json_extract(payload_json, '$.mode') = ?2
            AND COALESCE(json_extract(payload_json, '$.counted'), 1) = 0
-           AND json_extract(payload_json, '$.cause') IN ('cut', 'stopped')",
+           AND json_extract(payload_json, '$.cause') IN ('cut', 'stopped', 'unrecorded')",
         params![task, mode],
         |r| r.get(0),
     )
 }
 
+/// Issue 2829: the tasks whose review runs now, each with the start its round committed: `None`
+/// while the round is prepared.
+pub(super) type RunningRounds = std::collections::HashMap<String, Option<i64>>;
+
+/// Issue 2829: a diff round that was started and whose answer was never recorded.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Lost {
+    pub(crate) start: i64,
+    pub(crate) round: i64,
+    pub(crate) head: String,
+}
+
+impl Lost {
+    /// What the merge gate and the done report say of it. The start's id is unique, so what the
+    /// person lets through for one such round holds for no other.
+    pub(super) fn words(&self) -> String {
+        format!(
+            "diff round {} of {} (start {}) was not recorded; a later diff round must pass",
+            self.round,
+            &self.head[..self.head.len().min(12)],
+            self.start
+        )
+    }
+}
+
+/// Issue 2829: the newest diff round of `task` that was started and has no recorded answer, unless
+/// a later one was answered as passed; `running`, the start of the round that runs now, is passed
+/// over. It stands against every earlier round of the task.
+///
+/// Its life: the start is committed before the reader runs, so nothing need be written when the
+/// answer is lost, and a round a stop of makibad cut off reads the same. A recorded answer is a
+/// `review` row and never an end alone: the row names its start, or, of a makibad older than that,
+/// has the round and head of a start whose own end holds the row's verdict.
+pub(crate) fn lost_round(
+    c: &rusqlite::Connection,
+    task: &str,
+    running: Option<i64>,
+) -> rusqlite::Result<Option<Lost>> {
+    let mut starts = c.prepare(
+        "SELECT id, coalesce(json_extract(payload_json, '$.round'), 0),
+                coalesce(json_extract(payload_json, '$.head'), ''),
+                coalesce(json_extract(payload_json, '$.ended_recorded'), 0) = 1
+           FROM events WHERE kind = 'codex_round_started'
+            AND json_extract(payload_json, '$.task') = ?1
+            AND coalesce(json_extract(payload_json, '$.mode'), 'diff') = 'diff'
+          ORDER BY id DESC",
+    )?;
+    let mut answer = c.prepare(
+        "SELECT json_extract(a.result_json, '$.result.verdict') FROM commands a
+          WHERE a.verb = 'review' AND a.actor = ?1 AND a.status = 'done'
+            AND json_extract(a.result_json, '$.result.kind') = 'diff'
+            AND (json_extract(a.result_json, '$.result.started') = ?2
+                 OR (json_extract(a.result_json, '$.result.started') IS NULL
+                     AND json_extract(a.result_json, '$.result.round') = ?3
+                     AND json_extract(a.result_json, '$.result.head') = ?4
+                     AND EXISTS (SELECT 1 FROM events e WHERE e.kind = 'codex_round_ended'
+                           AND json_extract(e.payload_json, '$.started') = ?2
+                           AND coalesce(json_extract(e.payload_json, '$.cause'), '')
+                               NOT IN ('stopped', 'unrecorded')
+                           AND coalesce(json_extract(e.payload_json, '$.verdict'),
+                                        json_extract(a.result_json, '$.result.verdict'))
+                               = json_extract(a.result_json, '$.result.verdict'))))
+          ORDER BY a.id DESC LIMIT 1",
+    )?;
+    let worker = crate::spec::worker_agent_id(task);
+    let mut rows = starts.query([task])?;
+    while let Some(s) = rows.next()? {
+        let (start, round, head): (i64, i64, String) = (s.get(0)?, s.get(1)?, s.get(2)?);
+        if running == Some(start) {
+            continue;
+        }
+        let verdict: Option<Option<String>> = answer
+            .query_row(params![worker, start, round, head], |r| r.get(0))
+            .optional()?;
+        match verdict {
+            Some(Some(v)) if v == "passed" => return Ok(None),
+            Some(_) => {}
+            // A start older than `ended_recorded` says nothing of its answer.
+            None if s.get(3)? => return Ok(Some(Lost { start, round, head })),
+            None => {}
+        }
+    }
+    Ok(None)
+}
+
 /// Issue 2342: the end of the round whose start is `started`, written in the caller's transaction
 /// unless one is there already: the first end wins. `cause` is `cut` or `stopped` for a round that
-/// ended with no answer, which is not counted while the task has had fewer than `CUT_FREE` such
+/// ended with no answer, or `unrecorded` for one whose answer was lost (Issue 2829), which is not counted while the task has had fewer than `CUT_FREE` such
 /// rounds of its mode; else the round is counted as `counted` says. Returns the end the ledger
 /// holds: whether it counted the round, and its cause.
 #[allow(clippy::too_many_arguments)]
@@ -406,6 +489,13 @@ fn to_ask(mut open: Vec<Open>) -> (Carried, usize) {
 /// count those). `None` when nothing is left but the Blockers it counts, which the state `blockers`
 /// holds.
 pub(super) fn left_findings(answer: &Value) -> Option<(i64, Vec<String>)> {
+    let blockers = answer["findings"]["blocker"].as_i64().unwrap_or(0);
+    Some(all_left(answer)).filter(|(n, _)| *n > blockers)
+}
+
+/// Issue 2829: as `left_findings`, with the Blockers it counts also when nothing else is left, for
+/// a state that does not hold them; 0 for nothing left.
+pub(super) fn all_left(answer: &Value) -> (i64, Vec<String>) {
     let (mut left, carried): (Vec<String>, Vec<String>) = if answer["open"].is_array() {
         let round = answer["round"].as_i64();
         let (own, earlier): (Vec<Open>, Vec<Open>) = open_of(answer)
@@ -427,9 +517,8 @@ pub(super) fn left_findings(answer: &Value) -> Option<(i64, Vec<String>)> {
     };
     let counted = of("blocker", "[Blocker]").saturating_add(of("major", "[Major]"));
     let n = counted.saturating_add(carried.len() as i64);
-    let more = n > count("blocker");
     left.extend(carried);
-    more.then_some((n, left))
+    (n, left)
 }
 
 /// Issue 2414: the reader's verdict on the carried finding `name` in its answer `text`:
@@ -549,6 +638,11 @@ fn short_round(
     snap: &super::review::Snapshot,
 ) -> rusqlite::Result<Option<(i64, String, Vec<(String, super::super::words_only::Kind)>)>> {
     if short_rounds(w, task)? >= SHORT_MAX {
+        return Ok(None);
+    }
+    // Issue 2829: a lost round may have found what no answer holds, and a short round, which reads
+    // the new words alone, would hide it.
+    if lost_round(w.conn(), task, None)?.is_some() {
         return Ok(None);
     }
     let Some((round, from)) = last_clear_round(w, actor, task)? else {
@@ -1111,6 +1205,12 @@ pub(super) fn review_state(
         }
         r["reviewed_head"] = l["head"].clone();
     }
+    // Issue 2829: a round whose answer was lost stands against every earlier one. So does one that
+    // still runs: its worker reports done before its answer.
+    if let Some(l) = lost_round(w.conn(), task, None).map_err(internal)? {
+        r["state"] = json!("not-established");
+        r["reason"] = json!(l.words());
+    }
     // Issue 2814: the task's findings no reader has answered, whatever the newest round's state.
     if let Some((_, open)) = open_now(w.conn(), task).map_err(internal)?
         && !open.is_empty()
@@ -1236,8 +1336,150 @@ pub(super) fn review_run(w: &StateWriter, task: &str) -> Result<ReviewRun, DoorE
         })
 }
 
-/// Removes the task from the door's set of running reviews when the round ends, however.
-struct Reviewing<'a>(&'a Mutex<std::collections::HashSet<String>>, String);
+/// Removes the task from the door's running reviews when the round ends, however.
+struct Reviewing<'a>(&'a Mutex<RunningRounds>, String);
+
+impl Reviewing<'_> {
+    /// Issue 2829: the round's start is committed. Called while the door's writer is held, so that
+    /// no reader of the ledger sees the start before it is known to run.
+    fn started(&self, start: i64) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(self.1.clone(), Some(start));
+    }
+}
+
+/// Issue 2829: that the open transaction holds the end of the round `started` and its answer by
+/// `actor`: a write a trigger passed over, or a transaction SQLite ended, gives no error.
+fn answer_written(w: &StateWriter, actor: &str, started: i64) -> Result<(), String> {
+    if w.conn().is_autocommit() {
+        return Err("the transaction ended before its commit".into());
+    }
+    let (end, row): (bool, bool) = w
+        .conn()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'codex_round_ended'
+                              AND json_extract(payload_json, '$.started') = ?1),
+                    EXISTS (SELECT 1 FROM commands WHERE verb = 'review' AND actor = ?2
+                              AND status = 'done'
+                              AND json_extract(result_json, '$.result.started') = ?1)",
+            params![started, actor],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    match (end, row) {
+        (true, true) => Ok(()),
+        (false, _) => Err("the round's end was not written".into()),
+        (_, false) => Err("the round's answer was not written".into()),
+    }
+}
+
+/// What the end of a round is written from (`Door::review_answer`).
+struct Ended<'a> {
+    task: &'a str,
+    mode: &'a str,
+    round: i64,
+    started: i64,
+    allowed: Option<i64>,
+    /// makibad's own extra design round (Issue 1760).
+    extra: Option<&'a Value>,
+    /// The earlier findings the reader was asked about, by name.
+    asked: &'a [(String, String)],
+    extension: Option<&'static str>,
+    /// A short round's paths, as the answer lists them.
+    short: Option<Value>,
+    /// The design fixes the reader was asked about, by name.
+    fixes: Option<&'a [(String, String)]>,
+    snap: &'a super::review::Snapshot,
+    a: &'a super::review::Answer,
+}
+
+/// Issue 2829: the answer to a round whose record failed for `why`, rolled back: an error, never a
+/// verdict. The round's end alone is written in a transaction of its own; should that fail too, the
+/// round's start still says that a reading was begun (`lost_round`). It is not counted while the
+/// task has had fewer than `CUT_FREE` uncounted rounds of its mode. The reader's text is in the
+/// error, since no later reader is told it.
+#[allow(clippy::too_many_arguments)]
+fn not_recorded(
+    w: &StateWriter,
+    actor: &str,
+    task: &str,
+    mode: &str,
+    round: i64,
+    started: i64,
+    head: &str,
+    a: &super::review::Answer,
+    why: &str,
+) -> DoorError {
+    eprintln!("makibad: the answer of {mode} round {round} of {task} was not recorded: {why}");
+    let counted = w.transaction(|w| {
+        let end = end_round(
+            w,
+            actor,
+            task,
+            mode,
+            started,
+            json!({"round": round, "head": head, "verdict": "not-established",
+                   "reason": "the round's answer could not be recorded"}),
+            Some("unrecorded"),
+            true,
+        )?;
+        let there: bool = w.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'codex_round_ended'
+                              AND json_extract(payload_json, '$.started') = ?1)",
+            [started],
+            |r| r.get(0),
+        )?;
+        Ok((there && !w.conn().is_autocommit()).then_some(end.0))
+    });
+    let free = matches!(counted, Ok(Some(false)));
+    let stands = if mode == "diff" {
+        " No earlier round lets a head of this task land until a later diff round passes."
+    } else {
+        ""
+    };
+    let text = a.text.trim();
+    let said = if text.is_empty() {
+        format!(
+            "Its reader gave no answer: {}",
+            a.reason.as_deref().unwrap_or("no reason is known")
+        )
+    } else {
+        format!("What its reader said, which no later reader is told:\n{text}")
+    };
+    refuse(
+        ErrorKind::Internal,
+        format!(
+            "REVIEW_ROUND_NOT_RECORDED (kind={mode} round={round}): makibad could not record this \
+             round's answer, so the round is not passed{}.{stands} {said}",
+            if free { " and is not counted" } else { "" }
+        ),
+        "fix what the reader found, if anything, commit, and call review once more; if that is \
+         refused or not recorded either, report blocked with this text",
+    )
+}
+
+/// The newest event's id; 0 for none.
+fn newest_event(w: &StateWriter) -> rusqlite::Result<i64> {
+    w.conn()
+        .query_row("SELECT coalesce(max(id), 0) FROM events", [], |r| r.get(0))
+}
+
+/// Issue 2829: that the open transaction holds the start `started` of `task`, written after the
+/// event `before`.
+fn start_written(w: &StateWriter, task: &str, started: i64, before: i64) -> bool {
+    !w.conn().is_autocommit()
+        && started > before
+        && w.conn()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM events WHERE id = ?1 AND kind = 'codex_round_started'
+                                  AND json_extract(payload_json, '$.task') = ?2)",
+                params![started, task],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+}
 
 /// The fewest bytes a design note holds, trimmed (Issue 527): a placeholder such as `SEE_BELOW`
 /// is below it, and so is a short note that is not a design (Issue 909).
@@ -1432,22 +1674,26 @@ impl Door {
                 "review is for code tasks; a document task has no repository",
             ));
         }
-        if !self
-            .reviewing
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(task.clone())
-        {
-            return fail(
-                &w,
-                Err(refuse(
-                    ErrorKind::Conflict,
-                    "a review of this task is running",
-                    "wait for its answer",
-                )),
-            );
+        let taken = {
+            let mut running = self.reviewing.lock().unwrap_or_else(|p| p.into_inner());
+            let taken = running.contains_key(&task);
+            if !taken {
+                running.insert(task.clone(), None);
+            }
+            taken
+        };
+        if taken {
+            // Issue 2829: recorded without its idem, which may be that of the call that runs: that
+            // call's own answer could then not be recorded.
+            let r = Err(refuse(
+                ErrorKind::Conflict,
+                "a review of this task is running",
+                "wait for its answer",
+            ));
+            let _ = record(&w, actor, "review", args, None, &r);
+            return r;
         }
-        let _running = Reviewing(&self.reviewing, task.clone());
+        let running = Reviewing(&self.reviewing, task.clone());
         drop(w);
         // Before a round is spent: which reader can run, and the snapshot it will read.
         let places = super::prepare::Places::from_env(&self.state);
@@ -1704,6 +1950,13 @@ impl Door {
             if let Some(n) = note {
                 payload["note_sha256"] = json!(sha256_hex(n));
             }
+            let before = match newest_event(&w) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            };
             let written = write_event(
                 &w,
                 if over {
@@ -1776,12 +2029,20 @@ impl Door {
                 _ => true,
             };
             let recorded = r.is_ok() || record(&w, actor, "review", args, idem, &r);
-            let started = written.as_ref().ok().copied();
-            if written.is_err() || !extended || !recorded || w.commit().is_err() {
+            let started = written.unwrap_or_default();
+            // Issue 2829: the start is what says that a reading was begun, so no reader runs
+            // before it is known to be there.
+            let there = if over {
+                started > 0
+            } else {
+                start_written(&w, &task, started, before)
+            };
+            if !there || !extended || !recorded || w.commit().is_err() {
                 let _ = w.rollback();
                 return Err(internal("the round could not be recorded; nothing was run"));
             }
             r?;
+            running.started(started);
             (
                 used + 1,
                 allowed,
@@ -1833,70 +2094,146 @@ impl Door {
         );
         // Issue 2214: a round whose reader was still unavailable after its retries is answered
         // `unavailable` and is not counted: its `codex_round_unavailable` names its start, which
-        // `rounds_used` and `head_read` then leave out. Should that record fail, the round stays
-        // counted and is answered not established, as before.
+        // `rounds_used` and `head_read` then leave out.
         // Issue 2342: every round of this code then writes its `codex_round_ended`, in one
         // transaction with the call's record: a round cut short with no answer (`a.cut`) is not
         // counted while the task has had fewer than `CUT_FREE` such rounds of its kind; a round
         // makibad's stop already ended keeps that end.
+        // Issue 2829: the answer is given only when all of it was recorded. The first failure ends
+        // `written`, and nothing more is written there.
         let w = self.writer();
-        let in_tx = begin_as(&w, "door review answer").is_ok();
-        let write_ends = |w: &StateWriter| -> (bool, (bool, Option<String>)) {
-            let uncounted = a.unavailable
-                && !a.established
-                && started.is_some_and(|started| {
-                    write_event(
-                        w,
-                        "codex_round_unavailable",
-                        actor,
-                        Some(&task),
-                        &json!({
-                            "task": task, "mode": mode, "round": round, "head": snap.head,
-                            "started": started, "reason": a.reason,
-                        }),
-                    )
-                    .is_ok()
-                });
-            let verdict = if a.established {
-                "passed"
-            } else if uncounted {
-                "unavailable"
-            } else {
-                "not-established"
-            };
-            let end = started
-                .and_then(|started| {
-                    end_round(
-                        w,
-                        actor,
-                        &task,
-                        mode,
-                        started,
-                        json!({"round": round, "head": snap.head, "verdict": verdict,
-                               "reason": a.reason}),
-                        a.cut.then_some("cut"),
-                        !uncounted,
-                    )
-                    .ok()
-                })
-                .unwrap_or((!uncounted, None));
-            (uncounted, end)
+        let written = (|| -> Result<Value, String> {
+            begin_as(&w, "door review answer")?;
+            self.review_answer(
+                &w,
+                actor,
+                args,
+                idem,
+                Ended {
+                    task: &task,
+                    mode,
+                    round,
+                    started,
+                    allowed,
+                    extra: extra.as_ref(),
+                    asked,
+                    extension,
+                    short: short.as_ref().map(|(_, _, paths)| paths_json(paths)),
+                    fixes: carry.as_ref().map(|(fixes, _)| fixes.as_slice()),
+                    snap: &snap,
+                    a: &a,
+                },
+            )
+        })();
+        let r: Response = match written {
+            Ok(answer) => {
+                // Issue 2348: a fresh session read because the other program failed to log in.
+                if a.reader == super::super::review::FRESH
+                    && let Some(why) = &a.fallback_reason
+                {
+                    tell_login_trouble(&w, &task, why);
+                }
+                Ok(answer)
+            }
+            Err(why) => {
+                let _ = w.rollback();
+                let r = Err(not_recorded(
+                    &w, actor, &task, mode, round, started, &snap.head, &a, &why,
+                ));
+                // Before the writer is released: from then on this round is lost to every reader.
+                drop(running);
+                r
+            }
         };
-        let (uncounted, (counted, _cause)) = write_ends(&w);
+        // Issue 2481: the tokens of the round's readers, under its task, once its records are
+        // final, in a transaction of their own: a failure loses only these calls.
+        if !a.usage.is_empty() {
+            let calls: Vec<_> = a
+                .usage
+                .iter()
+                .cloned()
+                .map(|mut c| {
+                    c.id = crate::daemon::usage::round_call_id(started, &c.id);
+                    c
+                })
+                .collect();
+            if let Err(e) = w.transaction(|w| {
+                crate::daemon::usage::record(w, None, Some(&task), "reviewer", &calls)
+            }) {
+                eprintln!(
+                    "makibad: usage: the calls of review round {round} of {task} were not recorded: {e}"
+                );
+            }
+        }
+        r
+    }
+
+    /// The end of a round and its answer, written and committed in the transaction the caller
+    /// began. On an error nothing of it stands once the caller has rolled back, and no answer is
+    /// given (Issue 2829).
+    fn review_answer(
+        &self,
+        w: &StateWriter,
+        actor: &str,
+        args: &Value,
+        idem: Option<&str>,
+        Ended {
+            task,
+            mode,
+            round,
+            started,
+            allowed,
+            extra,
+            asked,
+            extension,
+            short,
+            fixes,
+            snap,
+            a,
+        }: Ended<'_>,
+    ) -> Result<Value, String> {
+        let design = mode == "design";
+        let uncounted = a.unavailable && !a.established;
+        if uncounted {
+            write_event(
+                w,
+                "codex_round_unavailable",
+                actor,
+                Some(task),
+                &json!({
+                    "task": task, "mode": mode, "round": round, "head": snap.head,
+                    "started": started, "reason": a.reason,
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let verdict = if a.established {
+            "passed"
+        } else if uncounted {
+            "unavailable"
+        } else {
+            "not-established"
+        };
+        let (counted, _cause) = end_round(
+            w,
+            actor,
+            task,
+            mode,
+            started,
+            json!({"round": round, "head": snap.head, "verdict": verdict, "reason": a.reason}),
+            a.cut.then_some("cut"),
+            !uncounted,
+        )
+        .map_err(|e| e.to_string())?;
         let findings = a
             .findings
             .map(|[b, ma, mi]| json!({"blocker": b, "major": ma, "minor": mi}));
         let mut answer = json!({
-            "verdict": if a.established {
-                "passed"
-            } else if uncounted {
-                "unavailable"
-            } else {
-                "not-established"
-            },
+            "verdict": verdict,
             "kind": mode,
             "reader": a.reader,
             "round": round,
+            "started": started,
             "allowed": allowed_json(allowed),
             "base": snap.base,
             "head": snap.head,
@@ -1934,16 +2271,10 @@ impl Door {
             let before = if design {
                 Ok(None)
             } else {
-                open_now(w.conn(), &task)
+                open_now(w.conn(), task)
             };
-            let before = match before {
-                Ok(b) => b.map(|(_, open)| open).unwrap_or_default(),
-                Err(e) => {
-                    let _ = w.rollback();
-                    let _ = write_ends(&w);
-                    return Err(internal(e));
-                }
-            };
+            let before = before.map_err(|e| e.to_string())?;
+            let before = before.map(|(_, open)| open).unwrap_or_default();
             let asked: Vec<(&str, bool)> = asked
                 .iter()
                 .zip(&verdicts)
@@ -1952,13 +2283,12 @@ impl Door {
             answer["open"] = open_json(&open_after(round, &a.whole, &asked, before));
         }
         // Issue 2431: a short round's form and the paths makibad found hold only words or comments.
-        if let Some((_, _, paths)) = &short {
-            answer["extension"] =
-                json!({"form": WORDS_FORM, "carried": [], "paths": paths_json(paths)});
+        if let Some(paths) = &short {
+            answer["extension"] = json!({"form": WORDS_FORM, "carried": [], "paths": paths});
         }
         // Issue 2417: the reader's verdict on each design fix the round asked about; a round with
         // no reading gives none, and its fixes are asked again.
-        if let Some((fixes, _)) = carry.as_ref().filter(|_| a.established) {
+        if let Some(fixes) = fixes.filter(|_| a.established) {
             answer["design_fixes"] = json!(
                 fixes
                     .iter()
@@ -1970,18 +2300,14 @@ impl Door {
         if let Some(e) = extra {
             answer["extra"] = e["reason"].clone();
         }
-        if let Some(f) = a.fallback_reason {
-            // Issue 2348: a fresh session read because the other program failed to log in.
-            if a.reader == super::super::review::FRESH {
-                tell_login_trouble(&w, &task, &f);
-            }
+        if let Some(f) = &a.fallback_reason {
             answer["fallback_reason"] = json!(f);
         }
         // Issue 1427: a passed diff round says whether its reader ran the tests. Issue 2431: a
         // short round's reader was asked about its diff alone, so it says nothing of the tests,
         // the tests' checks or a refactor-only claim.
         let whole = short.is_none();
-        if let Some(t) = a.tests.filter(|_| !design && whole) {
+        if let Some(t) = a.tests.as_ref().filter(|_| !design && whole) {
             answer["tests"] = json!(t);
         }
         // Issue 1694: the reader's verdict on the tests the change touches.
@@ -2000,34 +2326,12 @@ impl Door {
             answer["reason"] = json!(r);
         }
         let r: Response = Ok(answer);
-        let recorded = record(&w, actor, "review", args, idem, &r);
-        if in_tx && (!recorded || w.commit().is_err()) {
-            // The end and the record went together; the end is written again alone, so that a
-            // failed record does not leave the round to be read as stopped.
-            let _ = w.rollback();
-            let _ = write_ends(&w);
+        if !record(w, actor, "review", args, idem, &r) {
+            return Err("the round's answer could not be written".into());
         }
-        // Issue 2481: the tokens of the round's readers, under its task, once its records are
-        // final, in a transaction of their own: a failure loses only these calls.
-        if let Some(started) = started.filter(|_| !a.usage.is_empty()) {
-            let calls: Vec<_> = a
-                .usage
-                .iter()
-                .cloned()
-                .map(|mut c| {
-                    c.id = crate::daemon::usage::round_call_id(started, &c.id);
-                    c
-                })
-                .collect();
-            if let Err(e) = w.transaction(|w| {
-                crate::daemon::usage::record(w, None, Some(&task), "reviewer", &calls)
-            }) {
-                eprintln!(
-                    "makibad: usage: the calls of review round {round} of {task} were not recorded: {e}"
-                );
-            }
-        }
-        r
+        answer_written(w, actor, started)?;
+        w.commit().map_err(|e| e.to_string())?;
+        r.map_err(|e| e.message)
     }
 }
 

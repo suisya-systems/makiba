@@ -249,6 +249,12 @@ pub(crate) fn ci_not_failed_warning() -> Warned {
 const CI_NOT_FAILED_WARNING: &str =
     "CI did not fail at the test commit: the test was not shown to fail first";
 
+/// The first twelve characters of a commit id.
+fn short_of(v: &Value) -> String {
+    let s = v.as_str().unwrap_or_default();
+    s[..s.len().min(12)].to_string()
+}
+
 /// The warning of a review state that asks the person (`none`, `not-established`, `blockers`).
 pub(crate) fn review_warning(r: &Value) -> Warned {
     let head: String = r["head"]
@@ -260,6 +266,12 @@ pub(crate) fn review_warning(r: &Value) -> Warned {
         "blockers" => json!({"key": "review_blockers", "head": head,
                              "reader": r["reader"].as_str().unwrap_or("?"),
                              "n": r["findings"]["blocker"].to_string()}),
+        // Issue 2829: a round whose answer was lost.
+        "not-established" if r["lost"].is_object() => {
+            let l = &r["lost"];
+            json!({"key": "review_lost", "head": head, "round": l["round"].to_string(),
+                   "of": short_of(&l["head"]), "start": l["start"].to_string()})
+        }
         "not-established" => json!({"key": "review_not_established", "head": head,
                                     "reason": r["reason"].as_str().unwrap_or("no reason")}),
         _ => Value::Null,
@@ -275,9 +287,11 @@ pub(crate) fn review_warning(r: &Value) -> Warned {
 pub(crate) fn left_warning(r: &Value) -> Option<Warned> {
     let left = &r["left"];
     let n = left["n"].as_i64()?;
-    let head = r["head"].as_str().unwrap_or_default();
+    // Issue 2829: `left` names its own round where that is not the state's (`left_behind`).
+    let of = |k: &str| left[k].as_str().or(r[k].as_str());
+    let head = of("head").unwrap_or_default();
     let head = &head[..head.len().min(12)];
-    let reader = r["reader"].as_str().unwrap_or("?");
+    let reader = of("reader").unwrap_or("?");
     let id = left["review"].to_string();
     let lines: Vec<&str> = left["findings"]
         .as_array()
@@ -312,10 +326,29 @@ fn left_of(id: i64, l: &Value) -> Value {
     }
 }
 
-/// Issue 2810: what the task's last diff review `row` left, for a refusal before the gate read the
-/// review: in the form `left_warning` takes, with the head that round read.
-pub(super) fn left_of_row((id, l): &(i64, Value)) -> Value {
-    json!({"head": l["head"], "reader": l["reader"], "left": left_of(*id, l)})
+/// Issue 2829: `left` while a round is lost: what the task's newest passed round left to fix, its
+/// Blockers included, since the state does not hold them then. The round's own head and reader go
+/// with it: the state's may be of a later round that is not established. Null for nothing left.
+fn left_behind(read: Option<&(i64, Value)>) -> Value {
+    let Some((id, l)) = read else {
+        return Value::Null;
+    };
+    let (n, lines) = all_left(l);
+    if n == 0 {
+        return Value::Null;
+    }
+    json!({"n": n, "findings": lines, "review": id, "head": l["head"], "reader": l["reader"]})
+}
+
+/// Issue 2810: what the task's last diff review left, for a refusal before the gate read the
+/// review: in the form `left_warning` takes, with the head that round read. Issue 2829: while a
+/// round is lost, that of the newest passed one.
+pub(super) fn left_of_rows(rows: &ReviewRows) -> Option<Value> {
+    if rows.lost.is_some() {
+        return Some(json!({"left": left_behind(rows.read.as_ref())}));
+    }
+    let (id, l) = rows.row.as_ref()?;
+    Some(json!({"head": l["head"], "reader": l["reader"], "left": left_of(*id, l)}))
 }
 
 /// Issue 2810: the review state the gate will read for `head` of `task`'s pull request, for a
@@ -330,7 +363,7 @@ pub(in crate::daemon) fn review_at(
 ) -> rusqlite::Result<Value> {
     let rows = GateRows {
         task: Some(task.to_string()),
-        review: review_rows(c, task)?,
+        review: review_rows(c, task, None)?,
         ..Default::default()
     };
     let docs = super::gate::docs_only(clone, base, head);
@@ -482,16 +515,18 @@ pub(super) struct OpenPr {
 /// review row that names a head (Issue 557: a round is passed only when its reader read the change,
 /// Issue 280; an attempt that read nothing, with or without a head, must not hide the head an
 /// earlier review read; for code too since Issue 564). Read again when the verdict is recorded; a
-/// difference there is "ask again".
+/// difference there is "ask again". Issue 2829: and the diff round whose answer was lost.
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct ReviewRows {
     pub(super) kind: Option<String>,
     pub(super) row: Option<(i64, Value)>,
     pub(super) read: Option<(i64, Value)>,
+    pub(super) lost: Option<Lost>,
 }
 
-/// The review rows of `task`, as the gate reads them.
-fn review_rows(c: &Connection, task: &str) -> rusqlite::Result<ReviewRows> {
+/// The review rows of `task`, as the gate reads them; `running` is the start of its round that
+/// runs now.
+fn review_rows(c: &Connection, task: &str, running: Option<i64>) -> rusqlite::Result<ReviewRows> {
     Ok(ReviewRows {
         kind: c
             .query_row(
@@ -503,6 +538,7 @@ fn review_rows(c: &Connection, task: &str) -> rusqlite::Result<ReviewRows> {
             .optional()?,
         row: newest_diff_review(c, task, false)?,
         read: newest_diff_review(c, task, true)?,
+        lost: lost_round(c, task, running)?,
     })
 }
 
@@ -647,7 +683,12 @@ pub(super) fn order_waits(
     Ok(true)
 }
 
-pub(super) fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows> {
+pub(super) fn gate_rows(
+    w: &StateWriter,
+    repo: &str,
+    pr: i64,
+    running: &RunningRounds,
+) -> rusqlite::Result<GateRows> {
     let c = w.conn();
     let ci = ci_rows(c, repo, pr)?;
     let payloads = |kind: &str| -> rusqlite::Result<Vec<(i64, Value)>> {
@@ -706,7 +747,7 @@ pub(super) fn gate_rows(w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Resul
         )
         .optional()?;
     let review = match &task {
-        Some(t) => review_rows(c, t)?,
+        Some(t) => review_rows(c, t, running.get(t).copied().flatten())?,
         None => ReviewRows::default(),
     };
     let others = open_others(c, repo, pr)?;
@@ -1396,6 +1437,11 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
     {
         carry(&mut r, clone, base, rh, head, passed);
     }
+    // Issue 2829: while a round is lost, what is left is the newest passed round's, in every state.
+    let behind = rv.lost.as_ref().map(|_| left_behind(rv.read.as_ref()));
+    if let Some(left) = behind.as_ref().filter(|l| !l.is_null()) {
+        r["left"] = left.clone();
+    }
     if r["state"] == json!("stale") {
         return r;
     }
@@ -1409,11 +1455,17 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
         Some("passed") => "passed",
         _ => "not-established",
     });
+    // Issue 2829: a round whose answer was lost stands against every earlier one.
+    if let Some(l) = &rv.lost {
+        r["state"] = json!("not-established");
+        r["reason"] = json!(l.words());
+        r["lost"] = json!({"round": l.round, "head": l.head, "start": l.start});
+    }
     // Issue 2810: what the round left to fix, for the warning the person approves; `review` is the
     // round's own record, so that the approval holds for no other round. Blockers alone are the
     // state `blockers`, with its own warning; with more beside them, all are listed.
     let left = left_of(*id, l);
-    if !left.is_null() {
+    if behind.is_none() && !left.is_null() {
         r["left"] = left;
     }
     // Issue 1849: a carry over a resolved merge vouches for no test edit and no refactor claim.
@@ -1498,6 +1550,11 @@ fn gate_review_line(r: &Value) -> String {
                 short(&r["reviewed_head"])
             )
         }
+        // Issue 2829: word for word the row `review_lost`.
+        "not-established" if r["lost"].is_object() => format!(
+            "review of {head}: {}",
+            r["reason"].as_str().unwrap_or_default()
+        ),
         "not-required" => {
             format!("review of {head}: not required (only Markdown or docs/ changed)")
         }

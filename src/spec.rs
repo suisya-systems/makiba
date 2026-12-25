@@ -552,6 +552,7 @@ pub const COMMAND_RESULT_PATHS: &[&str] = &[
     "$.result.pending_id",
     "$.result.repo",
     "$.result.round",
+    "$.result.started",
     "$.result.status",
     "$.result.text",
     "$.result.verdict",
