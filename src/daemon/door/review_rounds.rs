@@ -238,12 +238,13 @@ pub(super) fn rounds_at(w: &StateWriter, task: &str, head: &str) -> rusqlite::Re
     )
 }
 
-/// Issue 2414: the most findings an extension round carries, and the most bytes of each.
+/// Issues 2414, 2814: the most findings a diff round asks its reader about, and the most bytes of
+/// them as they stand in the prompt. The others stay open and wait for a later round.
 const CARRIED_MAX: usize = 20;
-const CARRIED_BYTES: usize = 400;
+const CARRIED_BYTES: usize = 16 * 1024;
 
-/// Issue 2414: an extension round's form: `carried-findings` when the last round left Blockers or
-/// Majors, else `unread-head`.
+/// Issue 2414: an extension round's form: `carried-findings` when it asks about earlier rounds'
+/// Blockers or Majors, else `unread-head`.
 const CARRIED_FORM: &str = "carried-findings";
 const UNREAD_FORM: &str = "unread-head";
 
@@ -258,18 +259,165 @@ fn finding_lines(text: &str) -> impl Iterator<Item = &str> {
         .filter(|l| l.starts_with("[Blocker]") || l.starts_with("[Major]"))
 }
 
-/// Issue 2810: what the diff round `answer` left to fix, and how many: its `[Blocker]` and
-/// `[Major]` lines, whole, each text once, or the Blockers and Majors it counts when those are
-/// more, and each finding an extension carried whose verdict is not `answered` (its reader is not
-/// told to count those) that no line of the answer repeats. `None` when nothing is left but the
-/// Blockers it counts, which the state `blockers` holds.
-pub(super) fn left_findings(answer: &Value) -> Option<(i64, Vec<String>)> {
-    let mut left: Vec<String> = Vec::new();
-    for l in finding_lines(answer["text"].as_str().unwrap_or_default()) {
-        if !left.iter().any(|x| x == l) {
-            left.push(l.to_string());
+/// `finding_lines` of `text`, each text once.
+fn own_findings(text: &str) -> Vec<String> {
+    let mut own: Vec<String> = Vec::new();
+    for l in finding_lines(text) {
+        if !own.iter().any(|x| x == l) {
+            own.push(l.to_string());
         }
     }
+    own
+}
+
+/// Issue 2814: a finding of the task no reader has answered, as a passed answer's `open` holds it:
+/// the whole line, the round whose answer last listed it, and the last round whose reader was
+/// asked about it (`None` for never).
+///
+/// The list's life: the record of each passed round writes the whole list as it stands after that
+/// round (`open_after`), in the answer, and nothing changes it afterwards; the newest passed diff
+/// answer's is the task's (`open_now`). A finding leaves it only by a reader's `answered`.
+struct Open {
+    finding: String,
+    round: i64,
+    asked: Option<i64>,
+}
+
+fn open_json(open: &[Open]) -> Value {
+    open.iter()
+        .map(|o| json!({"finding": o.finding, "round": o.round, "asked": o.asked}))
+        .collect()
+}
+
+/// Issue 2814: the open findings the passed answer `answer` records. An answer of an older makiba
+/// has no `open`: then its own finding lines, and each finding its extension carried whose verdict
+/// is not `answered` and that no line of it repeats.
+fn open_of(answer: &Value) -> Vec<Open> {
+    if let Some(open) = answer["open"].as_array() {
+        return open
+            .iter()
+            .filter_map(|o| {
+                Some(Open {
+                    finding: o["finding"].as_str()?.to_string(),
+                    round: o["round"].as_i64()?,
+                    asked: o["asked"].as_i64(),
+                })
+            })
+            .collect();
+    }
+    let round = answer["round"].as_i64().unwrap_or_default();
+    let own = own_findings(answer["text"].as_str().unwrap_or_default());
+    let carried = unanswered(answer, &own);
+    let of = |asked: Option<i64>| {
+        move |finding: String| Open {
+            finding,
+            round,
+            asked,
+        }
+    };
+    own.into_iter()
+        .map(of(None))
+        .chain(carried.into_iter().map(of(Some(round))))
+        .collect()
+}
+
+/// The findings the extension `answer` carried whose verdict is not `answered` and that no line of
+/// `own`, its own findings, repeats.
+fn unanswered(answer: &Value, own: &[String]) -> Vec<String> {
+    answer["extension"]["carried"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["verdict"] != "answered")
+        .filter_map(|c| c["finding"].as_str())
+        .filter(|f| !own.iter().any(|l| l.starts_with(f)))
+        .map(String::from)
+        .collect()
+}
+
+/// Issue 2814: the findings of `task` no reader has answered, with the head of the round that holds
+/// them: those of its newest passed diff answer, which the merge gate judges too. A round that did
+/// not pass changes nothing. `None` when no diff round of the task passed.
+fn open_now(c: &rusqlite::Connection, task: &str) -> rusqlite::Result<Option<(String, Vec<Open>)>> {
+    Ok(newest_diff_review(c, task, true)?.map(|(_, answer)| {
+        let head = answer["head"].as_str().unwrap_or_default().to_string();
+        (head, open_of(&answer))
+    }))
+}
+
+/// Issue 2814: the open findings after the passed round `round` whose uncut answer is `whole`: its
+/// own findings, then each of `before` that its reader did not answer and that is not word for word
+/// one of its own. `asked` is what the reader was asked about: the finding, and whether it answered
+/// it. A finding of its own keeps the `asked` of the earlier entry of the same words.
+fn open_after(round: i64, whole: &str, asked: &[(&str, bool)], before: Vec<Open>) -> Vec<Open> {
+    let asked_now = |f: &str| asked.iter().any(|(a, _)| *a == f).then_some(round);
+    let own = own_findings(whole);
+    let mut open: Vec<Open> = own
+        .iter()
+        .map(|f| Open {
+            finding: f.clone(),
+            round,
+            asked: asked_now(f).or_else(|| {
+                before
+                    .iter()
+                    .find(|b| b.finding == *f)
+                    .and_then(|b| b.asked)
+            }),
+        })
+        .collect();
+    open.extend(
+        before
+            .into_iter()
+            .filter(|b| !own.contains(&b.finding) && !asked.contains(&(b.finding.as_str(), true)))
+            .map(|b| Open {
+                asked: asked_now(&b.finding).or(b.asked),
+                ..b
+            }),
+    );
+    open
+}
+
+/// Issue 2814: what a diff round asks its reader of `open`, named `F1`.. in order: the findings
+/// never asked about first, then those asked longest ago, at most `CARRIED_MAX` in
+/// `CARRIED_BYTES`; one that does not fit is passed over. With it, how many are left out.
+fn to_ask(mut open: Vec<Open>) -> (Carried, usize) {
+    open.sort_by_key(|o| o.asked);
+    let all = open.len();
+    let mut carried: Carried = Vec::new();
+    let mut bytes = 0;
+    for o in open {
+        if carried.len() == CARRIED_MAX {
+            break;
+        }
+        let name = format!("F{}", carried.len() + 1);
+        let len = super::review::asked_line(&name, &o.finding).len();
+        if bytes + len <= CARRIED_BYTES {
+            bytes += len;
+            carried.push((name, o.finding));
+        }
+    }
+    let waiting = all - carried.len();
+    (carried, waiting)
+}
+
+/// Issue 2810: what the passed diff round `answer` left to fix, and how many: its `[Blocker]` and
+/// `[Major]` lines, whole, each text once, or the Blockers and Majors it counts when those are
+/// more, and each earlier round's finding still open after it (`open_of`; its reader is not told to
+/// count those). `None` when nothing is left but the Blockers it counts, which the state `blockers`
+/// holds.
+pub(super) fn left_findings(answer: &Value) -> Option<(i64, Vec<String>)> {
+    let (mut left, carried): (Vec<String>, Vec<String>) = if answer["open"].is_array() {
+        let round = answer["round"].as_i64();
+        let (own, earlier): (Vec<Open>, Vec<Open>) = open_of(answer)
+            .into_iter()
+            .partition(|o| Some(o.round) == round);
+        let lines = |of: Vec<Open>| of.into_iter().map(|o| o.finding).collect();
+        (lines(own), lines(earlier))
+    } else {
+        let own = own_findings(answer["text"].as_str().unwrap_or_default());
+        let carried = unanswered(answer, &own);
+        (own, carried)
+    };
     // Each kind apart: a Major that is listed and not counted does not hide behind a Blocker that
     // is counted and not listed.
     let count = |k: &str| answer["findings"][k].as_i64().unwrap_or(0);
@@ -278,35 +426,10 @@ pub(super) fn left_findings(answer: &Value) -> Option<(i64, Vec<String>)> {
         count(k).max(listed as i64)
     };
     let counted = of("blocker", "[Blocker]").saturating_add(of("major", "[Major]"));
-    let carried: Vec<String> = answer["extension"]["carried"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| c["verdict"] != "answered")
-        .filter_map(|c| c["finding"].as_str())
-        .filter(|f| !left.iter().any(|l| l.starts_with(f)))
-        .map(String::from)
-        .collect();
     let n = counted.saturating_add(carried.len() as i64);
     let more = n > count("blocker");
     left.extend(carried);
     more.then_some((n, left))
-}
-
-/// Issue 2414: the findings of a round's answer `text` (`finding_lines`), each cut to
-/// `CARRIED_BYTES`, at most `CARRIED_MAX`, named `F1`.. in order.
-fn carried_lines(text: &str) -> Carried {
-    finding_lines(text)
-        .take(CARRIED_MAX)
-        .enumerate()
-        .map(|(i, l)| {
-            let mut end = l.len().min(CARRIED_BYTES);
-            while !l.is_char_boundary(end) {
-                end -= 1;
-            }
-            (format!("F{}", i + 1), l[..end].to_string())
-        })
-        .collect()
 }
 
 /// Issue 2414: the reader's verdict on the carried finding `name` in its answer `text`:
@@ -442,27 +565,38 @@ fn short_round(
     )
 }
 
-/// Issue 2414: the task's last counted diff round before an extension: its head, and the
-/// findings it carries (`carried_lines` of its answer). `None` when the task has had no counted
-/// diff round.
-fn last_round(
-    w: &StateWriter,
-    actor: &str,
-    task: &str,
-) -> rusqlite::Result<Option<(String, Carried)>> {
-    Ok(
-        last_answer(w, actor, task, "diff")?.map(|(_, head, answer)| {
-            let text = answer.as_ref().and_then(|a| a["text"].as_str());
-            (head, text.map(carried_lines).unwrap_or_default())
-        }),
-    )
+/// Issue 2814: what a diff round asks its reader about the task's earlier findings.
+struct Asks {
+    /// The findings asked about, by name.
+    carried: Carried,
+    /// How many more are open and wait for a later round.
+    waiting: usize,
+    /// The head the worker's proposed fix starts at: that of the newest passed round, the last one
+    /// that read the change, else of the last counted round. `None` when there is neither.
+    from: Option<String>,
+}
+
+/// Issues 2414, 2814: what the next diff round of `task` asks, read before its start is written.
+fn asks(w: &StateWriter, actor: &str, task: &str) -> rusqlite::Result<Asks> {
+    let (from, open) = match open_now(w.conn(), task)? {
+        Some((head, open)) => (Some(head), open),
+        None => (
+            last_answer(w, actor, task, "diff")?.map(|(_, head, _)| head),
+            Vec::new(),
+        ),
+    };
+    let (carried, waiting) = to_ask(open);
+    Ok(Asks {
+        carried,
+        waiting,
+        from,
+    })
 }
 
 /// Issues 2414, 2418: the task's last counted round of `mode`: its number, its head, and the
 /// passed, counted answer of the worker `actor` that names that round and head, as `Door::review`
 /// records it. The round is the newest counted `codex_round_started` of the mode. A round with no
-/// such answer (stopped, cut, not established) has none, so an older round's findings are never
-/// paired with a newer head. `None` when the task has had no counted round of the mode.
+/// such answer (stopped, cut, not established) has none. `None` when the task has had no counted round of the mode.
 fn last_answer(
     w: &StateWriter,
     actor: &str,
@@ -509,13 +643,13 @@ fn last_answer(
     Ok(Some((round, head, answer)))
 }
 
-/// Issue 2418: a denial's words for the open findings of round `open` (its number and lines):
+/// Issue 2418: a denial's words for the findings open after round `open` (its number and lines):
 /// nothing when none is open.
 fn open_words(open: Option<&(i64, Vec<String>)>) -> String {
     match open {
         Some((n, lines)) if !lines.is_empty() => {
             let mut s = format!(
-                "\nopen findings of round {n} (the person's entry for more rounds holds each line):"
+                "\nopen findings after round {n} (the person's entry for more rounds holds each line):"
             );
             for l in lines {
                 s.push_str("\n- ");
@@ -527,10 +661,10 @@ fn open_words(open: Option<&(i64, Vec<String>)>) -> String {
     }
 }
 
-/// Issue 2418: the open findings of the task's last counted round of `mode`, which a denial
-/// carries to the person's entry: its number, and the `[Blocker]` and `[Major]` lines of its
-/// answer (`carried_lines`), then each finding an extension round carried whose verdict is not
-/// `answered`; each text once. `None` when the task has had no counted round of the mode.
+/// Issue 2418: the open findings of `mode`, which a denial carries to the person's entry, each
+/// whole, with the number of the task's last counted round of the mode: for `diff` every finding of
+/// the task no reader has answered (`open_now`, Issue 2814), for `design` that round's own (a
+/// design round asks about none). `None` when the task has had no counted round of the mode.
 fn open_findings(
     w: &StateWriter,
     actor: &str,
@@ -540,23 +674,13 @@ fn open_findings(
     let Some((round, _, answer)) = last_answer(w, actor, task, mode)? else {
         return Ok(None);
     };
-    let Some(answer) = answer else {
-        return Ok(Some((round, Vec::new())));
+    let open = if mode == "diff" {
+        open_now(w.conn(), task)?.map(|(_, open)| open)
+    } else {
+        answer.as_ref().map(open_of)
     };
-    let mut open: Vec<String> = Vec::new();
-    let written = carried_lines(answer["text"].as_str().unwrap_or_default());
-    let carried = answer["extension"]["carried"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| c["verdict"] != "answered")
-        .filter_map(|c| c["finding"].as_str().map(String::from));
-    for line in written.into_iter().map(|(_, l)| l).chain(carried) {
-        if !open.contains(&line) {
-            open.push(line);
-        }
-    }
-    Ok(Some((round, open)))
+    let lines = open.into_iter().flatten().map(|o| o.finding).collect();
+    Ok(Some((round, lines)))
 }
 
 /// Issue 2417: the answer to a design call past the last round that `design_approval::fix_unread`
@@ -987,6 +1111,12 @@ pub(super) fn review_state(
         }
         r["reviewed_head"] = l["head"].clone();
     }
+    // Issue 2814: the task's findings no reader has answered, whatever the newest round's state.
+    if let Some((_, open)) = open_now(w.conn(), task).map_err(internal)?
+        && !open.is_empty()
+    {
+        r["open"] = open_json(&open);
+    }
     // Issue 2417: each design fix of the task with its newest verdict (`none` when no passed,
     // counted diff round gave one).
     if let Some((fixes, _)) = design_fix_record(w.conn(), task).map_err(internal)? {
@@ -1051,7 +1181,23 @@ pub(super) fn review_line(r: &Value) -> String {
             r["reason"].as_str().unwrap_or("no reason")
         ),
     };
-    format!("{line}{fixes}")
+    // Issue 2814: each finding no reader has answered, on a line of its own.
+    let open: Vec<&str> = r["open"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o["finding"].as_str())
+        .collect();
+    let open = if open.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; {} finding(s) no reader has answered:\n- {}",
+            open.len(),
+            open.join("\n- ").replace('\0', "\\0")
+        )
+    };
+    format!("{line}{fixes}{open}")
 }
 
 /// What a worker's review needs of its run.
@@ -1378,7 +1524,7 @@ impl Door {
             }
         }
         // Admission: count and record the round, or refuse it, in one short transaction.
-        let (round, allowed, extra, started, extension, short, carry) = {
+        let (round, allowed, extra, started, asks, extension, short, carry) = {
             let w = self.writer();
             if let Err(e) = begin_as(&w, "door review") {
                 return Err(internal(e));
@@ -1498,22 +1644,11 @@ impl Door {
             } else {
                 None
             };
-            // Issue 2414: a diff round that runs past the allowance (on a head no round has read)
-            // is an extension makibad grants by itself: its last round, read before this round's
-            // start is written, gives its form.
-            let extend = short.is_none() && !over && !design && allowed.is_some_and(|a| used >= a);
-            let extension = if extend {
-                match last_round(&w, actor, &task) {
-                    Ok(last) => {
-                        let (from, carried) =
-                            last.map_or((None, Vec::new()), |(h, c)| (Some(h), c));
-                        let form = if carried.is_empty() {
-                            UNREAD_FORM
-                        } else {
-                            CARRIED_FORM
-                        };
-                        Some((form, carried, from))
-                    }
+            // Issue 2814: a diff round asks its reader about the task's findings no reader has
+            // answered; a short round, which runs only when there is none, asks nothing.
+            let asks = if !over && !design && short.is_none() {
+                match asks(&w, actor, &task) {
+                    Ok(a) => Some(a),
                     Err(e) => {
                         let _ = w.rollback();
                         return Err(internal(e));
@@ -1522,8 +1657,20 @@ impl Door {
             } else {
                 None
             };
-            // Issue 2418: a denial carries the open findings of the last counted round of its
-            // kind, which the person's entry for more rounds then holds.
+            // Issue 2414: a diff round that runs past the allowance (on a head no round has read)
+            // is an extension makibad grants by itself; what it asks gives its form.
+            let extension = asks
+                .as_ref()
+                .filter(|_| allowed.is_some_and(|a| used >= a))
+                .map(|a| {
+                    if a.carried.is_empty() {
+                        UNREAD_FORM
+                    } else {
+                        CARRIED_FORM
+                    }
+                });
+            // Issue 2418: a denial carries the open findings of its kind, which the person's entry
+            // for more rounds then holds.
             let open = if over {
                 match open_findings(&w, actor, &task, mode) {
                     Ok(o) => o,
@@ -1590,8 +1737,8 @@ impl Door {
                 Ok(Value::Null)
             };
             // Issue 2414: the extension's record, with its round's start.
-            let extended = match (&written, &extension) {
-                (Ok(_), Some((form, carried, from))) => write_event(
+            let extended = match (&written, extension.zip(asks.as_ref())) {
+                (Ok(_), Some((form, Asks { carried, from, .. }))) => write_event(
                     &w,
                     "review_round_extended",
                     actor,
@@ -1635,7 +1782,16 @@ impl Door {
                 return Err(internal("the round could not be recorded; nothing was run"));
             }
             r?;
-            (used + 1, allowed, extra, started, extension, short, carry)
+            (
+                used + 1,
+                allowed,
+                extra,
+                started,
+                asks,
+                extension,
+                short,
+                carry,
+            )
         };
         // Issue 2431: a short round reads the words-or-comments diff alone, in its set form.
         if let Some((last, from, paths)) = &short {
@@ -1647,18 +1803,29 @@ impl Door {
         if let Some((fixes, files)) = &carry {
             super::review::design_fixes(&snap, fixes, files);
         }
-        // Issue 2414: an extension that carries the last round's findings tells its reader them,
-        // and where the worker's proposed fix lives, in the snapshot already written at the head
-        // the admission recorded.
-        if let Some((CARRIED_FORM, carried, Some(from))) = &extension {
-            super::review::extend(&snap, &places, &task, &run.workplace, carried, from);
-        }
+        // Issues 2414, 2814: a round that asks about earlier findings tells its reader them, and
+        // where the worker's proposed fix lives, in the snapshot already written at the head the
+        // admission recorded.
+        let asked: &[(String, String)] = asks.as_ref().map_or(&[], |a| &a.carried);
+        let words = asks.as_ref().filter(|a| !a.carried.is_empty()).map(|a| {
+            super::review::extend(
+                &snap,
+                &places,
+                &task,
+                &run.workplace,
+                &a.carried,
+                a.from.as_deref().unwrap_or_default(),
+                a.waiting,
+                extension.is_some(),
+            )
+        });
         let a = super::review::run(
             &plan,
             &places,
             &snap,
             design,
             note.filter(|_| !design),
+            words.as_deref(),
             &self.review_waits,
         );
         // Issue 2214: a round whose reader was still unavailable after its retries is answered
@@ -1740,16 +1907,46 @@ impl Door {
         if a.cut {
             answer["cut"] = json!(true);
         }
-        // Issue 2414: an extension's form, and the reader's verdict on each finding it carried.
-        if let Some((form, carried, _)) = &extension {
-            let carried: Vec<Value> = carried
-                .iter()
-                .map(|(name, finding)| {
-                    json!({"name": name, "finding": finding,
-                           "verdict": fix_verdict(&a.text, name)})
-                })
-                .collect();
+        // Issues 2414, 2814: the reader's verdict on each earlier finding it was asked about, read
+        // from its final message alone, with an extension's form.
+        let verdicts: Vec<&str> = asked
+            .iter()
+            .map(|(name, _)| fix_verdict(&a.last, name))
+            .collect();
+        let carried: Vec<Value> = asked
+            .iter()
+            .zip(&verdicts)
+            .map(|((name, finding), verdict)| {
+                json!({"name": name, "finding": finding, "verdict": verdict})
+            })
+            .collect();
+        if let Some(form) = extension {
             answer["extension"] = json!({"form": form, "carried": carried});
+        } else if !carried.is_empty() {
+            answer["asked"] = json!(carried);
+        }
+        // Issue 2814: what is open after a passed round, from what is open now, in the record's own
+        // transaction. A design round asks about none, so it holds its own findings alone.
+        if a.established {
+            let before = if design {
+                Ok(None)
+            } else {
+                open_now(w.conn(), &task)
+            };
+            let before = match before {
+                Ok(b) => b.map(|(_, open)| open).unwrap_or_default(),
+                Err(e) => {
+                    let _ = w.rollback();
+                    let _ = write_ends(&w);
+                    return Err(internal(e));
+                }
+            };
+            let asked: Vec<(&str, bool)> = asked
+                .iter()
+                .zip(&verdicts)
+                .map(|((_, finding), verdict)| (finding.as_str(), *verdict == "answered"))
+                .collect();
+            answer["open"] = open_json(&open_after(round, &a.whole, &asked, before));
         }
         // Issue 2431: a short round's form and the paths makibad found hold only words or comments.
         if let Some((_, _, paths)) = &short {
