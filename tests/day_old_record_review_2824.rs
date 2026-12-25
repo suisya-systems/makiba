@@ -4,7 +4,7 @@
 use makiba::daemon::run_repo;
 use makiba::daemon::tracked_files::TrackedFiles;
 use makiba::db::writer::{RunUpsert, StateWriter};
-use makiba::hooks::tracked_files::{blob_id, certified, stops, write_stop};
+use makiba::hooks::tracked_files::{Placing, blob_id, certified, placed, stops, write_stop};
 use serde_json::{Value, json};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -149,6 +149,14 @@ impl Run {
         }
     }
 
+    /// Whether the bytes `text` have a certificate that names no source.
+    fn sourceless(&self, text: &str) -> bool {
+        let raw = blob_id(text.as_bytes());
+        certified(&self.dir)
+            .iter()
+            .any(|c| c.raw == raw && c.source.is_none())
+    }
+
     /// makibad's pass over the ledger, with the run in it.
     fn pass(&self) -> StateWriter {
         let w = StateWriter::open(&self.state.join("state.db")).unwrap();
@@ -237,6 +245,117 @@ fn a_generator_does_not_vouch_for_a_hard_link_to_the_file_of_an_open_edit() {
         "the generator vouched"
     );
     assert!(code == 2 && !new.exists(), "{code} {err}");
+}
+
+/// The same when the Edit ends first, so that it waits in the batch for the generator's end.
+#[test]
+fn a_generator_does_not_vouch_for_a_hard_link_to_the_file_of_a_posted_edit() {
+    let r = Run::new();
+    let old = r.tree.join("a.txt");
+    let new = r.tree.join("new.txt");
+    let edit = json!({"file_path": old, "old_string": "one", "new_string": "two"});
+    r.pre("Edit", &edit, "toolu_edit");
+    let generate = json!({"command": GENERATOR});
+    r.pre("Bash", &generate, "toolu_generator");
+    std::fs::hard_link(&old, &new).unwrap();
+    std::fs::write(&old, "two\n").unwrap();
+    std::fs::write(r.tree.join("generated.txt"), "generated\n").unwrap();
+    let (code, err) = r.post("Edit", &edit, "toolu_edit");
+    assert_eq!(code, 0, "{err}");
+    let (code, err) = r.post("Bash", &generate, "toolu_generator");
+    assert!(!r.sourceless("two\n"), "the generator vouched");
+    assert!(code == 2 && !new.exists(), "{code} {err}");
+    assert!(r.sourceless("generated\n"), "{err}");
+}
+
+/// The file an open Edit is on is the one its name leads to now: once a.txt is a hard link to
+/// b.txt, what the Edit writes is no later Write's of b.txt.
+#[test]
+fn a_write_does_not_vouch_for_an_open_edit_whose_path_became_its_file() {
+    let r = Run::new();
+    let (a, b) = (r.tree.join("a.txt"), r.tree.join("b.txt"));
+    // A second tracked file of the same bytes, so that the link changes nothing the check judges.
+    let same = json!({"file_path": b, "content": "one\n"});
+    r.pre("Write", &same, "toolu_b");
+    std::fs::write(&b, "one\n").unwrap();
+    let (code, err) = r.post("Write", &same, "toolu_b");
+    assert_eq!(code, 0, "{err}");
+    let edit = json!({"file_path": a, "old_string": "one", "new_string": "two"});
+    r.pre("Edit", &edit, "toolu_edit");
+    r.age(MINUTES);
+    r.next();
+    let link = json!({"command": "ln -f b.txt a.txt"});
+    r.pre("Bash", &link, "toolu_link");
+    std::fs::remove_file(&a).unwrap();
+    std::fs::hard_link(&b, &a).unwrap();
+    let (code, err) = r.post("Bash", &link, "toolu_link");
+    assert_eq!(code, 0, "{err}");
+    let write = json!({"file_path": b, "content": "mine\n"});
+    r.pre("Write", &write, "toolu_write");
+    std::fs::write(&a, "two\n").unwrap();
+    let (code, err) = r.post("Write", &write, "toolu_write");
+    assert!(!r.sourceless("two\n"), "the Write vouched");
+    assert!(code == 2 && err.contains("Edit of a.txt"), "{code} {err}");
+}
+
+/// A run with an Edit of a.txt whose end was not seen and whose record cannot be read.
+fn with_an_unreadable_record() -> Run {
+    let r = Run::new();
+    let a = r.tree.join("a.txt");
+    let edit = json!({"file_path": a, "old_string": "one", "new_string": "two"});
+    r.pre("Edit", &edit, "toolu_edit");
+    r.age(MINUTES);
+    r.next();
+    let record = r.dir.join("inflight/toolu_edit.json");
+    std::fs::rename(&record, r.dir.join("aside.json")).unwrap();
+    std::fs::create_dir(&record).unwrap();
+    r
+}
+
+/// While a record cannot be read, its call may be on any file: a Write vouches only for its own
+/// bytes, which count all the same, so that no file is held.
+#[test]
+fn a_write_beside_a_record_that_cannot_be_read_vouches_for_its_own_bytes_alone() {
+    let r = with_an_unreadable_record();
+    let a = r.tree.join("a.txt");
+    let write = json!({"file_path": a, "content": "mine\n"});
+    r.pre("Write", &write, "toolu_write");
+    std::fs::write(&a, "two\n").unwrap();
+    let (code, err) = r.post("Write", &write, "toolu_write");
+    assert!(!r.sourceless("two\n"), "the Write vouched");
+    assert!(code == 2 && err.contains("cannot be read"), "{code} {err}");
+    r.pre("Write", &write, "toolu_again");
+    std::fs::write(&a, "mine\n").unwrap();
+    let (code, err) = r.post("Write", &write, "toolu_again");
+    assert_eq!(code, 0, "{err}");
+    assert!(r.sourceless("mine\n"));
+}
+
+/// A generator vouches for nothing then.
+#[test]
+fn a_generator_beside_a_record_that_cannot_be_read_vouches_for_nothing() {
+    let r = with_an_unreadable_record();
+    let generate = json!({"command": GENERATOR});
+    r.pre("Bash", &generate, "toolu_generator");
+    let new = r.tree.join("new.txt");
+    std::fs::write(&new, "whose\n").unwrap();
+    let (code, err) = r.post("Bash", &generate, "toolu_generator");
+    assert!(!r.sourceless("whose\n"), "the generator vouched");
+    assert!(code == 2 && !new.exists(), "{code} {err}");
+}
+
+/// Nor is anything placed.
+#[test]
+fn nothing_is_placed_beside_a_record_that_cannot_be_read() {
+    let r = with_an_unreadable_record();
+    let placing = Placing {
+        rel: "a.txt",
+        bytes: b"placed\n",
+        exec: false,
+        from: json!({}),
+    };
+    let done = placed(&r.dir, &placing, || Ok(()));
+    assert!(done.is_err_and(|why| why.contains("cannot be read")));
 }
 
 /// An id that is no file name is kept under a name that no other id has as it came.

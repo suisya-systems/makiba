@@ -1337,6 +1337,11 @@ impl Rec {
                 .as_array()
                 .is_some_and(|a| a.iter().any(|x| touches.iter().any(|t| x == t)))
     }
+    /// Issue 2824: `on_file`, or the file the call's path leads to now is one of `touches`: it may
+    /// have been put there after the call began.
+    fn on_file_now(&self, p: &Places, touches: &[String]) -> bool {
+        self.on_file(touches) || inode_of(p, self.s("file")).is_some_and(|i| touches.contains(&i))
+    }
     /// Whether the call began more than `ms` before `now`.
     fn older(&self, now: u64, ms: u64) -> bool {
         now.saturating_sub(self.v["at_ms"].as_u64().unwrap_or(0)) > ms
@@ -1392,6 +1397,13 @@ fn next_seq(dir: &Path) -> u64 {
         + 1
 }
 
+/// The inode the path `rel` of the worktree leads to, as `touches` names it (no relative path
+/// starts with `/`).
+fn inode_of(p: &Places, rel: &str) -> Option<String> {
+    let m = std::fs::metadata(p.tree.join(rel)).ok()?;
+    Some(format!("/inode/{}/{}", m.dev(), m.ino()))
+}
+
 /// The records of `sub` that can be read, in their order.
 fn read_recs(dir: &Path, sub: &str) -> Vec<Rec> {
     let files = std::fs::read_dir(dir.join(sub)).into_iter().flatten();
@@ -1409,6 +1421,15 @@ fn read_every_rec(dir: &Path, sub: &str) -> Result<Vec<Rec>, String> {
         files.and_then(|files| files.map(rec_of).collect());
     let recs = recs.map_err(|e| format!("a record of {sub} cannot be read: {e}"))?;
     Ok(in_order(recs.into_iter().flatten().collect()))
+}
+
+/// Issue 2824: the records of `sub` that can be read, and whether those are all: the call of one
+/// that cannot be read may be on any file, so nothing is certified on its absence.
+fn read_known(dir: &Path, sub: &str) -> (Vec<Rec>, bool) {
+    match read_every_rec(dir, sub) {
+        Ok(recs) => (recs, true),
+        Err(_) => (read_recs(dir, sub), false),
+    }
 }
 
 /// The record in the file `f`; `None` for one that holds none, which says nothing of a call.
@@ -1855,12 +1876,15 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
     if is_file {
         v["input"] = json!(input_id(p, payload));
     }
-    let mut inflight = read_recs(&p.dir, INFLIGHT);
+    let (mut inflight, all) = read_known(&p.dir, INFLIGHT);
     if tool == apply_patch::TOOL {
         // Issue 2824: no input gives a patch's bytes, so an open call would keep every patch
         // without a certificate until the run's next terminal. A day bounds that (Issue 2823).
         inflight.retain(|r| !r.older(now, DAY_MS));
-        let recs = patch_recs(p, payload, call, &name, &v, &inflight)?;
+        let mut recs = patch_recs(p, payload, call, &name, &v, &inflight)?;
+        for r in recs.iter_mut().filter(|_| !all) {
+            r.v["beside"] = json!(true);
+        }
         return register(p, &name, recs);
     }
     if tool == "Bash" {
@@ -1920,18 +1944,17 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
         v["what"] = json!(first_line(&payload["tool_input"]));
         if let Some(rel) = &rel {
             let mut touches = vec![rel.clone()];
-            if let Ok(m) = std::fs::metadata(p.tree.join(rel)) {
-                touches.push(format!("/inode/{}/{}", m.dev(), m.ino()));
-            }
-            v["beside"] = json!(note_beside(p, &touches, &inflight)?);
+            touches.extend(inode_of(p, rel));
+            v["beside"] = json!(note_beside(p, &touches, &inflight)? || !all);
             // Issue 2824: the calls whose end was not seen that keep bytes other than this call's
             // own from being certified, for `open_words`. Not one of this call's id, whose record
             // `register` replaces (Issue 2811).
             let open: Vec<String> = inflight
                 .iter()
                 .filter(|r| r.b("stale") && r.call() != name)
-                .filter(|r| r.tool() == "Bash" || r.is_file_tool() && r.on_file(&touches))
+                .filter(|r| r.tool() == "Bash" || r.is_file_tool() && r.on_file_now(p, &touches))
                 .map(Rec::shown)
+                .chain((!all).then(|| "a call whose record cannot be read".to_string()))
                 .collect();
             v["open"] = json!(open);
             v["touches"] = json!(touches);
@@ -1960,7 +1983,7 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
 fn note_beside(p: &Places, touches: &[String], inflight: &[Rec]) -> Result<bool, String> {
     let others: BTreeSet<&str> = inflight
         .iter()
-        .filter(|r| r.is_file_tool() && r.on_file(touches))
+        .filter(|r| r.is_file_tool() && r.on_file_now(p, touches))
         .map(Rec::call)
         .collect();
     for r in inflight.iter().filter(|r| others.contains(r.call())) {
@@ -2078,7 +2101,10 @@ fn patch_recs(
         // Two calls on one file at once: neither could tell its bytes, or what it started from,
         // from the other's. A stale one, whose end was never seen, gives its claims up instead.
         for r in inflight.iter().filter(|r| {
-            r.is_file_tool() && r.call() != name && r.on_file(&touches) && !refused(&p.dir, r)
+            r.is_file_tool()
+                && r.call() != name
+                && r.on_file_now(p, &touches)
+                && !refused(&p.dir, r)
         }) {
             if !r.b("stale") {
                 return Err(Fail::Refuse(refusal(
@@ -2238,8 +2264,10 @@ pub fn placed(
         ));
     }
     let now = now_ms();
-    let running: Vec<Rec> = read_recs(dir, INFLIGHT)
-        .into_iter()
+    // Issue 2824: one that cannot be read may be of a call that runs, on this file.
+    let in_flight = read_every_rec(dir, INFLIGHT)?;
+    let running: Vec<&Rec> = in_flight
+        .iter()
         .filter(|r| !refused(dir, r) && !r.b("ended") && !r.older(now, DAY_MS))
         .collect();
     if !running.is_empty() {
@@ -2253,12 +2281,12 @@ pub fn placed(
     // Issue 2824: a call passed over that is on the file may still write it, from what it read
     // before: the approved bytes go before its own (`note_after`, `judge_batch`). Marked first, so
     // that no interruption leaves placed bytes it may replace; taken back when nothing is placed.
-    let over: Vec<Rec> = read_recs(dir, INFLIGHT)
-        .into_iter()
+    let over: Vec<&Rec> = in_flight
+        .iter()
         .filter(|r| r.is_file_tool() && r.on_file(&[p.rel.to_string()]))
         .collect();
     let marked = over.iter().try_for_each(|r| {
-        let mut r = r.clone();
+        let mut r = Rec::clone(r);
         r.v["placed_over"] = json!(true);
         r.v["stale"] = json!(true);
         write_rec(dir, INFLIGHT, &r)
@@ -2887,10 +2915,12 @@ fn undone_words(calls: &[String]) -> String {
 /// restores what no rule accepts, and replaces E. `undone` gets the words that name the file-tool
 /// calls on the paths put back.
 fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
-    let done = read_recs(&p.dir, DONE);
-    let stale: Vec<Rec> = read_recs(&p.dir, INFLIGHT)
-        .into_iter()
+    let (done, all_done) = read_known(&p.dir, DONE);
+    let (in_flight, all_in_flight) = read_known(&p.dir, INFLIGHT);
+    let stale: Vec<Rec> = in_flight
+        .iter()
         .filter(|r| r.b("stale") && !r.b("judged") && !refused(&p.dir, r))
+        .cloned()
         .collect();
     let batch: Vec<&Rec> = done.iter().chain(stale.iter()).collect();
     // The last file-tool call of the batch per path, by when its post-hook ran. Issue 2824: not one
@@ -2926,8 +2956,8 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     let git_recs_flat: Vec<&Rec> = git_recs.iter().map(|r| **r).collect();
     // Every Bash call that may still run counts beside a git step too: an unposted record an
     // earlier batch already judged stale, unless a hook refused the call.
-    let running: Vec<Rec> = read_recs(&p.dir, INFLIGHT)
-        .into_iter()
+    let running: Vec<&Rec> = in_flight
+        .iter()
         .filter(|r| r.tool() == "Bash" && !refused(&p.dir, r))
         .filter(|r| !batch.iter().any(|b| b.name == r.name))
         .collect();
@@ -2935,7 +2965,7 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         .iter()
         .filter(|r| r.tool() == "Bash")
         .copied()
-        .chain(running.iter())
+        .chain(running)
         .collect();
     let mut head_tree: Option<BTreeMap<String, (String, String)>> = None;
     let mut forbidden: Vec<(String, Target)> = Vec::new();
@@ -3011,27 +3041,23 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     let now = now_ms();
     let vouches =
         |r: &&Rec| r.b("generator") && (r.posted_order().is_some() || !r.older(now, DAY_MS));
-    let by_generator = bash_recs.iter().any(vouches)
+    let by_generator = all_done
+        && all_in_flight
+        && bash_recs.iter().any(vouches)
         && bash_recs
             .iter()
             .all(|r| r.b("generator") || r.b("git_only"));
-    // Issue 2824: nor is it the generator's when a file tool's call whose end was not seen is on
-    // it, by whatever name: the bytes may be that call's.
-    let open_files: Vec<Rec> = read_recs(&p.dir, INFLIGHT)
-        .into_iter()
-        .filter(|r| r.is_file_tool() && !refused(&p.dir, r))
+    // Issue 2824: nor is it the generator's when a file tool's call of the batch, or one whose end
+    // was not seen, is on it, by whatever name: the bytes may be that call's.
+    let file_recs: Vec<&Rec> = done
+        .iter()
+        .chain(in_flight.iter().filter(|r| !refused(&p.dir, r)))
+        .filter(|r| r.is_file_tool())
         .collect();
-    let inode = |rel: &str| {
-        let m = std::fs::metadata(p.tree.join(rel)).ok()?;
-        Some(format!("/inode/{}/{}", m.dev(), m.ino()))
-    };
-    let open_on = |rel: &str| {
+    let by_file_tool = |rel: &str| {
         let mut touches = vec![rel.to_string()];
-        touches.extend(inode(rel));
-        // What the call's own name leads to now, too: the file may be newer than the call.
-        open_files.iter().any(|r| {
-            r.on_file(&touches) || inode(r.s("file")).is_some_and(|i| touches.contains(&i))
-        })
+        touches.extend(inode_of(p, rel));
+        file_recs.iter().any(|r| r.on_file_now(p, &touches))
     };
     // A path under a folder git listed whole at E as untracked (a nested repository) was there,
     // unseen, before the batch: what a generator shows of it is not what it wrote.
@@ -3076,7 +3102,7 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             && matches!(cf.kind, Kind::File | Kind::Exec)
             && !c.index.contains_key(&rel)
             && !under_opaque(&rel)
-            && !open_on(&rel)
+            && !by_file_tool(&rel)
         {
             kept_new.push(rel.clone());
             generated.push(rel);
@@ -3122,7 +3148,6 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     // Issue 2794: every file-tool call on those paths that the batch holds or that is still in
     // flight, which an earlier batch may have judged before it wrote. One marked refused is named
     // too: the mark may be an earlier call's of that id, and one name too many costs a look.
-    let in_flight = read_recs(&p.dir, INFLIGHT);
     let named: Vec<String> = done
         .iter()
         .chain(in_flight.iter())
