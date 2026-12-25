@@ -197,6 +197,13 @@ fn day_entry(day: Value, rows: &[&Value], prices: &Value, w: &Words) -> Value {
         })
         .collect();
     let mut v = day_sums(&split, prices, w);
+    // A day's costs are added from its parts' rounded ones, so they add up to the last digit.
+    for key in ["cost", "cost_priced"] {
+        if !v[key].is_null() {
+            let sum: f64 = parts.iter().filter_map(|p| p[key].as_f64()).sum();
+            v[key] = json!((sum * 1e6).round() / 1e6);
+        }
+    }
     v["day"] = day;
     v["parts"] = Value::Array(parts);
     v
@@ -220,8 +227,13 @@ fn next_day(day: &str) -> Option<String> {
     Some(format!("{y:04}-{m:02}-{d:02}"))
 }
 
+/// The longest stretch of quiet days that is filled. A longer one comes of a call's time that is
+/// far off, and would make an entry for each day of centuries.
+const QUIET_DAYS_MAX: usize = 3660;
+
 /// `usage.days`: an entry for each day of the status read's `days` (in their order, the unknown
-/// day last), and one with no calls for each day between two that have some.
+/// day last), and one with no calls for each day between two that have some, unless more than
+/// `QUIET_DAYS_MAX` lie between them.
 fn days(all: &[&Value], prices: &Value, w: &Words) -> Vec<Value> {
     let mut names: Vec<&Value> = all.iter().map(|d| &d["day"]).collect();
     names.dedup();
@@ -229,10 +241,16 @@ fn days(all: &[&Value], prices: &Value, w: &Words) -> Vec<Value> {
     let mut before: Option<&str> = None;
     for day in names {
         if let (Some(before), Some(to)) = (before, day.as_str()) {
-            let mut quiet = next_day(before);
-            while let Some(d) = quiet.filter(|d| d.as_str() < to) {
-                quiet = next_day(&d);
-                days.push(day_entry(json!(d), &[], prices, w));
+            let quiet: Vec<String> = std::iter::successors(next_day(before), |d| next_day(d))
+                .take_while(|d| d.as_str() < to)
+                .take(QUIET_DAYS_MAX + 1)
+                .collect();
+            if quiet.len() <= QUIET_DAYS_MAX {
+                days.extend(
+                    quiet
+                        .into_iter()
+                        .map(|d| day_entry(json!(d), &[], prices, w)),
+                );
             }
         }
         before = day.as_str();
@@ -417,6 +435,26 @@ mod tests {
     fn task(id: &str) -> Value {
         json!({"task_id": id, "by_role": [{"role": "worker", "model": "m", "input": 1,
                "output": 0, "cache_write": 0, "cache_read": 0, "calls": 1, "unknown": []}]})
+    }
+
+    #[test]
+    fn days_too_far_apart_are_not_filled_between() {
+        let (a, b) = (json!({"day": "2026-01-01"}), json!({"day": "9999-12-31"}));
+        let d = days(&[&a, &b], &Value::Null, &Words::new("en"));
+        assert_eq!(d.len(), 2);
+    }
+
+    #[test]
+    fn the_parts_of_a_day_add_up_to_it_whatever_is_rounded() {
+        let row = |role: &str| json!({"role": role, "model": "m", "input": 1, "calls": 1});
+        let day = json!({"day": "2026-01-01", "by_role": [row("worker"), row("reviewer")]});
+        let prices = json!({"m": {"input": 0.4}});
+        let d = day_entry(day["day"].clone(), &[&day], &prices, &Words::new("en"));
+        for key in ["cost", "cost_priced"] {
+            let parts = d["parts"].as_array().unwrap();
+            let sum: f64 = parts.iter().filter_map(|p| p[key].as_f64()).sum();
+            assert_eq!(d[key].as_f64(), Some(sum), "{key}: {d}");
+        }
     }
 
     #[test]
