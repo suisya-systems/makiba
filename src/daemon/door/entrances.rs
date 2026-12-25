@@ -54,6 +54,8 @@ pub struct Running {
     pub endpoint: Option<Published>,
     /// The started door's entries to reopen (Issue 629), for the tick.
     pub reopens: Reopens,
+    /// The rounds the started door runs (Issue 2829), for makibad's own door.
+    pub rounds: super::Rounds,
 }
 
 impl Drop for Running {
@@ -128,6 +130,7 @@ pub fn start(cfg: &Config, db: &Path, base: Arc<dyn Base>, hub: Hub) -> Result<R
         addr,
         endpoint: test.as_ref().map(transport::Listener::published),
         reopens: door.reopens(),
+        rounds: door.rounds(),
     };
     let d = Arc::clone(&door);
     if let Some(unix) = unix {

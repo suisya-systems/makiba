@@ -245,8 +245,8 @@ Paths are from `model`; `[]` stands for each entry of a list.
 | `usage.tasks[].rounds` | the task's review rounds in the order they started, design and diff; empty where it has had none. In a period (`usage.period`), a task is listed only with a call in it, and its entry holds the rounds that started in the period or count a call of it (Issue 2788) |
 | `usage.tasks[].rounds[].mode` | `design` or `diff` |
 | `usage.tasks[].rounds[].round` | the round's number among the task's rounds of its mode; a round that was not counted leaves its number to the next one |
-| `usage.tasks[].rounds[].verdict` | `passed`, `not-established` or `unavailable`, as recorded at the round's end; null for a round under way, one a stop of makibad cut off, and one older than the record |
-| `usage.tasks[].rounds[].running` | true while the round is under way: its readers' sum is not yet known |
+| `usage.tasks[].rounds[].verdict` | `passed`, `not-established` or `unavailable`, as recorded at the round's end; null for a round under way, one a stop of makibad cut off, and one older than the record. A round whose answer could not be recorded is `not-established`, or null when its end could not be recorded either (Issue 2829) |
+| `usage.tasks[].rounds[].running` | true while the round is under way: its readers' sum is not yet known. A round whose end could not be recorded reads as under way until the task's next round, a restart of makibad or the task's close |
 | `usage.tasks[].rounds[].reviews` | the sum of the round's readers; null, never zero, for a round under way and where no call of its readers is recorded |
 | `usage.tasks[].rounds[].worker` | the worker's sum from the start of the round before (from the task's start for the first) to this round's start, so calls made while the round before ran are in it; null where no call is recorded |
 | `usage.tasks[].since_last_round` | the worker's sum since the last round started (all of it where the task has had none), or null. Where the task has rounds, a call whose time cannot be read is in neither this nor a round's `worker`, only in `roles.worker` |

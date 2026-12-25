@@ -5,6 +5,7 @@ warning.review_blockers	review of {head}: passed by {reader} but with {n} blocke
 warning.review_left	review of {head}: passed by {reader} but it left {n} finding(s) to fix (review {review}): {findings}
 warning.review_left_unlisted	review of {head}: passed by {reader} but it left {n} finding(s) to fix (review {review}), which its answer does not list
 warning.review_not_established	review of {head}: not established ({reason})
+warning.review_lost	review of {head}: diff round {round} of {of} (start {start}) was not recorded; a later diff round must pass
 warning.tests_edited	tests that were there before the test commit and are edited (after it and not declared, or in the test commit itself): {files}
 warning.helpers_changed	test helpers changed after the test commit, which no rule can tell a fix from a weakening: {files}
 warning.merged_tests	declared tests that head holds as git's clean merge of the test commit and the base: {files}

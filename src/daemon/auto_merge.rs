@@ -1487,11 +1487,12 @@ fn waits_for(
         // Heads, not record order: a passed review of this head ends the reason for good.
         let mut reviewed = false;
         for f in runs {
+            // Issue 2829: unless a later round ended and its answer was lost.
             reviewed |= door::newest_diff_review(c, &f.task, true)?.is_some_and(|(_, r)| {
                 r["head"]
                     .as_str()
                     .is_some_and(|h| h.eq_ignore_ascii_case(head))
-            });
+            }) && door::lost_ended_round(c, &f.task)?.is_none();
         }
         if !reviewed {
             out.push(json!({"what": "review", "state": state}));
@@ -2050,7 +2051,56 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{StateWriter, Value, json, record, write_event};
+    use super::{StateWriter, Value, json, record, waits_for, write_event};
+
+    /// Issue 2829: a head a passed round read waits for no review while a later round may still
+    /// run, and does once that round ended with no answer.
+    #[test]
+    fn a_head_waits_for_a_review_only_once_the_later_round_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        let put = |kind: &str, payload: Value| {
+            write_event(&w, kind, "makibad", None, &payload).unwrap();
+            w.conn().last_insert_rowid()
+        };
+        let start = |round: i64| {
+            put(
+                "codex_round_started",
+                json!({"task": "t", "mode": "diff", "round": round, "head": "h",
+                       "ended_recorded": true}),
+            )
+        };
+        let answer = json!({"result": {"kind": "diff", "verdict": "passed", "head": "h",
+                                       "round": 1, "started": start(1)}});
+        w.conn()
+            .execute(
+                "INSERT INTO commands (actor, verb, status, result_json)
+                 VALUES (?1, 'review', 'done', ?2)",
+                [crate::spec::worker_agent_id("t"), answer.to_string()],
+            )
+            .unwrap();
+        put(
+            "acceptance_gate",
+            json!({"repo": "o/r", "pr": 7, "head": "h", "review": {"state": "stale"}}),
+        );
+        let run = crate::daemon::prwatch::Followed {
+            task: "t".into(),
+            repo: "o/r".into(),
+            pr: 7,
+            gen_reg: 1,
+            gen_close: 0,
+            closed: false,
+            act: false,
+        };
+        let waits = || waits_for(w.conn(), &[], &[&run], ("o/r", 7, "h"), false).unwrap();
+        let later = start(2);
+        assert_eq!(waits(), Vec::<Value>::new());
+        put(
+            "codex_round_ended",
+            json!({"task": "t", "mode": "diff", "started": later, "cause": "unrecorded"}),
+        );
+        assert_eq!(waits(), [json!({"what": "review", "state": "stale"})]);
+    }
 
     /// The commands named by a `merge_auto_requested`, in the order they were recorded, those of
     /// `answers` left out.
