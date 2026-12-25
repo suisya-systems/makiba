@@ -4643,15 +4643,17 @@ impl Door {
                 false,
                 None,
             ),
-            Found::Ran(mut v, docs, mut rv) => {
-                // Issue 2848: a review that ended while the gate ran refuses the head below
-                // (`ask_again`); what is left is then what the ledger holds now.
-                if now.review != rows.review && rv["state"] != json!("not-required") {
-                    rv["left"] = left_of_rows(&now.review)["left"].take();
-                }
+            Found::Ran(mut v, docs, rv) => {
                 // What changed while the gate ran: a new CI result, or a first pin of another test.
                 if let Some(why) = changed_while_gate_ran(rows, &now, &v) {
                     ask_again(&mut v, why);
+                }
+                // Issue 2848: a review that ended meanwhile refuses the head (`ask_again`), and the
+                // state judged from the older rows stands no longer: the review counts as not read.
+                // The reason names the newest record, so that a pass is bound to it.
+                let reviews_changed = now.review != rows.review;
+                if reviews_changed {
+                    v.reason = format!("{}; {}", v.reason, newest_review_line(&now.review));
                 }
                 // Issue 2331: a change of makiba's lists alone is the person's entry under
                 // acceptance; under human nothing changes, so the kind is dropped there.
@@ -4696,7 +4698,7 @@ impl Door {
                 } else {
                     v.reason.clone()
                 };
-                review = Some(rv);
+                review = (!reviews_changed).then_some(rv);
                 (v.result.clone(), reason, allow, Some(v))
             }
         };

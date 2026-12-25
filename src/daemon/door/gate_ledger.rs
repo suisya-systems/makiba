@@ -357,6 +357,19 @@ pub(super) fn left_of_rows(rows: &ReviewRows) -> Value {
     json!({"left": left_behind(rows.read.as_ref())})
 }
 
+/// Issue 2848: the newest diff review `rows` hold, by its own record, for a refusal whose review
+/// ended while the gate ran.
+pub(super) fn newest_review_line(rows: &ReviewRows) -> String {
+    match &rows.row {
+        Some((id, l)) => format!(
+            "the newest diff review now is of {}: {} (review {id})",
+            short_of(&l["head"]),
+            l["verdict"].as_str().unwrap_or("no verdict")
+        ),
+        None => "no diff review is recorded now".to_string(),
+    }
+}
+
 /// Issue 2810: the review state the gate will read for `head` of `task`'s pull request, for a
 /// notice: `gate_review` on the task's rows now, against the fetched `base` in `clone`, and
 /// `lists_only` true for a change of makiba's lists alone, which the person decides (Issue 2331).

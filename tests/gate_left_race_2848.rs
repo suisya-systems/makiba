@@ -23,6 +23,9 @@ const T1: &str = "2026-11-05T01:00:00Z";
 const ACTIONS: i64 = 15368;
 
 const MAJOR: &str = "[Major] a:1 - a finding - a fix";
+const BLOCKER: &str = "[Blocker] a:1 - it is wrong - a fix";
+/// What a refusal the person may pass says of the step after it.
+const FOLLOWS: &str = "the head waits for their approval of its merge entry";
 /// A change of tests alone, which needs no test commit: only its review can refuse it.
 const TEST: &str = "tests/test_a.py";
 const CHANGED: &str = "the PR's task or its reviews changed while the gate ran; ask again";
@@ -115,9 +118,10 @@ fn append(db: &Path, kind: &str, payload: &Value) -> i64 {
         .unwrap()
 }
 
-/// A passed diff round of `head` that found `lines`, with its start and its end; the number of
-/// its answer.
-fn record(db: &Path, base: &str, head: &str, lines: &[&str]) -> i64 {
+/// A diff round of `head` with its start and its end, passed when it has `lines`, the findings it
+/// left, and not established without; the number of its answer.
+fn record(db: &Path, base: &str, head: &str, lines: Option<&[&str]>) -> i64 {
+    let verdict = lines.map_or("not-established", |_| "passed");
     let start = append(
         db,
         "codex_round_started",
@@ -128,12 +132,19 @@ fn record(db: &Path, base: &str, head: &str, lines: &[&str]) -> i64 {
         db,
         "codex_round_ended",
         &json!({"task": "p", "mode": "diff", "round": 1, "head": head, "started": start,
-                "verdict": "passed", "counted": true}),
+                "verdict": verdict, "counted": true}),
     );
-    let answer = json!({"result": {
-        "verdict": "passed", "kind": "diff", "reader": "codex", "round": 1, "allowed": 3,
-        "head": head, "started": start, "text": lines.join("\n"),
-        "findings": {"blocker": 0, "major": lines.len(), "minor": 0}}});
+    let mut answer = json!({"result": {
+        "verdict": verdict, "kind": "diff", "reader": "codex", "round": 1, "allowed": 3,
+        "head": head, "started": start}});
+    if let Some(lines) = lines {
+        let count = |k: &str| lines.iter().filter(|l| l.starts_with(k)).count();
+        answer["result"]["text"] = json!(lines.join("\n"));
+        answer["result"]["findings"] =
+            json!({"blocker": count("[Blocker]"), "major": count("[Major]"), "minor": 0});
+    } else {
+        answer["result"]["reason"] = json!("the reader stopped");
+    }
     let c = Connection::open(db).unwrap();
     c.execute(
         "INSERT INTO commands (actor, verb, status, result_json) VALUES (?1, 'review', 'done', ?2)",
@@ -152,13 +163,15 @@ fn helper_mode_records_an_answer() {
     };
     let hook: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     let text = |k: &str| hook[k].as_str().unwrap().to_string();
-    let lines: Vec<&str> = hook["lines"]
+    let lines: Option<Vec<&str>> = hook["lines"]
         .as_array()
-        .unwrap()
-        .iter()
-        .map(|l| l.as_str().unwrap())
-        .collect();
-    record(Path::new(&text("db")), &text("base"), &text("head"), &lines);
+        .map(|a| a.iter().map(|l| l.as_str().unwrap()).collect());
+    record(
+        Path::new(&text("db")),
+        &text("base"),
+        &text("head"),
+        lines.as_deref(),
+    );
 }
 
 /// One project under `acceptance`: pull request 7 of task `p`, a task of a range approved under
@@ -171,6 +184,7 @@ struct Case {
     db: PathBuf,
     door: Arc<Door>,
     secretary: String,
+    person: String,
     base: String,
     head: String,
 }
@@ -216,6 +230,7 @@ impl Case {
             )
             .unwrap();
         let secretary = issue_key(&w, Role::Secretary, "secretary", None, None).unwrap();
+        let person = issue_key(&w, Role::Person, "person", None, None).unwrap();
         let door = Arc::new(Door::new(w, Arc::new(Stub::new()), "claude_code".into()));
         let mut c = Case {
             _tmp: tmp,
@@ -225,6 +240,7 @@ impl Case {
             db,
             door,
             secretary,
+            person,
             base: String::new(),
             head: String::new(),
         };
@@ -293,11 +309,12 @@ impl Case {
 
     /// A passed round of the head that found `lines`; its answer's number.
     fn round(&self, lines: &[&str]) -> i64 {
-        record(&self.db, &self.base, &self.head, lines)
+        record(&self.db, &self.base, &self.head, Some(lines))
     }
 
-    /// A passed round of the head that found `lines` ends while the gate runs next.
-    fn ends_during(&self, lines: &[&str]) {
+    /// A round of the head ends while the gate runs next: passed with the findings `lines`, or
+    /// not established without.
+    fn ends_during(&self, lines: Option<&[&str]>) {
         let hook = json!({"db": self.db, "base": self.base, "head": self.head, "lines": lines});
         std::fs::write(self.gh.join("hook"), hook.to_string()).unwrap();
     }
@@ -316,31 +333,77 @@ impl Case {
     fn count(&self, sql: &str) -> i64 {
         self.conn().query_row(sql, [], |r| r.get(0)).unwrap()
     }
+
+    /// The person passes the newest stop of the gate.
+    fn pass(&self) {
+        let (id, context): (i64, String) = self
+            .conn()
+            .query_row(
+                "SELECT id, context_json FROM pending WHERE status = 'escalated'
+                   AND json_extract(context_json, '$.stop_line') = 'gate'
+                 ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let context: Value = serde_json::from_str(&context).unwrap();
+        let args = json!({"id": id, "shown": context["pass"]["case_sum"]});
+        let v = self
+            .door
+            .handle(Some(&self.person), "pass", args, None, false)
+            .unwrap_or_else(|e| panic!("pass: {e:?}"));
+        assert_eq!(v["status"], json!("passed"), "{v}");
+    }
 }
 
+/// Whatever the round before left, a finding of the round that ends meanwhile is named, and a
+/// pass of the refusal is said to lead to the merge entry; the round before is named no more.
 #[test]
 fn a_finding_of_a_round_that_ends_while_the_gate_runs_is_named() {
-    let c = Case::new("glr-found");
-    c.round(&[]);
-    c.ends_during(&[MAJOR]);
-    let reason = c.refused();
-    assert!(reason.contains(CHANGED), "{reason}");
-    let id = c.count("SELECT max(id) FROM commands WHERE verb = 'review'");
-    let line = format!(
-        "review of {}: passed by codex but it left 1 finding(s) to fix (review {id}): {MAJOR}",
-        &c.head[..12]
-    );
-    assert!(reason.contains(&line), "{reason}");
+    for (name, before) in [("glr-found", vec![]), ("glr-other", vec![BLOCKER])] {
+        let c = Case::new(name);
+        c.round(&before);
+        c.ends_during(Some(&[MAJOR]));
+        let reason = c.refused();
+        assert!(reason.contains(CHANGED), "{reason}");
+        let id = c.count("SELECT max(id) FROM commands WHERE verb = 'review'");
+        let line = format!(
+            "review of {}: passed by codex but it left 1 finding(s) to fix (review {id}): {MAJOR}",
+            &c.head[..12]
+        );
+        assert!(reason.contains(&line), "{reason}");
+        assert!(reason.contains(FOLLOWS), "{reason}");
+        assert!(!reason.contains("findings {"), "{reason}");
+    }
 }
 
 #[test]
 fn a_finding_a_round_clears_while_the_gate_runs_is_not_named() {
-    let c = Case::new("glr-cleared");
-    c.round(&[MAJOR]);
-    c.ends_during(&[]);
-    let reason = c.refused();
-    assert!(reason.contains(CHANGED), "{reason}");
-    assert!(!reason.contains("to fix"), "{reason}");
+    for (name, before) in [("glr-major", MAJOR), ("glr-blocker", BLOCKER)] {
+        let c = Case::new(name);
+        c.round(&[before]);
+        c.ends_during(Some(&[]));
+        let reason = c.refused();
+        assert!(reason.contains(CHANGED), "{reason}");
+        for old in ["to fix", "findings {", FOLLOWS] {
+            assert!(!reason.contains(old), "{reason}");
+        }
+    }
+}
+
+/// The person's pass of such a refusal is of the record it named: not of a later one, whose round
+/// ended while the gate ran again.
+#[test]
+fn a_pass_of_one_changed_review_lets_no_other_one_through() {
+    let c = Case::new("glr-pass");
+    c.round(&[]);
+    c.ends_during(Some(&[]));
+    let first = c.refused();
+    c.pass();
+    c.ends_during(None);
+    let second = c.refused();
+    assert!(second.contains(CHANGED), "{second}");
+    assert_ne!(first, second);
 }
 
 /// No round has started at the new head: makibad asks the worker for one, not the person, and the
