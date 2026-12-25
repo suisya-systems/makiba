@@ -918,9 +918,10 @@ fn read_head(p: &Places) -> Result<Option<String>, String> {
 
 /// Issue 2846: what the index and the local branches hold, a line for each thing, so that anything
 /// brought into git is a line that was not there: HEAD's commit and branch, each local branch with
-/// its commit, each index entry, and each entry staged against HEAD. The last tells a staged empty
-/// file from one only marked with `git add -N`, which the index lists alike. A line is git's own
-/// bytes, escaped, so that two names never give one line. `None` when git cannot tell.
+/// its commit, and each index entry twice, as the index lists it and as staged content. Only the
+/// second tells a staged empty file from one marked with `git add -N`, which has no line there. A
+/// line is git's own bytes, escaped, so that two names never give one line. `None` when git cannot
+/// tell.
 fn read_in_git(p: &Places) -> Option<BTreeSet<String>> {
     let mut lines = BTreeSet::new();
     let mut add = |what: &str, bytes: &[u8]| {
@@ -945,6 +946,11 @@ fn read_in_git(p: &Places) -> Option<BTreeSet<String>> {
     for rec in index.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         add("entry", rec);
     }
+    // Against the empty tree and not HEAD, where an entry equal to HEAD's would have no line.
+    let nothing = match git(p, &["hash-object", "-t", "tree", "--stdin"], None, false).ok()? {
+        (0, out) => String::from_utf8(out).ok()?,
+        _ => return None,
+    };
     let staged = [
         "diff-index",
         "--cached",
@@ -953,13 +959,12 @@ fn read_in_git(p: &Places) -> Option<BTreeSet<String>> {
         "--no-abbrev",
         "--no-renames",
         "-z",
-        "HEAD",
+        nothing.trim(),
     ];
     let staged = git_ok(p, &staged).ok()?;
     let fields: Vec<&[u8]> = staged.split(|b| *b == 0).collect();
-    // Two fields an entry: `:<old mode> <new mode> <old id> <new id> <status>`, and the path. One
-    // that only left the index is no line.
-    for f in fields.chunks_exact(2).filter(|f| !f[0].ends_with(b" D")) {
+    // Two fields an entry: `:<old mode> <new mode> <old id> <new id> <status>`, and the path.
+    for f in fields.chunks_exact(2) {
         add("staged", &[f[0], b"\t", f[1]].concat());
     }
     Some(lines)
@@ -3343,12 +3348,11 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     let mut generated: Vec<String> = Vec::new();
     let mut untold: Vec<String> = Vec::new();
     for (rel, ignored_folder) in new_paths(e, &c, &last) {
-        let held = c.index.contains_key(&rel)
-            || (ignored_folder.is_some() && head_blobs(p, &c, &mut head_tree)?.contains_key(&rel));
         // A nested repository is one entry, ending in `/`.
-        let by_loss = !held
+        let by_loss = ignored_folder.as_ref().is_some_and(|f| lost.contains(f))
             && !rel.ends_with('/')
-            && ignored_folder.as_ref().is_some_and(|f| lost.contains(f));
+            && !c.index.contains_key(&rel)
+            && !head_blobs(p, &c, &mut head_tree)?.contains_key(&rel);
         if c.odd.contains(&rel) {
             if !by_loss {
                 untold.push(rel);

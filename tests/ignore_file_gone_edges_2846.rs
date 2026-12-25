@@ -246,6 +246,21 @@ fn a_marked_file_staged_empty_in_the_call_still_stops() {
     r.stops_over_b(out, "marked, then staged empty");
 }
 
+/// The same of an empty file HEAD holds: staged again, it does not differ from HEAD.
+#[test]
+fn an_empty_file_of_head_marked_and_staged_in_the_call_still_stops() {
+    let r = Run::bare("marked-head");
+    r.put("empty", "");
+    git(&r.tree, &["add", "-A"]);
+    r.commit();
+    git(&r.tree, &["rm", "-q", "--cached", "empty"]);
+    git(&r.tree, &["add", "-N", "empty"]);
+    r.write(".gitignore", "/build/\n");
+    r.put("build/b.o", "b\n");
+    let out = r.bash("git add empty && rm -f .gitignore");
+    r.stops_over_b(out, "marked, then staged as HEAD holds it");
+}
+
 /// Two index names that are not UTF-8 are shown alike, and are not one.
 #[test]
 fn a_name_staged_beside_one_shown_alike_still_stops() {
