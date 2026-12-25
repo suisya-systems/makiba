@@ -391,6 +391,33 @@ fn cut_prs(clauses: &mut [Value], u: &Value, left: &HashSet<&str>, w: &Words) {
         .map(|(at, p)| (key(p), at))
         .collect();
     let at = |p: &Value| landed.get(&key(p)).copied().unwrap_or(0);
+    // A pull request that several tasks of one clause landed is listed once (`clauses`), under
+    // the first of them: where that one is left out, under one that is not.
+    let shared = |p: &Value| {
+        let task = id_of(p);
+        let clause = u["task_clauses"][task].as_u64();
+        (
+            clause,
+            clause.and(u["task_projects"][task].as_str().map(str::to_string)),
+            p["repo"].as_str().unwrap_or("").to_string(),
+            p["pr"].as_i64().unwrap_or(0),
+        )
+    };
+    let mut kept: HashMap<_, &Value> = HashMap::new();
+    for p in list_of(&u["landed"]) {
+        if !left.contains(id_of(p)) {
+            kept.entry(shared(p)).or_insert(p);
+        }
+    }
+    for c in clauses.iter_mut() {
+        for p in c["prs"].as_array_mut().into_iter().flatten() {
+            if left.contains(id_of(p))
+                && let Some(q) = kept.get(&shared(p))
+            {
+                *p = (*q).clone();
+            }
+        }
+    }
     let mut newest: Vec<(usize, &Value)> = clauses
         .iter()
         .flat_map(|c| list_of(&c["prs"]))
@@ -587,6 +614,21 @@ mod tests {
         assert_eq!(c[0]["project"], json!("loom"));
         assert_eq!(c[1]["project"], json!("weft"));
         assert_eq!(c[0]["input"], json!(1));
+    }
+
+    #[test]
+    fn a_shared_pull_request_is_listed_under_a_task_of_the_clause_that_is_kept() {
+        let pr = |t: &str| json!({"task_id": t, "repo": "o/loom", "pr": 5});
+        let u = json!({"prices": null, "tasks": [task("a"), task("b"), task("c")],
+            "task_clauses": {"a": 1, "b": 1, "c": 2},
+            "task_projects": {"a": "loom", "b": "loom", "c": "loom"},
+            "landed": [pr("a"), pr("b"), pr("c")]});
+        let w = Words::new("en");
+        let mut c = clauses(&u, &w);
+        cut_prs(&mut c, &u, &HashSet::from(["a"]), &w);
+        assert_eq!(c[0]["prs"], json!([pr("b")]), "{c:?}");
+        assert_eq!(c[0]["prs_total"], json!(1));
+        assert_eq!(c[0]["prs_left_out"], json!(0));
     }
 
     #[test]
