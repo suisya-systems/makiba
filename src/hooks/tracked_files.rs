@@ -1392,6 +1392,24 @@ fn next_seq(dir: &Path) -> u64 {
         + 1
 }
 
+/// Issue 2824: the error of a folder or a record of `inflight/` that cannot be read, which
+/// `read_recs` passes over. One that is read and holds no record says nothing of a call, now or
+/// later.
+fn all_readable(dir: &Path) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("a record of {INFLIGHT} cannot be read: {e}");
+    let files = match std::fs::read_dir(dir.join(INFLIGHT)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        files => files.map_err(failed)?,
+    };
+    for f in files {
+        let f = f.map_err(failed)?.path();
+        if f.extension().is_some_and(|x| x == "json") {
+            std::fs::read(&f).map_err(failed)?;
+        }
+    }
+    Ok(())
+}
+
 fn read_recs(dir: &Path, sub: &str) -> Vec<Rec> {
     let mut out: Vec<Rec> = std::fs::read_dir(dir.join(sub))
         .into_iter()
@@ -1427,7 +1445,8 @@ fn remove_rec(dir: &Path, sub: &str, name: &str) {
     let _ = std::fs::remove_file(dir.join(sub).join(format!("{name}.json")));
 }
 
-/// A file name for the call `id`.
+/// A file name for the call `id`: the id itself, or a name that no id is kept under as it came
+/// (Issue 2824: the `.`).
 fn rec_name(id: &str) -> String {
     let ok = !id.is_empty()
         && id.len() <= 128
@@ -1437,7 +1456,7 @@ fn rec_name(id: &str) -> String {
     if ok {
         id.to_string()
     } else {
-        format!("x{}", &blob_id(id.as_bytes())[..32])
+        format!("x.{}", &blob_id(id.as_bytes())[..32])
     }
 }
 
@@ -2316,8 +2335,10 @@ pub fn calls_ended(dir: &Path, ended: &BTreeSet<(String, u64)>) -> Result<(), St
 
 /// Issue 2824: the person's no takes the state away while the calls in flight go on. Each record
 /// is left as `held`: it still says that its call may write, so that a later call certifies only
-/// its own bytes, and it grants its own call nothing. The caller holds `lock(dir)`.
+/// its own bytes, and it grants its own call nothing. An error while a record cannot be read: left
+/// unmarked, it would go with the old state. The caller holds `lock(dir)`.
 pub fn hold_over(dir: &Path) -> Result<(), String> {
+    all_readable(dir)?;
     for mut r in read_recs(dir, INFLIGHT) {
         if r.b("ended") || refused(dir, &r) {
             remove_rec(dir, INFLIGHT, &r.name);
@@ -2997,6 +3018,16 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         && bash_recs
             .iter()
             .all(|r| r.b("generator") || r.b("git_only"));
+    // Issue 2824: nor is it the generator's when a file tool's call whose end was not seen is on
+    // it: the bytes may be that call's.
+    let open_files: Vec<Rec> = read_recs(&p.dir, INFLIGHT)
+        .into_iter()
+        .filter(|r| r.is_file_tool() && !refused(&p.dir, r))
+        .collect();
+    let open_on = |rel: &String| {
+        let rel = std::slice::from_ref(rel);
+        open_files.iter().any(|r| r.on_file(rel))
+    };
     // A path under a folder git listed whole at E as untracked (a nested repository) was there,
     // unseen, before the batch: what a generator shows of it is not what it wrote.
     let under_opaque = |rel: &str| {
@@ -3040,6 +3071,7 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             && matches!(cf.kind, Kind::File | Kind::Exec)
             && !c.index.contains_key(&rel)
             && !under_opaque(&rel)
+            && !open_on(&rel)
         {
             kept_new.push(rel.clone());
             generated.push(rel);
