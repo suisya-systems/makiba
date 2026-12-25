@@ -6,14 +6,17 @@
 //! and `N.claim`. A record counts only while its file is locked, so the kernel takes it back however
 //! the program ends.
 //!
-//! - A writer locks the claim, which keeps other writers out, writes the whole record while its file
-//!   is not locked, and publishes it by the lock. One that is stopped before that shows nothing, nor
-//!   does it bring back what a killed one left there.
-//! - The reader asks for the lock first and reads after it.
+//! - A writer locks the claim, which keeps other writers out. Each record it writes is a new file,
+//!   `N.new`: locked, written whole, then renamed to `N`, and never written again. A writer that is
+//!   stopped before the rename shows nothing, nor does it bring back what a killed one left there.
+//! - The reader asks for the lock and then reads the same file, so what it reads is what the holder
+//!   of that lock wrote, whatever is renamed over it meanwhile.
+//! - A record is published only while [`SPARE`] more files can be opened, so that the program still
+//!   has those it needs to take its place and to start the command.
 //! - Neither waits for a lock or follows a link, and neither says anything: the folder is one the
 //!   worker may write, and no build is to be held up for the screen.
 
-use rustix::fs::{self, Mode, OFlags};
+use rustix::fs::{self, AtFlags, Mode, OFlags};
 use std::fs::{File, TryLockError};
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
@@ -26,6 +29,8 @@ const RUN_GIT: &str = "MAKIBA_RUN_GIT";
 const FOLDER: &str = "makiba-turn";
 /// How many commands of one run are shown at once.
 const SLOTS: usize = 16;
+/// How many files the turn program may open beside its record: more than it does.
+const SPARE: usize = 16;
 /// The length of every record.
 const BYTES: usize = 40;
 /// The year 2100, in milliseconds since 1970.
@@ -113,7 +118,8 @@ pub struct Shown {
 
 /// A published record and the lock that keeps other writers out of it.
 struct Slot {
-    record: File,
+    n: usize,
+    _record: File,
     _claim: File,
 }
 
@@ -132,27 +138,44 @@ impl Slot {
         let how = OFlags::RDWR | OFlags::CREATE;
         let claim = open(folder, &format!("{n}.claim"), how)?;
         claim.try_lock()?;
-        let record = open(folder, &n.to_string(), how)?;
-        // Nobody else is to have it locked while it is written. A shared lock tells: with it the
-        // record still counts as stale.
-        record.try_lock_shared()?;
-        record.unlock()?;
-        let slot = Slot {
-            record,
+        // Only a record nobody has locked is replaced; what else is there under its name stays.
+        match open(folder, &n.to_string(), OFlags::RDONLY) {
+            Ok(old) => old.try_lock_shared()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(Slot {
+            n,
+            _record: put(folder, n, state)?,
             _claim: claim,
-        };
-        slot.write(state)?;
-        slot.record.set_len(BYTES as u64)?;
-        slot.record.try_lock()?;
-        Ok(slot)
+        })
     }
 
-    fn write(&self, state: &State) -> io::Result<()> {
-        match self.record.write_at(state.text().as_bytes(), 0)? {
-            BYTES => Ok(()),
-            _ => Err(io::Error::from(io::ErrorKind::WriteZero)),
-        }
+    /// Publish `state` in the place of the present record, which goes after it, or when it fails.
+    fn replaced(self, git: &Path, state: &State) -> io::Result<Slot> {
+        let _record = put(&folder(git)?, self.n, state)?;
+        Ok(Slot { _record, ..self })
     }
+}
+
+/// Publish `state` as the record `n`, for one that has its claim; the file, which keeps the lock.
+fn put(folder: &OwnedFd, n: usize, state: &State) -> io::Result<File> {
+    let new = format!("{n}.new");
+    match fs::unlinkat(folder, &new, AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let how = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL;
+    let record = open(folder, &new, how)?;
+    record.try_lock()?;
+    if record.write_at(state.text().as_bytes(), 0)? != BYTES {
+        return Err(io::Error::from(io::ErrorKind::WriteZero));
+    }
+    // Closed at once, which leaves the lock: it goes with the last descriptor of the file.
+    let spare: io::Result<Vec<File>> = (0..SPARE).map(|_| record.try_clone()).collect();
+    drop(spare?);
+    fs::renameat(folder, &new, folder, n.to_string())?;
+    Ok(record)
 }
 
 impl Shown {
@@ -196,11 +219,10 @@ impl Shown {
         let Some(git) = &self.git else {
             return;
         };
-        match &self.slot {
-            Some(slot) if slot.write(state).is_ok() => {}
-            Some(_) => self.slot = None,
-            None => self.slot = Slot::take(git, state).ok().flatten(),
-        }
+        self.slot = match self.slot.take() {
+            Some(slot) => slot.replaced(git, state).ok(),
+            None => Slot::take(git, state).ok().flatten(),
+        };
     }
 }
 
@@ -209,7 +231,8 @@ impl Shown {
 pub fn read(git: &Path) -> Option<State> {
     let folder = folder(git).ok()?;
     (0..SLOTS)
-        .filter_map(|n| living(&folder, n))
+        // Once more where it did not live: it may have been replaced after it was opened.
+        .filter_map(|n| living(&folder, n).or_else(|| living(&folder, n)))
         .min_by_key(|s| (s.kind == Kind::Waiting, s.since))
 }
 
@@ -222,4 +245,54 @@ fn living(folder: &OwnedFd, n: usize) -> Option<State> {
     let mut text = Vec::new();
     record.take(BYTES as u64 + 1).read_to_end(&mut text).ok()?;
     State::parse(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(git: &Path) -> Shown {
+        Shown {
+            git: Some(git.to_path_buf()),
+            slot: None,
+        }
+    }
+
+    /// The record in slot 0 as a reader has it that opened it and saw its lock, and reads it later.
+    fn opened(git: &Path) -> File {
+        let record = open(&folder(git).unwrap(), "0", OFlags::RDONLY).unwrap();
+        let asked = record.try_lock_shared();
+        assert!(matches!(asked, Err(TryLockError::WouldBlock)), "{asked:?}");
+        record
+    }
+
+    fn text(mut record: File) -> String {
+        let mut text = String::new();
+        record.read_to_string(&mut text).unwrap();
+        text
+    }
+
+    #[test]
+    fn a_reader_between_the_lock_and_the_text_gets_no_word_of_the_slots_next_writer() {
+        let git = tempfile::tempdir().unwrap();
+        let mut first = shown(git.path());
+        first.waiting(1000, 2);
+        let record = opened(git.path());
+        first.end();
+        let mut next = shown(git.path());
+        next.holding(3);
+        assert!(text(record).starts_with("waiting 1000 2 "));
+        assert_eq!(read(git.path()).unwrap().places, 3);
+    }
+
+    #[test]
+    fn a_reader_between_the_lock_and_the_text_gets_the_wait_whole_when_the_turn_comes() {
+        let git = tempfile::tempdir().unwrap();
+        let mut one = shown(git.path());
+        one.waiting(1000, 2);
+        let record = opened(git.path());
+        one.holding(3);
+        assert!(text(record).starts_with("waiting 1000 2 "));
+        assert_eq!(read(git.path()).unwrap().kind, Kind::Holding);
+    }
 }
