@@ -299,6 +299,16 @@ fn samples() -> Vec<(&'static str, &'static str, &'static str, Value)> {
             json!({"accepts_limit": {"task": "t", "finding": "a finding",
                                      "head": "0123456789abcdef0123456789abcdef01234567"}}),
         ),
+        // Issue 1835: one that accepts every finding a review of that head left open.
+        (
+            "landed_limit_findings",
+            "question",
+            q,
+            json!({"accepts_limit": {"task": "t", "finding": "a finding",
+                                     "head": "0123456789abcdef0123456789abcdef01234567",
+                                     "findings": ["[Blocker] a.rs:1 - broken - fix it"],
+                                     "review": 1}}),
+        ),
         // Issue 2176: a step for the person's own shell, written by `pending shell_step`.
         (
             "shell_step",
