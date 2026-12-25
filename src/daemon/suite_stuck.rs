@@ -83,8 +83,6 @@ struct Owed {
     since: f64,
     /// Every path that kept grants back when this was seen, raised or not yet.
     left: Vec<String>,
-    /// Whether one of them was raised by then, so that its clear tells of the end.
-    told: bool,
 }
 
 pub struct SuiteStuck {
@@ -143,11 +141,23 @@ impl SuiteStuck {
                 .chain(failing.iter().map(|(p, _, _)| p))
                 .cloned()
                 .collect();
-            let told = open.iter().any(|p| left.contains(p));
+            // While something in the way is not raised yet, no clear is written: were that to go
+            // before it is raised, nothing would tell that the grant is given again. The ledger
+            // holds what waits as raised, so a restart does not lose it.
+            let waits = failing.iter().any(|(p, _, _)| {
+                !open.contains(p)
+                    && self
+                        .since
+                        .get(p)
+                        .is_none_or(|s| now.duration_since(s.0) < self.wait)
+            });
             for path in over {
+                if waits && open.contains(&path) {
+                    continue;
+                }
                 let since = self.since.remove(&path);
                 if open.remove(&path) {
-                    self.owe(What::Cleared, path, since, &left, told);
+                    self.owe(What::Cleared, path, since, &left);
                 }
             }
             for (path, why, is_folder) in failing {
@@ -157,7 +167,7 @@ impl SuiteStuck {
                     .or_insert_with(|| (now, epoch()));
                 if now.duration_since(since.0) >= self.wait && open.insert(path.clone()) {
                     let what = What::Raised(why.to_string(), is_folder);
-                    self.owe(what, path, Some(since), &left, true);
+                    self.owe(what, path, Some(since), &left);
                 }
             }
         }
@@ -172,7 +182,6 @@ impl SuiteStuck {
         path: String,
         since: Option<(Instant, f64)>,
         left: &BTreeSet<String>,
-        told: bool,
     ) {
         match &what {
             What::Raised(why, _) => eprintln!("makibad: anomaly {RULE}: {path}: {why}"),
@@ -185,7 +194,6 @@ impl SuiteStuck {
             at,
             since: since.map_or(at, |s| s.1),
             left: left.iter().cloned().collect(),
-            told,
         });
     }
 
@@ -291,17 +299,9 @@ fn write(w: &StateWriter, o: &Owed) -> Result<()> {
             "Anomaly {RULE}, over: {path} is no longer in the way, seen at {at}. The full-suite \
              grant is given again; nobody has to do anything else."
         ),
-        What::Cleared if o.told => format!(
+        What::Cleared => format!(
             "Anomaly {RULE}, over for {path}, seen at {at}. Still stuck: {left}. No run is given \
              the full-suite grant until that is over too."
-        ),
-        // Nothing left is raised yet, and what ends before it is raised has no clear: this says
-        // what no further notice means.
-        What::Cleared => format!(
-            "Anomaly {RULE}, over for {path}, seen at {at}. Just found in the way: {left}. No run \
-             is given the full-suite grant while that is there. Where it stays, a notice of its \
-             own comes within a minute; with no such notice it was gone by itself, the grant is \
-             given again, and nobody has to do anything."
         ),
     };
     super::door::notice_untasked(w, AGENT_SECRETARY, &body)?;
@@ -448,6 +448,7 @@ mod tests {
         s.pass(&w, &known(&[a, b]), at(10)).unwrap();
         // The raised ones go while a new one, not raised yet, is in the way.
         s.pass(&w, &known(&[c]), at(11)).unwrap();
+        assert_eq!(notices(&w).len(), 2, "a clear before the new one is raised");
         s.pass(&w, &known(&[c]), at(21)).unwrap();
         s.pass(&w, &known(&[]), at(22)).unwrap();
         let n = notices(&w);
@@ -456,8 +457,8 @@ mod tests {
             assert!(raised.contains("Stuck now: /s/a, /s/b."), "{raised}");
         }
         for over in &n[2..4] {
-            assert!(over.contains("Just found in the way: /s/c."), "{over}");
-            assert!(over.contains("with no such notice"), "{over}");
+            assert!(over.contains("Still stuck: /s/c."), "{over}");
+            assert!(!over.contains("given again"), "{over}");
         }
         assert!(n[4].contains("Stuck now: /s/c."), "{}", n[4]);
         assert!(n[5].contains("given again"), "{}", n[5]);
@@ -470,6 +471,31 @@ mod tests {
         assert_eq!(n.len(), 9, "{n:?}");
         assert!(n[8].contains("Still stuck: /s/b."), "{}", n[8]);
         assert!(!n[8].contains("given again"), "{}", n[8]);
+    }
+
+    /// A raised one goes while a new one is in the way, which goes before it is raised: the end is
+    /// told once nothing is in the way, over a restart and repairs that could not look too.
+    #[test]
+    fn the_end_is_told_when_the_last_in_the_way_was_never_raised() {
+        let (_tmp, w) = ledger();
+        let start = Instant::now();
+        let at = |n: u64| start + Duration::from_secs(n);
+        let (a, c) = (Path::new("/s/a"), Path::new("/s/c"));
+        let mut s = SuiteStuck::new(WAIT);
+        s.pass(&w, &known(&[a]), at(0)).unwrap();
+        s.pass(&w, &known(&[a]), at(10)).unwrap();
+        s.pass(&w, &known(&[c]), at(11)).unwrap();
+        let mut s = SuiteStuck::new(WAIT);
+        s.pass(&w, &known(&[c]), at(15)).unwrap();
+        for n in 16..90 {
+            s.pass(&w, &Mended::Unknown("locked".into()), at(n))
+                .unwrap();
+        }
+        assert_eq!(events(&w), [RAISED], "over while one is in the way");
+        s.pass(&w, &known(&[]), at(90)).unwrap();
+        assert_eq!(events(&w), [RAISED, CLEARED]);
+        let n = notices(&w);
+        assert!(n[1].contains("given again"), "{}", n[1]);
     }
 
     fn prepare(state: &Path) -> Prepare {
@@ -545,6 +571,73 @@ mod tests {
             let text = std::fs::read_to_string(other.join(file)).unwrap();
             assert_eq!(text, "kept", "{file}");
         }
+    }
+
+    /// One of the two folders is swapped for a link once the repair has listed the markers: what
+    /// it removes and writes stays in the folder it listed, and the other folder keeps its files.
+    #[cfg(debug_assertions)] // `crash::hold` does nothing in a release build.
+    #[test]
+    fn a_folder_swapped_during_a_repair_leads_it_nowhere_else() {
+        swapped(|dir| dir.to_path_buf());
+        swapped(|dir| dir.parent().unwrap().to_path_buf());
+    }
+
+    #[cfg(debug_assertions)]
+    fn swapped(swap: fn(&Path) -> std::path::PathBuf) {
+        let (tmp, w) = ledger();
+        let state = std::fs::canonicalize(tmp.path()).unwrap();
+        holder(&w, "h");
+        drop(w);
+        let dir = suite::marker_dir(&state);
+        let swap = swap(&dir);
+        let below = dir.strip_prefix(&swap).unwrap().to_path_buf();
+        let (aside, target) = (state.join("aside"), state.join("other"));
+        for (folder, text) in [(&dir, "1\n"), (&target.join(&below), "kept")] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("stray"), text).unwrap();
+        }
+        std::fs::write(target.join(&below).join("h"), "kept").unwrap();
+        std::fs::write(state.join("makibad.hold-at"), "suite_markers_listed").unwrap();
+
+        let repair = std::thread::spawn({
+            let state = state.clone();
+            move || {
+                super::super::crash::arm(&state);
+                let w = StateWriter::open(&state.join("state.db")).unwrap();
+                let first = prepare(&state).mend_suite_markers(&w).result();
+                let second = prepare(&state).mend_suite_markers(&w);
+                (
+                    first,
+                    matches!(
+                        second,
+                        Mended::Known {
+                            unlisted: Some(_),
+                            ..
+                        }
+                    ),
+                )
+            }
+        });
+        let held = state.join("makibad.held");
+        let start = Instant::now();
+        while !held.exists() {
+            assert!(!repair.is_finished(), "the repair did not hold");
+            assert!(start.elapsed() < Duration::from_secs(60), "never held");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::rename(&swap, &aside).unwrap();
+        std::os::unix::fs::symlink(&target, &swap).unwrap();
+        std::fs::remove_file(&held).unwrap();
+        let (first, second_unlisted) = repair.join().unwrap();
+
+        assert_eq!(first, Ok(()));
+        for file in ["stray", "h"] {
+            let text = std::fs::read_to_string(target.join(&below).join(file));
+            assert_eq!(text.unwrap(), "kept", "{file}");
+        }
+        assert!(!aside.join(&below).join("stray").exists());
+        assert!(aside.join(&below).join("h").exists());
+        assert!(second_unlisted, "the link was followed by the next repair");
     }
 
     /// A pipe or a link at a holder's marker path neither blocks nor is written through. The pipe

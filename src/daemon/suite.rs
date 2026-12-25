@@ -32,10 +32,14 @@
 //! (`InTheWay`, Issue 2797): the hook would let that marker's run start a suite too.
 
 use rusqlite::{Connection, OptionalExtension};
+use rustix::fs::{self, AtFlags, Mode, OFlags};
+use rustix::io::Errno;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -50,80 +54,122 @@ pub fn marker_dir(state: &Path) -> PathBuf {
 
 /// Writes the marker of `task`'s grant `event` in `dir` at once, so that the worker's hook does
 /// not wait for makibad's next pass; the pass makes the folder agree with the ledger again. What
-/// is there and is not a regular file is left as it is, an error (`open_marker`). A file with a
-/// second name is not written to, for it may be no marker under the other: only the name here is
-/// taken away, and the marker is a new file.
+/// is there and is not a regular file is left as it is, an error (`Markers::write`).
 pub fn write_marker(dir: &Path, task: &str, event: i64) -> io::Result<()> {
-    if !own_folder(dir)? {
-        std::fs::create_dir_all(dir)?;
-    }
-    let marker = dir.join(task);
-    let mut file = open_marker(
-        std::fs::OpenOptions::new().write(true).create(true),
-        &marker,
-    )?;
-    if file.metadata()?.nlink() > 1 {
-        std::fs::remove_file(&marker)?;
-        file = open_marker(
-            std::fs::OpenOptions::new().write(true).create_new(true),
-            &marker,
-        )?;
-    }
-    file.set_len(0)?;
-    file.write_all(format!("{event}\n").as_bytes())
+    Markers::make(dir)?.write(task, event)
 }
 
 /// Whether the marker of `task` in `dir` names the grant `event`.
 pub(crate) fn marker_names(dir: &Path, task: &str, event: i64) -> bool {
-    let read = || -> io::Result<bool> {
-        let mut text = String::new();
-        own_folder(dir)?;
-        open_marker(std::fs::OpenOptions::new().read(true), &dir.join(task))?
-            .take(64)
-            .read_to_string(&mut text)?;
-        Ok(text == format!("{event}\n"))
-    };
-    read().unwrap_or(false)
+    matches!(Markers::open(dir), Ok(Some(m)) if m.names(task, event))
 }
 
-/// Opens a marker only where it is a regular file, and without waiting (Issue 2797): a pipe there
-/// would block makibad's loop or its door, and a link would lead to a file that is no marker.
-fn open_marker(how: &mut std::fs::OpenOptions, marker: &Path) -> io::Result<std::fs::File> {
-    let file = how
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(marker)?;
-    match file.metadata()?.is_file() {
-        true => Ok(file),
-        false => Err(io::Error::other("what is there is no regular file")),
-    }
-}
+/// The marker folder, held open (Issue 2797). Every marker is listed, read, written and removed
+/// relative to the open folder, never by its path again, so a folder swapped for a link meanwhile
+/// leads nothing elsewhere.
+pub(crate) struct Markers(OwnedFd);
 
-/// Whether the marker folder `dir` is there. A link or a file in its place, or in that of the
-/// `git-hooks` folder it lies in, is an error (Issue 2797): what a link leads to holds no markers,
-/// and nothing there is read, written or removed. The state folder above them is the person's to
-/// place, by a link too.
-fn own_folder(dir: &Path) -> io::Result<bool> {
-    for folder in dir.parent().into_iter().chain([dir]) {
-        match std::fs::symlink_metadata(folder) {
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => {
-                return Err(io::Error::other(format!(
-                    "{} is a link or a file, not a folder",
-                    folder.display()
-                )));
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e),
+impl Markers {
+    /// The folder `dir` (`marker_dir`), none where it does not exist. A link or a file in its
+    /// place, or in that of the `git-hooks` folder it lies in, is an error: what a link leads to
+    /// holds no markers. The state folder above them is the person's to place, by a link too.
+    pub(crate) fn open(dir: &Path) -> io::Result<Option<Markers>> {
+        match Markers::walk(dir, false) {
+            Ok(markers) => Ok(Some(markers)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
     }
-    Ok(true)
-}
 
-/// The entries of the marker folder `dir`, none where it does not exist.
-pub(crate) fn markers_in(dir: &Path) -> io::Result<Option<std::fs::ReadDir>> {
-    match own_folder(dir)? {
-        true => std::fs::read_dir(dir).map(Some),
-        false => Ok(None),
+    /// As `open`, and what is not there is made.
+    fn make(dir: &Path) -> io::Result<Markers> {
+        if let Some(state) = dir.parent().and_then(Path::parent) {
+            std::fs::create_dir_all(state)?;
+        }
+        Markers::walk(dir, true)
+    }
+
+    fn walk(dir: &Path, make: bool) -> io::Result<Markers> {
+        let (Some(hooks), Some(state)) = (dir.parent(), dir.parent().and_then(Path::parent)) else {
+            return Err(io::Error::other("no marker folder of a state folder"));
+        };
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let mut at = fs::open(state, flags, Mode::empty())?;
+        for folder in [hooks, dir] {
+            let name = folder.file_name().unwrap_or_default();
+            if make {
+                match fs::mkdirat(&at, name, Mode::from_raw_mode(0o777)) {
+                    Err(e) if e != Errno::EXIST => return Err(e.into()),
+                    _ => {}
+                }
+            }
+            at = fs::openat(&at, name, flags | OFlags::NOFOLLOW, Mode::empty()).map_err(|e| {
+                match e {
+                    // Which of the two a link gives differs between systems.
+                    Errno::LOOP | Errno::NOTDIR => io::Error::other(format!(
+                        "{} is a link or a file, not a folder",
+                        folder.display()
+                    )),
+                    e => e.into(),
+                }
+            })?;
+        }
+        Ok(Markers(at))
+    }
+
+    /// The names of all that is in the folder.
+    pub(crate) fn list(&self) -> io::Result<Vec<io::Result<OsString>>> {
+        let names = fs::Dir::read_from(&self.0)?.map(|entry| {
+            let entry = entry?;
+            Ok(OsStr::from_bytes(entry.file_name().to_bytes()).to_owned())
+        });
+        Ok(names
+            .filter(|n| !matches!(n, Ok(n) if n == "." || n == ".."))
+            .collect())
+    }
+
+    /// Whether the marker of `task` names the grant `event`.
+    pub(crate) fn names(&self, task: &str, event: i64) -> bool {
+        let read = || -> io::Result<bool> {
+            let mut text = String::new();
+            self.marker(task, OFlags::RDONLY)?
+                .take(64)
+                .read_to_string(&mut text)?;
+            Ok(text == format!("{event}\n"))
+        };
+        read().unwrap_or(false)
+    }
+
+    /// Writes the marker of `task`'s grant `event`. A file with a second name is not written to,
+    /// for it may be no marker under the other: only the name here is taken away, and the marker
+    /// is a new file.
+    pub(crate) fn write(&self, task: &str, event: i64) -> io::Result<()> {
+        let mut file = self.marker(task, OFlags::WRONLY | OFlags::CREATE)?;
+        if file.metadata()?.nlink() > 1 {
+            self.remove(OsStr::new(task))?;
+            file = self.marker(task, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)?;
+        }
+        file.set_len(0)?;
+        file.write_all(format!("{event}\n").as_bytes())
+    }
+
+    /// Removes what is there under `name`, if anything is.
+    pub(crate) fn remove(&self, name: &OsStr) -> io::Result<()> {
+        match fs::unlinkat(&self.0, name, AtFlags::empty()) {
+            Err(e) if e != Errno::NOENT => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Opens a marker only where it is a regular file, and without waiting: a pipe there would
+    /// block makibad's loop or its door, and a link would lead to a file that is no marker.
+    fn marker(&self, task: &str, how: OFlags) -> io::Result<std::fs::File> {
+        let how = how | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let file = std::fs::File::from(fs::openat(&self.0, task, how, Mode::from_raw_mode(0o666))?);
+        match file.metadata()?.is_file() {
+            true => Ok(file),
+            false => Err(io::Error::other("what is there is no regular file")),
+        }
     }
 }
 
@@ -139,10 +185,9 @@ fn state_of(conn: &Connection) -> rusqlite::Result<Option<PathBuf>> {
 
 /// Removes the marker of `task` from `dir` at once, if it is there.
 pub fn remove_marker(dir: &Path, task: &str) -> io::Result<()> {
-    own_folder(dir)?;
-    match std::fs::remove_file(dir.join(task)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+    match Markers::open(dir)? {
+        Some(markers) => markers.remove(OsStr::new(task)),
+        None => Ok(()),
     }
 }
 
@@ -410,15 +455,18 @@ pub enum InTheWay {
 
 /// What of the markers in `dir` is in the way of a grant when `granted` hold it.
 fn in_the_way(dir: &Path, granted: &[(String, i64)]) -> Option<InTheWay> {
-    let entries = match markers_in(dir) {
-        Ok(entries) => entries?,
-        Err(_) => return Some(InTheWay::Unlisted),
+    let names = match Markers::open(dir) {
+        Ok(markers) => markers?.list(),
+        Err(e) => Err(e),
     };
-    for entry in entries {
-        let Ok(entry) = entry else {
+    let Ok(names) = names else {
+        return Some(InTheWay::Unlisted);
+    };
+    for name in names {
+        let Ok(name) = name else {
             return Some(InTheWay::Unlisted);
         };
-        if !granted.iter().any(|(task, _)| entry.file_name() == **task) {
+        if !granted.iter().any(|(task, _)| name == **task) {
             return Some(InTheWay::Marker);
         }
     }

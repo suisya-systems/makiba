@@ -907,34 +907,33 @@ impl Prepare {
         // disk, a non-file at a holder's path) leaves no ended grant allowed, nor another
         // holder's marker unwritten. Every failure is returned, for the caller to log.
         let (mut unlisted, mut stuck, mut unwritten) = (None, Vec::new(), Vec::new());
-        match super::suite::markers_in(&dir) {
-            Ok(entries) => {
-                for entry in entries.into_iter().flatten() {
-                    let entry = match entry {
-                        Ok(entry) => entry,
-                        Err(e) => {
-                            unlisted = Some(e.to_string());
-                            continue;
+        // The folder is held open: what is listed is removed from the folder that was listed.
+        let markers = super::suite::Markers::open(&dir).unwrap_or_else(|e| {
+            unlisted = Some(e.to_string());
+            None
+        });
+        if let Some(markers) = &markers {
+            let names = markers.list().unwrap_or_else(|e| vec![Err(e)]);
+            super::crash::hold("suite_markers_listed");
+            for name in names {
+                match name {
+                    Err(e) => unlisted = Some(e.to_string()),
+                    Ok(name) if holders.iter().any(|h| name == *h.task) => {}
+                    Ok(name) => {
+                        if let Err(e) = markers.remove(&name) {
+                            stuck.push((dir.join(name), e.to_string()));
                         }
-                    };
-                    if holders.iter().any(|h| entry.file_name() == *h.task) {
-                        continue;
-                    }
-                    let path = entry.path();
-                    match std::fs::remove_file(&path) {
-                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                            stuck.push((path, e.to_string()));
-                        }
-                        _ => {}
                     }
                 }
             }
-            Err(e) => unlisted = Some(e.to_string()),
         }
         for h in &holders {
-            if !super::suite::marker_names(&dir, &h.task, h.event)
-                && let Err(e) = super::suite::write_marker(&dir, &h.task, h.event)
-            {
+            let written = match &markers {
+                Some(markers) if markers.names(&h.task, h.event) => Ok(()),
+                Some(markers) => markers.write(&h.task, h.event),
+                None => super::suite::write_marker(&dir, &h.task, h.event),
+            };
+            if let Err(e) = written {
                 unwritten.push(format!("{}: {e}", dir.join(&h.task).display()));
             }
         }
