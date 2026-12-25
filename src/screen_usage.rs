@@ -8,6 +8,7 @@
 
 use crate::words::Words;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 
 const KINDS: [&str; 4] = ["input", "output", "cache_write", "cache_read"];
 
@@ -295,27 +296,166 @@ fn task_entry(t: &Value, prices: &Value, w: &Words) -> Value {
     v
 }
 
-/// The model's `usage`, or `None` when the status read carries none.
-pub fn part(status: &Value, w: &Words) -> Option<Value> {
+// Issue 2830: the record only grows, and the whole model is one message to the screen, so each
+// list of `usage` that grows with it is held to a number of bytes, the newest kept. Every sum
+// still counts every task.
+
+/// The most bytes of `usage.tasks`, but for the tasks kept whatever it takes (`part`).
+const TASKS_BYTES: usize = 1_400_000;
+/// The most bytes of `usage.days`, beside what `usage.tasks` leaves of its own.
+const DAYS_BYTES: usize = 400_000;
+/// The most bytes of the `prs` of all of `usage.clauses` together.
+const PRS_BYTES: usize = 150_000;
+
+/// What `entry` takes in the answer: its text and the comma after it.
+fn bytes(entry: &Value) -> usize {
+    entry.to_string().len() + 1
+}
+
+/// Every text under a key `task_id` anywhere in `v`.
+fn named_tasks<'a>(v: &'a Value, out: &mut HashSet<&'a str>) {
+    match v {
+        Value::Object(o) => {
+            out.extend(o.get("task_id").and_then(Value::as_str));
+            o.values().for_each(|v| named_tasks(v, out));
+        }
+        Value::Array(a) => a.iter().for_each(|v| named_tasks(v, out)),
+        _ => {}
+    }
+}
+
+fn id_of(t: &Value) -> &str {
+    t["task_id"].as_str().unwrap_or("")
+}
+
+/// The entries of `usage.tasks`, in the read's order: those of `listed`, whatever their size,
+/// then those with the newest calls while all of them stay within `TASKS_BYTES`.
+fn task_entries(tasks: &[&Value], listed: &HashSet<&str>, prices: &Value, w: &Words) -> Vec<Value> {
+    let mut kept: Vec<Option<Value>> = vec![None; tasks.len()];
+    let mut others: Vec<(Option<&str>, usize)> = Vec::new();
+    let mut total = 0;
+    for (i, t) in tasks.iter().enumerate() {
+        if listed.contains(id_of(t)) {
+            let entry = task_entry(t, prices, w);
+            total += bytes(&entry);
+            kept[i] = Some(entry);
+        } else {
+            let newest = rows_of(t)
+                .iter()
+                .filter_map(|r| r["newest_at"].as_str())
+                .max();
+            others.push((newest, i));
+        }
+    }
+    // Newest first, a task with no known time last, one time's tasks in the read's order.
+    others.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    for (_, i) in others {
+        let entry = task_entry(tasks[i], prices, w);
+        total += bytes(&entry);
+        if total > TASKS_BYTES {
+            break;
+        }
+        kept[i] = Some(entry);
+    }
+    kept.into_iter().flatten().collect()
+}
+
+/// The newest of `days` (the list's end) within `room` bytes, at least one.
+fn newest_days(mut days: Vec<Value>, room: usize) -> Vec<Value> {
+    let mut total = 0;
+    let fit = days
+        .iter()
+        .rev()
+        .take_while(|d| {
+            total += bytes(d);
+            total <= room
+        })
+        .count();
+    days.split_off(days.len() - fit.max(1).min(days.len()))
+}
+
+/// Of the `prs` of all of `clauses`, keeps those whose task has its entry or has no recorded
+/// call (not in `left`), and of those the newest landed within `PRS_BYTES`; each clause says how
+/// many it has and how many are left out.
+fn cut_prs(clauses: &mut [Value], u: &Value, left: &HashSet<&str>, w: &Words) {
+    let key = |p: &Value| {
+        (
+            id_of(p).to_string(),
+            p["repo"].as_str().unwrap_or("").to_string(),
+            p["pr"].as_i64().unwrap_or(0),
+        )
+    };
+    let landed: HashMap<_, usize> = list_of(&u["landed"])
+        .into_iter()
+        .enumerate()
+        .map(|(at, p)| (key(p), at))
+        .collect();
+    let at = |p: &Value| landed.get(&key(p)).copied().unwrap_or(0);
+    let mut newest: Vec<(usize, &Value)> = clauses
+        .iter()
+        .flat_map(|c| list_of(&c["prs"]))
+        .filter(|p| !left.contains(id_of(p)))
+        .map(|p| (at(p), p))
+        .collect();
+    newest.sort_by_key(|p| std::cmp::Reverse(p.0));
+    let mut total = 0;
+    let fits: HashSet<usize> = newest
+        .into_iter()
+        .take_while(|(_, p)| {
+            total += bytes(p);
+            total <= PRS_BYTES
+        })
+        .map(|(at, _)| at)
+        .collect();
+    for c in clauses {
+        let all = c["prs"].as_array().map_or(0, Vec::len);
+        if let Some(prs) = c["prs"].as_array_mut() {
+            prs.retain(|p| !left.contains(id_of(p)) && fits.contains(&at(p)));
+        }
+        let out = all - c["prs"].as_array().map_or(0, Vec::len);
+        c["prs_total"] = json!(all);
+        c["prs_left_out"] = json!(out);
+        if out > 0 {
+            c["words"]["more"] = json!(w.fill("list.more", &[("n", out.to_string())]));
+        }
+    }
+}
+
+/// The model's `usage`, or `None` when the status read carries none. `model` is the screen's
+/// model built so far: every task it names, and every run of the read, keeps its entry.
+pub fn part(status: &Value, model: &Value, w: &Words) -> Option<Value> {
     let u = status.get("usage").filter(|u| u.is_object())?;
     let prices = &u["prices"];
-    let tasks: Vec<Value> = u["tasks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|t| task_entry(t, prices, w))
-        .collect();
+    let recorded = list_of(&u["tasks"]);
+    let mut listed = HashSet::new();
+    named_tasks(model, &mut listed);
+    named_tasks(&status["runs"], &mut listed);
+    let tasks = task_entries(&recorded, &listed, prices, w);
     let overhead = if u["overhead"].is_object() {
         sums(&rows_of(&u["overhead"]), prices, w)
     } else {
         Value::Null
     };
-    let days = days(&list_of(&u["days"]), prices, w);
+    let all_days = days(&list_of(&u["days"]), prices, w);
+    let days_total = all_days.len();
+    let unused = TASKS_BYTES.saturating_sub(tasks.iter().map(bytes).sum());
+    let days = newest_days(all_days, DAYS_BYTES + unused);
+    // A pull request is listed only where what its task came to can be read beside it.
+    let shown: HashSet<&str> = tasks.iter().map(id_of).collect();
+    let left: HashSet<&str> = recorded
+        .iter()
+        .map(|t| id_of(t))
+        .filter(|t| !shown.contains(t))
+        .collect();
+    let mut clauses = clauses(u, w);
+    cut_prs(&mut clauses, u, &left, w);
     Some(json!({
+        "tasks_total": recorded.len(), "tasks_left_out": recorded.len() - tasks.len(),
+        "days_total": days_total, "days_left_out": days_total - days.len(),
+        "clauses": clauses,
         "tasks": tasks, "overhead": overhead, "days": days,
         // Issue 2506: the period every sum is of, null for all time.
         "period": u["period"].clone(),
-        "clauses": clauses(u, w),
         "words": {"heading": w.get("usage.heading"), "overhead": w.get("usage.overhead"),
                   "at_api_prices": w.get("usage.at_api_prices"),
                   "clauses_heading": w.get("usage.clauses_heading")},
@@ -358,11 +498,11 @@ fn clauses(u: &Value, w: &Words) -> Vec<Value> {
             group(&mut groups, key_of(task));
         }
     }
+    // A pull request that several tasks of one clause landed under shows once.
+    let mut seen = HashSet::new();
     for p in u["landed"].as_array().into_iter().flatten() {
         let i = group(&mut groups, key_of(p["task_id"].as_str().unwrap_or("")));
-        // A pull request that several tasks of one clause landed under shows once.
-        let same = |q: &Value| q["repo"] == p["repo"] && q["pr"] == p["pr"];
-        if !groups[i].3.iter().any(same) {
+        if seen.insert((i, p["repo"].as_str(), p["pr"].as_i64())) {
             groups[i].3.push(p.clone());
         }
     }

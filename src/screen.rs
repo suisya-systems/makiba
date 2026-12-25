@@ -572,7 +572,8 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
         model["settings"] = settings_part(&c);
     }
     // Issue 2482: the tokens and their cost at the person's prices, only where some are recorded.
-    if let Some(usage) = crate::screen_usage::part(status, words) {
+    // Last of the model's parts but the settings: it keeps the tasks the parts above name.
+    if let Some(usage) = crate::screen_usage::part(status, &model, words) {
         model["usage"] = usage;
     }
     age_words(&c, &mut model);
