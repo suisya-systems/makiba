@@ -8,6 +8,7 @@
 
 use crate::words::Words;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 
 const KINDS: [&str; 4] = ["input", "output", "cache_write", "cache_read"];
 
@@ -295,27 +296,213 @@ fn task_entry(t: &Value, prices: &Value, w: &Words) -> Value {
     v
 }
 
-/// The model's `usage`, or `None` when the status read carries none.
-pub fn part(status: &Value, w: &Words) -> Option<Value> {
+// Issue 2830: the record only grows, and the whole model is one message to the screen, so each
+// list of `usage` that grows with it is held to a number of bytes, the newest kept. Every sum
+// still counts every task.
+
+/// The most bytes of `usage.tasks`, but for the tasks kept whatever it takes (`part`).
+const TASKS_BYTES: usize = 1_400_000;
+/// The most bytes of `usage.days`, beside what `usage.tasks` leaves of its own.
+const DAYS_BYTES: usize = 400_000;
+/// The most bytes of the `prs` of all of `usage.clauses` together.
+const PRS_BYTES: usize = 150_000;
+
+/// What `entry` takes in the answer: its text and the comma after it.
+fn bytes(entry: &Value) -> usize {
+    entry.to_string().len() + 1
+}
+
+/// Every text under a key `task_id`, or `task` (a shell step's), anywhere in `v`.
+fn named_tasks<'a>(v: &'a Value, out: &mut HashSet<&'a str>) {
+    match v {
+        Value::Object(o) => {
+            for key in ["task_id", "task"] {
+                out.extend(o.get(key).and_then(Value::as_str));
+            }
+            o.values().for_each(|v| named_tasks(v, out));
+        }
+        Value::Array(a) => a.iter().for_each(|v| named_tasks(v, out)),
+        _ => {}
+    }
+}
+
+fn id_of(t: &Value) -> &str {
+    t["task_id"].as_str().unwrap_or("")
+}
+
+/// The entries of `usage.tasks`, in the read's order: those of `listed`, whatever their size,
+/// then those with the newest calls while all of them stay within `TASKS_BYTES`.
+fn task_entries(tasks: &[&Value], listed: &HashSet<&str>, prices: &Value, w: &Words) -> Vec<Value> {
+    let mut kept: Vec<Option<Value>> = vec![None; tasks.len()];
+    let mut others: Vec<(Option<&str>, usize)> = Vec::new();
+    let mut total = 0;
+    for (i, t) in tasks.iter().enumerate() {
+        if listed.contains(id_of(t)) {
+            let entry = task_entry(t, prices, w);
+            total += bytes(&entry);
+            kept[i] = Some(entry);
+        } else {
+            let newest = rows_of(t)
+                .iter()
+                .filter_map(|r| r["newest_at"].as_str())
+                .max();
+            others.push((newest, i));
+        }
+    }
+    // Newest first, a task with no known time last, one time's tasks in the read's order.
+    others.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    for (_, i) in others {
+        let entry = task_entry(tasks[i], prices, w);
+        total += bytes(&entry);
+        if total > TASKS_BYTES {
+            break;
+        }
+        kept[i] = Some(entry);
+    }
+    kept.into_iter().flatten().collect()
+}
+
+/// The newest of `days` (the list's end) within `room` bytes, at least one.
+fn newest_days(mut days: Vec<Value>, room: usize) -> Vec<Value> {
+    let mut total = 0;
+    let fit = days
+        .iter()
+        .rev()
+        .take_while(|d| {
+            total += bytes(d);
+            total <= room
+        })
+        .count();
+    days.split_off(days.len() - fit.max(1).min(days.len()))
+}
+
+/// The repository of a landed pull request, as compared: the case of its name says nothing.
+fn repo_of(p: &Value) -> String {
+    p["repo"].as_str().unwrap_or("").to_lowercase()
+}
+
+/// Of the `prs` of all of `clauses`, keeps those whose task has its entry or has no recorded
+/// call (not in `left`), and of those the newest landed within `PRS_BYTES`; each clause says how
+/// many it has and how many are left out.
+fn cut_prs(clauses: &mut [Value], u: &Value, left: &HashSet<&str>, w: &Words) {
+    let key = |p: &Value| {
+        (
+            id_of(p).to_string(),
+            repo_of(p),
+            p["pr"].as_i64().unwrap_or(0),
+        )
+    };
+    let landed: HashMap<_, usize> = list_of(&u["landed"])
+        .into_iter()
+        .enumerate()
+        .map(|(at, p)| (key(p), at))
+        .collect();
+    // Where each listed pull request first landed, taken before another task may stand for it.
+    let places: Vec<Vec<usize>> = clauses
+        .iter()
+        .map(|c| {
+            list_of(&c["prs"])
+                .into_iter()
+                .map(|p| landed.get(&key(p)).copied().unwrap_or(0))
+                .collect()
+        })
+        .collect();
+    // A pull request that several tasks of one clause landed is listed once (`clauses`), under
+    // the first of them: where that one is left out, under one that is not.
+    let shared = |p: &Value| {
+        let task = id_of(p);
+        let clause = u["task_clauses"][task].as_u64();
+        (
+            clause,
+            clause.and(u["task_projects"][task].as_str().map(str::to_string)),
+            repo_of(p),
+            p["pr"].as_i64().unwrap_or(0),
+        )
+    };
+    let mut kept: HashMap<_, &Value> = HashMap::new();
+    for p in list_of(&u["landed"]) {
+        if !left.contains(id_of(p)) {
+            kept.entry(shared(p)).or_insert(p);
+        }
+    }
+    for c in clauses.iter_mut() {
+        for p in c["prs"].as_array_mut().into_iter().flatten() {
+            if left.contains(id_of(p))
+                && let Some(q) = kept.get(&shared(p))
+            {
+                *p = (*q).clone();
+            }
+        }
+    }
+    let mut newest: Vec<(usize, &Value)> = clauses
+        .iter()
+        .zip(&places)
+        .flat_map(|(c, at)| at.iter().copied().zip(list_of(&c["prs"])))
+        .filter(|(_, p)| !left.contains(id_of(p)))
+        .collect();
+    newest.sort_by_key(|p| std::cmp::Reverse(p.0));
+    let mut total = 0;
+    let fits: HashSet<usize> = newest
+        .into_iter()
+        .take_while(|(_, p)| {
+            total += bytes(p);
+            total <= PRS_BYTES
+        })
+        .map(|(at, _)| at)
+        .collect();
+    for (c, places) in clauses.iter_mut().zip(places) {
+        let all = c["prs"].as_array().map_or(0, Vec::len);
+        if let Some(prs) = c["prs"].as_array_mut() {
+            let mut at = places.into_iter();
+            prs.retain(|p| {
+                let fit = at.next().is_some_and(|at| fits.contains(&at));
+                fit && !left.contains(id_of(p))
+            });
+        }
+        let out = all - c["prs"].as_array().map_or(0, Vec::len);
+        c["prs_total"] = json!(all);
+        c["prs_left_out"] = json!(out);
+        if out > 0 {
+            c["words"]["more"] = json!(w.fill("list.more", &[("n", out.to_string())]));
+        }
+    }
+}
+
+/// The model's `usage`, or `None` when the status read carries none. `model` is the screen's
+/// model built so far: every task it names, and every run of the read, keeps its entry.
+pub fn part(status: &Value, model: &Value, w: &Words) -> Option<Value> {
     let u = status.get("usage").filter(|u| u.is_object())?;
     let prices = &u["prices"];
-    let tasks: Vec<Value> = u["tasks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|t| task_entry(t, prices, w))
-        .collect();
+    let recorded = list_of(&u["tasks"]);
+    let mut listed = HashSet::new();
+    named_tasks(model, &mut listed);
+    named_tasks(&status["runs"], &mut listed);
+    let tasks = task_entries(&recorded, &listed, prices, w);
     let overhead = if u["overhead"].is_object() {
         sums(&rows_of(&u["overhead"]), prices, w)
     } else {
         Value::Null
     };
-    let days = days(&list_of(&u["days"]), prices, w);
+    let all_days = days(&list_of(&u["days"]), prices, w);
+    let days_total = all_days.len();
+    let unused = TASKS_BYTES.saturating_sub(tasks.iter().map(bytes).sum());
+    let days = newest_days(all_days, DAYS_BYTES + unused);
+    // A pull request is listed only where what its task came to can be read beside it.
+    let shown: HashSet<&str> = tasks.iter().map(id_of).collect();
+    let left: HashSet<&str> = recorded
+        .iter()
+        .map(|t| id_of(t))
+        .filter(|t| !shown.contains(t))
+        .collect();
+    let mut clauses = clauses(u, w);
+    cut_prs(&mut clauses, u, &left, w);
     Some(json!({
+        "tasks_total": recorded.len(), "tasks_left_out": recorded.len() - tasks.len(),
+        "days_total": days_total, "days_left_out": days_total - days.len(),
+        "clauses": clauses,
         "tasks": tasks, "overhead": overhead, "days": days,
         // Issue 2506: the period every sum is of, null for all time.
         "period": u["period"].clone(),
-        "clauses": clauses(u, w),
         "words": {"heading": w.get("usage.heading"), "overhead": w.get("usage.overhead"),
                   "at_api_prices": w.get("usage.at_api_prices"),
                   "clauses_heading": w.get("usage.clauses_heading")},
@@ -358,11 +545,11 @@ fn clauses(u: &Value, w: &Words) -> Vec<Value> {
             group(&mut groups, key_of(task));
         }
     }
+    // A pull request that several tasks of one clause landed under shows once.
+    let mut seen = HashSet::new();
     for p in u["landed"].as_array().into_iter().flatten() {
         let i = group(&mut groups, key_of(p["task_id"].as_str().unwrap_or("")));
-        // A pull request that several tasks of one clause landed under shows once.
-        let same = |q: &Value| q["repo"] == p["repo"] && q["pr"] == p["pr"];
-        if !groups[i].3.iter().any(same) {
+        if seen.insert((i, repo_of(p), p["pr"].as_i64())) {
             groups[i].3.push(p.clone());
         }
     }
@@ -447,6 +634,69 @@ mod tests {
         assert_eq!(c[0]["project"], json!("loom"));
         assert_eq!(c[1]["project"], json!("weft"));
         assert_eq!(c[0]["input"], json!(1));
+    }
+
+    #[test]
+    fn a_shared_pull_request_is_listed_under_a_task_of_the_clause_that_is_kept() {
+        let pr = |t: &str| json!({"task_id": t, "repo": "o/loom", "pr": 5});
+        let u = json!({"prices": null, "tasks": [task("a"), task("b"), task("c")],
+            "task_clauses": {"a": 1, "b": 1, "c": 2},
+            "task_projects": {"a": "loom", "b": "loom", "c": "loom"},
+            "landed": [pr("a"), pr("b"), pr("c")]});
+        let w = Words::new("en");
+        let mut c = clauses(&u, &w);
+        cut_prs(&mut c, &u, &HashSet::from(["a"]), &w);
+        assert_eq!(c[0]["prs"], json!([pr("b")]), "{c:?}");
+        assert_eq!(c[0]["prs_total"], json!(1));
+        assert_eq!(c[0]["prs_left_out"], json!(0));
+    }
+
+    #[test]
+    fn a_shared_pull_request_is_as_old_as_its_first_landing() {
+        let pr = |t: &str, n: usize| json!({"task_id": t, "repo": "o/loom", "pr": n});
+        // Pull request 1 is the oldest and is shared; more than fit the budget landed after it.
+        let mut landed = vec![pr("a", 1)];
+        landed.extend((2..5000).map(|n| pr("c", n)));
+        landed.push(pr("b", 1));
+        let u = json!({"prices": null, "tasks": [task("a"), task("b"), task("c")],
+            "task_clauses": {"a": 1, "b": 1, "c": 1},
+            "task_projects": {"a": "loom", "b": "loom", "c": "loom"}, "landed": landed});
+        let w = Words::new("en");
+        let mut c = clauses(&u, &w);
+        cut_prs(&mut c, &u, &HashSet::from(["a"]), &w);
+        let prs = c[0]["prs"].as_array().unwrap();
+        assert!(prs.iter().all(|p| p["pr"] != json!(1)), "{:?}", prs[0]);
+        assert_eq!(prs.last(), Some(&pr("c", 4999)));
+    }
+
+    #[test]
+    fn a_repository_named_in_another_case_is_the_same_pull_request() {
+        let pr = |t: &str, repo: &str| json!({"task_id": t, "repo": repo, "pr": 5});
+        let u = json!({"prices": null, "tasks": [task("a"), task("b")],
+            "task_clauses": {"a": 1, "b": 1}, "task_projects": {"a": "loom", "b": "loom"},
+            "landed": [pr("a", "Org/Loom"), pr("b", "org/loom")]});
+        let w = Words::new("en");
+        let mut c = clauses(&u, &w);
+        cut_prs(&mut c, &u, &HashSet::from(["a"]), &w);
+        assert_eq!(c[0]["prs"], json!([pr("b", "org/loom")]), "{c:?}");
+        assert_eq!(c[0]["prs_total"], json!(1));
+    }
+
+    #[test]
+    fn a_task_only_a_shell_step_names_keeps_its_entry() {
+        // The newer tasks alone pass the budget; "a" has no time, so it is the oldest.
+        let mut tasks = vec![task("a")];
+        tasks.extend((0..3000).map(|i| {
+            let mut t = task(&format!("n{i}"));
+            t["by_role"][0]["newest_at"] = json!("2026-01-01T00:00:00.000Z");
+            t
+        }));
+        let status = json!({"usage": {"prices": null, "tasks": tasks}});
+        let model = json!({"answers": [{"task_id": null, "shell": {"task": "a"}}]});
+        let u = part(&status, &model, &Words::new("en")).unwrap();
+        assert!(u["tasks_left_out"].as_u64().unwrap() > 0);
+        let kept = u["tasks"].as_array().unwrap();
+        assert!(kept.iter().any(|t| t["task_id"] == "a"));
     }
 
     #[test]

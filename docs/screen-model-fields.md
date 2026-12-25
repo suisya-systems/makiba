@@ -29,6 +29,30 @@ layout (`headings`, `views`, `conv`, `band.shown`, `others`, `settings`, `update
 serve the screen's drawing and may change without a bump. An outside reader that needs one of them
 asks for it to be listed here.
 
+## The size of the answer
+
+The record only grows, and a reader gets the whole model in one answer, so the lists of `usage`
+that grow with it are held to a number of bytes each (Issue 2830), the newest kept. An answer that
+is cut says so beside the list: a reader never takes a sum of the entries given for the whole.
+Every sum (day, range, clause, overhead) still counts every task.
+
+- `usage.tasks`: at most 1,400,000 bytes. A running task, and a task the model names elsewhere (a
+  range's item, a pull request, a question, a failure and so on), keeps its entry whatever that
+  takes; then come the tasks with the newest calls. `tasks_total` and `tasks_left_out` count them.
+- `usage.days`: the newest days within 400,000 bytes and what `usage.tasks` leaves of its
+  1,400,000, at least one; `days_total`, `days_left_out`.
+- `usage.clauses[].prs`: of all clauses together, the newest landed within 150,000 bytes, and only
+  a pull request whose task's entry is in `usage.tasks` or has no recorded call. Each clause has
+  `prs_total` and `prs_left_out`, and `words.more` where some are left out.
+
+The older entries are read with `makiba status --json`, which has the recorded usage whole, or with
+`--usage-from` and `--usage-to`, of a period.
+
+Still not bounded (a later change): the items of a range and what is made from them (`row.bar`,
+`groups[].issues`, `report`), `projects[].unseen.rows`, the rows of `usage.clauses`, and the lists
+of model names in a sum. What is open or listed now (questions, running tasks and the like) is
+given whole.
+
 ## Answering the version that was shown
 
 `makiba answer <id> yes|no|explain --shown <version>` (Issue 2390) binds an answer to what the
@@ -132,7 +156,13 @@ Paths are from `model`; `[]` stands for each entry of a list.
 | `ranges[].items[].row.state` | the row's state key |
 | `ranges[].usage` | the sums of the range's tasks, as the entries of `usage.tasks` without `task_id`; absent where none of its tasks has a recorded call (Issue 2482) |
 | `usage` | the tokens makibad recorded and their cost; absent where no call is recorded (Issue 2482) |
-| `usage.tasks` | one entry per task |
+| `usage.tasks` | one entry per task; the oldest may be left out (see "The size of the answer", Issue 2830) |
+| `usage.tasks_total` | how many tasks have a recorded call (Issue 2830) |
+| `usage.tasks_left_out` | how many of them have no entry in `usage.tasks` (Issue 2830) |
+| `usage.days_total` | how many days `usage.days` would have whole (Issue 2830) |
+| `usage.days_left_out` | how many of the oldest are left out (Issue 2830) |
+| `usage.clauses[].prs_total` | how many pull requests the clause has landed (Issue 2830) |
+| `usage.clauses[].prs_left_out` | how many of them are not in `prs` (Issue 2830) |
 | `usage.tasks[].task_id` | the task |
 | `usage.tasks[].input` | input tokens |
 | `usage.tasks[].output` | output tokens |
