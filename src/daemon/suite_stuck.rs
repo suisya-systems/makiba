@@ -83,6 +83,8 @@ struct Owed {
     since: f64,
     /// Every path that kept grants back when this was seen, raised or not yet.
     left: Vec<String>,
+    /// Whether one of them was raised by then, so that its clear tells of the end.
+    told: bool,
 }
 
 pub struct SuiteStuck {
@@ -141,10 +143,11 @@ impl SuiteStuck {
                 .chain(failing.iter().map(|(p, _, _)| p))
                 .cloned()
                 .collect();
+            let told = open.iter().any(|p| left.contains(p));
             for path in over {
                 let since = self.since.remove(&path);
                 if open.remove(&path) {
-                    self.owe(What::Cleared, path, since, &left);
+                    self.owe(What::Cleared, path, since, &left, told);
                 }
             }
             for (path, why, is_folder) in failing {
@@ -154,7 +157,7 @@ impl SuiteStuck {
                     .or_insert_with(|| (now, epoch()));
                 if now.duration_since(since.0) >= self.wait && open.insert(path.clone()) {
                     let what = What::Raised(why.to_string(), is_folder);
-                    self.owe(what, path, Some(since), &left);
+                    self.owe(what, path, Some(since), &left, true);
                 }
             }
         }
@@ -169,6 +172,7 @@ impl SuiteStuck {
         path: String,
         since: Option<(Instant, f64)>,
         left: &BTreeSet<String>,
+        told: bool,
     ) {
         match &what {
             What::Raised(why, _) => eprintln!("makibad: anomaly {RULE}: {path}: {why}"),
@@ -181,6 +185,7 @@ impl SuiteStuck {
             at,
             since: since.map_or(at, |s| s.1),
             left: left.iter().cloned().collect(),
+            told,
         });
     }
 
@@ -277,8 +282,8 @@ fn write(w: &StateWriter, o: &Owed) -> Result<()> {
         What::Raised(why, true) => format!(
             "Anomaly {RULE}: makibad has not been able to list {path}, which holds the permits \
              for full test runs, since {since}: {why}. It cannot tell whether a permit that is \
-             over is still there, so no run is given the full-suite grant; the runs that asked \
-             keep their places. Tell the person: keep what is in it, for a permit there may be in \
+             over is still there. Stuck now: {left}. No run is given the full-suite grant until \
+             that is over; the runs that asked keep their places. Tell the person: keep what is in it, for a permit there may be in \
              use, and make it a folder again that the user makibad runs as owns and can read, \
              write and search. {AGAIN}"
         ),
@@ -286,9 +291,17 @@ fn write(w: &StateWriter, o: &Owed) -> Result<()> {
             "Anomaly {RULE}, over: {path} is no longer in the way, seen at {at}. The full-suite \
              grant is given again; nobody has to do anything else."
         ),
-        What::Cleared => format!(
+        What::Cleared if o.told => format!(
             "Anomaly {RULE}, over for {path}, seen at {at}. Still stuck: {left}. No run is given \
              the full-suite grant until that is over too."
+        ),
+        // Nothing left is raised yet, and what ends before it is raised has no clear: this says
+        // what no further notice means.
+        What::Cleared => format!(
+            "Anomaly {RULE}, over for {path}, seen at {at}. Just found in the way: {left}. No run \
+             is given the full-suite grant while that is there. Where it stays, a notice of its \
+             own comes within a minute; with no such notice it was gone by itself, the grant is \
+             given again, and nobody has to do anything."
         ),
     };
     super::door::notice_untasked(w, AGENT_SECRETARY, &body)?;
@@ -403,6 +416,8 @@ mod tests {
         assert_eq!(events(&w), [RAISED]);
         s.pass(&w, &unlisted, at(22)).unwrap();
         assert_eq!(events(&w), [RAISED, "anomaly_raised /s"]);
+        let n = notices(&w);
+        assert!(n[1].contains("Stuck now: /s, /s/a."), "{}", n[1]);
         s.pass(&w, &known(&[]), at(23)).unwrap();
         assert_eq!(
             events(&w)[2..],
@@ -441,11 +456,20 @@ mod tests {
             assert!(raised.contains("Stuck now: /s/a, /s/b."), "{raised}");
         }
         for over in &n[2..4] {
-            assert!(over.contains("Still stuck: /s/c."), "{over}");
-            assert!(!over.contains("given again"), "{over}");
+            assert!(over.contains("Just found in the way: /s/c."), "{over}");
+            assert!(over.contains("with no such notice"), "{over}");
         }
         assert!(n[4].contains("Stuck now: /s/c."), "{}", n[4]);
         assert!(n[5].contains("given again"), "{}", n[5]);
+
+        // One that is raised is left: its own clear tells of the end.
+        s.pass(&w, &known(&[a, b]), at(30)).unwrap();
+        s.pass(&w, &known(&[a, b]), at(40)).unwrap();
+        s.pass(&w, &known(&[b]), at(41)).unwrap();
+        let n = notices(&w);
+        assert_eq!(n.len(), 9, "{n:?}");
+        assert!(n[8].contains("Still stuck: /s/b."), "{}", n[8]);
+        assert!(!n[8].contains("given again"), "{}", n[8]);
     }
 
     fn prepare(state: &Path) -> Prepare {
@@ -480,20 +504,27 @@ mod tests {
         .unwrap();
     }
 
-    /// A link in the place of the marker folder: nothing in the folder it leads to is touched, by
-    /// the repair or by the door, and no grant is decided.
+    /// A link in the place of the marker folder, or of the folder it lies in: nothing in the
+    /// folder it leads to is touched, by the repair or by the door, and no grant is decided.
     #[test]
     fn a_linked_marker_folder_is_not_followed() {
+        linked(|dir| dir.to_path_buf());
+        linked(|dir| dir.parent().unwrap().to_path_buf());
+    }
+
+    fn linked(link: fn(&Path) -> std::path::PathBuf) {
         let (tmp, w) = ledger();
         let state = std::fs::canonicalize(tmp.path()).unwrap();
-        let other = state.join("other");
+        let dir = suite::marker_dir(&state);
+        let link = link(&dir);
+        let target = state.join("other");
+        let other = target.join(dir.strip_prefix(&link).unwrap());
         std::fs::create_dir_all(&other).unwrap();
         for file in ["mine", "h"] {
             std::fs::write(other.join(file), "kept").unwrap();
         }
-        let dir = suite::marker_dir(&state);
-        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&other, &dir).unwrap();
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
 
         let look = || suite::Folders::read(w.conn()).unwrap().look();
         let r = suite::ask(w.conn(), "x", &look()).unwrap();
@@ -546,6 +577,23 @@ mod tests {
         let kind = std::fs::symlink_metadata(&pipe).unwrap().file_type();
         assert!(kind.is_fifo());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+    }
+
+    /// A holder's marker that is a second name of another file: the other file keeps its text.
+    #[test]
+    fn a_holders_marker_with_a_second_name_is_made_anew() {
+        let (tmp, w) = ledger();
+        let state = std::fs::canonicalize(tmp.path()).unwrap();
+        holder(&w, "h");
+        let dir = suite::marker_dir(&state);
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = state.join("other");
+        std::fs::write(&other, "kept").unwrap();
+        std::fs::hard_link(&other, dir.join("h")).unwrap();
+        prepare(&state).mend_suite_markers(&w).result().unwrap();
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "kept");
+        let event = suite::granted(w.conn()).unwrap()[0].event;
+        assert!(suite::marker_names(&dir, "h", event));
     }
 
     /// A look that did not list the markers gives no grant.

@@ -35,7 +35,7 @@ use rusqlite::{Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -50,15 +50,25 @@ pub fn marker_dir(state: &Path) -> PathBuf {
 
 /// Writes the marker of `task`'s grant `event` in `dir` at once, so that the worker's hook does
 /// not wait for makibad's next pass; the pass makes the folder agree with the ledger again. What
-/// is there and is not a regular file is left as it is, an error (`open_marker`).
+/// is there and is not a regular file is left as it is, an error (`open_marker`). A file with a
+/// second name is not written to, for it may be no marker under the other: only the name here is
+/// taken away, and the marker is a new file.
 pub fn write_marker(dir: &Path, task: &str, event: i64) -> io::Result<()> {
     if !own_folder(dir)? {
         std::fs::create_dir_all(dir)?;
     }
+    let marker = dir.join(task);
     let mut file = open_marker(
         std::fs::OpenOptions::new().write(true).create(true),
-        &dir.join(task),
+        &marker,
     )?;
+    if file.metadata()?.nlink() > 1 {
+        std::fs::remove_file(&marker)?;
+        file = open_marker(
+            std::fs::OpenOptions::new().write(true).create_new(true),
+            &marker,
+        )?;
+    }
     file.set_len(0)?;
     file.write_all(format!("{event}\n").as_bytes())
 }
@@ -88,17 +98,25 @@ fn open_marker(how: &mut std::fs::OpenOptions, marker: &Path) -> io::Result<std:
     }
 }
 
-/// Whether the marker folder `dir` is there. A link or a file in its place is an error (Issue
-/// 2797): what a link leads to holds no markers, and nothing there is read, written or removed.
+/// Whether the marker folder `dir` is there. A link or a file in its place, or in that of the
+/// `git-hooks` folder it lies in, is an error (Issue 2797): what a link leads to holds no markers,
+/// and nothing there is read, written or removed. The state folder above them is the person's to
+/// place, by a link too.
 fn own_folder(dir: &Path) -> io::Result<bool> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(m) if m.is_dir() => Ok(true),
-        Ok(_) => Err(io::Error::other(
-            "what is there is a link or a file, not a folder",
-        )),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
+    for folder in dir.parent().into_iter().chain([dir]) {
+        match std::fs::symlink_metadata(folder) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::other(format!(
+                    "{} is a link or a file, not a folder",
+                    folder.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
     }
+    Ok(true)
 }
 
 /// The entries of the marker folder `dir`, none where it does not exist.
