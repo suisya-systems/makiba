@@ -29,7 +29,9 @@
 //! An answer is `passed` (established) only when the reader exited 0, opened at least one file
 //! of the change under review (the diff file or a file it changes; for a design the note), judged
 //! from its recorded commands or tool calls (a recognised read command with the file among its
-//! words that exited 0; a `Read` or file `Grep` whose result is not an error), and ended with the line
+//! words that exited 0; for a design also any command whose recorded output holds the mark makibad
+//! put into the note for this round, Issue 2783; a `Read` or file `Grep` whose result is not an
+//! error), and ended with the line
 //! `FINDINGS: blocker=<n> major=<n> minor=<n>`. An answer carrying a token shape of the secret
 //! scanner or the content of the person or gate key is withheld.
 
@@ -137,6 +139,12 @@ const HELD_TESTS: &str = "held-tests";
 /// Issue 1758: the mark, in a design round's folder, holding the files the design's note lists
 /// that the base holds as tests, one per line.
 const DESIGN_HELD_TESTS: &str = "design-held-tests";
+/// Issue 2783: the file, in a design round's folder and out of its reader's sight, holding the
+/// random mark that makibad put into the round's note (`marked`).
+const NOTE_MARK: &str = "note-mark";
+/// Issue 2783: the mark, in a design round's folder, that the head holds the entry-words test, so
+/// that the prompt asks about pending writers.
+const ENTRY_WORDS: &str = "entry-words";
 /// The files the reader finds beside the tree, in its folder.
 pub const DIFF_FILE: &str = "MAKIBA_REVIEW.diff";
 pub const NOTE_FILE: &str = "MAKIBA_DESIGN.md";
@@ -921,6 +929,7 @@ impl Snapshot {
             self.has_accepted(),
             self.asks_same_checks(design, question),
             self.design_held(),
+            self.dir.join(ENTRY_WORDS).is_file(),
             self.asks(carried).as_deref().filter(|_| !design),
         )
     }
@@ -1139,9 +1148,51 @@ pub fn snapshot(
         remove_in(&snap.tree, &snap.tree.join(ACCEPTED_FILE))?;
     }
     if let Some(n) = note {
-        write(NOTE_FILE, n.as_bytes())?;
+        // Issue 2783: the mark goes into the note alone, and is kept beside the tree.
+        let mut mark = super::door::random_key().map_err(|e| format!("{NOTE_MARK}: {e}"))?;
+        mark.truncate(32);
+        write(NOTE_FILE, marked(n, &mark).as_bytes())?;
+        std::fs::write(snap.dir.join(NOTE_MARK), mark).map_err(|e| format!("{NOTE_MARK}: {e}"))?;
+        // Issue 2783: judged from the commit, as `design_approval` judges it: in the tree a link is
+        // a plain file.
+        let test = super::design_approval::ENTRY_WORDS_TEST;
+        let args = ["ls-tree", "-z", "--full-tree", &snap.head, "--", test];
+        if run_repo::read(&gitdir, workplace, &args)?.starts_with("100") {
+            std::fs::write(snap.dir.join(ENTRY_WORDS), "")
+                .map_err(|e| format!("{ENTRY_WORDS}: {e}"))?;
+        }
     }
     Ok(snap)
+}
+
+/// Issue 2783: the note as the reader finds it: `mark` at the end of its first line, so that every
+/// line keeps its number, and again on a line of its own after its last, so that an output cut at
+/// one end or in its middle still holds one of the two. Only the very first line is looked at,
+/// since no line before it can make it a part of something else (a code block, say), and it takes
+/// the mark only when it is a heading or prose: not a declaration (`Files:`, `Pending writers:
+/// none`), a list, a table, a fence, a comment or a blank line. Else only the last mark is there.
+/// A list at the end is closed by a blank line before that mark.
+fn marked(note: &str, mark: &str) -> String {
+    let mark = format!("<!-- makibad's mark of this round: {mark} -->");
+    let first = note.lines().next().unwrap_or_default();
+    let takes = first.starts_with(|c: char| c == '#' || c.is_alphanumeric())
+        && !first.contains('|')
+        && !first.trim_end().ends_with(':')
+        && first.trim() != super::design_approval::NO_PENDING_WRITER;
+    let mut out = first.to_string();
+    if takes {
+        out.push_str(&format!(" {mark}"));
+    }
+    out.push_str(&note[first.len()..]);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if note.lines().last().is_some_and(|l| l.starts_with("- ")) {
+        out.push('\n');
+    }
+    out.push_str(&mark);
+    out.push('\n');
+    out
 }
 
 /// Issue 2814: the line the prompt gives of the finding `line`, named `name`: whole, a NUL byte
@@ -1738,8 +1789,12 @@ pub struct Answer {
 struct Stream {
     /// Successful actions that opened a file under review.
     reads: usize,
-    /// Every action seen (a command or a tool call), for the reason of a round without a read.
+    /// Every action seen (a command or a tool call) but those of `named`, for the reason of a round
+    /// without a read.
     seen: Vec<String>,
+    /// Issue 2783: the commands whose text names a file under review and that count as no read, each
+    /// with why (codex only).
+    named: Vec<(String, String)>,
     /// The commands that ended, in order, each with its exit code (codex only: the fresh session
     /// runs none).
     ran: Vec<(String, i64)>,
@@ -1802,6 +1857,27 @@ impl Targets {
             .map(|c| c.starts_with(&self.tree) && self.files.contains(&c))
             .unwrap_or(false)
     }
+
+    /// Issue 2783: does the text of `command` hold the name of one of the files, as a whole path
+    /// from the tree (also written `./<name>` or in full), not as a part of another name? What may
+    /// stand beside it is a blank, a quote or a sign of the shell's between words.
+    fn in_text(&self, command: &str) -> bool {
+        let part = |c: char| !c.is_whitespace() && !"'\"`;|&()<>=".contains(c);
+        let tree = format!("{}/", self.tree.display());
+        self.files
+            .iter()
+            .filter_map(|f| f.strip_prefix(&self.tree).ok()?.to_str())
+            .any(|name| {
+                command.match_indices(name).any(|(i, _)| {
+                    let before = &command[..i];
+                    let before = before
+                        .strip_suffix(tree.as_str())
+                        .or_else(|| before.strip_suffix("./"))
+                        .unwrap_or(before);
+                    !before.ends_with(part) && !command[i + name.len()..].starts_with(part)
+                })
+            })
+    }
 }
 
 /// Programs that only look and never end or steer the shell: a command string with any other
@@ -1813,12 +1889,13 @@ const READERS: [&str; 10] = [
     "cat", "head", "tail", "sed", "nl", "less", "more", "grep", "rg", "bat",
 ];
 
-/// The simple commands of a shell string, each as its words, or `None` when the string is more
+/// The simple commands of a shell string, each as its words, or what stopped it when the string is more
 /// than a sequence of plain commands (`;` or `|` between them): no `&&`, `||`, `&`, comment,
 /// redirection, substitution, expansion, escape or subshell, so that what ran is what the words say. The shell
 /// of the reader's wrapper (`bash -lc '...'`) is looked through.
-fn simple_commands(command: &str) -> Option<Vec<Vec<String>>> {
-    let words = |s: &str| -> Option<Vec<Vec<String>>> {
+fn simple_commands(command: &str) -> Result<Vec<Vec<String>>, String> {
+    let holds = |c: char| format!("it holds {:?}", c.to_string());
+    let words = |s: &str| -> Result<Vec<Vec<String>>, String> {
         let mut out: Vec<Vec<String>> = vec![];
         let (mut cur, mut word, mut has) = (vec![], String::new(), false);
         let mut quote = None;
@@ -1827,7 +1904,7 @@ fn simple_commands(command: &str) -> Option<Vec<Vec<String>>> {
             match (quote, c) {
                 (Some(q), c) if c == q => quote = None,
                 (Some('\''), c) => word.push(c),
-                (Some(_), '$' | '`' | '\\') => return None,
+                (Some(_), '$' | '`' | '\\') => return Err(holds(c)),
                 (Some(_), c) => word.push(c),
                 (None, '\'' | '"') => (quote, has) = (Some(c), true),
                 // `2>/dev/null` and `2>&1` as words of their own (outside quotes) are no operand.
@@ -1842,14 +1919,15 @@ fn simple_commands(command: &str) -> Option<Vec<Vec<String>>> {
                                     .is_none_or(|c| c.is_whitespace() || c == ';' || c == '|')
                             })
                         })
-                        .map(|r| r.len())?;
+                        .map(|r| r.len())
+                        .ok_or_else(|| holds(c))?;
                     it.nth(n - 1);
                     word.clear();
                     has = false;
                 }
-                (None, '$' | '`' | '\\' | '<' | '>' | '(' | ')' | '\n') => return None,
+                (None, '$' | '`' | '\\' | '<' | '>' | '(' | ')' | '\n') => return Err(holds(c)),
                 // A comment: what follows is never run.
-                (None, '#') if !has => return None,
+                (None, '#') if !has => return Err(holds(c)),
                 (None, c) if c.is_whitespace() => {
                     if has {
                         cur.push(std::mem::take(&mut word));
@@ -1860,7 +1938,7 @@ fn simple_commands(command: &str) -> Option<Vec<Vec<String>>> {
                     // `&&` and `||` run the next command only on a condition: not trusted.
                     let doubled = it.peek() == Some(&c);
                     if c == '&' || (c == '|' && doubled) {
-                        return None;
+                        return Err(holds(c));
                     }
                     if doubled {
                         it.next();
@@ -1870,7 +1948,7 @@ fn simple_commands(command: &str) -> Option<Vec<Vec<String>>> {
                         has = false;
                     }
                     if cur.is_empty() {
-                        return None;
+                        return Err("an empty command".into());
                     }
                     out.push(std::mem::take(&mut cur));
                 }
@@ -1878,7 +1956,7 @@ fn simple_commands(command: &str) -> Option<Vec<Vec<String>>> {
             }
         }
         if quote.is_some() {
-            return None;
+            return Err("an unclosed quote".into());
         }
         if has {
             cur.push(word);
@@ -1886,7 +1964,7 @@ fn simple_commands(command: &str) -> Option<Vec<Vec<String>>> {
         if !cur.is_empty() {
             out.push(cur);
         }
-        Some(out)
+        Ok(out)
     };
     let outer = words(command)?;
     if let [w] = outer.as_slice()
@@ -1896,38 +1974,52 @@ fn simple_commands(command: &str) -> Option<Vec<Vec<String>>> {
     {
         return words(&w[2]);
     }
-    Some(outer)
+    Ok(outer)
 }
 
 /// Did the shell string `command` (which exited 0) open a file of `t`? Only a reading program
 /// with the file among its words counts; a string with any program that is neither a reader nor
 /// a looker (`LOOKERS`), or that changes folder, is not trusted at all.
 fn command_opens(command: &str, t: &Targets) -> bool {
-    let Some(cmds) = simple_commands(command) else {
-        return false;
-    };
+    opens(command, t).is_ok()
+}
+
+/// `command_opens`, with why not (Issue 2783), in words for the reason of an empty pass.
+fn opens(command: &str, t: &Targets) -> Result<(), String> {
+    let cmds = simple_commands(command)?;
     let prog = |c: &Vec<String>| c[0].rsplit('/').next().unwrap_or("").to_string();
     if cmds
         .iter()
         .any(|c| ["cd", "pushd", "popd"].contains(&prog(c).as_str()))
     {
-        return false;
+        return Err("it changes folder".into());
     }
-    if cmds
+    if let Some(p) = cmds
         .iter()
-        .any(|c| !READERS.contains(&prog(c).as_str()) && !LOOKERS.contains(&prog(c).as_str()))
+        .map(prog)
+        .find(|p| !READERS.contains(&p.as_str()) && !LOOKERS.contains(&p.as_str()))
     {
-        return false;
+        // Whole or not at all, so that no part of a secret is left (`cut_words`).
+        return Err(if p.chars().count() > 40 {
+            "it runs a program with a long name".into()
+        } else {
+            format!("it runs {p}")
+        });
     }
     cmds.iter()
         .filter(|c| READERS.contains(&prog(c).as_str()))
         .any(|c| c[1..].iter().any(|w| t.names(w)))
+        .then_some(())
+        .ok_or_else(|| "no reading program names the file".into())
 }
 
 /// `codex exec --json`: completed command executions and the agent messages of the last turn.
 /// Issue 2219: an `error` event is a notice of the program (a reconnect, say) that a later
 /// `turn.completed` shows it got past: it is then no error of the stream. `turn.failed` always is.
-fn read_other(out: &str, t: &Targets) -> Stream {
+/// Issue 2783: `mark` is the random mark of a design round's note. A line's exit code is its last
+/// part's, so a line that read the note and then failed, or one of a form `opens` does not trust,
+/// is a read when its recorded output holds the mark, which stands in no other file.
+fn read_other(out: &str, t: &Targets, mark: Option<&str>) -> Stream {
     let mut r = Stream::default();
     // Whether `r.error` is an `error` event's, not a failed turn's.
     let mut notice = false;
@@ -1939,12 +2031,29 @@ fn read_other(out: &str, t: &Targets) -> Stream {
         match (v["type"].as_str(), item["type"].as_str()) {
             (Some("item.completed"), Some("command_execution")) => {
                 let command = item["command"].as_str().unwrap_or_default();
-                r.seen.push(command.to_string());
-                if let Some(code) = item["exit_code"].as_i64() {
+                let code = item["exit_code"].as_i64();
+                if let Some(code) = code {
                     r.ran.push((command.to_string(), code));
                 }
-                if item["exit_code"] == json!(0) && command_opens(command, t) {
-                    r.reads += 1
+                let output = item["aggregated_output"].as_str();
+                let shown = mark.is_some_and(|m| output.is_some_and(|o| o.contains(m)));
+                if shown || (code == Some(0) && command_opens(command, t)) {
+                    r.reads += 1;
+                    r.seen.push(command.to_string());
+                } else if t.in_text(command) {
+                    let code = code.map_or("unknown".to_string(), |c| c.to_string());
+                    let trust = opens(command, t).err().unwrap_or("trusted".into());
+                    let proof = match (mark, output) {
+                        (None, _) => "",
+                        (_, None) => "; no output recorded",
+                        _ => "; its output does not hold the note's mark",
+                    };
+                    r.named.push((
+                        command.to_string(),
+                        format!("(exit {code}; {trust}{proof})"),
+                    ));
+                } else {
+                    r.seen.push(command.to_string());
                 }
             }
             (Some("turn.started"), _) => r.messages.clear(),
@@ -2061,27 +2170,69 @@ fn read_same(out: &str, t: &Targets) -> Stream {
     r
 }
 
-/// What the reader did, for the reason of a round without a read: the first actions, each cut,
-/// the whole capped.
-fn seen_text(seen: &[String]) -> String {
-    if seen.is_empty() {
+/// Issue 2783: `s` on one line, whole when it has at most `max` characters; else its first words
+/// within `head` characters and its last within `tail`. Only whole words are left out, never a part
+/// of one, so that the scan of the reason (`withheld`) finds a secret whole or there is none of it.
+fn cut_words(s: &str, max: usize, head: usize, tail: usize) -> String {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let one = words.join(" ");
+    if one.chars().count() <= max {
+        return one;
+    }
+    // How many words, each with a blank, fit in `room` characters.
+    let fit = |words: &mut dyn Iterator<Item = &&str>, room: usize| -> usize {
+        words
+            .scan(0, |used, w| {
+                *used += w.chars().count() + 1;
+                (*used <= room + 1).then_some(())
+            })
+            .count()
+    };
+    let first = fit(&mut words.iter(), head);
+    let last = fit(&mut words[first..].iter().rev(), tail);
+    let kept = [&words[..first], &["..."][..], &words[words.len() - last..]];
+    kept.concat().join(" ")
+}
+
+/// What the reader did, for the reason of a round without a read: first the commands of `named`,
+/// each with its start, its end and why it counts as no read (Issue 2783), then the first other
+/// actions, each cut; the whole capped.
+fn seen_text(named: &[(String, String)], seen: &[String]) -> String {
+    if named.is_empty() && seen.is_empty() {
         return "it did nothing".into();
     }
-    let cut = |s: &String| -> String {
-        let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-        match one.char_indices().nth(120) {
-            Some((i, _)) => format!("{}...", &one[..i]),
-            None => one,
-        }
-    };
-    let mut t = String::new();
-    for (i, s) in seen.iter().enumerate() {
-        if i == 8 || t.len() > 600 {
-            t.push_str(&format!(" (and {} more)", seen.len() - i));
+    const MAX: usize = 3500;
+    let mut entries: Vec<String> = named
+        .iter()
+        .take(6)
+        .map(|(command, why)| {
+            let command = cut_words(&scrub(command.clone()), 300, 150, 150);
+            format!("{command} {}", scrub(why.clone()))
+        })
+        .collect();
+    let mut size = 0;
+    for s in seen.iter().take(8) {
+        if size > 600 {
             break;
         }
-        t.push_str(if i == 0 { "" } else { "; " });
-        t.push_str(&cut(s));
+        let one = cut_words(&scrub(s.clone()), 120, 120, 0);
+        size += one.len() + 2;
+        entries.push(one);
+    }
+    let mut t = String::new();
+    let mut given = 0;
+    for e in &entries {
+        if t.len() + e.len() + 2 > MAX {
+            t.push_str(" (cut)");
+            break;
+        }
+        t.push_str(if given == 0 { "" } else { "; " });
+        t.push_str(e);
+        given += 1;
+    }
+    let left = named.len() + seen.len() - given;
+    if left > 0 {
+        t.push_str(&format!(" (and {left} more)"));
     }
     format!("it ran: {t}")
 }
@@ -2213,18 +2364,32 @@ fn prompt(
     accepted: bool,
     same_checks: bool,
     design_held: Option<Vec<String>>,
+    pending_writers: bool,
     extension: Option<&str>,
 ) -> String {
     if design {
-        design_prompt(rules, design_held.filter(|_| same_checks))
+        design_prompt_for(rules, design_held.filter(|_| same_checks), pending_writers)
     } else {
         diff_prompt_with(question, rules, refactor, accepted, same_checks, extension)
     }
 }
 
 /// The reader's prompt for a design round: the text `prompt` gives when `design` is true; `held`
-/// names the files that held tests (Issue 1758), when the round asks the `SAME-CHECKS:` line.
+/// names the files that held tests (Issue 1758), when the round asks the `SAME-CHECKS:` line. This
+/// is the text for a tree that holds the entry-words test.
 pub fn design_prompt(rules: bool, held: Option<Vec<String>>) -> String {
+    design_prompt_for(rules, held, true)
+}
+
+/// `design_prompt`; it asks about pending writers only when `pending_writers`, that is when the
+/// head holds the entry-words test (Issue 2783): elsewhere the question sends the reader to look
+/// for a file that is not there.
+fn design_prompt_for(rules: bool, held: Option<Vec<String>>, pending_writers: bool) -> String {
+    let pending = if pending_writers {
+        format!("{PENDING_WRITERS} ")
+    } else {
+        String::new()
+    };
     // Issue 1758: the verdicts on the tests the design edits.
     let same = match held {
         Some(held) => format!(" {DESIGN_SAME_CHECKS} {}.", held.join(", ")),
@@ -2239,7 +2404,7 @@ pub fn design_prompt(rules: bool, held: Option<Vec<String>>) -> String {
         String::new()
     };
     format!(
-        "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {LEFT_OUT}{rules}{same} {CUT} {PENDING_WRITERS} {FAILS_FIRST} {FORM}"
+        "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {LEFT_OUT}{rules}{same} {CUT} {pending}{FAILS_FIRST} {FORM}"
     )
 }
 
@@ -3895,7 +4060,12 @@ fn run_other(
         .args(&settings)
         .arg(snap.round_prompt(design, question, carried));
     let ran = bounded(c, None, until.saturating_duration_since(Instant::now()))?;
-    let mut read = read_other(&ran.out, &Targets::of(snap, design));
+    // Issue 2783: a design round's note holds a mark that only a read of the note prints.
+    let mark = design
+        .then(|| std::fs::read_to_string(snap.dir.join(NOTE_MARK)).ok())
+        .flatten()
+        .filter(|m| !m.is_empty());
+    let mut read = read_other(&ran.out, &Targets::of(snap, design), mark.as_deref());
     // Issue 2521: the model of each call is in the session file the run left in its own home
     // (its CODEX_HOME is `<home>/.codex`, a folder the boundary already binds read-write).
     read.usage = crate::agents::codex::exec_usage_in(&ran.out, &home.join(".codex"));
@@ -4091,7 +4261,7 @@ fn judge(reader: String, ran: &Ran, read: Stream) -> Answer {
     } else if read.reads == 0 {
         Some(format!(
             "the reader opened no file of the change under review (an empty pass); {}",
-            seen_text(&read.seen)
+            seen_text(&read.named, &read.seen)
         ))
     } else if found.is_none() {
         Some("the answer has no FINDINGS line".into())
@@ -4970,6 +5140,93 @@ mod tests {
                 .symlink_metadata()
                 .is_ok_and(|m| m.file_type().is_symlink())
         );
+    }
+
+    /// Issue 2783: the mark changes no line whose form the design's readers go by.
+    #[test]
+    fn the_mark_leaves_the_declarations_of_a_note_as_they_are() {
+        use super::super::design_approval::{NO_PENDING_WRITER, files_of};
+        const NONE: usize = usize::MAX;
+        let files = "Files:\n- src/a.rs\n- tests/b.rs";
+        for (note, at) in [
+            (format!("# Design\r\n\r\nText\r\n\r\n{files}"), 0),
+            (
+                format!("The design.\n\n```yaml:\nrun: it\n```\n\n{files}\n"),
+                0,
+            ),
+            // A declaration, a blank line, a list, a code block (indented, with a colon after its
+            // fence, or with a shorter fence in it), a table and a comment are left as they are.
+            (format!("{files}\n\nThe reason.\n"), NONE),
+            (
+                format!("{NO_PENDING_WRITER}\n\n# Design\n\n{files}\n"),
+                NONE,
+            ),
+            (format!("\n# Design\n\n{files}\n"), NONE),
+            (format!("- a point\n\n{files}\n"), NONE),
+            (
+                format!("  ```yaml:\nenabled: true\n  ```\n\n{files}\n"),
+                NONE,
+            ),
+            (format!("  ```sh\nrun it\n  ```\n\n{files}\n"), NONE),
+            (
+                format!("````\n```\nrun it\n```\nand it\n````\n\n{files}\n"),
+                NONE,
+            ),
+            (format!("~~~\nrun it\n~~~\n\n{files}\n"), NONE),
+            (format!("    run it\nand it\n\n{files}\n"), NONE),
+            (format!("| a | b |\nThe reason.\n\n{files}\n"), NONE),
+            (format!("a | b\n--- | ---\n1 | 2\n\n{files}\n"), NONE),
+            (format!("<!--\nhidden\n-->\n\n{files}\n"), NONE),
+        ] {
+            let found = marked(&note, "0f0f");
+            let (own, lines): (Vec<&str>, Vec<&str>) =
+                (note.lines().collect(), found.lines().collect());
+            for (i, line) in own.iter().enumerate() {
+                if i == at {
+                    assert!(lines[i].starts_with(line), "{found}");
+                    assert!(lines[i].contains("round: 0f0f -->"), "{found}");
+                } else {
+                    assert_eq!(lines[i], *line, "{found}");
+                }
+            }
+            assert!(lines.last().unwrap().contains("round: 0f0f -->"), "{found}");
+            assert!(files_of(&note).is_some(), "{note}");
+            assert_eq!(files_of(&found), files_of(&note), "{found}");
+        }
+        // A note with no line for the first mark still ends with one.
+        assert_eq!(marked(files, "0f0f").matches("0f0f").count(), 1);
+    }
+
+    /// Issue 2783: a file's name inside another name is not the file.
+    #[test]
+    fn a_command_names_a_file_only_by_its_whole_path() {
+        let tree = PathBuf::from("/round/tree");
+        let t = Targets {
+            files: vec![tree.join("a"), tree.join("src/b.rs")],
+            tree,
+        };
+        for yes in [
+            "cat a",
+            "/bin/zsh -lc 'cat a'",
+            "cat ./a;ls",
+            "cat /round/tree/a",
+            "nl \"src/b.rs\"",
+        ] {
+            assert!(t.in_text(yes), "{yes}");
+        }
+        for no in [
+            "cat README.md",
+            "ls data",
+            "cat x/a",
+            "cat a.rs",
+            "cat b.rs",
+            "cat a+backup",
+            "cat old@a",
+            "cat a~",
+            "git show HEAD:a",
+        ] {
+            assert!(!t.in_text(no), "{no}");
+        }
     }
 
     #[test]
