@@ -182,6 +182,9 @@ stage.waits_for	waits for #{n}
 stage.starting	starting
 stage.design_only	writing its design first
 stage.waits_landing	waits for #{n} to land
+turn.waiting	Waiting for its turn to build or test, {age} (now: {tasks})
+turn.waiting.alone	Waiting for its turn to build or test, {age}
+turn.holding	Building or testing (at most {n} at once)
 pr.open	open
 pr.checks_passed	checks passed
 pr.waiting	checks passed · waiting

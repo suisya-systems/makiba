@@ -288,6 +288,9 @@ stage.checks_failed	CI 失敗
 stage.design_only	先に設計を作成中
 stage.starting	起動中
 stage.waits_landing	#{n} のマージ待ち
+turn.waiting	ビルド / テストの順番待ち {age}（実行中: {tasks}）
+turn.waiting.alone	ビルド / テストの順番待ち {age}
+turn.holding	ビルド / テスト中（同時に {n} 件まで）
 term.blocked	入力待ちで停止
 term.done	完了
 term.idle	待機中

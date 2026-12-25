@@ -600,6 +600,46 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     model
 }
 
+/// The words of an age of `s` seconds.
+fn age(c: &Ctx, s: i64) -> String {
+    let (key, count) = match s {
+        ..60 => ("age.s", s),
+        60..3600 => ("age.min", s / 60),
+        3600..86400 => ("age.h", s / 3600),
+        _ => ("age.d", s / 86400),
+    };
+    c.w.fill(key, &[n(count)])
+}
+
+/// Issue 2803: that `task` waits for its turn to build or test, and which tasks have one now, or
+/// that it builds or tests (`runs[].build_turn`, the worker's own word); null when neither. Its
+/// age moves on, so it stands only in the rows of tasks at work, which no page's cursor is made of.
+fn turn_words(c: &Ctx, task: &str) -> Value {
+    let turn = c.run(task).map_or(&Value::Null, |r| &r["build_turn"]);
+    match str_of(&turn["state"]) {
+        Some("holding") => json!(c.w.fill("turn.holding", &[n(&turn["places"])])),
+        Some("waiting") => {
+            let Some(waited) = c.age_s(&turn["since"]).as_i64() else {
+                return Value::Null;
+            };
+            let mut now: Vec<(Option<i64>, &str)> = arr(&c.st["runs"])
+                .iter()
+                .filter(|r| r["build_turn"]["state"] == "holding")
+                .filter_map(|r| Some((c.ms(&r["build_turn"]["since"]), str_of(&r["task_id"])?)))
+                .collect();
+            now.sort_unstable();
+            let tasks: Vec<&str> = now.into_iter().map(|(_, t)| t).collect();
+            let waited = ("age", age(c, waited));
+            json!(if tasks.is_empty() {
+                c.w.fill("turn.waiting.alone", &[waited])
+            } else {
+                c.w.fill("turn.waiting", &[waited, ("tasks", tasks.join(", "))])
+            })
+        }
+        _ => Value::Null,
+    }
+}
+
 /// Issue 1272: beside an entry's `age_s`, its row's `age_words`.
 fn age_words(c: &Ctx, v: &mut Value) {
     match v {
@@ -607,13 +647,7 @@ fn age_words(c: &Ctx, v: &mut Value) {
             if let Some(s) = o.get("age_s").and_then(Value::as_i64)
                 && let Some(row) = o.get_mut("row")
             {
-                let (key, count) = match s {
-                    ..60 => ("age.s", s),
-                    60..3600 => ("age.min", s / 60),
-                    3600..86400 => ("age.h", s / 3600),
-                    _ => ("age.d", s / 86400),
-                };
-                row["age_words"] = json!(c.w.fill(key, &[n(count)]));
+                row["age_words"] = json!(age(c, s));
             }
             o.values_mut().for_each(|e| age_words(c, e));
         }
@@ -2544,9 +2578,13 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
             let repo = project.as_deref().and_then(|p| c.repo_of(p));
             let own = c.words(repo, &i["issue"], &i["title"]);
             let title = own_title(own, &i["title"]);
+            let turn = match (rank, task) {
+                (Some(_), Some(t)) => turn_words(c, t),
+                _ => Value::Null,
+            };
             let mut three = row(
                 title_of(&[&title, &reference, &number]),
-                joined(&[reference.clone(), item_detail.clone()]),
+                joined(&[reference.clone(), turn, item_detail.clone()]),
                 if shows_anomaly {
                     Some("failed")
                 } else {
@@ -3212,7 +3250,11 @@ fn one_off(c: &Ctx) -> Value {
             let title = own_title(own, &r["title"]);
             let mut three = row(
                 title_of(&[&title, &task_v]),
-                joined(&[title_of(&[&reference, &task_v]), kind_words.clone()]),
+                joined(&[
+                    title_of(&[&reference, &task_v]),
+                    turn_words(c, task),
+                    kind_words.clone(),
+                ]),
                 Some(row_state),
                 json!(words),
                 Value::Null,

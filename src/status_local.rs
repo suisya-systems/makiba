@@ -501,6 +501,11 @@ fn read_as_in(
         "pr_watches": pr_watches(&conn).map_err(sql)?,
         "pull_requests": prs,
         "pull_request_history": pr_history});
+    // Issue 2803: what each run says of its heavy command, beside the folder of `state.db`.
+    let settings = path.with_file_name("settings");
+    for run in v["runs"].as_array_mut().into_iter().flatten() {
+        run["build_turn"] = build_turn(&conn, &settings, run).map_err(sql)?;
+    }
     // Issue 1970: the words are read once, for the statements and for `issue_words`.
     let all_words = crate::daemon::language::all_issue_words(&conn).map_err(sql)?;
     let mut ranges = crate::daemon::belt::read_ranges_with(&conn, &all_words).map_err(sql)?;
@@ -987,6 +992,26 @@ fn runs(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         m.insert("secretary_acted_verb".into(), acted_verb);
     }
     Ok(all)
+}
+
+/// Issue 2803: whether a heavy command of `run` waits for a place or holds one, and since when;
+/// null when neither. Read from the run's own git folder at the moment of this read: the worker's
+/// own word, which is shown and decides nothing.
+fn build_turn(conn: &Connection, settings: &Path, run: &Value) -> rusqlite::Result<Value> {
+    if matches!(run["status"].as_str(), Some("failed" | "suspended")) {
+        return Ok(Value::Null);
+    }
+    let task = run["task_id"].as_str().unwrap_or_default();
+    let git = crate::daemon::run_repo::dir(settings, task);
+    let Some(said) = crate::agents::turn_state::read(&git) else {
+        return Ok(Value::Null);
+    };
+    let since: String = conn.query_row(
+        "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1 / 1000.0, 'unixepoch')",
+        [said.since],
+        |r| r.get(0),
+    )?;
+    Ok(json!({"state": said.kind.name(), "since": since, "places": said.places}))
 }
 
 /// The event that failed the run of `task` (Issue 406): the newest of its `worker_spawn_failed`

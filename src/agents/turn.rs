@@ -13,6 +13,8 @@
 //! - makibad hands nothing out: the places work while it is not there, and a restart changes no
 //!   lock. It never replaces a lock file, since a new one would be a second lock beside a held one.
 //! - Where a place cannot be asked for at all, the command runs without one and says so.
+//! - That it waits or holds a place is written for the screen (`turn_state`, Issue 2803). Nothing
+//!   here reads it.
 //!
 //! Known limits:
 //! - Only what `PATH` finds comes here: a program named by its path, or `python -m pytest`, takes no
@@ -29,6 +31,7 @@
 //! - The order of the waiting is only roughly first come, first served.
 
 use super::agent_shell;
+use super::turn_state::{self, Shown};
 use std::collections::hash_map::RandomState;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -284,9 +287,15 @@ pub fn main(program: &str, args: &[OsString]) -> ExitCode {
         return not_started(&real, &e);
     }
     let times = Times::here();
-    let place = match wait(&dir, &times) {
-        Ok(place) => Some(place),
+    // For the screen; it goes when this function returns, or with this process.
+    let mut shown = Shown::here();
+    let place = match wait(&dir, &times, &mut shown) {
+        Ok(place) => {
+            shown.holding(places(&dir));
+            Some(place)
+        }
         Err(why) => {
+            shown.end();
             say(&format!(
                 "no place to build or test could be asked for ({why}); running without one."
             ));
@@ -415,10 +424,11 @@ fn spoken(d: Duration) -> String {
 }
 
 /// Wait for a place and take it. An error says why none can be asked for. Nothing here blocks in a
-/// lock, so a waiting command can always speak and be ended.
-fn wait(dir: &Path, times: &Times) -> Result<File, String> {
+/// lock, so a waiting command can always speak and be ended. `shown` tells the screen of the wait.
+fn wait(dir: &Path, times: &Times, shown: &mut Shown) -> Result<File, String> {
     let queue = dir.join("queue");
     let start = Instant::now();
+    let since = turn_state::now();
     let mut head = None;
     let mut next_word = times.say;
     let mut spoke = false;
@@ -438,6 +448,7 @@ fn wait(dir: &Path, times: &Times) -> Result<File, String> {
             }
             return Ok(place);
         }
+        shown.waiting(since, places(dir));
         let waited = start.elapsed();
         if waited >= next_word {
             say(&format!(
