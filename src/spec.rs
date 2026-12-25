@@ -322,6 +322,7 @@ pub const LAUNCH_KINDS: &[&str] = &["code", "document"];
 pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.acceptance_check",
     "$.acceptance_failures",
+    "$.accepted_limit",
     "$.activation",
     "$.allow",
     "$.allowed",

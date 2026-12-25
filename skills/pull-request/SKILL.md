@@ -134,6 +134,13 @@ A merged pull request whose worker could not report done, because its last diff 
 1. mcp__makiba__pending, `action` `add`, for the task, with the question `Accept as a known limit of <task_id> and close it as completed: <finding>` word for word (the finding in one line) and `why` the one-line reason, with the other parts of its context; then `escalate` it.
 2. Once the person answers yes, mcp__makiba__close with `task_id`, `limit` (the same finding), `reason` (the same reason) and `pending` (the entry's id).
 
+When the person means to accept what the last diff review left open before the merge (the worker's done report is refused over its Blocker):
+
+1. mcp__makiba__pending, `action` `add`, for the task, with `limit` (one line), `head` (the reviewed head in full), `findings` (every `[Blocker]` and `[Major]` line that review left open, as written), the question in the form the tool gives, and `why` the one-line reason, with the other parts of its context; then `escalate` it. A refused add lists the lines it wants.
+2. The person answers it with their own key: an answer you or the operator give does not count.
+3. After their yes, tell the worker to report done naming that head. A new commit, a new diff round or a later no takes the yes back. `makibad` does not push that head itself: push it (step 3 of "A worker reported done").
+4. Once the person merged that head themself, close with `task_id`, `limit`, `reason` (the `why`) and `pending` (the entry's id). A close without the limit is refused.
+
 A task you abandon, only when the person says so:
 
 1. mcp__makiba__pending, `action` `add`, for the task, with the question `Abandon <task_id> and close it as abandoned` word for word and `why` the one-line reason, with the other parts of its context; then `escalate` it. The person answers it in their own shell with `makiba answer <id> yes|no`: only their own yes counts, and `makibad` refuses your answer and the operator's.

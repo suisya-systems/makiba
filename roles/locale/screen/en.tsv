@@ -469,6 +469,11 @@ own.landed_limit.if_yes	Once head {head} of task {task} has landed by your own m
 own.landed_limit.if_no	Nothing is recorded: the task stays open and the finding is not accepted.
 own.landed_limit.recommend	No recommendation.
 own.landed_limit.why	Only you accept a review finding as a known limit of a task.
+own.landed_limit_findings.question	Accept all the review findings shown below as known limits of task {task} at head {head}, and close the task as completed once that head lands by your own merge?
+own.landed_limit_findings.if_yes	These are all the findings the last review of head {head} left open. The worker of task {task} can then report the task done at that head, which they stop now. A new commit or a new review needs a new answer. Once that head has landed by your own merge, the task closes as completed with the limit recorded, and you are not asked again. If another head lands, or makibad merges it, you are asked again.
+own.landed_limit_findings.if_no	The findings are not accepted: the task stays open, and the worker still cannot report it done at that head.
+own.landed_limit_findings.recommend	No recommendation.
+own.landed_limit_findings.why	Only you accept a review finding as a known limit of a task.
 setup.approve	Approve this repository
 setup.owner	The secretary may then register and fetch every repository of {x}
 setup.host.npm	{path} downloads packages from it ({n})

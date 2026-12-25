@@ -512,6 +512,141 @@ pub(super) fn accepts_limit_arg(args: &Value, task: &str) -> Result<Option<Value
     })))
 }
 
+/// Issue 1835: `pending add`'s `findings`, put into `limit`, the add's own `accepts_limit`, with
+/// `review`, the `review` command they are of. They are every line the task's last diff review left
+/// open, word for word, when that review read the entry's head and found a Blocker (which stops
+/// the done report): then they must be given, or `[]` when the limit is none of them. An empty
+/// list leaves `limit` as it is.
+pub(super) fn limit_findings(
+    c: &Connection,
+    args: &Value,
+    task: &str,
+    limit: Option<&mut Value>,
+) -> Result<(), DoorError> {
+    let texts = || usage("findings is a list of the review's open findings, each a text");
+    let given: Option<Vec<&str>> = match args.get("findings") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(l)) => Some(
+            l.iter()
+                .map(|f| f.as_str().ok_or_else(texts))
+                .collect::<Result<_, _>>()?,
+        ),
+        Some(_) => return Err(texts()),
+    };
+    let Some(limit) = limit else {
+        return match given {
+            None => Ok(()),
+            Some(_) => Err(usage("findings are given with limit and head")),
+        };
+    };
+    let last = newest_diff_review(c, task, false).map_err(internal)?;
+    let open: Result<(i64, Vec<String>), String> = match last {
+        None => Err("the task has no diff review".into()),
+        Some((_, r)) if r["head"] != limit["head"] => {
+            Err("the task's last diff review read another head".into())
+        }
+        Some((_, r)) if r["findings"]["blocker"].as_i64() == Some(0) => {
+            Err("the task's last diff review found no Blocker, so it stops no done report".into())
+        }
+        Some((id, r)) => match open_lines(&r) {
+            Ok(lines) => Ok((id, lines)),
+            Err(why) => Err(format!("of the task's last diff review: {why}")),
+        },
+    };
+    let (review, lines, given) = match (given, open) {
+        (Some(g), _) if g.is_empty() => return Ok(()),
+        (None, Err(_)) => return Ok(()),
+        (Some(_), Err(why)) => {
+            return Err(refuse(
+                ErrorKind::Usage,
+                format!("these findings cannot be accepted: {why}"),
+                "leave findings out",
+            ));
+        }
+        (given, Ok((review, lines))) => (review, lines, given.unwrap_or_default()),
+    };
+    if !same_lines(&given, &lines) {
+        return Err(refuse(
+            ErrorKind::Usage,
+            format!(
+                "findings holds every finding the last diff review of that head left open, word \
+                 for word:\n{}",
+                lines.join("\n")
+            ),
+            "one yes accepts them all or none; give [] when the limit is none of them",
+        ));
+    }
+    limit["findings"] = json!(lines);
+    limit["review"] = json!(review);
+    Ok(())
+}
+
+/// Issue 1835: refuses an add of `question` for `task` that would leave an entry that accepts a
+/// review's findings with another permission beside it, which makibad's words for it do not name,
+/// or with no reason the close can take. Judged on what the open entry of that question holds and
+/// `context`, the parts this add gives, together.
+pub(super) fn findings_alone(
+    c: &Connection,
+    task: &str,
+    question: &str,
+    context: &Value,
+) -> Result<(), DoorError> {
+    let held: Option<PendingContext> = c
+        .query_row(
+            "SELECT p.context_json FROM pending p JOIN runs r ON r.id = p.run_id
+              WHERE r.task_id = ?1 AND p.kind = 'question' AND p.question = ?2
+                AND p.status = 'open' AND p.prompt_text IS NULL ORDER BY p.id LIMIT 1",
+            params![task, question],
+            |r| r.get::<_, PendingContext>(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    let mut fields = match held.as_ref().map(PendingContext::value) {
+        Some(Value::Object(m)) => m.clone(),
+        _ => Map::new(),
+    };
+    if let Value::Object(given) = context {
+        fields.extend(given.clone());
+    }
+    let all = PendingContext::of(Value::Object(fields));
+    if !all
+        .accepts_limit()
+        .is_some_and(|l| l["findings"].is_array())
+    {
+        return Ok(());
+    }
+    let v = all.value();
+    let mut beside: Vec<&str> = ["review_rounds", "review_kind", "edits_tests"]
+        .into_iter()
+        .filter(|f| !v[*f].is_null())
+        .collect();
+    if v["kind"] == "design" {
+        beside.push("stop_kind design");
+    }
+    if !v["asks_line"].is_null() && v["asks_line"] != "own" {
+        beside.push("stop_line other than own");
+    }
+    if !beside.is_empty() {
+        return Err(refuse(
+            ErrorKind::Usage,
+            format!(
+                "an entry that accepts a review's findings takes no {}",
+                beside.join(", no ")
+            ),
+            "makibad words such an entry, and its words name no other permission: ask that in a \
+             question of its own",
+        ));
+    }
+    if !all.part("why").is_some_and(one_line) {
+        return Err(refuse(
+            ErrorKind::Usage,
+            "an entry that accepts a review's findings takes a why of one line, not blank",
+            "the close gives it as its reason, which is one line",
+        ));
+    }
+    Ok(())
+}
+
 /// Issue 2491: refuses an add of `question` for `task` that would leave an entry holding
 /// `accepts_limit` with words that are not makibad's own, or change what one accepts. `limit` is
 /// the add's own `accepts_limit`, `plain` whether it gives plain words. With `limit`, the question
@@ -594,7 +729,9 @@ pub(super) fn limit_words_kept(
         (Some(_), Some((_, s))) if s == *limit => Ok(()),
         (Some((id, _)), Some(_)) => Err(refuse(
             ErrorKind::Conflict,
-            format!("pending entry {id} accepts the known limit for another head or finding"),
+            format!(
+                "pending entry {id} accepts the known limit for another head, finding or review"
+            ),
             "withdraw it and ask again",
         )),
         (Some((id, _)), None) => Err(refuse(
