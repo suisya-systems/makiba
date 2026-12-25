@@ -4743,13 +4743,16 @@ impl Door {
         // Issue 2810: a finding left to fix holds the head for the person's approval of its merge
         // entry, which accepts what is left for that head; also on a head refused here that a gate
         // pass (Issue 948) lets through below. A refusal before the gate read the review is held to
-        // what the task's last one left. Beside a Blocker the head stays refused, and its reason
-        // names what is left, so that a pass is bound to it; only a change of the lists alone has
-        // the person's entry then. Under human every head has one.
+        // what the task's newest passed one left. Beside a Blocker the head stays refused, and its
+        // reason names what is left, so that a pass is bound to it; only a change of the lists alone
+        // has the person's entry then. Under human every head has one.
         // Issue 2829: a review round whose answer was lost is named in every refusal, so that no
         // pass the person gave before it, or for another one, is bound to this reason. A docs-only
-        // change needs no review and is judged as before. While a round is lost, what the last
-        // passed one left is shown under human too: the state no longer holds its Blockers.
+        // change needs no review and is judged as before.
+        // Issue 2848: what the review state does not hold (`apart`: a round is lost or not
+        // established, the head is stale, or the review was not read) is shown under human too,
+        // Blockers included. A head refused by now names it in its reason, so that a pass is bound
+        // to it, and warns only once a pass lets the head through, below.
         let lost = now
             .review
             .lost
@@ -4766,15 +4769,19 @@ impl Door {
         {
             reason = format!("{reason}; {words}");
         }
-        let unread = (review.is_none() && verdict != "unavailable")
-            .then(|| left_of_rows(&now.review))
-            .flatten();
-        if (mode == "acceptance" || lost.is_some())
-            && let Some(rv) = review.as_ref().or(unread.as_ref())
+        let unread =
+            (review.is_none() && verdict != "unavailable").then(|| left_of_rows(&now.review));
+        if let Some(rv) = review.as_ref().or(unread.as_ref())
+            && let apart = rv["left"]["head"].is_string()
+            && (mode == "acceptance" || apart)
             && let Some(Warned { line, part }) = left_warning(rv)
         {
             if rv["state"] == json!("blockers") && !lists_only {
                 reason = format!("{reason}; {line}");
+            } else if apart && !allow {
+                parts.push(part);
+                reason = format!("{reason}; {line}");
+                warnings.push(line);
             } else {
                 warn = true;
                 parts.push(part);
@@ -5194,7 +5201,16 @@ impl Door {
         let mut pass: Option<(i64, i64, String)> = None;
         let mut pass_waits: Option<i64> = None;
         if passable {
-            let case = crate::stop_pass::gate_case(&repo, pr, &head, &verdict, &reason);
+            // Issue 2848: with something left, the refusal says that its pass lands nothing yet.
+            let refusal = if warnings.is_empty() {
+                reason.clone()
+            } else {
+                format!(
+                    "{reason}; if the person passes this refusal, the head waits for their \
+                     approval of its merge entry"
+                )
+            };
+            let case = crate::stop_pass::gate_case(&repo, pr, &head, &verdict, &refusal);
             let sum = case["case_sum"].as_str().unwrap_or_default().to_string();
             let found = match gate_pass(w.conn(), &sum) {
                 Ok(f) => f,
@@ -5206,10 +5222,15 @@ impl Door {
             if let Some((event, pending)) = found {
                 if via == "merge" {
                     allow = true;
+                    // Issue 2848: what is left, named beside the refusal, waits for the entry.
+                    warn |= !warnings.is_empty();
                     pass = Some((event, pending, sum));
                 } else {
                     pass_waits = Some(event);
                 }
+            }
+            if !allow {
+                reason = refusal;
             }
         }
         if let Some((id, range_mode)) = &range {
