@@ -48,6 +48,10 @@
 //! call that had another on the same file in flight (`beside`) certifies only its own bytes. A
 //! refusal names every file-tool call on a path it puts back.
 //!
+//! Issue 2806: a file-tool call whose record went stale certifies only its own bytes too, since a
+//! batch judged while it was in flight may have put its file back; its late post-hook says so. So
+//! does a call ended by a post-hook with another input (`input`), which is another call's.
+//!
 //! Choices of the build, inside the approved design: a forbidden path stops the run when its own
 //! index or HEAD-tree entry changed during the batch (the change may have been staged or
 //! committed), and is only restored otherwise; a post-hook with no record of the current
@@ -1814,6 +1818,9 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
     let mut v = json!({
         "tool": tool, "id": id, "gen": e.generation, "at_ms": now, "stale": false, "judged": false,
     });
+    if is_file {
+        v["input"] = json!(input_id(p, payload));
+    }
     let inflight = read_recs(&p.dir, INFLIGHT);
     if tool == apply_patch::TOOL {
         let recs = patch_recs(p, payload, call, &name, &v, &inflight)?;
@@ -1915,6 +1922,27 @@ fn note_beside(p: &Places, touches: &[String], inflight: &[Rec]) -> Result<bool,
         write_rec(&p.dir, INFLIGHT, &r)?;
     }
     Ok(!others.is_empty())
+}
+
+/// Issue 2806: the id of what a file tool's input says it writes and where, by which a post-hook
+/// is known to be of the call its record was made for: a call's id alone may have been given again.
+/// The names in a patch are read from the call's folder, whose name counts byte for byte.
+fn input_id(p: &Places, payload: &Value) -> String {
+    let input = &payload["tool_input"];
+    let tool = super::field(payload, "/tool_name");
+    let from = (tool == apply_patch::TOOL).then(|| &payload["cwd"]);
+    let said = json!([
+        tool,
+        from,
+        tool_rel(p, payload),
+        input["content"],
+        input["old_string"],
+        input["new_string"],
+        input["replace_all"].as_bool().unwrap_or(false),
+        input["edits"],
+        input["command"],
+    ]);
+    blob_id(said.to_string().as_bytes())
 }
 
 /// Issue 2794: the first line of a file tool's text (what an Edit replaces, what a Write writes),
@@ -2248,10 +2276,61 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
         write_rec(&p.dir, DONE, rec)?;
         remove_rec(&p.dir, INFLIGHT, &rec.name);
     }
-    if busy(&p.dir) {
-        return Ok(());
+    let verdict = if busy(&p.dir) { Ok(()) } else { judge(p, &e) };
+    let late: Vec<&Rec> = recs.iter().filter(|r| succeeded && unsaid(r)).collect();
+    if late.is_empty() {
+        return verdict;
     }
-    judge(p, &e)
+    let names: Vec<String> = late.iter().map(|r| r.shown()).collect();
+    let words = late_words(&names, tool == apply_patch::TOOL);
+    Err(match verdict {
+        Ok(()) => Fail::Refuse(refusal(
+            &names.join("; "),
+            format!("nothing here is certified as this call's{words}"),
+        )),
+        Err(Fail::Refuse(mut r)) => {
+            r.reason.push_str(&words);
+            Fail::Refuse(r)
+        }
+        Err(Fail::Stop {
+            cause,
+            paths,
+            calls,
+            undone,
+        }) => Fail::Stop {
+            cause,
+            paths,
+            calls,
+            undone: undone + &words,
+        },
+    })
+}
+
+/// Issue 2806: whether the posted record `r` is of a file-tool call that went stale, or that another
+/// call's post-hook ended, and whose path does not hold the bytes its input gives, so that the
+/// agent is told. Not a file a patch only removes and that is gone, nor a patch that gave a file up
+/// to a later one.
+fn unsaid(r: &Rec) -> bool {
+    r.is_file_tool()
+        && (r.b("stale") || r.b("other"))
+        && r.v["file"].is_string()
+        && !r.b("matches")
+        && (r.tool() != apply_patch::TOOL
+            || !r.b("given_up") && (r.b("writes") || r.v["after"].is_string()))
+}
+
+/// Issue 2806: what the agent is told of the late calls `names`. A patch that leaves a file as it
+/// was vouches for nothing, so with `by_patch` the file is removed before it is added whole.
+fn late_words(names: &[String], by_patch: bool) -> String {
+    let whole = if by_patch {
+        "remove the file with one patch (Delete File) and add it whole with the next (Add File)"
+    } else {
+        "write the whole file with the Write tool"
+    };
+    format!(
+        ". This call ended more than a minute after it began, or not with the input it began with, and its file does not hold the bytes the check can tell to be its own: {}. An earlier check may have undone it. Look at the file: if the change is missing, make it again; if it is there, {whole}, or the push refuses it",
+        names.join("; ")
+    )
 }
 
 /// Notes in `rec` what its call left: a file tool's bytes at its path, certified when they are its
@@ -2269,6 +2348,7 @@ fn note_after(
         && let Some(rel) = rec.v["file"].as_str().map(str::to_string)
     {
         {
+            rec.v["other"] = json!(rec.s("input") != input_id(p, payload));
             let now = regular_bytes(p, &rel)?;
             let matches = now.as_ref().is_some_and(|(_, b)| {
                 expected_bytes(p, rec, payload).as_ref() == Some(b)
@@ -2293,7 +2373,11 @@ fn note_after(
                         && (!rec.b("writes") || rec.s("before") == raw || rec.b("given_up"));
                     // Issue 2536: nor are they the call's when another file-tool call was in flight
                     // on the file: they may be that call's, and start from what it read.
-                    let own = matches || (!bash_near && !rec.b("beside"));
+                    // Issue 2806: nor once the call is stale. Judging runs only when every call in
+                    // flight is, so any batch judged during this call may have put these bytes here.
+                    // Nor when this post-hook is of another call, whose id the record's call took.
+                    let alone = !rec.b("stale") && !rec.b("other") && !rec.b("beside");
+                    let own = matches || (alone && !bash_near);
                     if succeeded && own && tool != "NotebookEdit" && !untouched {
                         let clean = clean_id(p, &rel, bytes)?;
                         let is_edit = tool == "Edit" || tool == "MultiEdit" || rec.b("derived");
