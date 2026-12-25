@@ -446,9 +446,15 @@ pub struct Refused {
 }
 
 impl Refused {
-    /// As `push_content_refused` and `files_admitted` keep it.
-    pub fn json(&self) -> Value {
-        json!({"path": self.path, "blob": self.blob, "size": self.size, "commit": self.commit})
+    /// As `push_content_refused` and `files_admitted` keep it. Issue 2846: a symbolic link has
+    /// `link` true too, so that the person is asked about a link and not about a file.
+    fn json(&self, link: bool) -> Value {
+        let mut v =
+            json!({"path": self.path, "blob": self.blob, "size": self.size, "commit": self.commit});
+        if link {
+            v["link"] = json!(true);
+        }
+        v
     }
 }
 
@@ -501,6 +507,38 @@ fn blobs(repo: &Path, commit: &str) -> std::result::Result<Vec<(String, String, 
             }
         })
         .collect())
+}
+
+/// git's mode of a symbolic link.
+const LINK: &str = "120000";
+
+/// Issue 2846: whether a commit `trees` reach held `blob` as a link: the base may have moved the
+/// link on since the branch left it.
+fn was_link(repo: &Path, trees: &[String], blob: &str) -> std::result::Result<bool, String> {
+    let find = format!("--find-object={blob}");
+    let mut args = vec![
+        "-c",
+        "log.showRoot=true",
+        "log",
+        "--format=",
+        "--raw",
+        "--no-abbrev",
+        "--no-color",
+        "--no-renames",
+        "-m",
+        &find,
+    ];
+    args.extend(trees.iter().map(String::as_str));
+    args.push("--");
+    // `:<old mode> <new mode> <old id> <new id> <status>`, then the path.
+    Ok(String::from_utf8_lossy(&git(repo, &args)?)
+        .lines()
+        .filter_map(|l| l.strip_prefix(':'))
+        .any(|l| {
+            let f: Vec<&str> = l.split_whitespace().take(4).collect();
+            matches!(f.as_slice(), [om, nm, old, new]
+                if (*om == LINK && *old == blob) || (*nm == LINK && *new == blob))
+        }))
 }
 
 /// Whether `rev` names a commit in the clone.
@@ -627,7 +665,8 @@ pub fn push_refusal(
 /// `repo` the project's clone, where `base` and `head` are; `branch` the run's branch. A task with
 /// no folder is not checked (a launch before this check). Issue 2185: a blob the person let
 /// through for the task (`ledger.approved`) passes as a file tool's would, and refused content
-/// comes with its list.
+/// comes with its list. Issue 2846: a symbolic link passes only when a trusted commit held that
+/// blob as a link, or the person let the blob through.
 pub fn push_check(
     hooks: &Path,
     repo: &Path,
@@ -637,12 +676,26 @@ pub fn push_check(
     head: &str,
     ledger: &Ledger,
 ) -> std::result::Result<Check, String> {
+    Ok(push_judged(hooks, repo, task, branch, base, head, ledger)?.0)
+}
+
+/// `push_check`, with the refused files as the refusal's record keeps them (`Refused::json`), in
+/// their order: each by the mode it was judged by.
+pub fn push_judged(
+    hooks: &Path,
+    repo: &Path,
+    task: &str,
+    branch: &str,
+    base: &str,
+    head: &str,
+    ledger: &Ledger,
+) -> std::result::Result<(Check, Vec<Value>), String> {
     if !plain(task) {
         return Err(format!("task id {task:?} is not a plain name"));
     }
     let d = dir(hooks, task);
     if !d.is_dir() {
-        return Ok(Check::Pass);
+        return Ok((Check::Pass, Vec::new()));
     }
     let (stops, mut certs) = {
         let _lock = hook::lock(&d, hook::LOCK_WAIT).map_err(|e| {
@@ -656,14 +709,15 @@ pub fn push_check(
         source: None,
     }));
     if !stops.is_empty() || ledger.open_entry {
-        return Ok(Check::Stopped(format!(
+        let why = format!(
             "the run is stopped by the check after its calls (a Bash call changed what git tracks \
              past the worktree): nothing is pushed until the person answers its pending entry{}",
             stops
                 .first()
                 .map(|(id, _)| format!(" (stop {id})"))
                 .unwrap_or_default()
-        )));
+        );
+        return Ok((Check::Stopped(why), Vec::new()));
     }
     let mut trusted = BTreeSet::new();
     let origin = format!("refs/remotes/origin/{branch}");
@@ -673,8 +727,15 @@ pub fn push_check(
         trees.push(origin.clone());
     }
     trees.extend(ledger.heads.iter().filter(|h| commit(repo, h)).cloned());
+    // Issue 2846: the blobs a trusted tree holds as links.
+    let mut links = BTreeSet::new();
     for t in &trees {
-        trusted.extend(blobs(repo, t)?.into_iter().map(|(_, b, _)| b));
+        for (mode, b, _) in blobs(repo, t)? {
+            if mode == LINK {
+                links.insert(b.clone());
+            }
+            trusted.insert(b);
+        }
     }
     // Issue 2145 (B1): an Edit's source is trusted when a trusted commit's history holds it, not
     // only its tree: the base may have moved the file on since the Edit.
@@ -712,31 +773,48 @@ pub fn push_check(
         .map(str::to_string)
         .collect();
     let ok = with_merges(repo, &certs, trusted, &commits, &new)?;
-    // Each refused blob once: the first commit and path that hold it.
+    // Each refused blob once, as a file and as a link: the first commit and path that hold it.
     let mut seen = BTreeSet::new();
     let mut bad: Vec<Refused> = Vec::new();
+    let mut bad_links: Vec<String> = Vec::new();
+    let mut record: Vec<Value> = Vec::new();
     for c in commits.lines().filter(|c| !c.is_empty()) {
         for (mode, b, p) in blobs(repo, c)? {
-            if (mode == "100644" || mode == "100755")
-                && new.contains(&b)
-                && !ok.contains(&b)
-                && seen.insert(b.clone())
-            {
+            let refused = match mode.as_str() {
+                "100644" | "100755" => {
+                    new.contains(&b) && !ok.contains(&b) && seen.insert((false, b.clone()))
+                }
+                // Issue 2846: no file tool writes a link, so no certificate speaks for one, nor
+                // does a regular file with the bytes of its target, which has the same id.
+                LINK => {
+                    !links.contains(&b)
+                        && !ledger.approved.contains(&b)
+                        && seen.insert((true, b.clone()))
+                        && (new.contains(&b) || !was_link(repo, &trees, &b)?)
+                }
+                _ => false,
+            };
+            if refused {
+                if mode == LINK {
+                    bad_links.push(p.clone());
+                }
                 let size = String::from_utf8_lossy(&git(repo, &["cat-file", "-s", &b])?)
                     .trim()
                     .parse()
                     .map_err(|e| format!("the size of blob {b} cannot be read: {e}"))?;
-                bad.push(Refused {
+                let file = Refused {
                     path: p,
                     blob: b,
                     size,
                     commit: c.to_string(),
-                });
+                };
+                record.push(file.json(mode == LINK));
+                bad.push(file);
             }
         }
     }
     if bad.is_empty() {
-        return Ok(Check::Pass);
+        return Ok((Check::Pass, Vec::new()));
     }
     let more = if bad.len() > 20 {
         format!(" and {} more", bad.len() - 20)
@@ -755,12 +833,27 @@ pub fn push_check(
         })
         .collect::<Vec<_>>()
         .join(", ");
+    let links_said = if bad_links.is_empty() {
+        String::new()
+    } else {
+        let shown: Vec<&str> = bad_links.iter().take(20).map(String::as_str).collect();
+        let rest = match bad_links.len() - shown.len() {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        format!(
+            ". Symbolic links among them: {}{rest}; no trusted commit held them as links, and \
+             writing the bytes with the Write tool does not clear a link: leave it out of the \
+             rebuilt commits, or report blocked for the person's yes",
+            shown.join(", ")
+        )
+    };
     let back = if pushed {
         format!("the last pushed commit (origin/{branch})")
     } else {
         format!("the base ({base})")
     };
-    Ok(Check::Content {
+    let refused = Check::Content {
         why: format!(
             "the unpushed commits hold content no file tool wrote in this run and that was not in \
              the base or already pushed: {named}{more}; a later commit that removes or rewrites it \
@@ -771,8 +864,9 @@ pub fn push_check(
              blocked naming these files, and the secretary puts them to the person with admit. \
              Anything else: rebuild the unpushed commits so that none holds it: for example `git \
              reset --soft` to {back}, write each named file you keep with the Write tool (or \
-             remove it), commit again, and push again"
+             remove it), commit again, and push again{links_said}"
         ),
         files: bad,
-    })
+    };
+    Ok((refused, record))
 }

@@ -58,6 +58,14 @@
 //! does once the earlier one is ended (`calls_ended`), with a rebuild, or with the run. The person's
 //! no to a stop ends no call: the records stay as `held` (`hold_over`).
 //!
+//! Issue 2846: E holds, for each folder git ignored whole, the ignore file whose rule hid it and
+//! what that file was (`IgnoreFiles`). A new path under such a folder, shown because that file, one
+//! HEAD does not hold, was taken away or changed, is left as it is and not read: it gets no
+//! certificate, and the push refuses it. Only an ignore file among them is read, for what it was
+//! when its own loss is judged later. This holds only for a batch that added nothing to git
+//! (`added_nothing`); any other is judged as before. One in HEAD's tree, a nested repository and a
+//! folder another source hid still stop the run too.
+//!
 //! Choices of the build, inside the approved design: a forbidden path stops the run when its own
 //! index or HEAD-tree entry changed during the batch (the change may have been staged or
 //! committed), and is only restored otherwise; a post-hook with no record of the current
@@ -715,9 +723,10 @@ fn read_others(p: &Places) -> Result<(BTreeSet<String>, BTreeSet<String>), Strin
 }
 
 /// Issue 2364: the files git ignores, a folder it ignores whole as one entry ending in `/`, so
-/// that what was there before a change of the ignore rules is not taken for a new file.
-fn read_ignored(p: &Places) -> Result<BTreeSet<String>, String> {
-    list_others(
+/// that what was there before a change of the ignore rules is not taken for a new file. Issue 2846:
+/// with the folders among them whose rule git can be asked for (`askable`).
+fn read_ignored(p: &Places) -> Result<(BTreeSet<String>, Vec<String>), String> {
+    let out = git_ok(
         p,
         &[
             "ls-files",
@@ -727,7 +736,166 @@ fn read_ignored(p: &Places) -> Result<BTreeSet<String>, String> {
             "--directory",
             "-z",
         ],
-    )
+    )?;
+    let names = || out.split(|b| *b == 0).filter(|r| !r.is_empty());
+    let all = names().map(|r| String::from_utf8_lossy(r).into_owned());
+    let folders = names().filter_map(askable).map(str::to_string);
+    Ok((all.collect(), folders.collect()))
+}
+
+/// Issue 2846: the ignored folder `name` as git listed it, when its shown form stands for it alone:
+/// not a file's name, nor one that is not UTF-8, nor one that holds the character such a name is
+/// shown with, which another folder's shown form may equal. Nor one that begins with `:`, which
+/// `git check-ignore` reads as a pathspec's magic; it refuses `--literal-pathspecs`.
+fn askable(name: &[u8]) -> Option<&str> {
+    std::str::from_utf8(name).ok().filter(|n| {
+        n.ends_with('/') && !n.starts_with(':') && !n.contains(char::REPLACEMENT_CHARACTER)
+    })
+}
+
+/// The name of the files that hold ignore rules in the worktree.
+const IGNORE_FILE: &str = ".gitignore";
+
+/// Whether `rel` is an ignore file's path in the worktree. Git names `info/exclude` and the
+/// person's global file by an absolute path. HEAD may hold one by another name git reads as this
+/// one where the filesystem takes both for one file.
+fn is_ignore_file(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or_default();
+    // Such a name differs by letter case or by characters the filesystem ignores, none of them
+    // ASCII. No accented spelling is the name of an ignore file, which is all ASCII.
+    let ascii: String = name.chars().filter(char::is_ascii).collect();
+    !rel.starts_with('/') && ascii.eq_ignore_ascii_case(IGNORE_FILE)
+}
+
+/// Issue 2846: per folder of `folders`, the ignore file of the worktree whose rule hides it, as
+/// git's own precedence decides. A folder another source hides is not in it, nor is any when git
+/// cannot tell.
+fn rule_files(p: &Places, folders: &[String]) -> BTreeMap<String, String> {
+    if folders.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut input = Vec::new();
+    for f in folders {
+        input.extend_from_slice(f.as_bytes());
+        input.push(0);
+    }
+    let args = ["check-ignore", "-v", "-z", "--stdin"];
+    let Ok((0, out)) = git(p, &args, Some(&input), false) else {
+        return BTreeMap::new();
+    };
+    // Four fields a folder: the source, its line, the pattern, the folder.
+    let fields: Vec<&[u8]> = out.split(|b| *b == 0).collect();
+    fields
+        .chunks_exact(4)
+        .filter_map(|f| {
+            let source = std::str::from_utf8(f[0]).ok()?;
+            let folder = std::str::from_utf8(f[3]).ok()?;
+            is_ignore_file(source).then(|| (folder.to_string(), source.to_string()))
+        })
+        .collect()
+}
+
+/// Issue 2846: the ignore files of the worktree at a state, by which a later batch tells whose
+/// loss showed a folder's files.
+#[derive(Clone)]
+struct IgnoreFiles {
+    /// `rule_files` of the folders git ignored whole.
+    rules: BTreeMap<String, String>,
+    /// The ignore files in the tree of the state's HEAD.
+    committed: BTreeSet<String>,
+    /// What each file named above was; one that could not be read is not in it. An ignore file is
+    /// read for this, one just shown under a folder too, as git reads it for its rules.
+    was: BTreeMap<String, Info>,
+}
+
+impl IgnoreFiles {
+    /// Those of now, `head` being HEAD's commit; `None` when its tree cannot be read.
+    fn take(
+        p: &Places,
+        root: &Dir,
+        prev: Option<&State>,
+        head: &Option<String>,
+        folders: &[String],
+    ) -> Option<IgnoreFiles> {
+        let before = prev.and_then(|s| s.ignore_files.as_ref());
+        let committed = match (prev, before, head) {
+            (Some(s), Some(b), _) if s.head == *head => b.committed.clone(),
+            (.., Some(h)) => tree_of(p, h)
+                .ok()?
+                .into_keys()
+                .filter(|rel| is_ignore_file(rel))
+                .collect(),
+            (.., None) => BTreeSet::new(),
+        };
+        let rules = rule_files(p, folders);
+        let was = rules
+            .values()
+            .chain(committed.iter())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|rel| {
+                let prev = before.and_then(|b| b.was.get(rel));
+                Some((rel.clone(), probe(root, rel, prev).ok()?.0))
+            })
+            .collect();
+        Some(IgnoreFiles {
+            rules,
+            committed,
+            was,
+        })
+    }
+
+    /// The folders whose files are shown now by the loss or change of the ignore file that hid
+    /// them, one HEAD did not hold. None once an ignore file HEAD held is not what it was, or
+    /// cannot be told to be: it may have shown any of them.
+    fn lost(&self, root: &Dir) -> BTreeSet<String> {
+        let kept = |rel: &String| -> Option<bool> {
+            let was = self.was.get(rel)?;
+            Some(probe(root, rel, Some(was)).ok()?.0.same(was))
+        };
+        if self.committed.iter().any(|rel| kept(rel) != Some(true)) {
+            return BTreeSet::new();
+        }
+        // Each file is looked at once, however many folders it hid.
+        let gone: BTreeSet<&String> = self
+            .rules
+            .values()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|rel| !self.committed.contains(*rel) && kept(rel) == Some(false))
+            .collect();
+        self.rules
+            .iter()
+            .filter(|(_, rel)| gone.contains(rel))
+            .map(|(folder, _)| folder.clone())
+            .collect()
+    }
+
+    fn json(&self) -> Value {
+        let was: serde_json::Map<String, Value> = self
+            .was
+            .iter()
+            .map(|(rel, i)| (rel.clone(), i.json()))
+            .collect();
+        json!({"rules": self.rules, "committed": self.committed, "was": was})
+    }
+
+    /// `None` for a state an older binary saved.
+    fn from_json(v: &Value) -> Option<IgnoreFiles> {
+        Some(IgnoreFiles {
+            rules: v["rules"]
+                .as_object()?
+                .iter()
+                .filter_map(|(folder, rel)| Some((folder.clone(), rel.as_str()?.to_string())))
+                .collect(),
+            committed: strings(&v["committed"])?,
+            was: v["was"]
+                .as_object()?
+                .iter()
+                .map(|(rel, i)| (rel.clone(), Info::from_json(i)))
+                .collect(),
+        })
+    }
 }
 
 /// A saved list of strings, `None` when the state holds none.
@@ -738,15 +906,6 @@ fn strings(v: &Value) -> Option<BTreeSet<String>> {
             .map(str::to_string)
             .collect()
     })
-}
-
-fn list_others(p: &Places, args: &[&str]) -> Result<BTreeSet<String>, String> {
-    let out = git_ok(p, args)?;
-    Ok(out
-        .split(|b| *b == 0)
-        .filter(|r| !r.is_empty())
-        .map(|r| String::from_utf8_lossy(r).into_owned())
-        .collect())
 }
 
 /// The commit HEAD names, if any.
@@ -760,6 +919,60 @@ fn read_head(p: &Places) -> Result<Option<String>, String> {
         (0, out) => Ok(Some(String::from_utf8_lossy(&out).trim().to_string())),
         _ => Ok(None),
     }
+}
+
+/// Issue 2846: what the index and the local branches hold, a line for each thing, so that anything
+/// brought into git is a line that was not there: HEAD's commit and branch, each local branch with
+/// its commit, and each index entry twice, as the index lists it and as staged content. Only the
+/// second tells a staged empty file from one marked with `git add -N`, which has no line there. A
+/// line is git's own bytes, escaped, so that two names never give one line. `None` when git cannot
+/// tell.
+fn read_in_git(p: &Places) -> Option<BTreeSet<String>> {
+    let mut lines = BTreeSet::new();
+    let mut add = |what: &str, bytes: &[u8]| {
+        lines.insert(format!("{what} {}", bytes.escape_ascii()));
+    };
+    add("commit", read_head(p).ok()??.as_bytes());
+    match git(p, &["symbolic-ref", "-q", "HEAD"], None, false).ok()? {
+        (0, out) => add("on", &out),
+        (1, _) => add("detached", b""),
+        _ => return None,
+    }
+    let refs = [
+        "for-each-ref",
+        "--format=%(objectname) %(refname)",
+        "refs/heads",
+    ];
+    let refs = git_ok(p, &refs).ok()?;
+    for line in refs.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        add("branch", line);
+    }
+    let index = git_ok(p, &["ls-files", "-s", "-z"]).ok()?;
+    for rec in index.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        add("entry", rec);
+    }
+    // Against the empty tree and not HEAD, where an entry equal to HEAD's would have no line.
+    let nothing = match git(p, &["hash-object", "-t", "tree", "--stdin"], None, false).ok()? {
+        (0, out) => String::from_utf8(out).ok()?,
+        _ => return None,
+    };
+    let staged = [
+        "diff-index",
+        "--cached",
+        "--ita-invisible-in-index",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        "-z",
+        nothing.trim(),
+    ];
+    let staged = git_ok(p, &staged).ok()?;
+    let fields: Vec<&[u8]> = staged.split(|b| *b == 0).collect();
+    // Two fields an entry: `:<old mode> <new mode> <old id> <new id> <status>`, and the path.
+    for f in fields.chunks_exact(2) {
+        add("staged", &[f[0], b"\t", f[1]].concat());
+    }
+    Some(lines)
 }
 
 /// path -> (mode, blob) of every blob of `commit`'s tree.
@@ -1085,6 +1298,12 @@ struct State {
     /// Issue 2364: the files and whole folders git ignored at this state (`read_ignored`); `None`
     /// as `others`.
     ignored: Option<BTreeSet<String>>,
+    /// Issue 2846: whose rules hid the folders of `ignored`; `None` in a state an older binary
+    /// saved, or when HEAD's tree could not be read.
+    ignore_files: Option<IgnoreFiles>,
+    /// Issue 2846: `read_in_git` at this state; `None` in a state an older binary saved, or when git
+    /// could not tell.
+    in_git: Option<BTreeSet<String>>,
     /// Issue 2364: the names of `others` that are not UTF-8, as shown there; not saved.
     odd: BTreeSet<String>,
 }
@@ -1132,6 +1351,8 @@ impl State {
                 .collect(),
             others: strings(&v["others"]),
             ignored: strings(&v["ignored"]),
+            ignore_files: IgnoreFiles::from_json(&v["ignore_files"]),
+            in_git: strings(&v["in_git"]),
             odd: BTreeSet::new(),
         }))
     }
@@ -1151,6 +1372,8 @@ impl State {
             "gen": self.generation, "head": self.head, "index": index, "files": files,
             "keep_missing": self.keep_missing, "added": self.added, "others": self.others,
             "ignored": self.ignored,
+            "ignore_files": self.ignore_files.as_ref().map(IgnoreFiles::json),
+            "in_git": self.in_git,
         });
         let part = dir.join(format!("{STATE}.part"));
         std::fs::write(&part, v.to_string()).map_err(|e| format!("{}: {e}", part.display()))?;
@@ -1168,8 +1391,9 @@ impl State {
         let head = read_head(p)?;
         let index = read_index(p)?;
         let (others, odd) = read_others(p)?;
-        let ignored = read_ignored(p)?;
+        let (ignored, folders) = read_ignored(p)?;
         let root = Dir::open_root(&p.tree)?;
+        let ignore_files = IgnoreFiles::take(p, &root, prev, &head, &folders);
         let mut files = BTreeMap::new();
         let mut paths: BTreeSet<String> = index
             .iter()
@@ -1201,6 +1425,8 @@ impl State {
             added: BTreeSet::new(),
             others: Some(others),
             ignored: Some(ignored),
+            ignore_files,
+            in_git: read_in_git(p),
             odd,
         })
     }
@@ -1402,6 +1628,12 @@ fn next_seq(dir: &Path) -> u64 {
 fn inode_of(p: &Places, rel: &str) -> Option<String> {
     let m = std::fs::metadata(p.tree.join(rel)).ok()?;
     Some(format!("/inode/{}/{}", m.dev(), m.ino()))
+}
+
+/// The file at `rel` itself, a link not followed, by its device and inode.
+fn own_inode(p: &Places, rel: &str) -> Option<(u64, u64)> {
+    let m = std::fs::symlink_metadata(p.tree.join(rel)).ok()?;
+    Some((m.dev(), m.ino()))
 }
 
 /// The records of `sub` that can be read, in their order.
@@ -3073,8 +3305,37 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     let mut kept_new: Vec<String> = Vec::new();
     // A path under a folder git ignored whole at E is older than the batch unless a Bash call
     // other than a git-only step may have written it; then it cannot be told, and the run stops,
-    // as for a new name that is not UTF-8, which cannot be probed or removed.
+    // as for a new name that is not UTF-8, which cannot be probed or removed. Issue 2846: unless
+    // the loss of an ignore file no commit holds showed it: then it is left, unjudged and with no
+    // certificate, so that the push still refuses it.
     let any_writer = bash_recs.iter().any(|r| !r.b("git_only"));
+    // Only in a batch that added nothing to git: any other may have brought a shown file into the
+    // index or a branch by a way this check does not list, and is judged as before Issue 2846.
+    let lost = match &e.ignore_files {
+        Some(files) if added_nothing(e, &c) => files.lost(&root),
+        _ => BTreeSet::new(),
+    };
+    // The files the paths of the index and of HEAD lead to: a shown file git holds by another
+    // name, one the filesystem takes for the same, is one of them.
+    let mut held: BTreeSet<(u64, u64)> = BTreeSet::new();
+    if !lost.is_empty() {
+        let head = head_blobs(p, &c, &mut head_tree)?;
+        held.extend(
+            c.index
+                .keys()
+                .chain(head.keys())
+                .filter_map(|rel| own_inode(p, rel)),
+        );
+    }
+    // The paths a kept patch of a git-only step names.
+    let patched: BTreeSet<String> = git_recs
+        .iter()
+        .filter(|r| !r.b("stale"))
+        .flat_map(|r| [strings(&r.v["patches"]), strings(&r.v["forward"])])
+        .flatten()
+        .flatten()
+        .flat_map(|patch| patch_paths(p, &patch))
+        .collect();
     // Issue 2365: a new file is a declared generator's only when every Bash call that may have
     // written it is a declared generator or a git-only step, and one is a generator. Issue 2824: one
     // whose end was not seen vouches for a day, though its record stays.
@@ -3109,9 +3370,23 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     };
     let mut generated: Vec<String> = Vec::new();
     let mut untold: Vec<String> = Vec::new();
-    for (rel, under_ignored) in new_paths(e, &c, &last) {
+    for (rel, ignored_folder) in new_paths(e, &c, &last) {
+        // A nested repository is one entry, ending in `/`. A name that is not UTF-8 leads nowhere
+        // as shown, so it is told by the names git holds alone, all such shown alike.
+        let by_loss = ignored_folder.as_ref().is_some_and(|f| lost.contains(f))
+            && !rel.ends_with('/')
+            && !c.index.contains_key(&rel)
+            && !head_blobs(p, &c, &mut head_tree)?.contains_key(&rel)
+            && (c.odd.contains(&rel) || own_inode(p, &rel).is_some_and(|i| !held.contains(&i)));
         if c.odd.contains(&rel) {
-            untold.push(rel);
+            if !by_loss {
+                untold.push(rel);
+            }
+            continue;
+        }
+        // Issue 2846: only a patch's name could make a git step accept it, so one that is left is
+        // not read: a build folder may be large, and hold files that cannot be opened.
+        if by_loss && !patched.contains(&rel) {
             continue;
         }
         let cf = match c.files.get(&rel) {
@@ -3132,10 +3407,10 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             if !c.index.contains_key(&rel) {
                 kept_new.push(rel);
             }
-        } else if under_ignored {
+        } else if ignored_folder.is_some() {
             // Its bytes may be older than the batch, shown by a change of the ignore rules: never
             // a generator's (Issue 2365).
-            if any_writer {
+            if any_writer && !by_loss {
                 untold.push(rel);
             }
         } else if by_generator
@@ -3298,13 +3573,23 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     Err(Fail::Refuse(refusal(&matched, why)))
 }
 
+/// Issue 2846: whether nothing came into git between `e` and `c`: no index entry that `e` did not
+/// hold, HEAD on the same branch and commit, and no local branch added or moved. What left the
+/// index, or a branch deleted, adds nothing. Not when either state does not tell.
+fn added_nothing(e: &State, c: &State) -> bool {
+    match (&e.in_git, &c.in_git) {
+        (Some(before), Some(now)) => now.is_subset(before),
+        _ => false,
+    }
+}
+
 /// Issue 2364: the paths new since E, by the untracked files git lists and the index, that no
 /// file-tool call of the batch wrote: not in E's files, index or untracked files, not a file git
 /// ignored at E (there before a change of the ignore rules), not the keep folder or under it, not
-/// a gitlink nor under one; each with whether it lies under a folder git ignored whole at E, so
-/// that it may be older than the batch. An older state with no lists of untracked and ignored
+/// a gitlink nor under one; each with the folder git ignored whole at E that it lies under, if any,
+/// so that it may be older than the batch. An older state with no lists of untracked and ignored
 /// files judges only the index's.
-fn new_paths(e: &State, c: &State, last: &BTreeMap<String, &Rec>) -> Vec<(String, bool)> {
+fn new_paths(e: &State, c: &State, last: &BTreeMap<String, &Rec>) -> Vec<(String, Option<String>)> {
     let keep = super::tracked_write::KEEP;
     let gitlinks: Vec<&String> = c
         .index
@@ -3318,13 +3603,14 @@ fn new_paths(e: &State, c: &State, last: &BTreeMap<String, &Rec>) -> Vec<(String
         _ => Vec::new(),
     };
     let ignored_file = |rel: &str| e.ignored.as_ref().is_some_and(|ig| ig.contains(rel));
-    let under_ignored = |rel: &str| {
-        e.ignored.as_ref().is_some_and(|ig| {
+    let ignored_folder = |rel: &str| {
+        e.ignored.as_ref().and_then(|ig| {
             ig.iter()
-                .any(|d| d.ends_with('/') && rel.starts_with(d.as_str()))
+                .find(|d| d.ends_with('/') && rel.starts_with(d.as_str()))
+                .cloned()
         })
     };
-    let mut out: Vec<(String, bool)> = untracked
+    let mut out: Vec<(String, Option<String>)> = untracked
         .into_iter()
         .chain(c.index.keys())
         .filter(|rel| !e.files.contains_key(*rel) && !e.index.contains_key(*rel))
@@ -3340,7 +3626,7 @@ fn new_paths(e: &State, c: &State, last: &BTreeMap<String, &Rec>) -> Vec<(String
                         .is_some_and(|r| r.starts_with('/'))
             })
         })
-        .map(|rel| (rel.clone(), under_ignored(rel)))
+        .map(|rel| (rel.clone(), ignored_folder(rel)))
         .collect();
     out.sort();
     out.dedup();
@@ -3403,6 +3689,21 @@ fn finish(p: &Places, s: State, done: &[Rec], stale: &[Rec]) -> Result<(), Fail>
     Ok(())
 }
 
+/// `tree_of` of the HEAD of `c`, read once and kept in `head_tree`.
+fn head_blobs<'a>(
+    p: &Places,
+    c: &State,
+    head_tree: &'a mut Option<BTreeMap<String, (String, String)>>,
+) -> Result<&'a BTreeMap<String, (String, String)>, String> {
+    if head_tree.is_none() {
+        *head_tree = Some(match &c.head {
+            Some(h) => tree_of(p, h)?,
+            None => BTreeMap::new(),
+        });
+    }
+    Ok(head_tree.as_ref().expect("read above"))
+}
+
 /// Whether the git-only record `r` accepts what is at `rel` now. `certs` holds the raw and clean
 /// ids of the run's certified lines.
 #[allow(clippy::too_many_arguments)]
@@ -3450,13 +3751,7 @@ fn git_accepts(
         .filter(|(_, _, s)| *s == 0)
         .map(|(m, b, _)| (m.clone(), b.clone()))
         .collect();
-    if head_tree.is_none() {
-        *head_tree = Some(match &c.head {
-            Some(h) => tree_of(p, h)?,
-            None => BTreeMap::new(),
-        });
-    }
-    if let Some(t) = head_tree.as_ref().and_then(|t| t.get(rel)) {
+    if let Some(t) = head_blobs(p, c, head_tree)?.get(rel) {
         candidates.push(t.clone());
     }
     let mode = cf.kind.mode();
@@ -3668,6 +3963,17 @@ mod tests {
         assert_eq!(blob_id(b"a\n"), "78981922613b2afb6025042ff6bd878ac1994e85");
         let long = vec![b'x'; 1000];
         assert_eq!(blob_id(&long).len(), 40);
+    }
+
+    #[test]
+    fn a_folder_whose_shown_name_may_be_another_s_is_not_asked_for() {
+        assert_eq!(askable(b"build/"), Some("build/"));
+        assert_eq!(askable("\u{e9}/".as_bytes()), Some("\u{e9}/"));
+        assert_eq!(askable(b"build"), None, "a file");
+        assert_eq!(askable(b":(top)build/"), None, "read as build/");
+        // Both are shown as the second.
+        assert_eq!(askable(b"b\xff/"), None);
+        assert_eq!(askable("b\u{fffd}/".as_bytes()), None);
     }
 
     #[test]
