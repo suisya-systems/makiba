@@ -4643,7 +4643,12 @@ impl Door {
                 false,
                 None,
             ),
-            Found::Ran(mut v, docs, rv) => {
+            Found::Ran(mut v, docs, mut rv) => {
+                // Issue 2848: a review that ended while the gate ran refuses the head below
+                // (`ask_again`); what is left is then what the ledger holds now.
+                if now.review != rows.review && rv["state"] != json!("not-required") {
+                    rv["left"] = left_of_rows(&now.review)["left"].take();
+                }
                 // What changed while the gate ran: a new CI result, or a first pin of another test.
                 if let Some(why) = changed_while_gate_ran(rows, &now, &v) {
                     ask_again(&mut v, why);
