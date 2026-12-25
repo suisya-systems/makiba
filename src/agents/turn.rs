@@ -480,6 +480,59 @@ fn passed_on() -> Vec<i32> {
         .collect()
 }
 
+/// Do `work` while this thread blocks the signals passed on, then put its former mask back; one that
+/// came meanwhile is handled then. A thread that `work` starts blocks them for good.
+///
+/// So the main thread alone takes them, and has run their handlers before it goes on. On another
+/// thread a handler may still be to run when the main one is told of the command's end, which then
+/// looks like one with no signal (Issue 2853).
+fn deaf<T>(work: impl FnOnce() -> T) -> T {
+    let failed = |e: i32| {
+        if e != 0 {
+            let e = io::Error::from_raw_os_error(e);
+            say(&format!("the signals' mask could not be set: {e}"));
+        }
+        e != 0
+    };
+    // SAFETY: an all-zero `sigset_t` is a valid value, and the calls touch only the two sets, which
+    // outlive them.
+    let (blocked, before) = unsafe {
+        let mut ours: libc::sigset_t = std::mem::zeroed();
+        let mut before: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut ours);
+        for signal in passed_on() {
+            libc::sigaddset(&mut ours, signal);
+        }
+        let e = libc::pthread_sigmask(libc::SIG_BLOCK, &ours, &mut before);
+        (!failed(e), before)
+    };
+    let done = work();
+    if blocked {
+        // SAFETY: the call reads `before`, which the one above filled.
+        failed(unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut()) });
+    }
+    done
+}
+
+/// Whether a signal to pass on is there that no handler was run for yet. Only a blocked one is
+/// shown, so they are blocked for the look. One that comes after it is not known.
+fn waits() -> bool {
+    deaf(|| {
+        // SAFETY: an all-zero `sigset_t` is a valid value, and the calls touch only this one.
+        unsafe {
+            let mut there: libc::sigset_t = std::mem::zeroed();
+            if libc::sigpending(&mut there) != 0 {
+                let e = io::Error::last_os_error();
+                say(&format!("a waiting signal could not be looked for: {e}"));
+                return false;
+            }
+            passed_on()
+                .into_iter()
+                .any(|signal| libc::sigismember(&there, signal) == 1)
+        }
+    })
+}
+
 /// Start `command` in a process group of its own and stay until it ends; its exit code.
 fn run(mut command: Command, real: &Path, place: Option<File>, times: &Times) -> ExitCode {
     let (tell, told) = channel();
@@ -487,8 +540,8 @@ fn run(mut command: Command, real: &Path, place: Option<File>, times: &Times) ->
     // same signal, and its end may be told first.
     let signalled = Arc::new(AtomicUsize::new(0));
     // Before the command starts: a signal from here on reaches it. The listener comes first, so that
-    // no signal is only noted.
-    match signal_hook::iterator::Signals::new(passed_on()) {
+    // no signal is only noted, and none is taken between the two.
+    deaf(|| match signal_hook::iterator::Signals::new(passed_on()) {
         Ok(mut signals) => {
             for signal in passed_on() {
                 let noted = Arc::clone(&signalled);
@@ -506,7 +559,7 @@ fn run(mut command: Command, real: &Path, place: Option<File>, times: &Times) ->
             });
         }
         Err(e) => say(&format!("signals are not passed on to the command: {e}")),
-    }
+    });
     // The command inherits the place: it is held as long as any process of the build has it.
     if let Some(place) = &place
         && let Err(e) = rustix::io::fcntl_setfd(place, rustix::io::FdFlags::empty())
@@ -523,7 +576,7 @@ fn run(mut command: Command, real: &Path, place: Option<File>, times: &Times) ->
         Err(e) => return not_started(real, &e),
     };
     let group = child.id() as i32;
-    watch(child, tell);
+    deaf(|| watch(child, tell));
     let status = match keep(&told, &signalled, group, times) {
         Kept::Ended(status) => status,
         Kept::TimedOut => {
@@ -591,13 +644,16 @@ fn keep(told: &Receiver<Told>, signalled: &AtomicUsize, group: i32, times: &Time
             wait = wait.min(Duration::from_millis(50));
         }
         match told.recv_timeout(wait) {
-            Ok(Told::Ended(status)) if signalled.load(Ordering::SeqCst) != 0 || died(&status) => {
+            // In this order: what does not wait any more was noted.
+            Ok(Told::Ended(status))
+                if waits() || signalled.load(Ordering::SeqCst) != 0 || died(&status) =>
+            {
                 ended = Some((status, Instant::now()));
             }
             Ok(Told::Ended(status)) => return Kept::Ended(status),
             Ok(Told::Signal(signal)) => {
                 send(group, signal);
-                // Also one that came before its noting was set up.
+                // Also one whose noting could not be set up.
                 signalled.store(signal as usize, Ordering::SeqCst);
             }
             Err(RecvTimeoutError::Timeout) if Instant::now() < end => {}
