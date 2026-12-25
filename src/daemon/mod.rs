@@ -613,9 +613,16 @@ fn serve_until(
         &base_session(),
         Arc::clone(&events_base),
     );
+    // Issue 2793: the places for heavy builds and tests. A failure is each worker launch's to
+    // report, which makes what is missing again.
+    let turn = crate::agents::turn::Turn::here();
+    if let Err(e) = turn.make() {
+        eprintln!("makibad: the places for heavy builds and tests: {e}");
+    }
     let launch = launch::Launch::new(dir, door_addr)
         .with_priority(launch::WorkerPriority::from_env())
-        .with_agent_shell(crate::agents::agent_shell::AgentShell::here());
+        .with_agent_shell(crate::agents::agent_shell::AgentShell::here())
+        .with_turn(Some(turn));
     launch.agent_shell_at_start(&w);
     let mut curator = curator::Curator::from_env(dir);
     // `makiba up` asks for the secretary (Issue 43), read once, at start; renewals and relaunches

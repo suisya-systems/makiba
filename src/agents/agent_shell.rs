@@ -19,7 +19,8 @@
 
 use serde_json::Value;
 use std::ffi::{OsStr, OsString};
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -180,14 +181,30 @@ pub fn set(path: &Path, link: &Path) -> io::Result<()> {
     super::set_env(path, PREFIX, &link.display().to_string())
 }
 
+/// The most bytes of a settings file that are read.
+const MOST_SETTINGS: u64 = 4 << 20;
+
 /// The settings a file of Claude Code's holds; `None` where there is none. An unreadable one is an
-/// error.
-fn settings(path: &Path) -> io::Result<Option<Value>> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
+/// error, and so is one that is not a file or is too large: a project's is under the control of who
+/// writes the project, and makibad neither waits for a pipe nor reads a device without end.
+pub(super) fn settings(path: &Path) -> io::Result<Option<Value>> {
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path);
+    let file = match opened {
+        Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MOST_SETTINGS + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MOST_SETTINGS {
+        return Err(io::Error::other("too large for settings"));
+    }
     let text = String::from_utf8_lossy(&bytes);
     serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map(Some)
@@ -198,17 +215,41 @@ fn settings(path: &Path) -> io::Result<Option<Value>> {
 /// variable's value in the environment, and the settings `files`. A file that cannot be read sets
 /// none. The value itself is not told.
 pub fn passed_over(env: Option<&OsStr>, files: &[PathBuf]) -> Vec<String> {
+    set_at(PREFIX, env, files)
+}
+
+/// `passed_over`, for the variable `var`.
+pub fn set_at(var: &str, env: Option<&OsStr>, files: &[PathBuf]) -> Vec<String> {
     let mut places = Vec::new();
     if env.is_some_and(|v| !v.is_empty()) {
         places.push("the environment".to_string());
     }
     for file in files {
         let found = settings(file).ok().flatten().unwrap_or_default();
-        if found["env"][PREFIX].as_str().is_some_and(|v| !v.is_empty()) {
+        if found["env"][var].as_str().is_some_and(|v| !v.is_empty()) {
             places.push(file.display().to_string());
         }
     }
     places
+}
+
+/// The files of managed settings in the folder `managed`, whether or not the first one is there.
+pub(super) fn managed_files(managed: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = vec![managed.join("managed-settings.json")];
+    let dir = managed.join("managed-settings.d");
+    match std::fs::read_dir(&dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+                if path.extension().is_some_and(|e| e == "json") {
+                    files.push(path);
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    }
+    Ok(files)
 }
 
 /// What a launch needs before its terminal starts, where agents' commands give the connection up.
@@ -260,21 +301,7 @@ impl AgentShell {
     /// Refuse when managed settings name a prefix, an empty one too, or cannot be read: they
     /// outrank makiba's, and the agent would keep its connection.
     fn managed(&self) -> Result<(), String> {
-        let mut files = vec![self.managed.join("managed-settings.json")];
-        let dir = self.managed.join("managed-settings.d");
-        match std::fs::read_dir(&dir) {
-            Ok(entries) => {
-                for entry in entries {
-                    let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
-                    if path.extension().is_some_and(|e| e == "json") {
-                        files.push(path);
-                    }
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", dir.display())),
-        }
-        for file in files {
+        for file in managed_files(&self.managed)? {
             let at = file.display();
             let found = settings(&file).map_err(|e| {
                 format!("whether the managed settings {at} set {PREFIX} cannot be told: {e}")

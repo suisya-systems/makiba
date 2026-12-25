@@ -14,6 +14,7 @@ pub mod fake;
 pub mod person_grants;
 pub mod read_scope;
 pub mod tool_groups;
+pub mod turn;
 pub mod version;
 
 /// Who an agent is for (spec section 4).
