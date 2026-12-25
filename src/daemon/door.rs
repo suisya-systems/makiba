@@ -72,7 +72,7 @@ pub use prompt_answer::*;
 pub(super) use pull_request::*;
 pub use questions::*;
 use reports::*;
-pub(crate) use review_rounds::lost_round;
+pub(crate) use review_rounds::lost_ended_round;
 use review_rounds::*;
 use run_verbs::*;
 pub use setup_proposal::*;
@@ -4711,6 +4711,11 @@ impl Door {
                 parts.push(part);
                 warnings.push(line.clone());
                 reason = format!("{reason}; WARNING {line}: the person decides this landing");
+                if let Some(Warned { line, part }) = lost_warning(rv, now.review.lost.as_ref()) {
+                    parts.push(part);
+                    reason = format!("{reason}; WARNING {line}: the person decides this landing");
+                    warnings.push(line);
+                }
             } else {
                 reason = format!("{reason}; {line}");
             }

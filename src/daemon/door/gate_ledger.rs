@@ -282,6 +282,16 @@ pub(crate) fn review_warning(r: &Value) -> Warned {
     }
 }
 
+/// Issue 2829: the warning beside `review_none` when the task's only diff rounds were lost: an
+/// entry shown before the loss had `review_none` alone.
+pub(super) fn lost_warning(rv: &Value, lost: Option<&Lost>) -> Option<Warned> {
+    let l = lost.filter(|_| rv["state"] == json!("none"))?;
+    let mut r = rv.clone();
+    r["state"] = json!("not-established");
+    r["reason"] = json!(l.words());
+    Some(review_warning(&r))
+}
+
 /// Issue 2810: the warning of a `passed` review state that left findings to fix (`left`: a Major,
 /// or a finding an extension carried and its reader did not answer), else `None`.
 pub(crate) fn left_warning(r: &Value) -> Option<Warned> {
@@ -363,7 +373,8 @@ pub(in crate::daemon) fn review_at(
 ) -> rusqlite::Result<Value> {
     let rows = GateRows {
         task: Some(task.to_string()),
-        review: review_rows(c, task, None)?,
+        // Issue 2829: a notice cannot know whether the newest round still runs.
+        review: review_rows(c, task, unended_round(c, task)?)?,
         ..Default::default()
     };
     let docs = super::gate::docs_only(clone, base, head);
@@ -1420,8 +1431,16 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
             return r;
         }
     }
+    let lost = rv
+        .lost
+        .as_ref()
+        .map(|l| json!({"round": l.round, "head": l.head, "start": l.start}));
     let Some((id, l)) = &rv.row else {
         r["state"] = json!("none");
+        // Issue 2829: a warning of its own beside the state's (`lost_warning`).
+        if let Some(lost) = lost {
+            r["lost"] = lost;
+        }
         return r;
     };
     // Issue 564: the stale check judges from the newest passed round that names a head, as for
@@ -1456,10 +1475,10 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
         _ => "not-established",
     });
     // Issue 2829: a round whose answer was lost stands against every earlier one.
-    if let Some(l) = &rv.lost {
+    if let (Some(l), Some(lost)) = (&rv.lost, lost) {
         r["state"] = json!("not-established");
         r["reason"] = json!(l.words());
-        r["lost"] = json!({"round": l.round, "head": l.head, "start": l.start});
+        r["lost"] = lost;
     }
     // Issue 2810: what the round left to fix, for the warning the person approves; `review` is the
     // round's own record, so that the approval holds for no other round. Blockers alone are the

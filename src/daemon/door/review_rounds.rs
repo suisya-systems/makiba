@@ -199,6 +199,31 @@ pub(crate) fn lost_round(
     Ok(None)
 }
 
+/// Issue 2829: `lost_round` for a reader that cannot know which round runs now: the newest diff
+/// round of `task`, while it has no end, may be that one and is passed over. Never for the merge
+/// gate, which knows.
+pub(crate) fn lost_ended_round(
+    c: &rusqlite::Connection,
+    task: &str,
+) -> rusqlite::Result<Option<Lost>> {
+    lost_round(c, task, unended_round(c, task)?)
+}
+
+/// The start of the newest diff round of `task`, when that round has no recorded end.
+pub(super) fn unended_round(c: &rusqlite::Connection, task: &str) -> rusqlite::Result<Option<i64>> {
+    c.query_row(
+        "SELECT s.id FROM (SELECT max(id) AS id FROM events WHERE kind = 'codex_round_started'
+                             AND json_extract(payload_json, '$.task') = ?1
+                             AND coalesce(json_extract(payload_json, '$.mode'), 'diff') = 'diff') s
+          WHERE s.id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 'codex_round_ended'
+                              AND json_extract(e.payload_json, '$.started') = s.id)",
+        [task],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
 /// Issue 2342: the end of the round whose start is `started`, written in the caller's transaction
 /// unless one is there already: the first end wins. `cause` is `cut` or `stopped` for a round that
 /// ended with no answer, or `unrecorded` for one whose answer was lost (Issue 2829), which is not counted while the task has had fewer than `CUT_FREE` such
@@ -1212,9 +1237,9 @@ pub(super) fn review_state(
         }
         r["reviewed_head"] = l["head"].clone();
     }
-    // Issue 2829: a round whose answer was lost stands against every earlier one. So does one that
-    // still runs: its worker reports done before its answer.
-    if let Some(l) = lost_round(w.conn(), task, None).map_err(internal)? {
+    // Issue 2829: a round whose answer was lost stands against every earlier one. One with no end
+    // may still run, and is named by the merge gate alone.
+    if let Some(l) = lost_ended_round(w.conn(), task).map_err(internal)? {
         r["state"] = json!("not-established");
         r["reason"] = json!(l.words());
     }
