@@ -96,7 +96,10 @@ that one on it is null.
 **A list that moves.** Where a new record only puts an entry nearer the first page, no entry is
 given twice. The lists of approved work (`items`, `not_now`, `report`) can change their order or be
 written anew: the model gives each entry of `ranges` the cursors of their first pages, in
-`page_from`, and a cursor of an older read is refused with exit 7.
+`page_from`, and a cursor of a list that changed since is refused with exit 7. `not_now` and
+`report` count as changed whenever the proposal was read again or the report written again, also with
+the same Issues; `items` when anything recorded of them changed (work under way is read again each
+ten minutes, and a read that found the same leaves the cursor good).
 
 **In the model**, `pages` is `{interface, sample, lists, words, unread}`: the lists this makiba
 reads by page, the words of a place that does (`more`, `reading`, `failed`, `again`), and in

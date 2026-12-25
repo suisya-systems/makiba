@@ -366,6 +366,33 @@ pub fn has_run(path: &Path, task: &str) -> Result<bool, String> {
         .map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
+/// The id of the task a read shows as `shown` (Issue 2832): itself, but where a key was masked in
+/// it. Itself too where no task, or more than one, is shown so.
+pub fn task_shown_as(path: &Path, shown: &str) -> Result<String, String> {
+    if !shown.contains(MASKED) {
+        return Ok(shown.to_string());
+    }
+    let sql = |e: rusqlite::Error| format!("cannot read {}: {e}", path.display());
+    let conn = open(path)?;
+    let mask = Mask::new(&conn);
+    let mut ids: Vec<String> = crate::daemon::usage::newest_calls(&conn)
+        .map_err(sql)?
+        .into_iter()
+        .map(|t| t.0)
+        .collect();
+    let mut q = conn.prepare("SELECT task_id FROM runs").map_err(sql)?;
+    for id in q.query_map([], |r| r.get(0)).map_err(sql)? {
+        ids.push(id.map_err(sql)?);
+    }
+    ids.sort();
+    ids.dedup();
+    let mut of = ids.into_iter().filter(|id| mask.text(id) == shown);
+    Ok(match (of.next(), of.next()) {
+        (Some(id), None) => id,
+        _ => shown.to_string(),
+    })
+}
+
 /// `read(..)["usage"]` alone, null when no call is recorded (Issue 2832).
 pub fn usage(path: &Path) -> Result<Value, String> {
     masked(path, |conn| {
@@ -2186,6 +2213,9 @@ pub fn events_main(after: i64, limit: Option<u32>, task: Option<&str>, as_json: 
     ExitCode::SUCCESS
 }
 
+/// What stands in the place of a masked key.
+const MASKED: &str = "<key>";
+
 /// What no output of the read surface shows: the person key, the merge gate's key, the operator
 /// key and the Claude reader's token (Issue 1748), as their files hold them, the approval key and each of its lines (Issue 590), and every run of 64 hex characters that is a key whose SHA-256 `agents`
 /// stores. Each becomes `<key>`.
@@ -2219,7 +2249,7 @@ impl Mask {
     pub(crate) fn text(&self, s: &str) -> String {
         let mut s = s.to_string();
         for k in &self.literals {
-            s = s.replace(k.as_str(), "<key>");
+            s = s.replace(k.as_str(), MASKED);
         }
         let b = s.as_bytes();
         let mut out = String::new();
@@ -2234,7 +2264,7 @@ impl Mask {
                     .contains(&crate::daemon::door::sha256_hex(&s[j..j + 64]))
                 {
                     out.push_str(&s[done..j]);
-                    out.push_str("<key>");
+                    out.push_str(MASKED);
                     j += 64;
                     done = j;
                 } else {

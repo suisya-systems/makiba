@@ -120,10 +120,13 @@ struct Cursor {
     hid: bool,
 }
 
-/// What a cursor is bound to. The start the model gives is of a whole range, whatever the group.
-fn asked(list: &str, f: &PageFlags, task: Option<&str>, start: bool) -> String {
+/// What a cursor is bound to. The start the model gives is of a whole range, whatever the group; a
+/// cursor of the sample is none of the live record.
+fn asked(list: &str, f: &PageFlags, task: Option<&str>, start: bool, sample: bool) -> String {
     let group = if start { None } else { f.group.as_deref() };
-    digest(&json!([list, task, f.range, f.project, f.clause, group]))
+    digest(&json!([
+        sample, list, task, f.range, f.project, f.clause, group
+    ]))
 }
 
 impl Cursor {
@@ -188,8 +191,8 @@ pub(crate) fn add_starts(status: &Value, ranges: &mut Value) {
             };
             from[list] = json!((flags.range.is_some() && there).then(|| {
                 Cursor {
-                    of: asked(list, &flags, None, true),
-                    revision: Some(revision(list, read, r)),
+                    of: asked(list, &flags, None, true, status["sample"] == true),
+                    revision: Some(revision(list, status, read, r)),
                     after: None,
                     hid: false,
                 }
@@ -203,18 +206,40 @@ pub(crate) fn add_starts(status: &Value, ranges: &mut Value) {
 /// What the list of a range was made from: `read` is the status read's range, `r` the model's.
 /// A proposal read again and a report written again are new ones though they name the same Issues:
 /// their time tells them apart. The items are what the read says of them: a range at work is read
-/// again and again, and a read that changed nothing of them leaves their pages as they are.
-fn revision(list: &str, read: &Value, r: &Value) -> String {
+/// again and again (each ten minutes, and when a task of it closes), and a read that changed nothing
+/// of them leaves their pages as they are. The words kept for an Issue are shown for its title.
+fn revision(list: &str, status: &Value, read: &Value, r: &Value) -> String {
+    let project = arr(&status["projects"])
+        .iter()
+        .find(|p| p["slug"] == read["project"]);
+    let repo = project.and_then(|p| p["repo"].as_str()).unwrap_or("");
+    let words = |issue: &Value| -> Vec<&Value> {
+        arr(&status["issue_words"])
+            .iter()
+            .filter(|w| w["issue"] == *issue && !issue.is_null())
+            .filter(|w| {
+                let of = w["repo"].as_str();
+                of.is_some_and(|of| of.eq_ignore_ascii_case(repo))
+            })
+            .collect()
+    };
     let of = match list {
         "items" => listed_items(read, r)
             .into_iter()
-            .map(|i| i.0.clone())
+            .map(|(i, _)| json!([i, words(&i["issue"])]))
             .collect(),
         "not_now" => {
             let left: Vec<Value> = arr(&read["candidates"])
                 .iter()
                 .filter(|k| k["admitted"] != true)
-                .map(|k| json!([k["issue"], k["title"], k["left_out_why"]]))
+                .map(|k| {
+                    json!([
+                        k["issue"],
+                        k["title"],
+                        k["left_out_why"],
+                        words(&k["issue"])
+                    ])
+                })
                 .collect();
             json!([
                 // Once it is approved it is a proposal no more.
@@ -340,7 +365,7 @@ impl Call {
             Some(t) => {
                 let c = Cursor::parse(t).ok_or("--from is no cursor of this makiba")?;
                 let start = c.after.is_none();
-                if c.of != asked(list, &flags, task.as_deref(), start)
+                if c.of != asked(list, &flags, task.as_deref(), start, sample)
                     || c.revision.is_some() != of_range
                 {
                     return Err("--from is the cursor of another list".into());
@@ -457,7 +482,7 @@ impl Call {
     }
 
     fn rounds(&self, w: &Words) -> Result<Page, Fail> {
-        let task = self.task.clone().unwrap_or_default();
+        let task = self.task_named()?;
         let u = self.usage_of(|_| vec![task.clone()])?;
         let Some(t) = arr(&u["tasks"]).first() else {
             self.known(&task)?;
@@ -553,7 +578,7 @@ impl Call {
     }
 
     fn history(&self, w: &Words) -> Result<Page, Fail> {
-        let task = self.task.clone().unwrap_or_default();
+        let task = self.task_named()?;
         self.known(&task)?;
         let events = match &self.path {
             Some(path) => crate::screen_verb::events_of(path, &task)?,
@@ -570,6 +595,15 @@ impl Call {
         Ok(self.cut(all))
     }
 
+    /// `--task`, as the record has it: the screen knows a task by what a read showed of its id.
+    fn task_named(&self) -> Result<String, Fail> {
+        let shown = self.task.clone().unwrap_or_default();
+        Ok(match &self.path {
+            Some(path) => status_local::task_shown_as(path, &shown)?,
+            None => shown,
+        })
+    }
+
     fn known(&self, task: &str) -> Result<(), Fail> {
         let known = match &self.path {
             Some(path) => status_local::has_run(path, task)?,
@@ -583,9 +617,11 @@ impl Call {
                     .any(|r| r["task_id"] == task)
             }
         };
+        // The id as it was asked, so that no masked key is said here.
+        let asked = self.task.as_deref().unwrap_or("");
         known
             .then_some(())
-            .ok_or_else(|| Fail::Missing(format!("no task {task:?}")))
+            .ok_or_else(|| Fail::Missing(format!("no task {asked:?}")))
     }
 
     /// The lists made from a range or a project of the model, which is built without `usage`.
@@ -626,7 +662,7 @@ impl Call {
                 read["id"]
             )));
         }
-        let made_from = revision(self.list, read, r);
+        let made_from = revision(self.list, &status, read, r);
         let given = self.from.as_ref().and_then(|c| c.revision.as_deref());
         if given != Some(&made_from) {
             return Err(Fail::Changed);
@@ -716,7 +752,13 @@ impl Call {
             let more = page.more || entries.len() < page.keys.len();
             let next = last.filter(|_| more).map(|k| {
                 Cursor {
-                    of: asked(self.list, &self.flags, self.task.as_deref(), false),
+                    of: asked(
+                        self.list,
+                        &self.flags,
+                        self.task.as_deref(),
+                        false,
+                        self.path.is_none(),
+                    ),
                     revision: page.revision.clone(),
                     after: Some(k.clone()),
                     hid: hid || shown < entries.len(),
@@ -934,7 +976,7 @@ mod tests {
     #[test]
     fn what_a_page_shows_of_approved_work_is_in_its_revision() {
         let read = json!({"status": "proposed", "read_id": 7, "read_at": "t", "read_complete": true,
-            "candidates": [{"issue": 1, "title": "One", "admitted": false, "left_out_why": "x"}],
+            "project": "p", "candidates": [{"issue": 1, "title": "One", "admitted": false, "left_out_why": "x"}],
             "items": [{"issue": 2, "title": "Two", "place": "not_in", "why": "x", "task_id": null,
                        "pr": null, "since": null, "ended": null}]});
         let r = json!({"items": [{"issue": 2, "place": "not_in"}]});
@@ -943,12 +985,28 @@ mod tests {
             *read.pointer_mut(path).unwrap() = v;
             read
         };
+        let of = |list: &str, read: &Value, words: Value| {
+            let status = json!({"projects": [{"slug": "p", "repo": "example-org/widget"}],
+                                "issue_words": words});
+            super::revision(list, &status, read, &r)
+        };
+        let revision = |list: &str, read: &Value, _: &Value| of(list, read, json!([]));
         // Approved between two pages: there is no proposal to page any more.
         let approved = changed("/status", json!("active"));
         assert_ne!(
             revision("not_now", &read, &r),
             revision("not_now", &approved, &r)
         );
+        // The words kept for an Issue are shown for its title, those of another Issue are not.
+        for (list, shown, other) in [("not_now", 1, 2), ("items", 2, 1)] {
+            let words = |issue: i64| {
+                json!([{"repo": "Example-Org/widget", "issue": issue,
+                                             "title": "In my words"}])
+            };
+            let none = of(list, &read, json!([]));
+            assert_ne!(of(list, &read, words(shown)), none, "{list}");
+            assert_eq!(of(list, &read, words(other)), none, "{list}");
+        }
         for (path, v) in [
             ("/items/0/title", json!("New")),
             ("/items/0/why", json!("y")),
@@ -994,8 +1052,52 @@ mod tests {
             ..Default::default()
         });
         c.path = Some(path);
-        let page = c.tasks(&Words::new("en")).unwrap();
+        let words = Words::new("en");
+        let page = c.tasks(&words).unwrap();
         let ids: Vec<&Value> = page.entries.iter().map(|e| &e["task_id"]).collect();
         assert_eq!(ids, ["t-2", "t-<key>"]);
+        // The screen asks for its pages by the id it was shown.
+        w.ensure_project("p", None, None).unwrap();
+        w.conn()
+            .execute(
+                "INSERT INTO runs (task_id, project_id, pattern, title)
+                 VALUES (?1, (SELECT id FROM projects), 'B', 'T')",
+                [&named],
+            )
+            .unwrap();
+        w.conn()
+            .execute(
+                "INSERT INTO events (kind, actor, run_id, payload_json)
+                 VALUES ('worker_reported', 'makibad', (SELECT id FROM runs), '{}')",
+                [],
+            )
+            .unwrap();
+        c.task = Some("t-<key>".into());
+        let about = (c.rounds(&words).unwrap().about)(None);
+        assert_eq!(about["calls"], json!(1));
+        assert_eq!(c.history(&words).unwrap().total, 1);
+        c.task = Some("u-<key>".into());
+        assert!(matches!(c.history(&words), Err(Fail::Missing(_))));
+    }
+
+    #[test]
+    fn a_cursor_of_the_sample_is_none_of_the_live_record() {
+        let flags = |from: Option<String>| PageFlags {
+            list: Some("unseen".into()),
+            project: Some("sample-a".into()),
+            limit: Some(1),
+            from,
+            ..Default::default()
+        };
+        for sample in [true, false] {
+            let cursor = Cursor {
+                of: asked("unseen", &flags(None), None, false, sample),
+                revision: None,
+                after: Some(at(1)),
+                hid: false,
+            };
+            let given = |s: bool| Call::new(None, None, s, flags(Some(cursor.text()))).is_ok();
+            assert!(given(sample) && !given(!sample));
+        }
     }
 }
