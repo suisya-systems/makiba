@@ -674,6 +674,14 @@ usage.cost	{cost}（API 価格換算）
 usage.cost_unknown	コスト不明（{why}）
 usage.cost_priced	価格のある呼び出し分は{cost}（API 価格換算）。{calls} 件中 {left} 件は除外（{why}）
 usage.cache_share	{n}%をキャッシュから提供
+usage.price_basis	API 価格換算（支払額ではありません）
+usage.no_calls	記録された呼び出しなし
+usage.group.worker	ワーカー
+usage.group.reviews	レビュー
+usage.group.secretary	窓口
+usage.group.curator	キュレーター
+usage.group.makibad	makibad 自身の呼び出し
+usage.group.other	その他
 usage.clauses_heading	ゴール条項ごとのコスト
 usage.clause	G{n}
 usage.no_clause	条項なし

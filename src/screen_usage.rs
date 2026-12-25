@@ -114,6 +114,7 @@ fn sums(rows: &[&Value], prices: &Value, w: &Words) -> Value {
                      "models": models, "kinds": kinds},
         "cache_share": share,
         "cost_words": cost_words,
+        "price_basis_words": w.get("usage.price_basis"),
         "cache_share_words": share.map(|s| w.fill("usage.cache_share",
             &[("n", format!("{:.0}", s * 100.0))])),
     })
@@ -121,11 +122,6 @@ fn sums(rows: &[&Value], prices: &Value, w: &Words) -> Value {
 
 fn rows_of(part: &Value) -> Vec<&Value> {
     part["by_role"].as_array().into_iter().flatten().collect()
-}
-
-fn with(mut v: Value, key: &str, val: Value) -> Value {
-    v[key] = val;
-    v
 }
 
 /// The sums of `rows`, `null` where no call is recorded: nothing to add is not a cost of zero.
@@ -136,22 +132,125 @@ fn recorded(rows: &[&Value], prices: &Value, w: &Words) -> Value {
     sums(rows, prices, w)
 }
 
+/// The rows of `rows` whose `role` (empty where a row names none) `keep` takes.
+fn of_role<'a>(rows: &[&'a Value], keep: impl Fn(&str) -> bool) -> Vec<&'a Value> {
+    rows.iter()
+        .filter(|r| keep(r["role"].as_str().unwrap_or("")))
+        .copied()
+        .collect()
+}
+
 /// Issue 2788: the sums of `rows` (each with its `role`) by part: the worker, the reviews (the
 /// readers) and every other role. They add up to the sum of `rows`.
 fn roles(rows: &[&Value], prices: &Value, w: &Words) -> Value {
-    let part = |keep: &dyn Fn(&str) -> bool| {
-        let of: Vec<&Value> = rows
-            .iter()
-            .filter(|r| keep(r["role"].as_str().unwrap_or("")))
-            .copied()
-            .collect();
-        recorded(&of, prices, w)
-    };
+    let part = |keep: fn(&str) -> bool| recorded(&of_role(rows, keep), prices, w);
     json!({
-        "worker": part(&|r| r == "worker"),
-        "reviews": part(&|r| r == "reviewer"),
-        "other": part(&|r| r != "worker" && r != "reviewer"),
+        "worker": part(|r| r == "worker"),
+        "reviews": part(|r| r == "reviewer"),
+        "other": part(|r| r != "worker" && r != "reviewer"),
     })
+}
+
+/// Issue 2789: the groups of a day's parts, in the order they are given, each with the recorded
+/// role it takes (`words`: makibad's own model calls). The last takes every role none other does.
+const DAY_GROUPS: [(&str, Option<&str>); 6] = [
+    ("worker", Some("worker")),
+    ("reviews", Some("reviewer")),
+    ("secretary", Some("secretary")),
+    ("curator", Some("curator")),
+    ("makibad", Some("words")),
+    ("other", None),
+];
+
+/// The sums of a day or a day's part, also of no row: then no call is recorded, which its cost
+/// words say in place of an unknown cost.
+fn day_sums(rows: &[&Value], prices: &Value, w: &Words) -> Value {
+    let mut v = sums(rows, prices, w);
+    if rows.is_empty() {
+        v["cost_words"] = json!(w.get("usage.no_calls"));
+    }
+    v
+}
+
+/// One entry of `usage.days`: the sum of the day's `rows` and its parts by group, both from the
+/// same rows of one role and model, so the parts add up to the day.
+fn day_entry(day: Value, rows: &[&Value], prices: &Value, w: &Words) -> Value {
+    // A row of a read that does not split a day by role stands for itself.
+    let split: Vec<&Value> = rows
+        .iter()
+        .flat_map(|r| match r["by_role"].as_array() {
+            Some(by) => by.iter().collect(),
+            None => vec![*r],
+        })
+        .collect();
+    let parts: Vec<Value> = DAY_GROUPS
+        .iter()
+        .map(|(group, role)| {
+            let of = of_role(&split, |r| match role {
+                Some(role) => r == *role,
+                None => DAY_GROUPS.iter().all(|(_, named)| *named != Some(r)),
+            });
+            let mut v = day_sums(&of, prices, w);
+            v["group"] = json!(group);
+            v["words"] = json!({"label": w.get(&format!("usage.group.{group}"))});
+            v
+        })
+        .collect();
+    let mut v = day_sums(&split, prices, w);
+    v["day"] = day;
+    v["parts"] = Value::Array(parts);
+    v
+}
+
+/// The day after `day` (`YYYY-MM-DD`), `None` for a text that is not one.
+fn next_day(day: &str) -> Option<String> {
+    let mut n = day.splitn(3, '-').map(|p| p.parse::<u32>().ok());
+    let (y, m, d) = (n.next()??, n.next()??, n.next()??);
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let last = match m {
+        2 => 28 + u32::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    let (y, m, d) = match (m, d) {
+        (_, d) if d < last => (y, m, d + 1),
+        (12, _) => (y + 1, 1, 1),
+        _ => (y, m + 1, 1),
+    };
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
+/// The longest stretch of quiet days that is filled. A longer one comes of a call's time that is
+/// far off, and would make an entry for each day of centuries.
+const QUIET_DAYS_MAX: usize = 3660;
+
+/// `usage.days`: an entry for each day of the status read's `days` (in their order, the unknown
+/// day last), and one with no calls for each day between two that have some, unless more than
+/// `QUIET_DAYS_MAX` lie between them.
+fn days(all: &[&Value], prices: &Value, w: &Words) -> Vec<Value> {
+    let mut names: Vec<&Value> = all.iter().map(|d| &d["day"]).collect();
+    names.dedup();
+    let mut days = Vec::new();
+    let mut before: Option<&str> = None;
+    for day in names {
+        if let (Some(before), Some(to)) = (before, day.as_str()) {
+            let quiet: Vec<String> = std::iter::successors(next_day(before), |d| next_day(d))
+                .take_while(|d| d.as_str() < to)
+                .take(QUIET_DAYS_MAX + 1)
+                .collect();
+            if quiet.len() <= QUIET_DAYS_MAX {
+                days.extend(
+                    quiet
+                        .into_iter()
+                        .map(|d| day_entry(json!(d), &[], prices, w)),
+                );
+            }
+        }
+        before = day.as_str();
+        let rows: Vec<&Value> = all.iter().filter(|d| d["day"] == *day).copied().collect();
+        days.push(day_entry(day.clone(), &rows, prices, w));
+    }
+    days
 }
 
 fn list_of(v: &Value) -> Vec<&Value> {
@@ -211,14 +310,7 @@ pub fn part(status: &Value, w: &Words) -> Option<Value> {
     } else {
         Value::Null
     };
-    let mut days: Vec<Value> = Vec::new();
-    let all: Vec<&Value> = u["days"].as_array().into_iter().flatten().collect();
-    let mut names: Vec<&Value> = all.iter().map(|d| &d["day"]).collect();
-    names.dedup();
-    for day in names {
-        let rows: Vec<&Value> = all.iter().filter(|d| d["day"] == *day).copied().collect();
-        days.push(with(sums(&rows, prices, w), "day", day.clone()));
-    }
+    let days = days(&list_of(&u["days"]), prices, w);
     Some(json!({
         "tasks": tasks, "overhead": overhead, "days": days,
         // Issue 2506: the period every sum is of, null for all time.
@@ -336,6 +428,13 @@ mod tests {
     fn task(id: &str) -> Value {
         json!({"task_id": id, "by_role": [{"role": "worker", "model": "m", "input": 1,
                "output": 0, "cache_write": 0, "cache_read": 0, "calls": 1, "unknown": []}]})
+    }
+
+    #[test]
+    fn days_too_far_apart_are_not_filled_between() {
+        let (a, b) = (json!({"day": "2026-01-01"}), json!({"day": "9999-12-31"}));
+        let d = days(&[&a, &b], &Value::Null, &Words::new("en"));
+        assert_eq!(d.len(), 2);
     }
 
     #[test]

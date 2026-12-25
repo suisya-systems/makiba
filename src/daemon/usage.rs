@@ -542,40 +542,37 @@ pub fn prices(c: &rusqlite::Connection) -> rusqlite::Result<serde_json::Value> {
     Ok(serde_json::from_str(&v).unwrap_or(serde_json::Value::Null))
 }
 
-/// `usage.days` of the status read: the sums of every recorded call by the day of its time in the
-/// host's local time zone and its model, `{day, model, input, output, cache_write, cache_read,
-/// calls, unknown, newest_at}`; `day` is null for a time SQLite cannot read.
-fn days(c: &rusqlite::Connection, p: &Bounds) -> rusqlite::Result<Vec<serde_json::Value>> {
-    let mut q = c.prepare(
-        "SELECT date(at, 'localtime') AS day, model, COUNT(*),
-                COALESCE(SUM(input), 0), COUNT(input),
-                COALESCE(SUM(output), 0), COUNT(output),
-                COALESCE(SUM(cache_write), 0), COUNT(cache_write),
-                COALESCE(SUM(cache_read), 0), COUNT(cache_read),
-                MAX(strftime('%Y-%m-%dT%H:%M:%fZ', at))
-         FROM usage_calls
-         WHERE (?1 IS NULL OR (julianday(at) >= julianday(?1) AND julianday(at) < julianday(?2)))
-         GROUP BY day, model ORDER BY day IS NULL, day, model",
-    )?;
-    let mut out = Vec::new();
-    let mut rows = q.query(params![p.0, p.1])?;
-    while let Some(r) = rows.next()? {
-        let calls: i64 = r.get(2)?;
-        let mut sums = [0i64; 4];
-        let mut unknown = Vec::new();
-        for k in 0..4 {
-            sums[k] = r.get(3 + 2 * k)?;
-            if r.get::<_, i64>(4 + 2 * k)? < calls {
-                unknown.push(KINDS[k]);
-            }
-        }
-        out.push(serde_json::json!({
-            "day": r.get::<_, Option<String>>(0)?, "model": r.get::<_, String>(1)?,
-            "input": sums[0], "output": sums[1], "cache_write": sums[2], "cache_read": sums[3],
-            "calls": calls, "unknown": unknown, "newest_at": r.get::<_, Option<String>>(11)?,
-        }));
-    }
-    Ok(out)
+/// The calls of one day and model: all of them, and by role (Issue 2789).
+#[derive(Default)]
+struct DayPart {
+    all: Tally,
+    by_role: std::collections::BTreeMap<String, Tally>,
+}
+
+/// Keyed by `(the day is unknown, the day, model)`, so the unknown day sorts last.
+type Days = std::collections::BTreeMap<(bool, Option<String>, String), DayPart>;
+
+/// `usage.days` of the status read: the sums of the recorded calls by the day of their time in the
+/// host's local time zone and their model, `{day, model, input, output, cache_write, cache_read,
+/// calls, unknown, newest_at, by_role}`, each `by_role` entry the same counts of one role; `day` is
+/// null for a time SQLite cannot read.
+fn day_rows(days: &Days) -> Vec<serde_json::Value> {
+    days.iter()
+        .map(|((_, day, model), p)| {
+            let mut v = p.all.row(model);
+            v["day"] = serde_json::json!(day);
+            v["by_role"] = p
+                .by_role
+                .iter()
+                .map(|(role, t)| {
+                    let mut row = t.row(model);
+                    row["role"] = serde_json::json!(role);
+                    row
+                })
+                .collect();
+            v
+        })
+        .collect()
 }
 
 /// The counts of some calls: how many, their sums, how many reported each kind, and the time of
@@ -844,7 +841,8 @@ pub fn read_json_in(
     // has review rounds, to a round (a reader's by its id, the worker's by its time).
     let mut q = c.prepare(
         "SELECT task_id, role, model, input, output, cache_write, cache_read,
-                strftime('%Y-%m-%dT%H:%M:%fZ', at), julianday(at), call_id
+                strftime('%Y-%m-%dT%H:%M:%fZ', at), julianday(at), call_id,
+                date(at, 'localtime')
          FROM usage_calls
          WHERE (?1 IS NULL OR (julianday(at) >= julianday(?1) AND julianday(at) < julianday(?2)))",
     )?;
@@ -856,6 +854,7 @@ pub fn read_json_in(
         since_rounds: ByModel,
     }
     let mut parts: std::collections::BTreeMap<Option<String>, Part> = Default::default();
+    let mut days = Days::new();
     let mut rows = q.query(params![bounds.0, bounds.1])?;
     while let Some(r) = rows.next()? {
         let task: Option<String> = r.get(0)?;
@@ -865,6 +864,16 @@ pub fn read_json_in(
         let stamp: Option<String> = r.get(7)?;
         let stamp = stamp.as_deref();
         let day: Option<f64> = r.get(8)?;
+        let date: Option<String> = r.get(10)?;
+        let of_day = days
+            .entry((date.is_none(), date, model.clone()))
+            .or_default();
+        of_day.all.add(&counts, stamp, day);
+        of_day
+            .by_role
+            .entry(role.clone())
+            .or_default()
+            .add(&counts, stamp, day);
         let rounds = task.as_ref().and_then(|t| by_task.get_mut(t));
         let part = parts.entry(task).or_default();
         if let Some(rounds) = rounds {
@@ -962,7 +971,7 @@ pub fn read_json_in(
         landed.retain(|p| p["task_id"].as_str().is_some_and(|t| here.contains(t)));
     }
     Ok(Some(json!({"tasks": tasks, "overhead": overhead,
-                   "prices": prices(c)?, "days": days(c, &bounds)?,
+                   "prices": prices(c)?, "days": day_rows(&days),
                    "period": bounds.0.as_ref().map(|f| json!({"from": f, "to": bounds.1})),
                    "task_clauses": task_clauses, "task_projects": task_projects,
                    "landed": landed})))
