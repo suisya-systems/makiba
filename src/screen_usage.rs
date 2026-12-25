@@ -75,49 +75,55 @@ fn sums(rows: &[&Value], prices: &Value, w: &Words) -> Value {
             .iter()
             .any(|k| kinds.contains(k));
     let share = share_known.then(|| total[3] as f64 / shared as f64);
-    let cost_words = match cost {
-        Some(c) => w.fill("usage.cost", &[("cost", format!("{c:.2}"))]),
-        None => {
-            let mut why: Vec<String> = models.clone();
-            why.extend(kinds.iter().map(|k| k.to_string()));
-            w.fill("usage.cost_unknown", &[("why", why.join(", "))])
-        }
-    };
     // Issue 2520: the cost of the priced calls beside what was left out; null, never zero, where
     // no call is priced.
     let cost_priced = (priced_rows > 0).then(|| (priced_cost * 1e6).round() / 1e6);
-    let cost_priced_words = match cost_priced {
-        Some(c) if cost.is_none() => {
-            let mut why: Vec<String> = models.clone();
-            why.extend(kinds.iter().map(|k| k.to_string()));
-            Some(w.fill(
-                "usage.cost_priced",
-                &[
-                    ("cost", format!("{c:.2}")),
-                    ("left", left_calls.to_string()),
-                    ("calls", calls.to_string()),
-                    ("why", why.join(", ")),
-                ],
-            ))
-        }
-        _ => None,
-    };
     // Issue 2788: up to when the sum holds.
     let newest = rows.iter().filter_map(|r| r["newest_at"].as_str()).max();
-    json!({
+    let mut v = json!({
         "newest_at": newest,
         "input": total[0], "output": total[1], "cache_write": total[2], "cache_read": total[3],
         "calls": calls, "cost": cost, "cost_unknown": {"models": models, "kinds": kinds},
-        "cost_priced": cost_priced, "cost_priced_words": cost_priced_words,
+        "cost_priced": cost_priced,
         "left_out": {"calls": left_calls, "input": left[0], "output": left[1],
                      "cache_write": left[2], "cache_read": left[3],
                      "models": models, "kinds": kinds},
         "cache_share": share,
-        "cost_words": cost_words,
         "price_basis_words": w.get("usage.price_basis"),
         "cache_share_words": share.map(|s| w.fill("usage.cache_share",
             &[("n", format!("{:.0}", s * 100.0))])),
-    })
+    });
+    say_costs(&mut v, w);
+    v
+}
+
+/// `cost_words` and `cost_priced_words` of the sum `v`, from the numbers it gives.
+fn say_costs(v: &mut Value, w: &Words) {
+    let why: Vec<&str> = ["models", "kinds"]
+        .iter()
+        .flat_map(|key| v["left_out"][key].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    let why = why.join(", ");
+    let cost = v["cost"].as_f64();
+    let cost_words = match cost {
+        Some(c) => w.fill("usage.cost", &[("cost", format!("{c:.2}"))]),
+        None => w.fill("usage.cost_unknown", &[("why", why.clone())]),
+    };
+    let cost_priced_words = match v["cost_priced"].as_f64() {
+        Some(c) if cost.is_none() => Some(w.fill(
+            "usage.cost_priced",
+            &[
+                ("cost", format!("{c:.2}")),
+                ("left", count(&v["left_out"], "calls").to_string()),
+                ("calls", count(v, "calls").to_string()),
+                ("why", why),
+            ],
+        )),
+        _ => None,
+    };
+    v["cost_words"] = json!(cost_words);
+    v["cost_priced_words"] = json!(cost_priced_words);
 }
 
 fn rows_of(part: &Value) -> Vec<&Value> {
@@ -196,13 +202,17 @@ fn day_entry(day: Value, rows: &[&Value], prices: &Value, w: &Words) -> Value {
             v
         })
         .collect();
-    let mut v = day_sums(&split, prices, w);
+    let mut v = sums(&split, prices, w);
     // A day's costs are added from its parts' rounded ones, so they add up to the last digit.
     for key in ["cost", "cost_priced"] {
         if !v[key].is_null() {
             let sum: f64 = parts.iter().filter_map(|p| p[key].as_f64()).sum();
             v[key] = json!((sum * 1e6).round() / 1e6);
         }
+    }
+    say_costs(&mut v, w);
+    if split.is_empty() {
+        v["cost_words"] = json!(w.get("usage.no_calls"));
     }
     v["day"] = day;
     v["parts"] = Value::Array(parts);
@@ -454,6 +464,32 @@ mod tests {
             let parts = d["parts"].as_array().unwrap();
             let sum: f64 = parts.iter().filter_map(|p| p[key].as_f64()).sum();
             assert_eq!(d[key].as_f64(), Some(sum), "{key}: {d}");
+        }
+    }
+
+    #[test]
+    fn a_days_words_say_the_costs_it_gives_across_a_cent_boundary() {
+        // At 0.6 per million the four parts round up to 0.015001, the calls together to 0.014999.
+        let row = |role: &str, model: &str, input: i64| json!({"role": role, "model": model, "input": input, "calls": 1});
+        let mut by = vec![
+            row("worker", "m", 6251),
+            row("reviewer", "m", 6251),
+            row("secretary", "m", 6251),
+            row("curator", "m", 6246),
+        ];
+        let (w, prices) = (Words::new("en"), json!({"m": {"input": 0.6}}));
+        for priced_only in [false, true] {
+            if priced_only {
+                by.push(row("worker", "unpriced", 1));
+            }
+            let day = json!({"day": "2026-01-01", "by_role": by});
+            let d = day_entry(day["day"].clone(), &[&day], &prices, &w);
+            let (key, said) = match priced_only {
+                false => ("cost", "cost_words"),
+                true => ("cost_priced", "cost_priced_words"),
+            };
+            assert_eq!(d[key].as_f64(), Some(0.015001), "{d}");
+            assert!(d[said].as_str().unwrap().starts_with("0.02 "), "{d}");
         }
     }
 
