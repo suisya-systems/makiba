@@ -4,7 +4,8 @@ use super::*;
 
 /// `suite` (Issue 667, lines S-1 and S-2): the full-suite grant, one run at a time
 /// (`super::suite`). `ask`, a worker on its own task: granted when no run holds it, recorded as
-/// `suite_granted`; held already, answered so; else refused naming the holder, recorded as
+/// `suite_granted`; held already, answered so; else refused naming the holder (none while the
+/// marker of a grant that is over keeps every grant back, Issue 2797), recorded as
 /// `suite_refused` (an answer, not an error: an error would roll the record back). `release`: a
 /// worker its own grant, the secretary or the person any, with a reason; recorded as
 /// `suite_released`. `look`: the running suites an ask is answered from, looked for before the
@@ -84,13 +85,36 @@ pub(super) fn suite(
                 "event": h.event,
                 "since": h.since,
             })),
-            super::suite::Ask::Refused(h) => {
-                // The asker named with no fresh look: what runs now is not known (Issue 2795).
-                let unsettled = !h.granted && h.task == task && !fresh;
-                let how = match (h.granted, unsettled) {
-                    (true, _) => "granted",
-                    (_, true) => "unsettled",
-                    _ => "running",
+            answer @ (super::suite::Ask::Refused(_) | super::suite::Ask::Kept(_)) => {
+                use super::suite::{Ask, InTheWay};
+                // Nobody holds a grant that a marker keeps back (Issue 2797).
+                let (how, why, holder) = match answer {
+                    Ask::Refused(h) if h.granted => (
+                        "granted",
+                        format!("task {} holds the full-suite grant", h.task),
+                        Some(h),
+                    ),
+                    // The asker named with no fresh look: what runs now is not known (Issue 2795).
+                    Ask::Refused(h) if h.task == task && !fresh => (
+                        "unsettled",
+                        "the grants changed while makibad looked for running suites".to_string(),
+                        Some(h),
+                    ),
+                    Ask::Refused(h) => (
+                        "running",
+                        format!("a suite still runs in the worktree of task {}", h.task),
+                        Some(h),
+                    ),
+                    Ask::Kept(InTheWay::Unlisted) => (
+                        "marker",
+                        "makibad cannot list the markers of the grant, so one that is over may still be there".to_string(),
+                        None,
+                    ),
+                    _ => (
+                        "marker",
+                        "the marker of a grant that is over is still there and makibad is removing it".to_string(),
+                        None,
+                    ),
                 };
                 // The refusal queues the asker (Issue 749): a run queued already keeps its place.
                 let place = match super::suite::place(w.conn(), task).map_err(internal)? {
@@ -99,19 +123,12 @@ pub(super) fn suite(
                 };
                 let payload = json!({
                     "task_id": task,
-                    "holder": h.task,
-                    "holder_event": h.event,
+                    "holder": holder.as_ref().map(|h| &h.task),
+                    "holder_event": holder.as_ref().map_or(0, |h| h.event),
                     "how": how,
                     "place": place,
                 });
                 write_event(w, "suite_refused", actor, Some(task), &payload).map_err(internal)?;
-                let why = if h.granted {
-                    format!("task {} holds the full-suite grant", h.task)
-                } else if unsettled {
-                    "the grants changed while makibad looked for running suites".to_string()
-                } else {
-                    format!("a suite still runs in the worktree of task {}", h.task)
-                };
                 let hint = format!(
                     "{why}; you are queued at place {place}. Do not run the full suite now and do not ask again: makibad gives you the grant when it is your turn and sends you a notice \"{SUITE_YOURS}\". Meanwhile go on with other work, or end the turn with a report: your place is kept until you release it (suite state release) or the run closes"
                 );
@@ -119,8 +136,8 @@ pub(super) fn suite(
                     "granted": false,
                     "queued": true,
                     "place": place,
-                    "holder": h.task,
-                    "since": h.since,
+                    "holder": holder.as_ref().map(|h| &h.task),
+                    "since": holder.as_ref().map_or("", |h| h.since.as_str()),
                     "how": how,
                     "hint": hint,
                 }))

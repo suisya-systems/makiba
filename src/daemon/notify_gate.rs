@@ -42,6 +42,8 @@ pub fn decide(kind: &str) -> Decision {
         // Issue 2585: the secretary has the person mend the program the hooks run, or tells the
         // workers that it is back.
         "hooks_program_missing" => d(true, "actionable"),
+        // Issue 2797: the secretary has the person mend the folder of the full-suite markers.
+        "suite_marker_stuck" => d(true, "actionable"),
         // Issue 621: the secretary has the person restore the branch's required checks.
         "required_checks" => d(true, "actionable"),
         // Issue 2559: the secretary files an Issue for a red check of the default branch, or has

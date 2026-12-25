@@ -27,7 +27,9 @@
 //! (`door::suite_hand_off`).
 //!
 //! The processes and folders of (b) are read before the write transaction that decides
-//! (`Folders`, `Look`, Issue 2795), and the transaction decides only from a fresh look.
+//! (`Folders`, `Look`, Issue 2795), and the transaction decides only from a fresh look. No grant is
+//! made from a look that found the marker of a grant that is over, or could not list the markers
+//! (`InTheWay`, Issue 2797): the hook would let that marker's run start a suite too.
 
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
@@ -46,10 +48,34 @@ pub fn marker_dir(state: &Path) -> PathBuf {
 }
 
 /// Writes the marker of `task`'s grant `event` in `dir` at once, so that the worker's hook does
-/// not wait for makibad's next pass; the pass makes the folder agree with the ledger again.
+/// not wait for makibad's next pass; the pass makes the folder agree with the ledger again. What
+/// is there and is not a regular file is left as it is, an error: a pipe with no reader would
+/// block the writer (Issue 2797).
 pub fn write_marker(dir: &Path, task: &str, event: i64) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    std::fs::write(dir.join(task), format!("{event}\n"))
+    let marker = dir.join(task);
+    if std::fs::symlink_metadata(&marker).is_ok_and(|m| !m.is_file()) {
+        return Err(std::io::Error::other("what is there is no regular file"));
+    }
+    std::fs::write(marker, format!("{event}\n"))
+}
+
+/// Whether the marker of `task` in `dir` names the grant `event`. Only a regular file is read: a
+/// pipe with no writer would block the reader (Issue 2797).
+pub(crate) fn marker_names(dir: &Path, task: &str, event: i64) -> bool {
+    let marker = dir.join(task);
+    std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file())
+        && std::fs::read_to_string(&marker).is_ok_and(|s| s == format!("{event}\n"))
+}
+
+/// The state folder of the database of `conn`; none for a database in memory.
+fn state_of(conn: &Connection) -> rusqlite::Result<Option<PathBuf>> {
+    let file: String = conn.query_row(
+        "SELECT file FROM pragma_database_list WHERE name = 'main'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(Path::new(&file).parent().map(Path::to_path_buf))
 }
 
 /// Removes the marker of `task` from `dir` at once, if it is there.
@@ -64,16 +90,9 @@ pub fn remove_marker(dir: &Path, task: &str) -> std::io::Result<()> {
 /// its grant was committed (Issue 1104). A failure is logged, not returned: the ledger holds the
 /// grant, and makibad's next pass (`prepare::suite_markers`) repairs the folder.
 pub(crate) fn remove_marker_of(w: &crate::db::StateWriter, task: &str) {
-    let file: rusqlite::Result<String> = w.conn().query_row(
-        "SELECT file FROM pragma_database_list WHERE name = 'main'",
-        [],
-        |r| r.get(0),
-    );
-    let done = match file {
-        Ok(f) => match Path::new(&f).parent() {
-            Some(state) => remove_marker(&marker_dir(state), task),
-            None => return,
-        },
+    let done = match state_of(w.conn()) {
+        Ok(Some(state)) => remove_marker(&marker_dir(&state), task),
+        Ok(None) => return,
         Err(e) => Err(std::io::Error::other(e)),
     };
     if let Err(e) = done {
@@ -102,17 +121,10 @@ pub(crate) fn markers_agree(w: &crate::db::StateWriter, task: &str) {
 }
 
 fn markers_agree_locked(conn: &Connection, task: &str) -> Result<(), String> {
-    let file: String = conn
-        .query_row(
-            "SELECT file FROM pragma_database_list WHERE name = 'main'",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    let Some(state) = Path::new(&file).parent() else {
+    let Some(state) = state_of(conn).map_err(|e| e.to_string())? else {
         return Ok(());
     };
-    let dir = marker_dir(state);
+    let dir = marker_dir(&state);
     let holders = granted(conn).map_err(|e| format!("the grants: {e}"))?;
     // The ended grant's marker goes first, and every marker is tried: a write that fails (a full
     // disk) leaves no ended grant allowed, nor another holder's marker unwritten.
@@ -123,8 +135,7 @@ fn markers_agree_locked(conn: &Connection, task: &str) -> Result<(), String> {
         failed.push(format!("{task}: {e}"));
     }
     for h in &holders {
-        let want = format!("{}\n", h.event);
-        if std::fs::read_to_string(dir.join(&h.task)).ok().as_deref() != Some(want.as_str())
+        if !marker_names(&dir, &h.task, h.event)
             && let Err(e) = write_marker(&dir, &h.task, h.event)
         {
             failed.push(format!("{}: {e}", h.task));
@@ -324,6 +335,35 @@ pub struct Folders {
     granted: Vec<(String, i64)>,
     /// Each run, ended ones too, and the folder of its newest launch.
     runs: Vec<(String, PathBuf)>,
+    /// The folder of the markers; none for a database in memory.
+    markers: Option<PathBuf>,
+}
+
+/// What of the markers keeps every grant back (Issue 2797).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InTheWay {
+    /// The marker of a run that does not hold the grant is there.
+    Marker,
+    /// The folder of the markers cannot be listed, so one may be there.
+    Unlisted,
+}
+
+/// What of the markers in `dir` is in the way of a grant when `granted` hold it.
+fn in_the_way(dir: &Path, granted: &[(String, i64)]) -> Option<InTheWay> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(InTheWay::Unlisted),
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Some(InTheWay::Unlisted);
+        };
+        if !granted.iter().any(|(task, _)| entry.file_name() == **task) {
+            return Some(InTheWay::Marker);
+        }
+    }
+    None
 }
 
 impl Folders {
@@ -345,26 +385,43 @@ impl Folders {
             .into_iter()
             .filter_map(|(task, folder)| Some((task, folder.filter(|f| !f.is_empty())?.into())))
             .collect();
+        let markers = state_of(conn)?.map(|state| marker_dir(&state));
         Ok(Folders {
             mark,
             granted,
             runs,
+            markers,
         })
     }
 
-    /// Looks for the suites that run now. Called with no write lock held.
+    /// Looks for the markers in the way of a grant, then for the suites that run now. Called with
+    /// no write lock held.
+    ///
+    /// The markers come after the ledger and before the processes (Issue 2797). After the
+    /// processes, a marker removed in between would hide a suite its hook had just let start. A
+    /// marker that appears later is of a grant that `fresh` sees made or ended since the ledger
+    /// was read, for a marker is written only for a run that holds the grant by then.
     pub fn look(self) -> Look {
         let at = Instant::now();
+        let in_the_way = self
+            .markers
+            .as_deref()
+            .and_then(|dir| in_the_way(dir, &self.granted));
+        super::crash::hold("suite_listed");
         let look = self.look_by(
             &suite_cwds(),
             &mut |folder| std::fs::canonicalize(folder),
             &mut links_in,
         );
         super::crash::hold("suite_look");
-        Look { at, ..look }
+        Look {
+            at,
+            in_the_way,
+            ..look
+        }
     }
 
-    /// `look`, with the working folders of the running suites and the two questions to the file
+    /// `look` for the suites alone, with their working folders and the two questions to the file
     /// system given: a folder's real path, and the names in a folder that are symbolic links.
     ///
     /// Most runs ended long ago and their folders are gone, and a missing folder can be slow to
@@ -384,6 +441,7 @@ impl Folders {
             mark: self.mark,
             granted: self.granted,
             running: Vec::new(),
+            in_the_way: None,
         };
         if cwds.is_empty() {
             return look;
@@ -465,6 +523,7 @@ pub struct Look {
     mark: i64,
     granted: Vec<(String, i64)>,
     running: Vec<String>,
+    in_the_way: Option<InTheWay>,
 }
 
 impl Look {
@@ -570,6 +629,8 @@ pub enum Ask {
     /// run is first in the queue while a suite still runs in the asker's own worktree, or the
     /// look is not fresh.
     Refused(Holder),
+    /// No run holds it, but no grant is made while this is in the way (Issue 2797).
+    Kept(InTheWay),
 }
 
 /// What an ask of `task` gets, by `look`.
@@ -592,8 +653,14 @@ pub fn ask(conn: &Connection, task: &str, look: &Look) -> rusqlite::Result<Ask> 
     if let Some(own) = own.clone().filter(|h| h.granted) {
         return Ok(Ask::Held(own));
     }
+    if own.is_none()
+        && fresh
+        && let Some(what) = look.in_the_way
+    {
+        return Ok(Ask::Kept(what));
+    }
     let first = queued(conn)?.into_iter().next();
-    if first.is_none_or(|f| f == task) && fresh {
+    if first.is_none_or(|f| f == task) && fresh && look.in_the_way.is_none() {
         return Ok(Ask::Grant);
     }
     Ok(Ask::Refused(own.unwrap_or_else(|| Holder {
@@ -636,9 +703,12 @@ pub fn place(conn: &Connection, task: &str) -> rusqlite::Result<Option<usize>> {
     Ok(queued(conn)?.iter().position(|t| t == task).map(|i| i + 1))
 }
 
-/// The first queued run, when no run holds the grant (a, or b by `look`) and `look` is fresh: the
-/// run to hand it to.
+/// The first queued run, when no run holds the grant (a, or b by `look`), `look` is fresh and no
+/// marker is in the way: the run to hand it to.
 pub fn next(conn: &Connection, look: &Look) -> rusqlite::Result<Option<String>> {
+    if look.in_the_way.is_some() {
+        return Ok(None);
+    }
     let Some(first) = queued(conn)?.into_iter().next() else {
         return Ok(None);
     };

@@ -1,0 +1,418 @@
+//! A full-suite marker makibad cannot remove shows as an anomaly (Issue 2797).
+//!
+//! While the marker of a run that does not hold the full-suite grant is there, no run is given the
+//! grant (`suite::InTheWay`). makibad tries to remove it on every tick
+//! (`Prepare::mend_suite_markers`); this pass reads only what came of that, and touches no file:
+//!
+//! - a path that failed starts its time, and one that fails again `WAIT` or more later is raised
+//!   as `suite_marker_stuck`, with a notice to the secretary;
+//! - a path that no longer fails ends its time, and its anomaly is cleared with another notice.
+//!   While the folder itself cannot be listed, nothing is known of the files in it;
+//! - a repair that could not look (`Mended::Unknown`) changes nothing.
+//!
+//! What was judged is kept until it is written, and written in order before anything more is
+//! judged. What an earlier makibad left open is read from the ledger, so a restart neither raises
+//! it again nor forgets it.
+
+use crate::db::writer::NewEvent;
+use crate::db::{Result, StateWriter};
+use crate::spec::AGENT_SECRETARY;
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The anomaly's rule name. It is not one of `anomalies::Rule`, so the anomaly pass leaves it.
+pub const RULE: &str = "suite_marker_stuck";
+/// How long a path keeps failing before it is an anomaly (a stated choice, not measured).
+pub const WAIT: Duration = Duration::from_secs(10);
+
+/// What came of one repair of the markers (`Prepare::mend_suite_markers`).
+pub enum Mended {
+    /// The ledger or its write lock could not be had, so no marker was looked at.
+    Unknown(String),
+    Known {
+        dir: PathBuf,
+        /// Why the folder could not be listed to its end.
+        unlisted: Option<String>,
+        /// The markers of no holder that could not be removed, and why.
+        stuck: Vec<(PathBuf, String)>,
+        /// The holders' markers that could not be written. They keep no grant back.
+        unwritten: Vec<String>,
+    },
+}
+
+impl Mended {
+    /// Every failure, for the log.
+    pub fn result(&self) -> std::result::Result<(), String> {
+        let (dir, unlisted, stuck, unwritten) = match self {
+            Mended::Unknown(e) => return Err(e.clone()),
+            Mended::Known {
+                dir,
+                unlisted,
+                stuck,
+                unwritten,
+            } => (dir, unlisted, stuck, unwritten),
+        };
+        let failed: Vec<String> = unlisted
+            .iter()
+            .map(|e| format!("{}: {e}", dir.display()))
+            .chain(stuck.iter().map(|(p, e)| format!("{}: {e}", p.display())))
+            .chain(unwritten.iter().cloned())
+            .collect();
+        match failed.is_empty() {
+            true => Ok(()),
+            false => Err(failed.join("; ")),
+        }
+    }
+}
+
+enum What {
+    /// Why it fails, and whether it is the folder.
+    Raised(String, bool),
+    Cleared,
+}
+
+/// A raise or a clear not written yet.
+struct Owed {
+    what: What,
+    path: String,
+    /// When it was seen, and since when the path failed: seconds since the epoch.
+    at: f64,
+    since: f64,
+    /// Every path raised and not cleared, once this is written.
+    open: Vec<String>,
+}
+
+pub struct SuiteStuck {
+    wait: Duration,
+    /// Since when each path has failed.
+    since: HashMap<String, (Instant, f64)>,
+    /// The paths raised and not cleared, once what is owed is written; none until the ledger's are
+    /// read.
+    open: Option<BTreeSet<String>>,
+    owed: VecDeque<Owed>,
+}
+
+impl SuiteStuck {
+    pub fn new(wait: Duration) -> SuiteStuck {
+        SuiteStuck {
+            wait,
+            since: HashMap::new(),
+            open: None,
+            owed: VecDeque::new(),
+        }
+    }
+
+    /// Judges the repair `mended`, done at `now`. While something cannot be read or written, it
+    /// goes no further.
+    pub fn pass(&mut self, w: &StateWriter, mended: &Mended, now: Instant) -> Result<()> {
+        self.write_owed(w)?;
+        let mut open = match self.open.take() {
+            Some(open) => open,
+            None => load_open(w)?,
+        };
+        if let Mended::Known {
+            dir,
+            unlisted,
+            stuck,
+            ..
+        } = mended
+        {
+            let folder = written(dir);
+            let failing: Vec<(String, &str, bool)> = unlisted
+                .iter()
+                .map(|e| (folder.clone(), e.as_str(), true))
+                .chain(stuck.iter().map(|(p, e)| (written(p), e.as_str(), false)))
+                .collect();
+            let over: BTreeSet<String> = open
+                .iter()
+                .chain(self.since.keys())
+                .filter(|p| unlisted.is_none() || **p == folder)
+                .filter(|p| !failing.iter().any(|(f, _, _)| f == *p))
+                .cloned()
+                .collect();
+            for path in over {
+                let since = self.since.remove(&path);
+                if open.remove(&path) {
+                    self.owe(What::Cleared, path, since, &open);
+                }
+            }
+            for (path, why, is_folder) in failing {
+                let since = *self
+                    .since
+                    .entry(path.clone())
+                    .or_insert_with(|| (now, epoch()));
+                if now.duration_since(since.0) >= self.wait && open.insert(path.clone()) {
+                    let what = What::Raised(why.to_string(), is_folder);
+                    self.owe(what, path, Some(since), &open);
+                }
+            }
+        }
+        self.open = Some(open);
+        self.write_owed(w)
+    }
+
+    /// Keep `what` until it is written, and say it in the log at once.
+    fn owe(
+        &mut self,
+        what: What,
+        path: String,
+        since: Option<(Instant, f64)>,
+        open: &BTreeSet<String>,
+    ) {
+        match &what {
+            What::Raised(why, _) => eprintln!("makibad: anomaly {RULE}: {path}: {why}"),
+            What::Cleared => eprintln!("makibad: anomaly {RULE}, over: {path}"),
+        }
+        let at = epoch();
+        self.owed.push_back(Owed {
+            what,
+            path,
+            at,
+            since: since.map_or(at, |s| s.1),
+            open: open.iter().cloned().collect(),
+        });
+    }
+
+    /// Write what is owed, the oldest first, each in a transaction of its own.
+    fn write_owed(&mut self, w: &StateWriter) -> Result<()> {
+        while let Some(o) = self.owed.front() {
+            w.transaction(|w| write(w, o))?;
+            self.owed.pop_front();
+        }
+        Ok(())
+    }
+}
+
+fn epoch() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// `path` as the ledger and the notices write it: each byte that is no UTF-8 as `\xNN` and each
+/// backslash doubled, so that two paths are never written the same.
+fn written(path: &Path) -> String {
+    let mut out = String::new();
+    for chunk in path.as_os_str().as_bytes().utf8_chunks() {
+        out.push_str(&chunk.valid().replace('\\', "\\\\"));
+        for byte in chunk.invalid() {
+            out.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    out
+}
+
+/// The paths of the rule raised in the ledger with no later clear.
+fn load_open(w: &StateWriter) -> Result<BTreeSet<String>> {
+    let mut q = w.conn().prepare(
+        "SELECT kind, json_extract(payload_json, '$.path') FROM events
+         WHERE kind IN ('anomaly_raised', 'anomaly_cleared')
+           AND json_extract(payload_json, '$.rule') = ?1 ORDER BY id",
+    )?;
+    let mut open = BTreeSet::new();
+    for row in q.query_map([RULE], |r| <(String, Option<String>)>::try_from(r))? {
+        let (kind, Some(path)) = row? else {
+            continue;
+        };
+        if kind == "anomaly_raised" {
+            open.insert(path);
+        } else {
+            open.remove(&path);
+        }
+    }
+    Ok(open)
+}
+
+/// The event of `o` and its notice. The caller wraps it in a transaction.
+fn write(w: &StateWriter, o: &Owed) -> Result<()> {
+    let time = |s: f64| -> rusqlite::Result<String> {
+        w.conn().query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1, 'unixepoch')",
+            [s],
+            |r| r.get(0),
+        )
+    };
+    let (at, since) = (time(o.at)?, time(o.since)?);
+    let path = &o.path;
+    // The same for the raise and its clear: readers match the two by it.
+    let payload: Value = json!({"task_id": null, "rule": RULE, "path": path});
+    w.append_event(&NewEvent {
+        kind: match o.what {
+            What::Raised(..) => "anomaly_raised",
+            What::Cleared => "anomaly_cleared",
+        },
+        actor: Some("makibad"),
+        payload: Some(&payload),
+        occurred_at: Some(&at),
+        ..Default::default()
+    })?;
+    if !super::notify_gate::decide(RULE).send {
+        return Ok(());
+    }
+    let open = o.open.join(", ");
+    const AGAIN: &str =
+        "makibad tries again on every tick, with no restart, and tells you when it is over.";
+    let body = match &o.what {
+        What::Raised(why, false) => format!(
+            "Anomaly {RULE}: {path} lets a run start the full suite though its grant is over, and \
+             makibad has not been able to remove it since {since}: {why}. Stuck now: {open}. No \
+             run is given the full-suite grant while one is there; the runs that asked keep their \
+             places. Tell the person: give the folder it lies in back to the user makibad runs \
+             as, with read, write and search permission; where that is right already, move what \
+             is at that path, that path only, to a place outside the folder. makibad did not make \
+             it as it is now and does not know whether it is needed, so nothing is to be deleted. \
+             {AGAIN}"
+        ),
+        What::Raised(why, true) => format!(
+            "Anomaly {RULE}: makibad has not been able to list {path}, which holds the permits \
+             for full test runs, since {since}: {why}. It cannot tell whether a permit that is \
+             over is still there, so no run is given the full-suite grant; the runs that asked \
+             keep their places. Tell the person: keep what is in it, for a permit there may be in \
+             use, and make it a folder again that the user makibad runs as owns and can read, \
+             write and search. {AGAIN}"
+        ),
+        What::Cleared if o.open.is_empty() => format!(
+            "Anomaly {RULE}, over: {path} is no longer in the way, seen at {at}. The full-suite \
+             grant is given again; nobody has to do anything else."
+        ),
+        What::Cleared => format!(
+            "Anomaly {RULE}, over for {path}, seen at {at}. Still stuck: {open}. No run is given \
+             the full-suite grant until that is over too."
+        ),
+    };
+    super::door::notice_untasked(w, AGENT_SECRETARY, &body)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn known(stuck: &[&Path]) -> Mended {
+        Mended::Known {
+            dir: "/s".into(),
+            unlisted: None,
+            stuck: stuck
+                .iter()
+                .map(|p| (p.to_path_buf(), "refused".to_string()))
+                .collect(),
+            unwritten: Vec::new(),
+        }
+    }
+
+    fn ledger() -> (tempfile::TempDir, StateWriter) {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&tmp.path().join("state.db")).unwrap();
+        (tmp, w)
+    }
+
+    /// The events of the rule, as `<kind> <path>`.
+    fn events(w: &StateWriter) -> Vec<String> {
+        let mut q = w
+            .conn()
+            .prepare(
+                "SELECT kind || ' ' || json_extract(payload_json, '$.path') FROM events
+                 WHERE json_extract(payload_json, '$.rule') = ?1 ORDER BY id",
+            )
+            .unwrap();
+        q.query_map([RULE], |r| r.get(0))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect()
+    }
+
+    fn refuse(w: &StateWriter) {
+        w.conn()
+            .execute_batch(
+                "CREATE TRIGGER refuse_event BEFORE INSERT ON events
+                 BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+            )
+            .unwrap();
+    }
+
+    fn allow(w: &StateWriter) {
+        w.conn().execute_batch("DROP TRIGGER refuse_event").unwrap();
+    }
+
+    const RAISED: &str = "anomaly_raised /s/a";
+    const CLEARED: &str = "anomaly_cleared /s/a";
+
+    #[test]
+    fn a_raise_or_a_clear_that_could_not_be_written_is_written_later_in_order() {
+        let (_tmp, w) = ledger();
+        let mut s = SuiteStuck::new(WAIT);
+        let (start, a) = (Instant::now(), Path::new("/s/a"));
+        let at = |n: u64| start + Duration::from_secs(n);
+        s.pass(&w, &known(&[a]), at(0)).unwrap();
+        s.pass(&w, &known(&[a]), at(9)).unwrap();
+        assert_eq!(events(&w), [""; 0]);
+        // The raise fails to be written, and by the next pass the marker is gone.
+        refuse(&w);
+        assert!(s.pass(&w, &known(&[a]), at(10)).is_err());
+        assert!(s.pass(&w, &known(&[]), at(11)).is_err());
+        allow(&w);
+        s.pass(&w, &known(&[]), at(12)).unwrap();
+        assert_eq!(events(&w), [RAISED, CLEARED]);
+        // The clear fails to be written, and then the path is stuck again.
+        s.pass(&w, &known(&[a]), at(20)).unwrap();
+        s.pass(&w, &known(&[a]), at(30)).unwrap();
+        refuse(&w);
+        assert!(s.pass(&w, &known(&[]), at(31)).is_err());
+        allow(&w);
+        s.pass(&w, &known(&[a]), at(32)).unwrap();
+        s.pass(&w, &known(&[a]), at(42)).unwrap();
+        assert_eq!(events(&w), [RAISED, CLEARED, RAISED, CLEARED, RAISED]);
+    }
+
+    #[test]
+    fn only_a_repair_that_looked_says_that_a_path_is_over() {
+        let (_tmp, w) = ledger();
+        let mut s = SuiteStuck::new(WAIT);
+        let (start, a) = (Instant::now(), Path::new("/s/a"));
+        let at = |n: u64| start + Duration::from_secs(n);
+        s.pass(&w, &known(&[a]), at(0)).unwrap();
+        s.pass(&w, &Mended::Unknown("locked".into()), at(10))
+            .unwrap();
+        assert_eq!(events(&w), [""; 0], "raised with no failure seen");
+        s.pass(&w, &known(&[a]), at(11)).unwrap();
+        let unlisted = Mended::Known {
+            dir: "/s".into(),
+            unlisted: Some("refused".into()),
+            stuck: Vec::new(),
+            unwritten: Vec::new(),
+        };
+        s.pass(&w, &unlisted, at(12)).unwrap();
+        s.pass(&w, &Mended::Unknown("locked".into()), at(13))
+            .unwrap();
+        assert_eq!(events(&w), [RAISED]);
+        s.pass(&w, &unlisted, at(22)).unwrap();
+        assert_eq!(events(&w), [RAISED, "anomaly_raised /s"]);
+        s.pass(&w, &known(&[]), at(23)).unwrap();
+        assert_eq!(
+            events(&w)[2..],
+            ["anomaly_cleared /s".to_string(), CLEARED.to_string()]
+        );
+    }
+
+    #[test]
+    fn two_names_that_are_no_utf8_are_two_anomalies() {
+        let (_tmp, w) = ledger();
+        let mut s = SuiteStuck::new(Duration::ZERO);
+        let name = |b: &'static [u8]| Path::new("/s").join(OsStr::from_bytes(b));
+        let (one, two, text) = (name(b"a\xff"), name(b"a\xfe"), name(b"a\\xff"));
+        s.pass(&w, &known(&[&one, &two, &text]), Instant::now())
+            .unwrap();
+        assert_eq!(
+            events(&w),
+            [
+                r"anomaly_raised /s/a\xff",
+                r"anomaly_raised /s/a\xfe",
+                r"anomaly_raised /s/a\\xff",
+            ]
+        );
+    }
+}
