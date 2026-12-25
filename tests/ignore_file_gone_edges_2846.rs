@@ -7,7 +7,7 @@
 //! The harness is a cut of that test's: the built hook driven around a Bash line this test runs.
 
 use makiba::daemon::run_repo;
-use makiba::daemon::tracked_files::{Ledger, push_refusal};
+use makiba::daemon::tracked_files::{Ledger, push_judged, push_refusal};
 use makiba::hooks::tracked_files::stops;
 use serde_json::{Value, json};
 use std::io::Write as _;
@@ -275,18 +275,46 @@ fn a_committed_ignore_file_named_in_capitals_still_stops() {
     r.stops_over_b(out, "HEAD holds the ignore file by another name");
 }
 
-/// So may a file shown be one HEAD holds by another name.
+/// So may a file shown be one git holds by another name. The hook tells it by the file the held
+/// path leads to, and compares no names: a hard link stands for two names of one file here, which
+/// is what they are to every filesystem.
 #[test]
-fn a_shown_file_head_holds_in_capitals_still_stops() {
-    let r = Run::bare("held");
-    r.put("Build/B.o", "b\n");
-    git(&r.tree, &["add", "-A"]);
-    r.commit();
-    git(&r.tree, &["rm", "-q", "-r", "Build"]);
-    r.write(".gitignore", "/build/\n");
-    r.put("build/b.o", "b\n");
-    let out = r.bash("rm -f .gitignore");
-    r.stops_over_b(out, "HEAD holds the file by another name");
+fn a_shown_file_git_holds_by_another_name_still_stops() {
+    for task in ["in-index", "in-head"] {
+        let r = Run::new(task);
+        if task == "in-head" {
+            git(&r.tree, &["rm", "-q", "--cached", "a.txt"]);
+        }
+        std::fs::create_dir(r.tree.join("build")).unwrap();
+        std::fs::hard_link(r.tree.join("a.txt"), r.tree.join("build/b.o")).unwrap();
+        let out = r.bash("rm -f .gitignore");
+        r.stops_over_b(out, task);
+    }
+}
+
+/// The names themselves, where the filesystem takes them for one: another letter case, and a
+/// letter in its other Unicode spelling, in the file's name or in a folder's above it.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_other_names_of_a_file_head_holds_still_stop() {
+    for (task, held, shown) in [
+        ("case", "Build/B.o", "build/b.o"),
+        ("file", "build/b.oe\u{301}", "build/b.o\u{e9}"),
+        ("folder", "cafe\u{301}/build/b.o", "caf\u{e9}/build/b.o"),
+        ("kana", "\u{304b}\u{3099}/build/b.o", "\u{304c}/build/b.o"),
+    ] {
+        let r = Run::bare(task);
+        r.put(held, "old\n");
+        // As a system that leaves names alone commits it.
+        let as_named = "core.precomposeunicode=false";
+        git(&r.tree, &["-c", as_named, "add", "-A"]);
+        r.commit();
+        git(&r.tree, &["-c", as_named, "rm", "-q", "--", held]);
+        r.write(".gitignore", "build/\n");
+        r.put(shown, "new\n");
+        let out = r.bash("rm -f .gitignore");
+        r.stops_over_b(out, task);
+    }
 }
 
 /// Two index names that are not UTF-8 are shown alike, and are not one.
@@ -428,6 +456,38 @@ fn the_push_says_what_clears_a_link() {
     let why = refusal();
     assert!(why.contains("Symbolic links among them: l;"), "{why}");
     assert!(why.contains("does not clear a link"), "{why}");
+}
+
+/// A file and a link of the same bytes, by two names that are not UTF-8 and are shown alike: the
+/// record of the refusal marks each as the push judged it. The commit is made in the index alone,
+/// as not every filesystem takes such a name.
+#[test]
+fn a_refused_file_shown_like_a_link_is_not_marked_as_one() {
+    let r = Run::bare("marks");
+    r.put("bytes", "elsewhere");
+    let blob = git(&r.tree, &["hash-object", "-w", "bytes"]);
+    for (mode, byte) in [("100644", "xfe"), ("120000", "xff")] {
+        r.sh(&format!(
+            "git update-index --add --cacheinfo {mode},{blob},$'x\\{byte}'"
+        ));
+    }
+    r.commit();
+    let (_, files) = push_judged(
+        &r.root.path().join("git-hooks"),
+        &r.gitdir,
+        "marks",
+        "makiba/marks",
+        &git(&r.root.path().join("repo"), &["rev-parse", "main"]),
+        &git(&r.tree, &["rev-parse", "HEAD"]),
+        &Ledger::default(),
+    )
+    .unwrap();
+    let marks: Vec<(&str, &Value)> = files
+        .iter()
+        .map(|f| (f["path"].as_str().unwrap(), &f["link"]))
+        .collect();
+    let shown = "x\u{fffd}";
+    assert_eq!(marks, [(shown, &Value::Null), (shown, &json!(true))]);
 }
 
 /// An ignore file under the folder comes to hide a folder of its own once it is shown.

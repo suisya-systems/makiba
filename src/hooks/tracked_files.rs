@@ -760,17 +760,11 @@ const IGNORE_FILE: &str = ".gitignore";
 /// person's global file by an absolute path. HEAD may hold one by another name git reads as this
 /// one where the filesystem takes both for one file.
 fn is_ignore_file(rel: &str) -> bool {
-    !rel.starts_with('/') && rel.rsplit('/').next().map(name_key).as_deref() == Some(IGNORE_FILE)
-}
-
-/// One key for all names a filesystem may take for `name`: by letter case, by how an accented
-/// letter is composed, or with characters it ignores. So only the ASCII of a name is in its key,
-/// in small letters. Names that are not one may share a key: use it only where that stops more.
-fn name_key(name: &str) -> String {
-    name.chars()
-        .filter(char::is_ascii)
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+    let name = rel.rsplit('/').next().unwrap_or_default();
+    // Such a name differs by letter case or by characters the filesystem ignores, none of them
+    // ASCII. No accented spelling is the name of an ignore file, which is all ASCII.
+    let ascii: String = name.chars().filter(char::is_ascii).collect();
+    !rel.starts_with('/') && ascii.eq_ignore_ascii_case(IGNORE_FILE)
 }
 
 /// Issue 2846: per folder of `folders`, the ignore file of the worktree whose rule hides it, as
@@ -1634,6 +1628,12 @@ fn next_seq(dir: &Path) -> u64 {
 fn inode_of(p: &Places, rel: &str) -> Option<String> {
     let m = std::fs::metadata(p.tree.join(rel)).ok()?;
     Some(format!("/inode/{}/{}", m.dev(), m.ino()))
+}
+
+/// The file at `rel` itself, a link not followed, by its device and inode.
+fn own_inode(p: &Places, rel: &str) -> Option<(u64, u64)> {
+    let m = std::fs::symlink_metadata(p.tree.join(rel)).ok()?;
+    Some((m.dev(), m.ino()))
 }
 
 /// The records of `sub` that can be read, in their order.
@@ -3315,6 +3315,18 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         Some(files) if added_nothing(e, &c) => files.lost(&root),
         _ => BTreeSet::new(),
     };
+    // The files the paths of the index and of HEAD lead to: a shown file git holds by another
+    // name, one the filesystem takes for the same, is one of them.
+    let mut held: BTreeSet<(u64, u64)> = BTreeSet::new();
+    if !lost.is_empty() {
+        let head = head_blobs(p, &c, &mut head_tree)?;
+        held.extend(
+            c.index
+                .keys()
+                .chain(head.keys())
+                .filter_map(|rel| own_inode(p, rel)),
+        );
+    }
     // The paths a kept patch of a git-only step names.
     let patched: BTreeSet<String> = git_recs
         .iter()
@@ -3358,18 +3370,14 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     };
     let mut generated: Vec<String> = Vec::new();
     let mut untold: Vec<String> = Vec::new();
-    // Issue 2846: what the index and HEAD hold, by `name_key`: no file they may hold is left.
-    let mut held: BTreeSet<String> = BTreeSet::new();
-    if !lost.is_empty() {
-        held.extend(c.index.keys().map(|rel| name_key(rel)));
-        let head = head_blobs(p, &c, &mut head_tree)?;
-        held.extend(head.keys().map(|rel| name_key(rel)));
-    }
     for (rel, ignored_folder) in new_paths(e, &c, &last) {
-        // A nested repository is one entry, ending in `/`.
+        // A nested repository is one entry, ending in `/`. A name that is not UTF-8 leads nowhere
+        // as shown, so it is told by the names git holds alone, all such shown alike.
         let by_loss = ignored_folder.as_ref().is_some_and(|f| lost.contains(f))
             && !rel.ends_with('/')
-            && !held.contains(&name_key(&rel));
+            && !c.index.contains_key(&rel)
+            && !head_blobs(p, &c, &mut head_tree)?.contains_key(&rel)
+            && (c.odd.contains(&rel) || own_inode(p, &rel).is_some_and(|i| !held.contains(&i)));
         if c.odd.contains(&rel) {
             if !by_loss {
                 untold.push(rel);

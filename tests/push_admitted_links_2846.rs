@@ -56,6 +56,14 @@ fn wait<T>(what: &str, read: impl Fn() -> Option<T>) -> T {
     panic!("no {what} within {WAIT:?}");
 }
 
+/// The path of each file of a refusal's record, and whether it is marked as a link.
+fn marks(files: &[Value]) -> Vec<(&str, bool)> {
+    files
+        .iter()
+        .map(|f| (f["path"].as_str().unwrap(), f["link"] == true))
+        .collect()
+}
+
 #[test]
 fn a_refused_link_is_put_to_the_person_as_a_link() {
     let tmp = tempfile::tempdir().unwrap();
@@ -148,17 +156,9 @@ fn a_refused_link_is_put_to_the_person_as_a_link() {
 
     // The record marks the link, and it alone: the file with its bytes has the same blob id.
     let files = refused["files"].as_array().unwrap();
-    let marks: Vec<(&str, &Value)> = files
-        .iter()
-        .map(|f| (f["path"].as_str().unwrap(), &f["link"]))
-        .collect();
     assert_eq!(
-        marks,
-        [
-            ("l", &json!(true)),
-            ("made.bin", &Value::Null),
-            ("same.txt", &Value::Null)
-        ]
+        marks(files),
+        [("l", true), ("made.bin", false), ("same.txt", false)]
     );
     assert_eq!(files[0]["blob"], files[2]["blob"]);
 

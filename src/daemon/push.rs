@@ -903,7 +903,7 @@ enum Done {
         lines: Vec<String>,
     },
     /// Issue 2185: the push's check of the content leaving the run (S-27) refused `files` at
-    /// `head` against `base`, as it judged them (`tracked_files::refused_json`); nothing was pushed.
+    /// `head` against `base`, as it judged them (`tracked_files::push_judged`); nothing was pushed.
     /// `why` is the refusal's words.
     ContentRefused {
         head: String,
@@ -3096,7 +3096,7 @@ fn tracked_check(
 ) -> std::result::Result<Option<Done>, String> {
     use super::tracked_files::Check;
     let hooks = places.settings.with_file_name("git-hooks");
-    match super::tracked_files::push_check(
+    let (check, files) = super::tracked_files::push_judged(
         &hooks,
         repo,
         &j.task,
@@ -3104,14 +3104,15 @@ fn tracked_check(
         base,
         head,
         &j.before.tracked,
-    )? {
+    )?;
+    match check {
         Check::Pass => Ok(None),
         Check::Stopped(why) => Err(format!("{why}; nothing was pushed")),
-        Check::Content { why, files } => Ok(Some(Done::ContentRefused {
+        Check::Content { why, .. } => Ok(Some(Done::ContentRefused {
             head: head.to_string(),
             base: base.to_string(),
             why: format!("{why}; nothing was pushed"),
-            files: super::tracked_files::refused_json(repo, &files)?,
+            files,
         })),
     }
 }

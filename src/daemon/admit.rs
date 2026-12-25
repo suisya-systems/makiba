@@ -27,7 +27,7 @@ pub const LINE: &str = "admit";
 /// The most files one entry puts to the person.
 pub const MAX_FILES: usize = 200;
 
-/// Issue 2846: whether a file of the list is a symbolic link (`tracked_files::refused_json`).
+/// Issue 2846: whether a file of the list is a symbolic link (`tracked_files::push_judged`).
 fn is_link(file: &Value) -> bool {
     file["link"] == true
 }

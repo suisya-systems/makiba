@@ -446,33 +446,16 @@ pub struct Refused {
 }
 
 impl Refused {
-    fn json(&self) -> Value {
-        json!({"path": self.path, "blob": self.blob, "size": self.size, "commit": self.commit})
-    }
-}
-
-/// `files` as `push_content_refused` and `files_admitted` keep them. Issue 2846: a symbolic link
-/// has `link` true too, so that the person is asked about a link and not about a file.
-pub fn refused_json(repo: &Path, files: &[Refused]) -> std::result::Result<Vec<Value>, String> {
-    let commits: BTreeSet<&str> = files.iter().map(|f| f.commit.as_str()).collect();
-    let mut links = BTreeSet::new();
-    for c in commits {
-        for (mode, blob, path) in blobs(repo, c)? {
-            if mode == LINK {
-                links.insert((c, blob, path));
-            }
+    /// As `push_content_refused` and `files_admitted` keep it. Issue 2846: a symbolic link has
+    /// `link` true too, so that the person is asked about a link and not about a file.
+    fn json(&self, link: bool) -> Value {
+        let mut v =
+            json!({"path": self.path, "blob": self.blob, "size": self.size, "commit": self.commit});
+        if link {
+            v["link"] = json!(true);
         }
+        v
     }
-    Ok(files
-        .iter()
-        .map(|f| {
-            let mut v = f.json();
-            if links.contains(&(f.commit.as_str(), f.blob.clone(), f.path.clone())) {
-                v["link"] = json!(true);
-            }
-            v
-        })
-        .collect())
 }
 
 /// What the push check found (Issue 2185): nothing to refuse, a stop that holds the run, or
@@ -693,12 +676,26 @@ pub fn push_check(
     head: &str,
     ledger: &Ledger,
 ) -> std::result::Result<Check, String> {
+    Ok(push_judged(hooks, repo, task, branch, base, head, ledger)?.0)
+}
+
+/// `push_check`, with the refused files as the refusal's record keeps them (`Refused::json`), in
+/// their order: each by the mode it was judged by.
+pub fn push_judged(
+    hooks: &Path,
+    repo: &Path,
+    task: &str,
+    branch: &str,
+    base: &str,
+    head: &str,
+    ledger: &Ledger,
+) -> std::result::Result<(Check, Vec<Value>), String> {
     if !plain(task) {
         return Err(format!("task id {task:?} is not a plain name"));
     }
     let d = dir(hooks, task);
     if !d.is_dir() {
-        return Ok(Check::Pass);
+        return Ok((Check::Pass, Vec::new()));
     }
     let (stops, mut certs) = {
         let _lock = hook::lock(&d, hook::LOCK_WAIT).map_err(|e| {
@@ -712,14 +709,15 @@ pub fn push_check(
         source: None,
     }));
     if !stops.is_empty() || ledger.open_entry {
-        return Ok(Check::Stopped(format!(
+        let why = format!(
             "the run is stopped by the check after its calls (a Bash call changed what git tracks \
              past the worktree): nothing is pushed until the person answers its pending entry{}",
             stops
                 .first()
                 .map(|(id, _)| format!(" (stop {id})"))
                 .unwrap_or_default()
-        )));
+        );
+        return Ok((Check::Stopped(why), Vec::new()));
     }
     let mut trusted = BTreeSet::new();
     let origin = format!("refs/remotes/origin/{branch}");
@@ -779,6 +777,7 @@ pub fn push_check(
     let mut seen = BTreeSet::new();
     let mut bad: Vec<Refused> = Vec::new();
     let mut bad_links: Vec<String> = Vec::new();
+    let mut record: Vec<Value> = Vec::new();
     for c in commits.lines().filter(|c| !c.is_empty()) {
         for (mode, b, p) in blobs(repo, c)? {
             let refused = match mode.as_str() {
@@ -803,17 +802,19 @@ pub fn push_check(
                     .trim()
                     .parse()
                     .map_err(|e| format!("the size of blob {b} cannot be read: {e}"))?;
-                bad.push(Refused {
+                let file = Refused {
                     path: p,
                     blob: b,
                     size,
                     commit: c.to_string(),
-                });
+                };
+                record.push(file.json(mode == LINK));
+                bad.push(file);
             }
         }
     }
     if bad.is_empty() {
-        return Ok(Check::Pass);
+        return Ok((Check::Pass, Vec::new()));
     }
     let more = if bad.len() > 20 {
         format!(" and {} more", bad.len() - 20)
@@ -852,7 +853,7 @@ pub fn push_check(
     } else {
         format!("the base ({base})")
     };
-    Ok(Check::Content {
+    let refused = Check::Content {
         why: format!(
             "the unpushed commits hold content no file tool wrote in this run and that was not in \
              the base or already pushed: {named}{more}; a later commit that removes or rewrites it \
@@ -866,5 +867,6 @@ pub fn push_check(
              remove it), commit again, and push again{links_said}"
         ),
         files: bad,
-    })
+    };
+    Ok((refused, record))
 }
