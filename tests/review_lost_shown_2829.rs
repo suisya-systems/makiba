@@ -185,8 +185,8 @@ impl Case {
         c
     }
 
-    /// Gives `p` a repository of its own, as a launch does; its head.
-    fn own_repository(&self) -> String {
+    /// Gives `p` a repository of its own, as a launch does; its worktree.
+    fn own_repository(&self) -> PathBuf {
         let state = self.db.parent().unwrap();
         let worktree = self.tmp.path().join("workers/p");
         makiba::daemon::run_repo::create(
@@ -204,7 +204,7 @@ impl Case {
                 [worktree.to_str().unwrap()],
             )
             .unwrap();
-        git_in(&worktree, &["rev-parse", "HEAD"])
+        worktree
     }
 
     /// Task `c1`'s open pull request 11 with its test commit alone.
@@ -424,7 +424,7 @@ fn an_entry_shown_before_the_first_round_was_lost_is_shown_again() {
 #[test]
 fn the_done_report_calls_no_round_lost_that_may_still_run() {
     let mut c = Case::new("rls-done");
-    c.head = c.own_repository();
+    c.head = git_in(&c.own_repository(), &["rev-parse", "HEAD"]);
     c.passed(c.start(1));
     let start = c.start(2);
     let report = || -> String {
@@ -447,6 +447,61 @@ fn the_done_report_calls_no_round_lost_that_may_still_run() {
     c.end(start, 2);
     let body = report();
     assert!(body.contains(&c.lost(start, 2)), "{body}");
+}
+
+/// makibad's own requests and its PR watch go through a door of their own: it knows the round the
+/// agents' door runs, so the head stays as the round before left it. A door that does not know it,
+/// as after a restart, takes the round for a lost one.
+#[test]
+fn the_other_door_of_makibad_calls_no_running_round_lost() {
+    let c = Case::new("rls-doors");
+    c.passed(c.start(1));
+    let worktree = c.own_repository();
+    std::fs::write(worktree.join("calc.py"), "A = 3\n").unwrap();
+    git_in(&worktree, &["commit", "-q", "-a", "-m", "More"]);
+    let bin = c.tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // The reader says that it runs and waits; the boundary runs its command alone.
+    common::exe::write(
+        &bin.join("codex"),
+        "#!/bin/sh\nif [ \"$1\" = login ]; then exit 0; fi\n: > \"$0.runs\"\ni=0\n\
+         while [ ! -e \"$0.go\" ] && [ $i -lt 1200 ]; do sleep 0.02; i=$((i + 1)); done\nexit 1\n",
+    );
+    common::exe::write(&bin.join("claude"), "#!/bin/sh\nexit 1\n");
+    common::exe::write(
+        &bin.join("bwrap"),
+        "#!/bin/sh\nwhile [ $# -gt 0 ]; do a=$1; shift; [ \"$a\" = -- ] && break; done\n\"$@\"\nexit $?\n",
+    );
+    let door = || Door::new(c.writer(), Arc::new(Stub::new()), "claude_code".into());
+    let agents = door()
+        .with_review_programs(bin.join("codex"), bin.join("claude"))
+        .with_review_boundary(bin.join("bwrap"))
+        .with_review_waits(vec![]);
+    let own = door().with_rounds(agents.rounds());
+    let state = |door: &Door| {
+        let args = json!({"repo": c.repo, "pr": 7, "head": c.head});
+        let v = door
+            .handle(Some(&c.person), "gate", args, None, false)
+            .unwrap_or_else(|e| panic!("gate: {e:?}"));
+        v["review"]["state"].clone()
+    };
+    std::thread::scope(|s| {
+        let round = s.spawn(|| {
+            let args = json!({"kind": "diff"});
+            agents.handle(Some(&c.worker), "review", args, None, true)
+        });
+        let since = Instant::now();
+        while !bin.join("codex.runs").exists() && !round.is_finished() {
+            assert!(since.elapsed() < WAIT, "the reader never ran");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (known, unknown) = (state(&own), state(&door()));
+        std::fs::write(bin.join("codex.go"), "").unwrap();
+        let r = round.join().unwrap();
+        assert_eq!(c.count("codex_round_started"), 2, "{r:?}");
+        assert_eq!(known, "passed");
+        assert_eq!(unknown, "not-established");
+    });
 }
 
 /// A round with no end may still run: the notice does not say that its answer was lost. One that

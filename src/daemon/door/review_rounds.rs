@@ -111,6 +111,27 @@ fn free_cuts(w: &StateWriter, task: &str, mode: &str) -> rusqlite::Result<i64> {
 /// while the round is prepared.
 pub(super) type RunningRounds = std::collections::HashMap<String, Option<i64>>;
 
+/// Issue 2829: the running rounds of one makibad. Its doors share it, each with its own connection
+/// to the ledger: a start is put here before its commit and taken out after its round's records, so
+/// a start any of them reads in the ledger while its round runs is here.
+#[derive(Clone, Default)]
+pub struct Rounds(std::sync::Arc<Mutex<RunningRounds>>);
+
+impl Rounds {
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, RunningRounds> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// Issue 2829: what a reader of the ledger knows of the round that runs now.
+#[derive(Clone, Copy)]
+pub(super) enum Now {
+    /// Its start, or that none runs.
+    Runs(Option<i64>),
+    /// Nothing: the newest round, while it has no recorded end, may be running.
+    Unknown,
+}
+
 /// Issue 2829: a diff round that was started and whose answer was never recorded.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Lost {
@@ -133,8 +154,9 @@ impl Lost {
 }
 
 /// Issue 2829: the newest diff round of `task` that was started and has no recorded answer, unless
-/// a later one was answered as passed; `running`, the start of the round that runs now, is passed
-/// over. It stands against every earlier round of the task.
+/// a later one was answered as passed; the round that runs now, as `now` knows it, is passed over.
+/// It stands against every earlier round of the task. All is read under one open statement, so
+/// from one state of the ledger.
 ///
 /// Its life: the start is committed before the reader runs, so nothing need be written when the
 /// answer is lost, and a round a stop of makibad cut off reads the same. A recorded answer is a
@@ -142,10 +164,10 @@ impl Lost {
 /// has the round and head of a start whose own end holds the row's verdict. Uncounted rounds share
 /// all three, so such a row is only that of the newest start before it: a task's rounds run one
 /// after the other, and the row is written at the round's end.
-pub(crate) fn lost_round(
+pub(super) fn lost_round(
     c: &rusqlite::Connection,
     task: &str,
-    running: Option<i64>,
+    now: Now,
 ) -> rusqlite::Result<Option<Lost>> {
     let mut starts = c.prepare(
         "SELECT id, coalesce(json_extract(payload_json, '$.round'), 0),
@@ -174,6 +196,10 @@ pub(crate) fn lost_round(
                                = json_extract(a.result_json, '$.result.verdict'))))
           ORDER BY a.id DESC LIMIT 1",
     )?;
+    let mut ended = c.prepare(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'codex_round_ended'
+                          AND json_extract(payload_json, '$.started') = ?1)",
+    )?;
     let worker = crate::spec::worker_agent_id(task);
     let mut rows = starts.query([task])?;
     // When the round after this one started.
@@ -182,7 +208,13 @@ pub(crate) fn lost_round(
         let (start, round, head): (i64, i64, String) = (s.get(0)?, s.get(1)?, s.get(2)?);
         let at: String = s.get(4)?;
         let until = next.replace(at.clone());
-        if running == Some(start) {
+        let runs = match now {
+            Now::Runs(running) => running == Some(start),
+            Now::Unknown => {
+                until.is_none() && !ended.query_row([start], |r| r.get::<_, bool>(0))?
+            }
+        };
+        if runs {
             continue;
         }
         let verdict: Option<Option<String>> = answer
@@ -206,22 +238,7 @@ pub(crate) fn lost_ended_round(
     c: &rusqlite::Connection,
     task: &str,
 ) -> rusqlite::Result<Option<Lost>> {
-    lost_round(c, task, unended_round(c, task)?)
-}
-
-/// The start of the newest diff round of `task`, when that round has no recorded end.
-pub(super) fn unended_round(c: &rusqlite::Connection, task: &str) -> rusqlite::Result<Option<i64>> {
-    c.query_row(
-        "SELECT s.id FROM (SELECT max(id) AS id FROM events WHERE kind = 'codex_round_started'
-                             AND json_extract(payload_json, '$.task') = ?1
-                             AND coalesce(json_extract(payload_json, '$.mode'), 'diff') = 'diff') s
-          WHERE s.id IS NOT NULL
-            AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 'codex_round_ended'
-                              AND json_extract(e.payload_json, '$.started') = s.id)",
-        [task],
-        |r| r.get(0),
-    )
-    .optional()
+    lost_round(c, task, Now::Unknown)
 }
 
 /// Issue 2342: the end of the round whose start is `started`, written in the caller's transaction
@@ -674,7 +691,7 @@ fn short_round(
     }
     // Issue 2829: a lost round may have found what no answer holds, and a short round, which reads
     // the new words alone, would hide it.
-    if lost_round(w.conn(), task, None)?.is_some() {
+    if lost_round(w.conn(), task, Now::Runs(None))?.is_some() {
         return Ok(None);
     }
     let Some((round, from)) = last_clear_round(w, actor, task)? else {
@@ -1369,16 +1386,13 @@ pub(super) fn review_run(w: &StateWriter, task: &str) -> Result<ReviewRun, DoorE
 }
 
 /// Removes the task from the door's running reviews when the round ends, however.
-struct Reviewing<'a>(&'a Mutex<RunningRounds>, String);
+struct Reviewing<'a>(&'a Rounds, String);
 
 impl Reviewing<'_> {
-    /// Issue 2829: the round's start is committed. Called while the door's writer is held, so that
-    /// no reader of the ledger sees the start before it is known to run.
-    fn started(&self, start: i64) {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(self.1.clone(), Some(start));
+    /// Issue 2829: the round's start is written and not yet committed, so that no door reads it in
+    /// the ledger before it is known to run. Not committed after all, it names no round.
+    fn starts(&self, start: i64) {
+        self.0.lock().insert(self.1.clone(), Some(start));
     }
 }
 
@@ -1620,10 +1634,7 @@ pub(super) fn unseen_path(
 
 impl Drop for Reviewing<'_> {
     fn drop(&mut self) {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&self.1);
+        self.0.lock().remove(&self.1);
     }
 }
 
@@ -1707,7 +1718,7 @@ impl Door {
             ));
         }
         let taken = {
-            let mut running = self.reviewing.lock().unwrap_or_else(|p| p.into_inner());
+            let mut running = self.reviewing.lock();
             let taken = running.contains_key(&task);
             if !taken {
                 running.insert(task.clone(), None);
@@ -2069,12 +2080,14 @@ impl Door {
             } else {
                 start_written(&w, &task, started, before)
             };
+            if !over {
+                running.starts(started);
+            }
             if !there || !extended || !recorded || w.commit().is_err() {
                 let _ = w.rollback();
                 return Err(internal("the round could not be recorded; nothing was run"));
             }
             r?;
-            running.started(started);
             (
                 used + 1,
                 allowed,
@@ -2420,7 +2433,8 @@ mod tests {
                 }
                 starts.push(start);
             }
-            let lost = lost_round(&c, "t", None).unwrap().map(|l| l.start);
+            let lost = lost_round(&c, "t", Now::Runs(None)).unwrap();
+            let lost = lost.map(|l| l.start);
             (starts, lost)
         };
         let (_, lost) = ledger(&[true, true]);

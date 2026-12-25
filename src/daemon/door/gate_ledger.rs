@@ -374,7 +374,7 @@ pub(in crate::daemon) fn review_at(
     let rows = GateRows {
         task: Some(task.to_string()),
         // Issue 2829: a notice cannot know whether the newest round still runs.
-        review: review_rows(c, task, unended_round(c, task)?)?,
+        review: review_rows(c, task, Now::Unknown)?,
         ..Default::default()
     };
     let docs = super::gate::docs_only(clone, base, head);
@@ -535,9 +535,9 @@ pub(super) struct ReviewRows {
     pub(super) lost: Option<Lost>,
 }
 
-/// The review rows of `task`, as the gate reads them; `running` is the start of its round that
+/// The review rows of `task`, as the gate reads them; `now` is what is known of its round that
 /// runs now.
-fn review_rows(c: &Connection, task: &str, running: Option<i64>) -> rusqlite::Result<ReviewRows> {
+fn review_rows(c: &Connection, task: &str, now: Now) -> rusqlite::Result<ReviewRows> {
     Ok(ReviewRows {
         kind: c
             .query_row(
@@ -549,7 +549,7 @@ fn review_rows(c: &Connection, task: &str, running: Option<i64>) -> rusqlite::Re
             .optional()?,
         row: newest_diff_review(c, task, false)?,
         read: newest_diff_review(c, task, true)?,
-        lost: lost_round(c, task, running)?,
+        lost: lost_round(c, task, now)?,
     })
 }
 
@@ -758,7 +758,7 @@ pub(super) fn gate_rows(
         )
         .optional()?;
     let review = match &task {
-        Some(t) => review_rows(c, t, running.get(t).copied().flatten())?,
+        Some(t) => review_rows(c, t, Now::Runs(running.get(t).copied().flatten()))?,
         None => ReviewRows::default(),
     };
     let others = open_others(c, repo, pr)?;

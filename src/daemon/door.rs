@@ -72,6 +72,7 @@ pub use prompt_answer::*;
 pub(super) use pull_request::*;
 pub use questions::*;
 use reports::*;
+pub use review_rounds::Rounds;
 pub(crate) use review_rounds::lost_ended_round;
 use review_rounds::*;
 use run_verbs::*;
@@ -1178,7 +1179,8 @@ pub struct Door {
     review_waits: Vec<std::time::Duration>,
     /// The tasks whose review runs now, one at a time per task, each with its round's start. Issue
     /// 2829: taken while `w` is held, never the other way round.
-    reviewing: Mutex<RunningRounds>,
+    /// Shared with makibad's other door (`with_rounds`).
+    reviewing: Rounds,
     /// The turn of an edit of an Issue or a pull request: one at a time (Issues 2723, 2733). Never
     /// taken while `w` is held.
     issue_edits: Mutex<()>,
@@ -1201,19 +1203,37 @@ impl Door {
             state,
             review: super::review::Programs::from_env(),
             review_waits: super::review::RETRY_WAITS.to_vec(),
-            reviewing: Mutex::new(Default::default()),
+            reviewing: Rounds::default(),
             issue_edits: Mutex::new(()),
             reopens,
         }
     }
 
-    /// Issue 2829: the rounds that run now, read while the writer is held, so that they fit the
-    /// ledger the caller reads.
-    fn running(&self) -> RunningRounds {
-        self.reviewing
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+    /// Issue 2829: the rounds this door runs, for another door of the same makibad.
+    pub fn rounds(&self) -> Rounds {
+        self.reviewing.clone()
+    }
+
+    /// Issue 2829: the rounds another door of the same makibad runs: without them this door would
+    /// take each for one whose answer was lost.
+    pub fn with_rounds(mut self, rounds: Rounds) -> Door {
+        self.reviewing = rounds;
+        self
+    }
+
+    /// The gate's rows with the rounds that run now. Issue 2829: a round of the other door can
+    /// start or end meanwhile, so they are read again until those rounds are the same before and
+    /// after.
+    fn gate_rows(&self, w: &StateWriter, repo: &str, pr: i64) -> rusqlite::Result<GateRows> {
+        let mut running = self.reviewing.lock().clone();
+        loop {
+            let rows = gate_rows(w, repo, pr, &running)?;
+            let after = self.reviewing.lock().clone();
+            if after == running {
+                return Ok(rows);
+            }
+            running = after;
+        }
     }
 
     /// The entries this door's answers could not reopen (Issue 629): the tick's to reopen.
@@ -4443,7 +4463,7 @@ impl Door {
             Ok(a) => a,
             Err(e) => return fail(&w, Err(e)),
         };
-        let rows = match gate_rows(&w, &repo, pr, &self.running()) {
+        let rows = match self.gate_rows(&w, &repo, pr) {
             Ok(r) => r,
             Err(e) => return fail(&w, Err(internal(e))),
         };
@@ -4514,7 +4534,7 @@ impl Door {
         (actor, args, idem): (&str, &Value, Option<&str>),
         (repo, pr, head): (&str, i64, &str),
     ) -> Result<(MutexGuard<'a, StateWriter>, GateRows, Found), Response> {
-        let mut rows = match gate_rows(&w, repo, pr, &self.running()) {
+        let mut rows = match self.gate_rows(&w, repo, pr) {
             Ok(r) => r,
             Err(e) => {
                 let r = Err(internal(e));
@@ -4546,7 +4566,7 @@ impl Door {
                 if open_others(w.conn(), repo, pr)? == rows.others {
                     return Ok(None);
                 }
-                let now = gate_rows(&w, repo, pr, &self.running())?;
+                let now = self.gate_rows(&w, repo, pr)?;
                 Ok(only_open_prs_changed(&mut rows, &now, v).then_some(now))
             })();
             match again {
@@ -4583,7 +4603,7 @@ impl Door {
         via: &str,
     ) -> Result<Judged, DoorError> {
         let (repo, head) = (repo.to_string(), head.to_string());
-        let now = match gate_rows(w, &repo, pr, &self.running()) {
+        let now = match self.gate_rows(w, &repo, pr) {
             Ok(r) => r,
             Err(e) => {
                 let _ = w.rollback();
