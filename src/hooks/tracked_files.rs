@@ -3350,6 +3350,12 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         .collect();
     // Issue 2878: E is what a git step found only when no other git step may have run since E.
     let only_step = bash_recs.iter().filter(|r| r.b("git_only")).count() == 1;
+    // Issue 2878: whether a step that applies a kept patch may have run, stale ones too. Beside it no
+    // new file is a generator's, and a merge conflict vouches for no bytes, at any path: the paths
+    // read from a patch may miss one git writes.
+    let patching = bash_recs.iter().any(|r| {
+        r.b("git_only") && strings(&r.v["patches"]).is_none_or(|patches| !patches.is_empty())
+    });
     let mut head_tree: Option<BTreeMap<String, (String, String)>> = None;
     let mut forbidden: Vec<(String, Target)> = Vec::new();
     for (rel, ef) in &e.files {
@@ -3381,7 +3387,8 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             let accepted = match git_chain(r, &git_recs_flat, &bash_recs, rel, &cf) {
                 Some((g, found, left)) => {
                     let found = Some(&found);
-                    git_accepts(p, &root, g, rel, found, &left, &c, &mut head_tree, &certs)?
+                    let head = &mut head_tree;
+                    git_accepts(p, &root, g, rel, found, &left, &c, head, &certs, patching)?
                 }
                 None => false,
             };
@@ -3402,7 +3409,8 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         let mut accepted = false;
         for r in &git_recs {
             let before = only_step.then_some(ef);
-            if git_accepts(p, &root, r, rel, before, &cf, &c, &mut head_tree, &certs)? {
+            let head = &mut head_tree;
+            if git_accepts(p, &root, r, rel, before, &cf, &c, head, &certs, patching)? {
                 accepted = true;
                 break;
             }
@@ -3456,17 +3464,19 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         .flat_map(|patch| patch_paths(p, &patch))
         .collect();
     // Issue 2365: a new file is a declared generator's only when every Bash call that may have
-    // written it is a declared generator or a git-only step, and one is a generator. Issue 2824: one
+    // written it is a declared generator or a git-only step that applies no kept patch (Issue 2878),
+    // and one is a generator. Issue 2824: one
     // whose end was not seen vouches for a day, though its record stays.
     let now = now_ms();
     let vouches =
         |r: &&Rec| r.b("generator") && (r.posted_order().is_some() || !r.older(now, DAY_MS));
-    let by_generator = all_done
+    let generator_ran = all_done
         && all_in_flight
         && bash_recs.iter().any(vouches)
         && bash_recs
             .iter()
             .all(|r| r.b("generator") || r.b("git_only"));
+    let by_generator = generator_ran && !patching;
     // Issue 2824: nor is it the generator's when a file tool's call of the batch, or one whose end
     // was not seen, is on it, by whatever name: the bytes may be that call's.
     let file_recs: Vec<&Rec> = done
@@ -3545,7 +3555,8 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         let absent = Info::absent();
         for r in &git_recs {
             let before = only_step.then_some(&absent);
-            if git_accepts(p, &root, r, &rel, before, &cf, &c, &mut head_tree, &certs)? {
+            let head = &mut head_tree;
+            if git_accepts(p, &root, r, &rel, before, &cf, &c, head, &certs, patching)? {
                 accepted = true;
                 break;
             }
@@ -3561,8 +3572,6 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
                 untold.insert(rel);
             }
         } else if by_generator
-            // Issue 2878: refused as a kept patch's, it is not the generator's either.
-            && !patched.contains(&rel)
             && matches!(cf.kind, Kind::File | Kind::Exec)
             && !c.index.contains_key(&rel)
             && !under_opaque(&rel)
@@ -3709,7 +3718,12 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     if by_patch(false) {
         why.push_str(". A file named here that a kept patch taken out with `git apply -R` names did not hold bytes the check can tell to be what the patch leaves there; it is back at the bytes the check last accepted, or those the last file-tool call left, and may hold the change again: look at it, and take the change out with the Edit tool");
     }
-    if !made.is_empty() {
+    if !made.is_empty() && generator_ran && patching {
+        why.push_str(&format!(
+            ". Removed as new files: {}; a kept patch was applied or taken out beside the project's declared generator, so the check cannot tell which of the two made them; run the generator again alone, after the git step has ended",
+            made.join(", ")
+        ));
+    } else if !made.is_empty() {
         why.push_str(&format!(
             ". Removed as new files no file tool wrote: {}; if a program you ran made one (a generator, a snapshot test), report blocked naming it, and do not work around the refusal",
             made.join(", ")
@@ -3861,7 +3875,8 @@ fn head_blobs<'a>(
 }
 
 /// Whether the git-only record `r` accepts what is at `rel` now, `before` being what was there before
-/// the step, where the check knows it. `certs` holds the raw and clean ids of the run's certified lines.
+/// the step, where the check knows it. `certs` holds the raw and clean ids of the run's certified lines;
+/// `patching` says whether a step that applies a kept patch, this one or another, may have run.
 #[allow(clippy::too_many_arguments)]
 fn git_accepts(
     p: &Places,
@@ -3873,12 +3888,10 @@ fn git_accepts(
     c: &State,
     head_tree: &mut Option<BTreeMap<String, (String, String)>>,
     certs: &BTreeSet<String>,
+    patching: bool,
 ) -> Result<bool, String> {
-    // A merge conflict's file is the step's that made it; `git apply` of a kept patch makes none
-    // (Issue 2878).
-    let applies = strings(&r.v["patches"]).is_none_or(|patches| !patches.is_empty());
     let entries = c.index.get(rel).cloned().unwrap_or_default();
-    if !applies && entries.iter().any(|(_, _, s)| *s > 0) {
+    if !patching && entries.iter().any(|(_, _, s)| *s > 0) {
         return Ok(true);
     }
     // An id does not tell a regular file from a link whose target is the same text.

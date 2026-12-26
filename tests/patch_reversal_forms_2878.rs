@@ -256,6 +256,90 @@ fn a_file_a_refused_reversal_made_is_not_the_generators() {
     r.undone(out, "n.txt", None, "made by a reversal");
 }
 
+/// The same with a reversal the check cannot follow: one whose patch names the file in a form of its
+/// own, and one that still runs past its stale mark.
+#[test]
+fn a_file_made_beside_a_reversal_not_followed_is_not_the_generators() {
+    let body = "@@ -1 +0,0 @@\n-other\n";
+    let odd = format!("--- old/n.txt\n+++ /dev/null\n{body}");
+    let plain = format!(
+        "diff --git a/n.txt b/n.txt\ndeleted file mode 100644\n--- a/n.txt\n+++ /dev/null\n{body}"
+    );
+    for (what, patch, stale) in [("stale", plain, true), ("odd header", odd, false)] {
+        let r = Run::new();
+        r.put(".makiba-keep/change.patch", &patch);
+        let id = r.starts("Bash", &bash(BACK));
+        if stale {
+            let rec = r.dir.join("inflight").join(format!("{id}.json"));
+            let mut v: Value = serde_json::from_slice(&std::fs::read(&rec).unwrap()).unwrap();
+            v["at_ms"] = json!(v["at_ms"].as_u64().unwrap() - 120_000);
+            std::fs::write(&rec, v.to_string()).unwrap();
+        }
+        let out = r.beside(&[bash(GEN)], || {
+            git(&r.tree, &["apply", "-R", ".makiba-keep/change.patch"]);
+            assert_eq!(r.read("n.txt").as_deref(), Some("other\n"), "{what}");
+            if !stale {
+                let (code, err) = r.hook("PostToolUse", "Bash", &bash(BACK), &id);
+                assert_eq!(code, 0, "{what}: {err}");
+            }
+        });
+        r.undone(out, "n.txt", None, what);
+    }
+}
+
+/// A declared generator's own new file stays when the generator runs alone, or beside a git step
+/// that applies no kept patch. Beside a reversal it is removed, and the refusal says why and what to
+/// do; run again alone, the generator is taken at its word.
+#[test]
+fn a_generators_file_stays_unless_a_kept_patch_is_applied_beside_it() {
+    let made = |r: &Run| r.put("gen.txt", "made\n");
+    let taken = |r: &Run, out: (i32, String), what: &str| {
+        assert_eq!(out.0, 0, "{what}: {}", out.1);
+        assert_eq!(r.read("gen.txt").as_deref(), Some("made\n"), "{what}");
+        let certified = std::fs::read_to_string(r.dir.join("certified")).unwrap_or_default();
+        r.put(".makiba-keep/made", "made\n");
+        let id = git(&r.tree, &["hash-object", ".makiba-keep/made"]);
+        assert!(certified.contains(id.trim()), "{what}: for the push");
+    };
+
+    let r = Run::new();
+    let out = r.beside(&[bash(GEN)], || made(&r));
+    taken(&r, out, "alone");
+
+    let r = Run::new();
+    let out = r.beside(&[bash("git merge --abort"), bash(GEN)], || made(&r));
+    taken(&r, out, "beside another git step");
+
+    let r = Run::new();
+    r.write("a.txt", &first(LINES));
+    r.keep();
+    let out = r.beside(&[bash(BACK), bash(GEN)], || {
+        git(&r.tree, &["apply", "-R", ".makiba-keep/change.patch"]);
+        made(&r);
+    });
+    let again = "run the generator again alone, after the git step has ended";
+    assert!(out.1.contains(again), "{}", out.1);
+    assert!(!out.1.contains("report blocked"), "{}", out.1);
+    r.undone(out, "gen.txt", None, "beside a reversal");
+    assert_eq!(r.read("a.txt").unwrap(), LINES, "the reversal stays");
+    let out = r.beside(&[bash(GEN)], || made(&r));
+    taken(&r, out, "again, alone");
+}
+
+/// Nor does another git step, one that applies no patch, bring a conflict's exception back.
+#[test]
+fn a_git_step_beside_the_reversal_vouches_for_no_path_with_a_conflict() {
+    let r = Run::new();
+    let both = r.with_other_changes();
+    r.conflict();
+    let calls = [bash(BACK), bash("git merge --abort"), bash("sh other.sh")];
+    let out = r.beside(&calls, || {
+        git(&r.tree, &["apply", "-R", ".makiba-keep/change.patch"]);
+        r.put("a.txt", "other\n");
+    });
+    r.undone(out, "a.txt", Some(&both), "a failed merge step");
+}
+
 /// A conflict over the path in the index lets no other call's write stay beside a reversal, and the
 /// reversal alone is taken there as elsewhere.
 #[test]
