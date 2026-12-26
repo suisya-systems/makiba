@@ -111,7 +111,7 @@ pub const BACKGROUND: &str = "background";
 /// The record, `rerun.json`, of the generators' lines to run again once every background command
 /// has ended, with how often the agent was told.
 const RERUN: &str = "rerun";
-/// How often a turn's end says one thing again for the same lines.
+/// How often a turn's end says one thing between two refusals that keep generators' lines.
 const SAID_MOST: u64 = 2;
 pub const STOPS: &str = "stops";
 /// Issue 2453: the folder of the undo records makibad takes in.
@@ -2723,8 +2723,8 @@ fn place_now(
 
 /// Issue 2824: the calls in flight now, each by its record's name and when it began. The commands in
 /// the background too, each by its record's folder and file name alone, so that one that cannot be
-/// read is among them. Where that folder cannot be listed whole, its own name stands for what it
-/// holds, with the time now.
+/// read is among them. Where that folder cannot be listed whole, `UNLISTED` stands for what it
+/// holds.
 pub fn open_calls(dir: &Path) -> BTreeSet<(String, u64)> {
     let recs = read_recs(dir, INFLIGHT);
     let mut open: BTreeSet<(String, u64)> = recs.iter().map(open_call).collect();
@@ -2733,11 +2733,15 @@ pub fn open_calls(dir: &Path) -> BTreeSet<(String, u64)> {
             open.extend(names.iter().map(|id| (format!("{BACKGROUND}/{id}"), 0)));
         }
         Err(_) => {
-            open.insert((BACKGROUND.to_string(), now_ms()));
+            open.insert((UNLISTED.to_string(), 0));
         }
     }
     open
 }
+
+/// The name in `open_calls` for a folder of background records that could not be listed: no
+/// record's, since no record's name is empty or holds a `/`.
+const UNLISTED: &str = "background/";
 
 /// The names of the records of the background commands, by their files alone.
 fn background_names(dir: &Path) -> std::io::Result<Vec<String>> {
@@ -2765,25 +2769,21 @@ fn open_call(r: &Rec) -> (String, u64) {
 /// judges what the call may have written and removes it (`finish`). One not judged yet is marked
 /// `ended`. One judged already goes to `done/`, so that no other call is certified the file it
 /// wrote since; a git-only step's accepts nothing a second time. A command in the background is
-/// marked `ended`, in a new record where its own cannot be read. Where `open_calls` could not list
-/// their folder, it is listed again here, for the commands that began before that time; an error,
-/// once the other calls are done, where it still cannot be. The caller holds `lock(dir)`.
+/// marked `ended`, in a new record where its own cannot be read; so is one whose call was in flight
+/// at `open_calls` and posted since. An error, once the other calls are done, where `open_calls`
+/// could not list their folder: those it holds stay open, for the next launch to end. The caller
+/// holds `lock(dir)`.
 pub fn calls_ended(dir: &Path, ended: &BTreeSet<(String, u64)>) -> Result<(), String> {
-    let folder = format!("{BACKGROUND}/");
     let mut names: BTreeSet<String> = ended
         .iter()
-        .filter_map(|(n, _)| n.strip_prefix(&folder).map(str::to_string))
+        .filter_map(|(n, _)| n.strip_prefix(UNLISTED))
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
         .collect();
-    let mut unlisted = Ok(());
-    if let Some((_, at)) = ended.iter().find(|(n, _)| n == BACKGROUND) {
-        let later: BTreeSet<String> = read_recs(dir, BACKGROUND)
-            .into_iter()
-            .filter(|r| r.v["at_ms"].as_u64().is_some_and(|began| began > *at))
-            .map(|r| r.name)
-            .collect();
-        match background_names(dir) {
-            Ok(all) => names.extend(all.into_iter().filter(|n| !later.contains(n))),
-            Err(e) => unlisted = Err(format!("cannot list {BACKGROUND}: {e}")),
+    for r in read_recs(dir, BACKGROUND) {
+        let call = r.v["call"].as_str().zip(r.v["call_ms"].as_u64());
+        if call.is_some_and(|(n, at)| ended.contains(&(n.to_string(), at))) {
+            names.insert(r.name);
         }
     }
     for name in &names {
@@ -2821,7 +2821,12 @@ pub fn calls_ended(dir: &Path, ended: &BTreeSet<(String, u64)>) -> Result<(), St
             write_rec(dir, INFLIGHT, &r)?;
         }
     }
-    unlisted
+    if ended.iter().any(|(n, _)| n == UNLISTED) {
+        return Err(format!(
+            "{BACKGROUND} could not be listed; the commands it holds stay open until the next launch"
+        ));
+    }
+    Ok(())
 }
 
 /// Issue 2824: the person's no takes the state away while the calls in flight go on. Each record
@@ -2884,7 +2889,8 @@ fn drop_records(dir: &Path, name: &str, held: bool) {
 /// Keeps a record in `background/` of the Bash call the post-hook `payload` is of, where the call
 /// goes on: Claude Code gave it a task id (at its launch, or when its time ran out), or its input
 /// asked for the background. Under a name of its own, so that no other call's record takes its
-/// place. `line` is the declared line of a generator, only to say what to run again.
+/// place. `line` is the declared line of a generator, only to say what to run again; `call` and
+/// `call_ms` are the name and the time of the record the call has in flight (`open_call`).
 fn keep_background(p: &Places, payload: &Value) -> Result<(), String> {
     if super::field(payload, "/tool_name") != "Bash" {
         return Ok(());
@@ -2902,9 +2908,13 @@ fn keep_background(p: &Places, payload: &Value) -> Result<(), String> {
     } else {
         ""
     };
+    let name = rec_name(&super::field(payload, "/tool_use_id"));
+    let in_flight = read_recs(&p.dir, INFLIGHT);
+    let call = in_flight.iter().find(|r| r.name == name).map(open_call);
     let r = Rec {
         name: random_id(),
         v: json!({
+            "call": call.as_ref().map(|c| &c.0), "call_ms": call.as_ref().map(|c| c.1),
             "id": super::field(payload, "/tool_use_id"), "task": task, "command": command,
             "session": super::field(payload, "/session_id"),
             "prompt": super::field(payload, "/prompt_id"),
@@ -3004,18 +3014,19 @@ fn ran_again(dir: &Path, batch: &[&Rec]) {
 /// failure on standard error and always exits 0. It does nothing where the check is off or its
 /// folder is not named.
 pub fn turn_end() -> ExitCode {
-    // Before the payload is read: its list is no newer than this.
-    let began = now_ms();
     let mut raw = Vec::new();
     let dir = std::env::var_os("MAKIBA_TRACKED_DIR")
         .map(PathBuf::from)
         .filter(|d| d.is_absolute());
+    // Before the payload is read.
+    let there = dir.as_ref().map(|dir| read_recs(dir, BACKGROUND));
+    let there = there.unwrap_or_default();
     if let Some(dir) = dir
         && !std::env::var("MAKIBA_TRACKED").is_ok_and(|v| v == "off")
         && std::io::stdin().read_to_end(&mut raw).is_ok()
         && let Ok(payload) = super::read_payload(&raw)
     {
-        match turn_ended(&dir, &payload, began) {
+        match turn_ended(&dir, &payload, &there) {
             Ok(None) => {}
             Ok(Some(reason)) => {
                 let answer = json!({"decision": "block", "reason": reason});
@@ -3042,14 +3053,16 @@ fn off_the_list(r: &Rec, tasks: &BTreeSet<&str>) -> bool {
     }
 }
 
-/// `turn_end` on the `Stop` payload, whose hook's run began at `began`: the reason for the agent to
-/// go on, if there is one.
+/// `turn_end` on the `Stop` payload, with the records `there` as this run began: the reason for the
+/// agent to go on, if there is one.
 ///
 /// A command that is off the list has ended only where its record is known to be older than the
 /// list, and the list to be one that would hold it: an earlier list held it (`listed`); or it is
 /// the main session's, of this turn's own prompt, or there at an earlier run of this hook (`seen`).
-/// Each of the three was so before this run began: the marks hold the time they were made.
-fn turn_ended(dir: &Path, payload: &Value, began: u64) -> Result<Option<String>, String> {
+/// Each of the three is read from `there`, so that a record or a mark made since does not count.
+/// Claude Code goes on with a session only once the hooks of its `Stop` have answered, so the lists
+/// of one session are made and read in one order.
+fn turn_ended(dir: &Path, payload: &Value, there: &[Rec]) -> Result<Option<String>, String> {
     let of = |name: &str| super::field(payload, name);
     if of("/hook_event_name") != "Stop" {
         return Ok(None);
@@ -3073,17 +3086,18 @@ fn turn_ended(dir: &Path, payload: &Value, began: u64) -> Result<Option<String>,
         }
         let before = r.v.clone();
         let of_this_prompt = !prompt.is_empty() && r.s("prompt") == prompt;
-        let before_this_run = |k: &str| r.v[k].as_u64().is_some_and(|at| at < began);
-        let known = before_this_run("listed")
-            || main(&r) && (of_this_prompt && before_this_run("at_ms") || before_this_run("seen"));
+        let known = there
+            .iter()
+            .find(|t| t.name == r.name)
+            .is_some_and(|t| t.b("listed") || main(&r) && (of_this_prompt || t.b("seen")));
         if known && off_the_list(&r, &tasks) {
             r.v["ended"] = json!(true);
         } else {
-            let on_it = !r.s("task").is_empty() && tasks.contains(r.s("task"));
-            for (k, holds) in [("listed", on_it), ("seen", main(&r))] {
-                if holds && r.v[k].is_null() {
-                    r.v[k] = json!(now_ms());
-                }
+            if !r.s("task").is_empty() && tasks.contains(r.s("task")) {
+                r.v["listed"] = json!(true);
+            }
+            if main(&r) {
+                r.v["seen"] = json!(true);
             }
         }
         if r.v == before {
@@ -3363,15 +3377,19 @@ fn note_after(
     }
     // Whether a generator's run is one after which it need not run again (`ran_again`).
     if rec.b("generator") {
-        rec.v["succeeded"] = json!(succeeded && is_call_of(rec, payload));
+        rec.v["succeeded"] = json!(succeeded && is_generators(p, rec, payload));
     }
     Ok(())
 }
 
-/// Whether the post-hook `payload` is of the Bash line the record `r` holds, by the line itself: an
-/// id may name another call's.
-fn is_call_of(r: &Rec, payload: &Value) -> bool {
-    super::field(payload, "/tool_name") == "Bash" && super::command(payload) == r.s("command")
+/// Whether the post-hook `payload` is of the run of a generator the record `r` holds, by its line and
+/// the folder it ran in (`generator`): an id may name another call's.
+fn is_generators(p: &Places, r: &Rec, payload: &Value) -> bool {
+    let tree = p.tree.display().to_string();
+    super::field(payload, "/tool_name") == "Bash"
+        && super::command(payload) == r.s("command")
+        && super::worker_boundary::payload_cwd("Bash", payload, &tree)
+            .is_ok_and(|cwd| Path::new(&cwd) == p.tree)
 }
 
 /// Issue 2200: what is now at each path a posted file-tool record of `generation`, not judged
@@ -4653,33 +4671,27 @@ mod tests {
             json!({"hook_event_name": "Stop", "session_id": "s", "prompt_id": prompt,
                    "background_tasks": tasks})
         };
-        let long_ago = 1_000;
-        for (more, prompt) in [
-            (json!({}), "p1"),
-            (json!({"seen": 5_000}), "p2"),
-            (json!({"agent": true, "listed": 5_000}), "p1"),
-        ] {
-            let temp = tempfile::tempdir().unwrap();
-            let dir = temp.path();
-            let at = if prompt == "p1" { 5_000 } else { long_ago };
-            background(dir, at, more.clone());
-            turn_ended(dir, &stop(&[], prompt), 4_000).unwrap();
-            assert!(!one_of(dir).b("ended"), "{more}: an earlier run");
-            background(dir, at, more.clone());
-            turn_ended(dir, &stop(&[], prompt), 6_000).unwrap();
-            assert!(one_of(dir).b("ended"), "{more}: a later run");
-        }
-        // The marks a run makes are of its own time, and stay as first made.
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
-        background(dir, long_ago, json!({}));
-        let before = now_ms();
-        turn_ended(dir, &stop(&["b1"], "p1"), before).unwrap();
-        let first = one_of(dir).v;
-        assert!(first["listed"].as_u64().unwrap() >= before, "{first}");
-        assert!(first["seen"].as_u64().unwrap() >= before, "{first}");
-        turn_ended(dir, &stop(&["b1"], "p1"), before).unwrap();
-        assert_eq!(one_of(dir).v, first);
+        let sub = json!({"agent": true});
+        // A record made since the run began, and a mark made since.
+        for (was, now, prompt) in [
+            (None, json!({}), "p1"),
+            (Some(json!({})), json!({"seen": true}), "p2"),
+            (Some(sub), json!({"agent": true, "listed": true}), "p1"),
+        ] {
+            let there = was.map(|was| {
+                background(dir, 1_000, was);
+                one_of(dir)
+            });
+            let there: Vec<Rec> = there.into_iter().collect();
+            background(dir, 1_000, now.clone());
+            turn_ended(dir, &stop(&[], prompt), &there).unwrap();
+            assert!(!one_of(dir).b("ended"), "{now}: since");
+            background(dir, 1_000, now.clone());
+            turn_ended(dir, &stop(&[], prompt), &[one_of(dir)]).unwrap();
+            assert!(one_of(dir).b("ended"), "{now}: before");
+        }
     }
 
     /// The lines are kept for a turn's end also where every background command has ended.
@@ -4692,7 +4704,13 @@ mod tests {
             let line = format!("./generate {ended}");
             let words = held_back_words(dir, &[one_of(dir)], true, [line.clone()].into());
             assert_eq!(words.contains("Run again now"), ended, "{words}");
-            assert!(strings(&rerun(dir).v["lines"]).unwrap().contains(&line));
+            let mut r = rerun(dir);
+            assert!(strings(&r.v["lines"]).unwrap().contains(&line));
+            assert_eq!((&r.v["told"], &r.v["looks"]), (&json!(0), &json!(0)));
+            // What the turns' ends said is counted from the last refusal on.
+            r.v["told"] = json!(SAID_MOST);
+            r.v["looks"] = json!(SAID_MOST);
+            write_rec(dir, "", &r).unwrap();
         }
         assert_eq!(strings(&rerun(dir).v["lines"]).unwrap().len(), 2);
     }
@@ -4700,41 +4718,69 @@ mod tests {
     /// A post-hook is of a generator's record only with the generator's own line.
     #[test]
     fn a_post_hook_counts_for_the_line_it_ran() {
+        let temp = tempfile::tempdir().unwrap();
+        let tree = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::create_dir(tree.join("sub")).unwrap();
+        let p = Places {
+            dir: tree.join("dir"),
+            git: tree.join("git"),
+            tree: tree.clone(),
+        };
         let r = Rec {
             name: "one".into(),
             v: json!({"command": "./generate"}),
         };
-        let of = |tool: &str, command: &str| {
-            is_call_of(
-                &r,
-                &json!({"tool_name": tool, "tool_input": {"command": command}}),
-            )
+        let of = |tool: &str, command: &str, cwd: &Path| {
+            let input = json!({ "command": command });
+            let payload = json!({"tool_name": tool, "tool_input": input, "cwd": cwd});
+            is_generators(&p, &r, &payload)
         };
-        assert!(of("Bash", "./generate"));
-        assert!(!of("Bash", "cargo test"));
-        assert!(!of("Read", "./generate"));
+        assert!(of("Bash", "./generate", &tree));
+        assert!(!of("Bash", "cargo test", &tree));
+        assert!(!of("Read", "./generate", &tree));
+        assert!(!of("Bash", "./generate", &tree.join("sub")));
     }
 
-    /// A folder that could not be listed before the terminals ended is listed again after.
+    /// A command whose call was in flight at the list, and posted since, ends with its terminal; one
+    /// of another call of that id does not.
     #[test]
-    fn a_folder_listed_late_ends_the_commands_that_began_before() {
+    fn a_call_that_posts_after_the_list_ends_with_its_terminal() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let in_flight = Rec {
+            name: "background".into(),
+            v: json!({"id": "background", "tool": "Bash", "at_ms": 1_000}),
+        };
+        write_rec(dir, INFLIGHT, &in_flight).unwrap();
+        let open = open_calls(dir);
+        remove_rec(dir, INFLIGHT, "background");
+        for (began, ended) in [(1_000, true), (1_001, false)] {
+            let of = json!({"call": "background", "call_ms": began});
+            background(dir, now_ms(), of);
+            calls_ended(dir, &open).unwrap();
+            assert_eq!(one_of(dir).b("ended"), ended, "{began}");
+        }
+        // Another command's record, which cannot be read, is not touched.
+        std::fs::write(dir.join(BACKGROUND).join("one.json"), "").unwrap();
+        calls_ended(dir, &open).unwrap();
+        assert!(read_recs(dir, BACKGROUND).is_empty());
+    }
+
+    /// The commands of a folder that could not be listed stay open, and the launch is told.
+    #[test]
+    fn a_folder_that_cannot_be_listed_ends_no_command() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         // Not a folder: it cannot be listed.
         std::fs::write(dir.join(BACKGROUND), "").unwrap();
         let open = open_calls(dir);
         assert_eq!(open.len(), 1, "{open:?}");
-        assert!(calls_ended(dir, &open).is_err(), "still not listed");
         std::fs::remove_file(dir.join(BACKGROUND)).unwrap();
-        let at = open.first().unwrap().1;
-        for (began, ended) in [(at - 1, true), (at + 1, false)] {
-            background(dir, began, json!({}));
-            calls_ended(dir, &open).unwrap();
-            assert_eq!(one_of(dir).b("ended"), ended, "{began} {at}");
-        }
-        std::fs::write(dir.join(BACKGROUND).join("one.json"), "").unwrap();
-        calls_ended(dir, &open).unwrap();
-        assert!(one_of(dir).b("ended"), "one that cannot be read");
+        background(dir, 1_000, json!({}));
+        assert!(calls_ended(dir, &open).is_err());
+        assert!(!one_of(dir).b("ended"));
+        calls_ended(dir, &open_calls(dir)).unwrap();
+        assert!(one_of(dir).b("ended"), "the next launch");
     }
 
     #[test]
