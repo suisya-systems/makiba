@@ -31,6 +31,11 @@ pub const TRIAGE_LANES_KEY: &str = "triage_lanes";
 /// Its value when never set.
 pub const TRIAGE_LANES_DEFAULT: i64 = 1;
 
+/// The GitHub accounts a project takes Issues and comments from (Issue 2884): numeric ids joined
+/// by commas. Never set, it is the one account makibad recorded as its own
+/// (`issue_authors::in_force`). The person's alone; no screen row yet.
+pub const ISSUE_AUTHORS_KEY: &str = "issue_authors";
+
 /// Issue 2327: whether makiba proposes changes to a project's repository settings (`adapt`) or
 /// works within what they are (`limits`). Never inferred: unset until the person chooses.
 pub const REPOSITORY_MODE_KEY: &str = "repository_mode";

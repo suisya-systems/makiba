@@ -51,7 +51,10 @@ fn init() {
         let home = HOME.get_or_init(|| tempfile::tempdir().unwrap());
         let root = std::fs::canonicalize(home.path()).unwrap();
         let script = root.join("gh");
-        common::exe::write(&script, STAND_IN);
+        common::exe::write(
+            &script,
+            common::issue_authors::answers(STAND_IN, common::issue_authors::Known::Flat),
+        );
         let five = json!({"number": 5, "title": "Five", "body": "Do five.", "labels": [],
                           "milestone": null, "createdAt": "2026-11-01T00:00:00Z",
                           "updatedAt": "2026-11-01T00:00:00Z", "comments": []});

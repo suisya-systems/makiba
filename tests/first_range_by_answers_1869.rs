@@ -166,7 +166,11 @@ impl Host {
         let (a, b, c) = makiba::agents::version::LOWEST;
         host.script("claude", &format!("echo '{a}.{b}.{c} (Claude Code)'"));
         host.script("hc", ":");
-        common::exe::write(&host.p("shims/gh"), GH);
+        let one: &[(&str, &[i64])] = &[("acme/shop", &[1])];
+        common::exe::write(
+            &host.p("shims/gh"),
+            common::issue_authors::answers(GH, common::issue_authors::Known::These(one)),
+        );
         // GitHub's repository: main with a README and a test, nothing of makiba's yet.
         let tree = json!({"truncated": false, "tree": [
             {"path": "README", "type": "blob", "mode": "100644", "sha": "r1"},
