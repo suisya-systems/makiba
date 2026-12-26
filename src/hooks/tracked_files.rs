@@ -2504,17 +2504,28 @@ fn patch_recs(
     Ok(out)
 }
 
-/// Issue 2878: the kept patch of a git-only Bash line that is one `git apply -R` and nothing else, run
-/// from the worktree's root, with the id of its bytes now; null for any other line, of which the
-/// check does not tell what it leaves. `patches` are those the line reverses.
+/// Issue 2878: the kept patch of a git-only Bash line that is `git apply -R <patch>` word for word,
+/// the patch's name of plain characters, run in the foreground from the worktree's root, with the id
+/// of its bytes now; null for any other line, whose end may not tell whether git's step failed.
+/// `patches` are those the line reverses.
 fn lone_reversal(p: &Places, payload: &Value, patches: &[String]) -> Value {
     use super::worker_boundary::{payload_cwd, resolve};
     let tree = p.tree.display().to_string();
     let at_root = payload_cwd("Bash", payload, &tree)
         .is_ok_and(|cwd| resolve(Path::new(&cwd)) == resolve(&p.tree));
-    let written = super::words::commands_as_written(&super::command(payload));
+    let command = super::command(payload);
+    let plain = |name: &str| {
+        name.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+    };
+    let exact = command
+        .trim()
+        .strip_prefix("git apply -R ")
+        .is_some_and(plain);
+    let background = &payload["tool_input"]["run_in_background"];
+    let foreground = matches!(background, Value::Null | Value::Bool(false));
     match patches {
-        [patch] if at_root && written.is_ok_and(|w| w.len() == 1) => match patch_bytes(p, patch) {
+        [patch] if at_root && exact && foreground => match patch_bytes(p, patch) {
             Some(bytes) => json!({"patch": patch, "id": blob_id(&bytes)}),
             None => Value::Null,
         },
@@ -3550,6 +3561,8 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
                 untold.insert(rel);
             }
         } else if by_generator
+            // Issue 2878: refused as a kept patch's, it is not the generator's either.
+            && !patched.contains(&rel)
             && matches!(cf.kind, Kind::File | Kind::Exec)
             && !c.index.contains_key(&rel)
             && !under_opaque(&rel)
@@ -3861,8 +3874,11 @@ fn git_accepts(
     head_tree: &mut Option<BTreeMap<String, (String, String)>>,
     certs: &BTreeSet<String>,
 ) -> Result<bool, String> {
+    // A merge conflict's file is the step's that made it; `git apply` of a kept patch makes none
+    // (Issue 2878).
+    let applies = strings(&r.v["patches"]).is_none_or(|patches| !patches.is_empty());
     let entries = c.index.get(rel).cloned().unwrap_or_default();
-    if entries.iter().any(|(_, _, s)| *s > 0) {
+    if !applies && entries.iter().any(|(_, _, s)| *s > 0) {
         return Ok(true);
     }
     // An id does not tell a regular file from a link whose target is the same text.
@@ -3929,6 +3945,19 @@ fn reversed(p: &Places, rel: &str, before: &Info, patch: &[u8]) -> Result<Option
         _ => Ok(()),
     };
     clear()?;
+    let left = reversed_in(&at, rel, bytes, patch);
+    clear()?;
+    left
+}
+
+/// `reversed`, in the empty place `at`, which the caller clears whatever comes of it.
+fn reversed_in(
+    at: &Places,
+    rel: &str,
+    bytes: Option<Vec<u8>>,
+    patch: &[u8],
+) -> Result<Option<Info>, String> {
+    let failed = |e: std::io::Error| format!("{}: {e}", at.tree.display());
     let file = at.tree.join(rel);
     std::fs::create_dir_all(file.parent().unwrap_or(&at.tree)).map_err(failed)?;
     if let Some(bytes) = bytes {
@@ -3942,12 +3971,10 @@ fn reversed(p: &Places, rel: &str, before: &Info, patch: &[u8]) -> Result<Option
         }
         include.push(ch);
     }
-    let left = match git(&at, &["apply", "-R", &include, "-"], Some(patch), true)? {
-        (0, _) => Some(probe(&Dir::open_root(&at.tree)?, rel, None)?.0),
-        _ => None,
-    };
-    clear()?;
-    Ok(left)
+    match git(at, &["apply", "-R", &include, "-"], Some(patch), true)? {
+        (0, _) => Ok(Some(probe(&Dir::open_root(&at.tree)?, rel, None)?.0)),
+        _ => Ok(None),
+    }
 }
 
 /// Whether what is at `rel` now is what the index or HEAD holds there.
