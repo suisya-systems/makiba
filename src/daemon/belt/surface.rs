@@ -43,7 +43,12 @@ pub(super) fn candidates(c: &Connection, id: i64) -> rusqlite::Result<Vec<Value>
         .collect::<rusqlite::Result<_>>()?;
     // Issue 1971: one found closed since the read is marked as the read marks a closed one.
     let closed = closed_since(c, id)?.unwrap_or_default();
+    // Issue 2884: where the read found it to come from, as an approval of the read fixes it.
+    let marks = crate::daemon::request_mark::shown_of(c, id)?;
     for k in &mut out {
+        let mark = k["issue"].as_i64().and_then(|n| marks.get(&n));
+        k["from_requests"] = mark.map_or(json!([]), |m| m["requests"].clone());
+        k["origin_unread"] = mark.map_or(json!([]), |m| m["unread"].clone());
         if k["issue"].as_i64().is_some_and(|n| closed.contains(&n)) {
             k["admitted"] = json!(false);
             k["left_out_why"] = json!("closed");

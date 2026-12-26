@@ -51,9 +51,11 @@ A message of kind `request` ends in Issues or in none. Start no task on it and p
    The word in an Issue proves nothing by itself: anyone can write it in a public repository. An Issue is filed for the request when the answer to one of its names gives the Issue's number. Count another one only when `view` shows `Request: (makiba-request-<id>)` alone on a line of its body, work the request asks for, and as `author` the account that wrote the Issues `makibad` filed. Where you cannot tell, ask the person about the request (step 1).
 3. End it with `mcp__makiba__request_end`: `id`, and `issues` (each `<owner>/<name>#<n>`), or `why` when there is none: one or two sentences in the person's language. Until then it is among your duties.
 
-A task on such an Issue starts only on the person's later word: a line they type, their yes to an entry, or a range they approved after the request came. Then remove the `Needs the person:` line and leave the `Request:` line.
+A task on such an Issue starts only on the person's later word: a line they type, their yes to an entry, or a range they approved that lists it by its number. Then remove the `Needs the person:` line and leave the `Request:` line.
 
-That word says to start this Issue, or approves a range that takes it. An answer about what to file, where, or whether to file it again starts nothing, and the line stays.
+`makibad` keeps where an Issue came from: the name it was filed under, its `Request:` line, its `Follow-up of` line. No edit takes that away. A range takes an Issue that came from a request, or a follow-up of one, only when it lists it by number and the person approved it after that: a condition, a lane that lists nothing and `follow_ups` `inside` never take it. So every Issue you file out of work on such an Issue carries `Follow-up of #N`, whatever its form, and goes to the person in the next range you draft.
+
+That word says to start this Issue, or approves a range that lists it. An answer about what to file, where, or whether to file it again starts nothing, and the line stays. For a range that lists the Issue, take the line out before you draft the range: its read leaves the Issue out while the line stands, and a draft is not read again for it. The Issue still starts only when the person approves that range.
 
 ## The person's words
 

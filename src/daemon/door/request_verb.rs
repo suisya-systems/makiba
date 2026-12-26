@@ -4,8 +4,10 @@
 //! A request is a wish and nothing else. No code that reads an approval or an answer reads one:
 //! its words stand in `person_requests` and in one message of kind `request`, whose sender is
 //! `makibad`. Its life: `request` writes it, `request_end` ends it once; nothing deletes it.
+//! `requests_known` says which Issues were filed for one, for `request_mark` to hold them back.
 
 use super::*;
+use std::collections::BTreeMap;
 
 /// The longest text of a request, in bytes.
 pub const TEXT_MAX: usize = 16 * 1024;
@@ -354,6 +356,65 @@ fn ended_in(c: &Connection, id: i64) -> Result<String, DoorError> {
         )
         .map_err(internal)?;
     Ok(issues.unwrap_or_else(|| "with no Issue".into()))
+}
+
+/// Whether a request was ever held; none in a ledger from before the requests' tables.
+pub(in crate::daemon) fn any_request(c: &Connection) -> rusqlite::Result<bool> {
+    let tables: bool = c.query_row(
+        "SELECT count(*) = 2 FROM sqlite_master
+         WHERE type = 'table' AND name IN ('person_requests', 'person_request_issues')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(tables
+        && c.query_row("SELECT EXISTS (SELECT 1 FROM person_requests)", [], |r| {
+            r.get(0)
+        })?)
+}
+
+/// Each request by its id with the program that handed it over, and each Issue known to be filed
+/// for one, `(request, owner/name, number)`: one the secretary filed under the request's name and
+/// GitHub answered of, and one `request_end` named.
+#[allow(clippy::type_complexity)]
+pub(in crate::daemon) fn requests_known(
+    c: &Connection,
+) -> rusqlite::Result<(BTreeMap<i64, String>, Vec<(i64, String, i64)>)> {
+    if !any_request(c)? {
+        return Ok(Default::default());
+    }
+    let sources: BTreeMap<i64, String> = c
+        .prepare("SELECT id, source FROM person_requests")?
+        .query_map([], |r| r.try_into())?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut filed: Vec<(i64, String, i64)> = c
+        .prepare("SELECT request_id, repo, number FROM person_request_issues")?
+        .query_map([], |r| r.try_into())?
+        .collect::<rusqlite::Result<_>>()?;
+    // By the index of (actor, idem): every name between the prefix and its next sibling.
+    let named: Vec<(String, Option<String>, Option<i64>)> = c
+        .prepare(
+            "SELECT idem,
+                    CASE WHEN json_valid(result_json)
+                         THEN json_extract(result_json, '$.result.repo') END,
+                    CASE WHEN json_valid(result_json)
+                         THEN json_extract(result_json, '$.result.number') END
+             FROM commands
+             WHERE actor = ?1 AND idem >= 'makiba-request-' AND idem < 'makiba-request.'
+               AND verb = 'issue'
+               AND CASE WHEN json_valid(args_json)
+                        THEN json_extract(args_json, '$.action') END = 'create'",
+        )?
+        .query_map([AGENT_SECRETARY], |r| r.try_into())?
+        .collect::<rusqlite::Result<_>>()?;
+    for (idem, repo, number) in named {
+        if let (Some(id), Some(repo), Some(number)) =
+            (crate::daemon::request_mark::filing_of(&idem), repo, number)
+            && sources.contains_key(&id)
+        {
+            filed.push((id, repo, number));
+        }
+    }
+    Ok((sources, filed))
 }
 
 /// What `pending add` takes with `request`, besides `action` and the parts of the context.

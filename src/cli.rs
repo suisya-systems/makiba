@@ -966,11 +966,10 @@ pub enum Command {
     /// call again with the same key and the same request. 2 and 4 speak of this call alone: after
     /// a call that ended not known, only 0 or 5 says what became of it.
     ///
-    /// A program that hands over requests a person makes with one press waits until makibad itself
-    /// keeps an Issue filed for a request out of every range before the person's later word, which
-    /// is what is left of makiba#2884. Its part on who wrote an Issue does not do that: the
-    /// secretary's Issues are by an account makibad trusts. Until then a range that takes Issues by
-    /// a label or a goal clause is kept from such an Issue by the secretary's rules alone.
+    /// Since makiba#2884 makibad itself keeps an Issue filed for a request, and each follow-up of
+    /// it, out of every range and lane until the person approved a range that lists it by its
+    /// number. The secretary's rules alone hold that it files the Issue under the request's name,
+    /// and a follow-up with its origin, and that it starts no such task with `dispatch`.
     Request {
         /// The caller's own name of the request, 32 characters 0-9a-f: the same request again
         /// takes the same key.
@@ -1587,7 +1586,7 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
         "Follow-ups found on the way: {}",
         match range["follow_ups"].as_str() {
             Some("inside") =>
-                "inside (taken from the budget, unless they need a host or name a stop line)",
+                "inside (taken from the budget, unless they need a host, name a stop line or come from a request)",
             Some("ask") => "ask (each one is a new range)",
             _ => "-",
         }
@@ -1695,7 +1694,25 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
             title,
         )
         .and_then(|w| w["title"].as_str());
-        println!("  #{} {} - {what}{model}", c["issue"], own.unwrap_or(title));
+        // Issue 2884: what the approval fixes of where it came from.
+        let sources: std::collections::BTreeSet<&str> = c["from_requests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| r["source"].as_str().unwrap_or("-"))
+            .collect();
+        let mut origin: String = sources
+            .iter()
+            .map(|s| format!(", from a request sent through {s}"))
+            .collect();
+        if c["origin_unread"].as_array().is_some_and(|u| !u.is_empty()) {
+            origin.push_str(", origin not known");
+        }
+        println!(
+            "  #{} {} - {what}{model}{origin}",
+            c["issue"],
+            own.unwrap_or(title)
+        );
         if own.is_some() {
             println!("      {title}");
         }

@@ -13,10 +13,12 @@ use std::time::{Duration, Instant};
 
 use crate::daemon::belt::lane::{is_lane, lane_sql};
 use crate::daemon::belt::propose::{lane_arg, propose};
+use crate::daemon::belt::read::outdated;
 use crate::daemon::belt::surface::candidates;
 use crate::daemon::belt::{
     CHAIN, ISSUE_LIMIT, NESTED_LIMIT, NOT_TAKEN, PR_LIMIT, TAKES, end_told, event, withdraw_pause,
 };
+use crate::daemon::request_mark::Origins;
 
 // ---- the verb ------------------------------------------------------------------------------
 
@@ -554,6 +556,18 @@ pub(super) fn approve(
         )
         .map(|l| serde_json::from_str(&l).unwrap_or_default())
         .map_err(|e| db(e.into()))?;
+    // Issue 2884: a listed Issue goes in only by an approval that was shown where it came from.
+    let origins = Origins::load(w.conn()).map_err(|e| db(e.into()))?;
+    if let Some(n) = outdated(w, &origins, g.id, &listed).map_err(db)? {
+        return Err(refuse(
+            ErrorKind::Stale,
+            format!(
+                "range {} was read before makibad knew where #{n} came from; it is read again by itself",
+                g.id
+            ),
+            "look at the range again (makiba range approve shows it) and approve that",
+        ));
+    }
     // Issue 1971: the Issues closed by now are left out of the range. GitHub's answer of this
     // approval says which; when it could not be asked, the newest check of this read, and without
     // one what the read itself found.

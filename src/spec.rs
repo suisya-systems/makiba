@@ -190,6 +190,7 @@ pub const EVENT_KINDS_OUT_OF_FOLDER: &[&str] = &[
     "triage_lane_held",
     "github_account_recorded",
     "issue_authors_held",
+    "issue_origin_recorded",
     "pending_explain_asked",
     "pending_explained",
     "pending_answer_changed",
@@ -372,6 +373,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.follow_ups",
     "$.form",
     "$.from",
+    "$.from_requests",
     "$.generation",
     "$.goal_clause",
     "$.head",
@@ -557,6 +559,7 @@ pub const COMMAND_RESULT_PATHS: &[&str] = &[
     "$.result.launch",
     "$.result.new",
     "$.result.no_ci",
+    "$.result.number",
     "$.result.old",
     "$.result.pending_id",
     "$.result.repo",
@@ -1168,6 +1171,14 @@ pub const RANGE_FIELDS: &[(&str, &str)] = &[
     (
         "ranges[].candidates[].model",
         "the model the Issue chooses, else null",
+    ),
+    (
+        "ranges[].candidates[].from_requests",
+        "the requests its work came from, as the read found them, each with its request and source; empty for any other",
+    ),
+    (
+        "ranges[].candidates[].origin_unread",
+        "the Issues it came from that makibad could not read yet, each owner/name#n; while there is one, a request may be behind it",
     ),
     ("ranges[].items[].issue", "an Issue of the whole range"),
     (

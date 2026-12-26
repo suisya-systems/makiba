@@ -2474,6 +2474,23 @@ fn held_questions(item: &Value) -> Vec<Value> {
         .collect()
 }
 
+/// Issue 2884: that a candidate's work came from a request, once for each program that handed one
+/// over, or that where it came from is not known.
+fn from_requests(c: &Ctx, k: &Value) -> Vec<Value> {
+    let sources: std::collections::BTreeSet<&str> = arr(&k["from_requests"])
+        .iter()
+        .map(|r| str_of(&r["source"]).unwrap_or("-"))
+        .collect();
+    let mut out: Vec<Value> = sources
+        .into_iter()
+        .map(|s| json!(c.w.fill("range.from_request", &[("source", s.to_string())])))
+        .collect();
+    if !arr(&k["origin_unread"]).is_empty() {
+        out.push(json!(c.w.get("range.origin_unread")));
+    }
+    out
+}
+
 fn own_detail(c: &Ctx, item: &Value, repo: Option<&str>) -> Value {
     let task = str_of(&item["task_id"]);
     // The item's pull request: the row of its current pull request (`current_repo`,
@@ -2796,6 +2813,7 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
                         None => vec![waits],
                     };
                     parts.extend(held_questions(k));
+                    parts.extend(from_requests(c, k));
                     let detail = joined(&parts);
                     let mut entry = json!({"issue": k["issue"], "title": own_title(own, &k["title"]),
                            "ref": c.reference(&project, &k["issue"]),
@@ -2805,8 +2823,11 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
                 }).collect::<Vec<_>>(),
                 "not_now": no.iter().map(|k| {
                     let own = c.words(repo, &k["issue"], &k["title"]);
+                    // A listed Issue that waits for something is approved with the others too.
+                    let mut why = vec![k["left_out_why"].clone()];
+                    why.extend(from_requests(c, k));
                     let mut entry = json!({"issue": k["issue"], "title": own_title(own, &k["title"]),
-                        "ref": c.reference(&project, &k["issue"]), "why": k["left_out_why"]});
+                        "ref": c.reference(&project, &k["issue"]), "why": joined(&why)});
                     add_words(&mut entry, own, &k["title"]);
                     entry
                 }).collect::<Vec<_>>(),
