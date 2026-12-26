@@ -36,6 +36,9 @@ pub const LISTS: [&str; 10] = [
     "tasks", "rounds", "days", "clauses", "prs", "items", "not_now", "report", "unseen", "history",
 ];
 
+/// The list of what is open, which only the model of interface 4 names (`screen_first`).
+pub(crate) const OPEN: &str = "open";
+
 /// The lists whose cursor carries what they were made from.
 const REVISED: [&str; 3] = ["items", "not_now", "report"];
 
@@ -73,7 +76,7 @@ const PROSE: [&str; 21] = [
 
 /// Why there is no page; each has an exit code of its own.
 #[derive(Debug)]
-enum Fail {
+pub(crate) enum Fail {
     /// The record, or the part of it the list is made from, cannot be read.
     Unread(String),
     Usage(String),
@@ -90,21 +93,21 @@ impl From<String> for Fail {
 }
 
 /// An entry's place in its list: the entries go by it, the smallest first.
-type Key = (i64, i64, String);
+pub(crate) type Key = (i64, i64, String);
 
-fn arr(v: &Value) -> &[Value] {
+pub(crate) fn arr(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], |a| a.as_slice())
 }
 
 /// 32 characters that stand for `v`.
-fn digest(v: &Value) -> String {
+pub(crate) fn digest(v: &Value) -> String {
     let mut d = crate::daemon::door::sha256_hex(&v.to_string());
     d.truncate(32);
     d
 }
 
 /// The place `i` of a list that is as it was, or its cursor is refused.
-fn at(i: usize) -> Key {
+pub(crate) fn at(i: usize) -> Key {
     (i as i64, 0, String::new())
 }
 
@@ -113,11 +116,11 @@ fn at(i: usize) -> Key {
 /// What a cursor says: the list with the arguments it was asked with, what the list was made from
 /// (`REVISED`), the last entry given, none for a start the model gives, and whether an entry up to
 /// it was too large to be shown.
-struct Cursor {
-    of: String,
-    revision: Option<String>,
-    after: Option<Key>,
-    hid: bool,
+pub(crate) struct Cursor {
+    pub(crate) of: String,
+    pub(crate) revision: Option<String>,
+    pub(crate) after: Option<Key>,
+    pub(crate) hid: bool,
 }
 
 /// What a cursor is bound to. The start the model gives is of a whole range, whatever the group; a
@@ -130,11 +133,11 @@ fn asked(list: &str, f: &PageFlags, task: Option<&str>, start: bool, sample: boo
 }
 
 impl Cursor {
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         json!([PAGE_INTERFACE, self.of, self.revision, self.after, self.hid]).to_string()
     }
 
-    fn parse(text: &str) -> Option<Cursor> {
+    pub(crate) fn parse(text: &str) -> Option<Cursor> {
         type Parts = (i64, String, Option<String>, Option<Key>, bool);
         let (interface, of, revision, after, hid): Parts = serde_json::from_str(text).ok()?;
         (interface == PAGE_INTERFACE).then_some(Cursor {
@@ -310,7 +313,10 @@ impl Call {
         let list = LISTS
             .into_iter()
             .find(|l| *l == name)
-            .ok_or_else(|| format!("no list {name:?}: {}", LISTS.join(", ")))?;
+            .ok_or_else(|| format!("no list {name:?}: {}, {OPEN}", LISTS.join(", ")))?;
+        if flags.of.is_some() {
+            return Err(format!("the list {list} takes no --of here"));
+        }
         let none = flags.clause.as_deref() == Some("none");
         // Each flag: whether it is given, whether this list needs it, whether it may have it.
         let of_task = matches!(list, "rounds" | "history");
@@ -795,7 +801,7 @@ fn id_of(t: &Value) -> String {
     t["task_id"].as_str().unwrap_or("").to_string()
 }
 
-fn without(mut v: Value, keys: &[&str]) -> Value {
+pub(crate) fn without(mut v: Value, keys: &[&str]) -> Value {
     if let Some(o) = v.as_object_mut() {
         for k in keys {
             o.remove(*k);
@@ -838,7 +844,7 @@ fn report_lines(report: &Value) -> Vec<Value> {
     out
 }
 
-fn report_about(report: &Value) -> Value {
+pub(crate) fn report_about(report: &Value) -> Value {
     if !report.is_object() {
         return Value::Null;
     }
@@ -857,6 +863,13 @@ pub(crate) fn main(
     sample: bool,
     flags: PageFlags,
 ) -> ExitCode {
+    if flags.id.is_some() || flags.interface.is_some() {
+        let why = "page takes no --id or --interface".into();
+        return finish(Err(Fail::Usage(why)));
+    }
+    if flags.list.as_deref() == Some(OPEN) {
+        return finish(crate::screen_first::page(task, lang, sample, &flags));
+    }
     let made = Call::new(task, lang, sample, flags)
         .map_err(Fail::Usage)
         .and_then(|call| {
@@ -872,6 +885,11 @@ pub(crate) fn main(
             let page = call.page(&w, now_ms)?;
             Ok(call.answer(page, &read_at, &w))
         });
+    finish(made)
+}
+
+/// Prints a whole answer, or nothing on standard output and the reason on the other.
+pub(crate) fn finish(made: Result<String, Fail>) -> ExitCode {
     let (code, why) = match made {
         Ok(text) => {
             println!("{text}");

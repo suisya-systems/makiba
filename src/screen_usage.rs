@@ -536,11 +536,7 @@ pub fn part(status: &Value, model: &Value, w: &Words) -> Option<Value> {
     named_tasks(model, &mut listed);
     named_tasks(&status["runs"], &mut listed);
     let tasks = task_entries(&recorded, &listed, prices, w);
-    let overhead = if u["overhead"].is_object() {
-        sums(&rows_of(&u["overhead"]), prices, w)
-    } else {
-        Value::Null
-    };
+    let overhead = overhead(u, w);
     let all_days = days(&list_of(&u["days"]), prices, w);
     let days_total = all_days.len();
     let unused = TASKS_BYTES.saturating_sub(tasks.iter().map(bytes).sum());
@@ -561,10 +557,49 @@ pub fn part(status: &Value, model: &Value, w: &Words) -> Option<Value> {
         "tasks": tasks, "overhead": overhead, "days": days,
         // Issue 2506: the period every sum is of, null for all time.
         "period": u["period"].clone(),
-        "words": {"heading": w.get("usage.heading"), "overhead": w.get("usage.overhead"),
-                  "at_api_prices": w.get("usage.at_api_prices"),
-                  "clauses_heading": w.get("usage.clauses_heading")},
+        "words": part_words(w),
     }))
+}
+
+/// The sums of what belongs to no task, of the status read's `usage`.
+fn overhead(u: &Value, w: &Words) -> Value {
+    if u["overhead"].is_object() {
+        sums(&rows_of(&u["overhead"]), &u["prices"], w)
+    } else {
+        Value::Null
+    }
+}
+
+fn part_words(w: &Words) -> Value {
+    json!({"heading": w.get("usage.heading"), "overhead": w.get("usage.overhead"),
+           "at_api_prices": w.get("usage.at_api_prices"),
+           "clauses_heading": w.get("usage.clauses_heading")})
+}
+
+/// `usage` of interface 4 (Issue 2836), or `None` when the status read carries none: the sum of
+/// every run of the read that has a recorded call, in the read's order, and of what belongs to no
+/// task. Every other list of `usage` is read by page.
+pub(crate) fn first_part(status: &Value, w: &Words) -> Option<Value> {
+    let u = status.get("usage").filter(|u| u.is_object())?;
+    let recorded = list_of(&u["tasks"]);
+    let running: Vec<Value> = list_of(&status["runs"])
+        .into_iter()
+        .filter_map(|r| {
+            let t = recorded.iter().find(|t| t["task_id"] == r["task_id"])?;
+            let mut sum = sums(&rows_of(t), &u["prices"], w);
+            sum["task_id"] = t["task_id"].clone();
+            Some(sum)
+        })
+        .collect();
+    // `read_first` counts the tasks it does not read; a whole read has them all.
+    let total = match u["tasks_total"].as_u64() {
+        Some(n) => n,
+        None => recorded.len() as u64,
+    };
+    Some(
+        json!({"words": part_words(w), "period": null, "overhead": overhead(u, w),
+                "tasks_total": total, "running": running}),
+    )
 }
 
 /// Issue 2483: the sums per goal clause, read from the status read's `usage`: each task is under
