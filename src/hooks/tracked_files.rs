@@ -66,6 +66,11 @@
 //! (`added_nothing`); any other is judged as before. One in HEAD's tree, a nested repository and a
 //! folder another source hid still stop the run too.
 //!
+//! Issue 2878: at a path a kept patch taken out with `git apply -R` names, only bytes a file tool
+//! wrote, the index's or HEAD's, or those the reversal leaves are accepted: another call's write
+//! beside it is put back. What it leaves is worked out (`reversed`) only for a line that is that one
+//! step (`lone_reversal`), and only where the check knows what was there before.
+//!
 //! Choices of the build, inside the approved design: a forbidden path stops the run when its own
 //! index or HEAD-tree entry changed during the batch (the change may have been staged or
 //! committed), and is only restored otherwise; a post-hook with no record of the current
@@ -97,6 +102,8 @@ pub const STOPS: &str = "stops";
 /// Issue 2453: the folder of the undo records makibad takes in.
 pub const UNDONE: &str = "undone";
 pub const CERTIFIED: &str = "certified";
+/// Issue 2878: the folder `reversed` works in, gone after each use.
+const REVERSAL: &str = "reversal";
 pub const LOCK: &str = "lock";
 
 /// Issue 2365: the launch settings' variable that carries the command lines the person declared as
@@ -656,18 +663,21 @@ fn git_ok(p: &Places, args: &[&str]) -> Result<Vec<u8>, String> {
     }
 }
 
+/// A failure when the run's own configuration defines a filter, a program git would run.
+fn no_filter(p: &Places) -> Result<(), String> {
+    match git(p, &["config", "--get-regexp", "^filter\\."], None, true)? {
+        (1, _) => Ok(()),
+        (0, _) => {
+            Err("the run's git configuration defines a filter, which the check would run".into())
+        }
+        (code, _) => Err(format!("git config exited {code}")),
+    }
+}
+
 /// The id git's `add` would give `bytes` at `rel`, with only the run's own configuration
 /// ([r3-1]); a filter in that configuration is a failure.
 fn clean_id(p: &Places, rel: &str, bytes: &[u8]) -> Result<String, String> {
-    match git(p, &["config", "--get-regexp", "^filter\\."], None, true)? {
-        (1, _) => {}
-        (0, _) => {
-            return Err(
-                "the run's git configuration defines a filter, which the check would run".into(),
-            );
-        }
-        (code, _) => return Err(format!("git config exited {code}")),
-    }
+    no_filter(p)?;
     let path = format!("--path={rel}");
     match git(p, &["hash-object", &path, "--stdin"], Some(bytes), true)? {
         (0, out) => {
@@ -1973,16 +1983,16 @@ fn kept_patch(word: &str, cwd: &Path, tree: &Path) -> Option<String> {
 
 /// The paths a patch's headers name.
 fn patch_paths(p: &Places, rel: &str) -> BTreeSet<String> {
-    let Ok(root) = Dir::open_root(&p.tree) else {
-        return BTreeSet::new();
-    };
-    let Ok(Some((dir, name))) = parent_of(&root, rel) else {
-        return BTreeSet::new();
-    };
-    let Ok(bytes) = read_regular(&dir, &name) else {
-        return BTreeSet::new();
-    };
-    header_paths(&bytes)
+    patch_bytes(p, rel)
+        .map(|bytes| header_paths(&bytes))
+        .unwrap_or_default()
+}
+
+/// The kept patch `rel`, if it can be read.
+fn patch_bytes(p: &Places, rel: &str) -> Option<Vec<u8>> {
+    let root = Dir::open_root(&p.tree).ok()?;
+    let (dir, name) = parent_of(&root, rel).ok()??;
+    read_regular(&dir, &name).ok()
 }
 
 /// The paths a patch's headers name, byte for byte: `--- a/` and `+++ b/`, both names of
@@ -2245,6 +2255,11 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
         v["generator"] = json!(generator(p, payload));
         v["patches"] = json!(patches);
         v["forward"] = json!(forward);
+        v["reversal"] = if only && forward.is_empty() {
+            lone_reversal(p, payload, &patches)
+        } else {
+            Value::Null
+        };
         v["command"] = json!(super::command(payload));
         if only {
             v["found"] = Value::Object(pending_files(p, &e.generation)?);
@@ -2487,6 +2502,24 @@ fn patch_recs(
         write_rec(&p.dir, INFLIGHT, &Rec { name, v })?;
     }
     Ok(out)
+}
+
+/// Issue 2878: the kept patch of a git-only Bash line that is one `git apply -R` and nothing else, run
+/// from the worktree's root, with the id of its bytes now; null for any other line, of which the
+/// check does not tell what it leaves. `patches` are those the line reverses.
+fn lone_reversal(p: &Places, payload: &Value, patches: &[String]) -> Value {
+    use super::worker_boundary::{payload_cwd, resolve};
+    let tree = p.tree.display().to_string();
+    let at_root = payload_cwd("Bash", payload, &tree)
+        .is_ok_and(|cwd| resolve(Path::new(&cwd)) == resolve(&p.tree));
+    let written = super::words::commands_as_written(&super::command(payload));
+    match patches {
+        [patch] if at_root && written.is_ok_and(|w| w.len() == 1) => match patch_bytes(p, patch) {
+            Some(bytes) => json!({"patch": patch, "id": blob_id(&bytes)}),
+            None => Value::Null,
+        },
+        _ => Value::Null,
+    }
 }
 
 /// Issue 2365: whether the Bash call `payload` describes is one the person declared as a generator:
@@ -2944,6 +2977,7 @@ fn note_after(
     // batch wrote, as it recorded at its start what it found there.
     if rec.b("git_only") && !rec.b("synthetic") {
         rec.v["left"] = Value::Object(pending_files(p, &e.generation)?);
+        rec.v["succeeded"] = json!(succeeded);
     }
     Ok(())
 }
@@ -2964,7 +2998,11 @@ fn pending_files(p: &Places, generation: &str) -> Result<serde_json::Map<String,
         if let Some(rel) = f.v["file"].as_str()
             && !out.contains_key(rel)
         {
-            let (info, _) = probe(&root, rel, None)?;
+            let (info, bytes) = probe(&root, rel, None)?;
+            // Issue 2878: a reversal of the batch may start from them (`reversed`).
+            if let (Some(raw), Some(bytes)) = (&info.raw, &bytes) {
+                keep_blob(&p.dir, raw, bytes)?;
+            }
             out.insert(rel.to_string(), info.json());
         }
     }
@@ -2973,14 +3011,15 @@ fn pending_files(p: &Places, generation: &str) -> Result<serde_json::Map<String,
 
 /// Issue 2200: whether the git-only records of the batch posted after the file-tool record `r`
 /// carry `rel` from `r`'s after-bytes to `now` with no write between them, each finding what the
-/// one before left; the record that last changed it, which must accept it.
+/// one before left; the record that last changed it, which must accept it, with what it found and
+/// what it left.
 fn git_chain<'a>(
     r: &Rec,
     git_recs: &[&'a Rec],
     bash: &[&Rec],
     rel: &str,
     now: &Info,
-) -> Option<(&'a Rec, Info)> {
+) -> Option<(&'a Rec, Info, Info)> {
     // A regular file's bytes carry the chain; an exec bit alone does not break it, as judging
     // accepts an exec bit alone.
     let same = |a: &Info, b: &Info| {
@@ -3008,7 +3047,7 @@ fn git_chain<'a>(
             return None;
         }
         if !same(&left, &found) {
-            changed = Some((*g, left.clone()));
+            changed = Some((*g, found, left.clone()));
         }
         prev = left;
     }
@@ -3298,6 +3337,8 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         .copied()
         .chain(running)
         .collect();
+    // Issue 2878: E is what a git step found only when no other git step may have run since E.
+    let only_step = bash_recs.iter().filter(|r| r.b("git_only")).count() == 1;
     let mut head_tree: Option<BTreeMap<String, (String, String)>> = None;
     let mut forbidden: Vec<(String, Target)> = Vec::new();
     for (rel, ef) in &e.files {
@@ -3327,8 +3368,9 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             // to what it is now; the last that changed it is asked as in a batch of its own.
             // Asked of what the step left, with the exec bit it left.
             let accepted = match git_chain(r, &git_recs_flat, &bash_recs, rel, &cf) {
-                Some((g, left)) => {
-                    git_accepts(p, &root, g, rel, &left, &c, &mut head_tree, &certs)?
+                Some((g, found, left)) => {
+                    let found = Some(&found);
+                    git_accepts(p, &root, g, rel, found, &left, &c, &mut head_tree, &certs)?
                 }
                 None => false,
             };
@@ -3348,7 +3390,8 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         }
         let mut accepted = false;
         for r in &git_recs {
-            if git_accepts(p, &root, r, rel, &cf, &c, &mut head_tree, &certs)? {
+            let before = only_step.then_some(ef);
+            if git_accepts(p, &root, r, rel, before, &cf, &c, &mut head_tree, &certs)? {
                 accepted = true;
                 break;
             }
@@ -3488,8 +3531,10 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             continue;
         }
         let mut accepted = false;
+        let absent = Info::absent();
         for r in &git_recs {
-            if git_accepts(p, &root, r, &rel, &cf, &c, &mut head_tree, &certs)? {
+            let before = only_step.then_some(&absent);
+            if git_accepts(p, &root, r, &rel, before, &cf, &c, &mut head_tree, &certs)? {
                 accepted = true;
                 break;
             }
@@ -3631,19 +3676,25 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         paths.join(", ")
     );
     // Issue 2364: what a forward kept patch put back, and what a program may have made.
-    let by_patch = forbidden.iter().any(|(rel, _)| {
-        git_recs.iter().any(|r| {
-            !r.b("stale")
-                && r.v["forward"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .any(|patch| patch_paths(p, patch).contains(rel))
+    let by_patch = |forward: bool| {
+        let live = git_recs.iter().filter(|r| !r.b("stale"));
+        live.flat_map(|r| {
+            let ahead = strings(&r.v["forward"]).unwrap_or_default();
+            let all = strings(&r.v["patches"]).unwrap_or_default();
+            all.into_iter()
+                .filter(move |patch| ahead.contains(patch) == forward)
         })
-    });
-    if by_patch {
+        .any(|patch| {
+            let names = patch_paths(p, &patch);
+            forbidden.iter().any(|(rel, _)| names.contains(rel))
+        })
+    };
+    if by_patch(true) {
         why.push_str(". A kept patch put back with `git apply` must give back the bytes a file tool wrote; make the change again with the Edit tool or the Write tool");
+    }
+    // Issue 2878.
+    if by_patch(false) {
+        why.push_str(". A file named here that a kept patch taken out with `git apply -R` names did not hold bytes the check can tell to be what the patch leaves there; it is back at the bytes the check last accepted, or those the last file-tool call left, and may hold the change again: look at it, and take the change out with the Edit tool");
     }
     if !made.is_empty() {
         why.push_str(&format!(
@@ -3796,14 +3847,15 @@ fn head_blobs<'a>(
     Ok(head_tree.as_ref().expect("read above"))
 }
 
-/// Whether the git-only record `r` accepts what is at `rel` now. `certs` holds the raw and clean
-/// ids of the run's certified lines.
+/// Whether the git-only record `r` accepts what is at `rel` now, `before` being what was there before
+/// the step, where the check knows it. `certs` holds the raw and clean ids of the run's certified lines.
 #[allow(clippy::too_many_arguments)]
 fn git_accepts(
     p: &Places,
     root: &Dir,
     r: &Rec,
     rel: &str,
+    before: Option<&Info>,
     cf: &Info,
     c: &State,
     head_tree: &mut Option<BTreeMap<String, (String, String)>>,
@@ -3813,31 +3865,101 @@ fn git_accepts(
     if entries.iter().any(|(_, _, s)| *s > 0) {
         return Ok(true);
     }
-    if !r.b("stale") {
-        let names = |key: &str| {
-            r.v[key]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .any(|patch| patch_paths(p, patch).contains(rel))
-        };
-        if names("forward") {
-            // Issue 2364: a patch put back forward keeps only bytes a file tool wrote; else the
-            // index's or HEAD's below.
-            if cf.raw.as_deref().is_some_and(|raw| certs.contains(raw)) {
-                return Ok(true);
-            }
-            if matches!(cf.kind, Kind::File | Kind::Exec)
-                && let (_, Some(bytes)) = probe(root, rel, None)?
-                && certs.contains(&clean_id(p, rel, &bytes)?)
-            {
-                return Ok(true);
-            }
-        } else if names("patches") {
+    // An id does not tell a regular file from a link whose target is the same text.
+    let regular = |i: &Info| matches!(i.kind, Kind::File | Kind::Exec);
+    let mut patches = r.v["patches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    let named = !r.b("stale") && patches.any(|patch| patch_paths(p, patch).contains(rel));
+    // Issue 2364, and Issue 2878 for a reversal: a kept patch keeps bytes a file tool wrote; else
+    // the index's or HEAD's, or those a lone reversal leaves, below.
+    if named && regular(cf) {
+        if cf.raw.as_deref().is_some_and(|raw| certs.contains(raw)) {
+            return Ok(true);
+        }
+        if let (_, Some(bytes)) = probe(root, rel, None)?
+            && certs.contains(&clean_id(p, rel, &bytes)?)
+        {
             return Ok(true);
         }
     }
+    if as_git_holds(p, root, rel, cf, c, head_tree)? {
+        return Ok(true);
+    }
+    // Only the patch the pre-hook read, by a call that did not fail.
+    let patch = match r.v["reversal"]["patch"].as_str() {
+        Some(patch) if named && regular(cf) && r.b("succeeded") => patch_bytes(p, patch)
+            .filter(|b| r.v["reversal"]["id"].as_str() == Some(blob_id(b).as_str())),
+        _ => None,
+    };
+    let (Some(before), Some(patch)) = (before, patch) else {
+        return Ok(false);
+    };
+    let left = reversed(p, rel, before, &patch)?;
+    Ok(left.is_some_and(|left| regular(&left) && left.raw == cf.raw))
+}
+
+/// Issue 2878: what git's own reversal of `patch` leaves at `rel` where `before` was, worked out in
+/// a folder of the check's own, so that nothing another call writes in the worktree has a part in
+/// it. `None` when that cannot be told.
+fn reversed(p: &Places, rel: &str, before: &Info, patch: &[u8]) -> Result<Option<Info>, String> {
+    let bytes = match before.kind {
+        Kind::File | Kind::Exec => {
+            let kept = before.raw.as_deref().and_then(|raw| bytes_of(p, raw).ok());
+            let Some(bytes) = kept else {
+                return Ok(None);
+            };
+            Some(bytes)
+        }
+        Kind::Absent => None,
+        Kind::Link | Kind::Other => return Ok(None),
+    };
+    no_filter(p)?;
+    // One name: the check holds its lock, and a folder a killed check left is removed here.
+    let at = Places {
+        dir: p.dir.clone(),
+        git: p.git.clone(),
+        tree: p.dir.join(REVERSAL),
+    };
+    let failed = |e: std::io::Error| format!("{}: {e}", at.tree.display());
+    let clear = || match std::fs::remove_dir_all(&at.tree) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(failed(e)),
+        _ => Ok(()),
+    };
+    clear()?;
+    let file = at.tree.join(rel);
+    std::fs::create_dir_all(file.parent().unwrap_or(&at.tree)).map_err(failed)?;
+    if let Some(bytes) = bytes {
+        std::fs::write(&file, bytes).map_err(failed)?;
+    }
+    // `--include` takes a pattern: the name's own characters stand for themselves.
+    let mut include = "--include=".to_string();
+    for ch in rel.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[') {
+            include.push('\\');
+        }
+        include.push(ch);
+    }
+    let left = match git(&at, &["apply", "-R", &include, "-"], Some(patch), true)? {
+        (0, _) => Some(probe(&Dir::open_root(&at.tree)?, rel, None)?.0),
+        _ => None,
+    };
+    clear()?;
+    Ok(left)
+}
+
+/// Whether what is at `rel` now is what the index or HEAD holds there.
+fn as_git_holds(
+    p: &Places,
+    root: &Dir,
+    rel: &str,
+    cf: &Info,
+    c: &State,
+    head_tree: &mut Option<BTreeMap<String, (String, String)>>,
+) -> Result<bool, String> {
+    let entries = c.index.get(rel).cloned().unwrap_or_default();
     let mut candidates: Vec<(String, String)> = entries
         .iter()
         .filter(|(_, _, s)| *s == 0)
