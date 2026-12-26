@@ -61,6 +61,8 @@ const NAME_BYTES: usize = 200;
 const STUCK_NAMES: usize = 5;
 /// The most characters of the title that stands for a text or a name not given.
 const TITLE_CHARS: usize = 200;
+/// The most characters of a text that stands around the lists: more than `STUCK_NAMES` names take.
+const TEXT_CHARS: usize = 2_000;
 /// The most cells of a range's bar; one of more is not given.
 const BAR_CELLS: usize = 16;
 
@@ -159,7 +161,29 @@ fn make(src: &Source) -> Made {
         .into_iter()
         .map(|name| (name, items(name, taken(name, &mut model), w)))
         .collect();
+    cut_texts(&mut model);
     Made { model, lists }
+}
+
+/// Holds each text around the lists, which the record gives no length, to a bound: the name of the
+/// organization as that of a project, every other one cut where it is read. The lists are taken
+/// out of `model` before: no entry's text is cut here.
+fn cut_texts(model: &mut Value) {
+    fn cut(v: &mut Value) {
+        match v {
+            Value::Object(o) => o.values_mut().for_each(cut),
+            Value::Array(a) => a.iter_mut().for_each(cut),
+            _ => {
+                cut_text(v, TEXT_CHARS);
+            }
+        }
+    }
+    let name = model["top"]["organization"].as_str().map(String::from);
+    if let Some(name) = name.filter(|n| n.len() > NAME_BYTES) {
+        model["top"]["organization"] = Value::Null;
+        model["top"]["organization_title"] = json!(beginning(&name));
+    }
+    cut(model);
 }
 
 /// Issue 2836: a project whose landings, and approved work whose report, could not be read says so
@@ -304,7 +328,8 @@ fn items(name: &str, all: Vec<(Value, usize, Option<String>)>, w: &Words) -> Vec
 }
 
 /// What makes an entry of interface 3 the same one in the next read, whatever its language and
-/// whatever changed inside it.
+/// whatever else changed inside it. Of an Issue it is all that a scan recorded of it here: one with
+/// another title or clause is another entry, so a cursor or an id given before is refused.
 fn identity(name: &str, e: &Value, project: Option<&str>) -> Value {
     match name {
         "setups" => json!([e["repo"], e["read"]]),
@@ -381,8 +406,13 @@ fn name_project(v: &mut Value, project: Option<&str>) {
     let short = project.filter(|p| p.len() <= NAME_BYTES);
     v["project"] = json!(short);
     if let Some(p) = project.filter(|_| short.is_none()) {
-        v["project_title"] = json!(p.chars().take(TITLE_CHARS).collect::<String>());
+        v["project_title"] = json!(beginning(p));
     }
+}
+
+/// What stands beside a name that is too long to give.
+fn beginning(name: &str) -> String {
+    name.chars().take(TITLE_CHARS).collect()
 }
 
 /// A group of settings with none of its rows.

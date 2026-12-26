@@ -384,13 +384,17 @@ enum Landings {
 
 /// The number of rows `daemon::door::phase_unseen` gives for `project`, by its rule: the landings
 /// the phase let through, one per pull request, whose first one is after the person's mark. It
-/// reads no path, reason or title, which grow with every landing.
+/// takes no path, reason or title out of SQLite, which grow with every landing, and fails as
+/// `phase_unseen` does where one of them is no text.
 fn count_unseen(conn: &Connection, project: &str) -> rusqlite::Result<usize> {
     let seen: i64 = crate::daemon::language::get(conn, project, "phase_seen")?
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let mut landed = conn.prepare(
-        "SELECT json_extract(a.payload_json, '$.repo'), json_extract(a.payload_json, '$.pr'), m.id
+        "SELECT json_extract(a.payload_json, '$.repo'), json_extract(a.payload_json, '$.pr'), m.id,
+                typeof(json_extract(a.payload_json, '$.phase_passed')) = 'text'
+                  AND typeof(json_extract(m.payload_json, '$.title')) IN ('text', 'null')
+                  AND typeof(json_extract(a.payload_json, '$.phase_passed_why')) IN ('text', 'null')
          FROM events m
          CROSS JOIN events a ON a.id = json_extract(m.payload_json, '$.attempt')
          JOIN runs r ON r.task_id = json_extract(a.payload_json, '$.task_id')
@@ -403,7 +407,10 @@ fn count_unseen(conn: &Connection, project: &str) -> rusqlite::Result<usize> {
     let mut known = std::collections::HashSet::new();
     let mut count = 0;
     while let Some(r) = rows.next()? {
-        let (repo, pr, mark): (String, i64, i64) = r.try_into()?;
+        let (repo, pr, mark, texts): (String, i64, i64, bool) = r.try_into()?;
+        if !texts {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         if known.insert((repo, pr)) && mark > seen {
             count += 1;
         }

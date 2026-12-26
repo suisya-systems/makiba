@@ -146,6 +146,8 @@ the landings:
 | 8 | `top.needs_you_in`, `top.failed_in`, `views.pull_requests.mark_names`, `pages.unread` | at most 50, with `<name>_total` beside it; `failed_in` has the projects with the most failures. A name of more than 200 bytes is counted and not given |
 | 9 | every sum | names at most five models, of at most 60 characters, with `models_total` |
 | 10 | `pages.lists` | has `open` too |
+| 11 | `top.organization` | null where the name has more than 200 bytes, with its first 200 characters in `organization_title` |
+| 12 | any other text outside the lists | at most 2,000 characters, the last one then `…` |
 
 **The lists of what is open** are given from their first entry as far as there is room. Beside the
 list `<name>` stand `<name>_total`, `<name>_left_out` and `<name>_next`: how many it has, how many of
@@ -179,7 +181,9 @@ the same one; `words` names the command that prints it whole. `kind` is `questio
 gives the entries of one list whole, with their controls, or `too_large` by the same rule. It
 prints at most 2,000,000 bytes, gives what fits when `--limit` is absent, and cuts no text. The row
 of a setting carries its `project`, as a group does. An entry that came, went or moved since the
-cursor is a changed list: exit 7. A change inside an entry is none.
+cursor is a changed list: exit 7. A change inside an entry is none, but in the lists of `ready`: an
+Issue has no other mark there than all that the scan recorded of it, so one that a new scan gives
+another title, clause or reason is another entry, with another `id`.
 
 **One entry whole**, for the person's shell; a screen never calls it, as it has no bound:
 
