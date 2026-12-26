@@ -58,7 +58,9 @@ fn init() -> PathBuf {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         script(&root.join("bin").join("git"), GIT, &root);
-        script(&root.join("gh"), GH, &root);
+        // The account is answered, so that the read goes on to the git lookup.
+        let gh = common::issue_authors::answers(GH, common::issue_authors::Known::These(&[]));
+        script(&root.join("gh"), &gh, &root);
         let path = format!(
             "{}:{}",
             root.join("bin").display(),

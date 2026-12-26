@@ -46,7 +46,13 @@ fn home() -> &'static Path {
         .get_or_init(|| {
             let tmp = tempfile::tempdir().unwrap();
             let root = std::fs::canonicalize(tmp.path()).unwrap();
-            common::exe::write(&root.join("gh"), STAND_IN);
+            common::exe::write(
+                &root.join("gh"),
+                common::issue_authors::answers(
+                    STAND_IN,
+                    common::issue_authors::Known::PerRepository,
+                ),
+            );
             // SAFETY: before this call returns no test of this file has started a thread.
             unsafe {
                 std::env::set_var("MAKIBA_GH", root.join("gh"));

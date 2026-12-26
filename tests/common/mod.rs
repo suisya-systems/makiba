@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod exe;
+pub mod issue_authors;
 pub mod local;
 pub mod makibad;
 pub mod stand_in;
