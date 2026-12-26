@@ -36,6 +36,7 @@ impl PendingContext {
         "again",
         "ahead_issue",
         "approval",
+        "approval_follows",
         "background",
         "by",
         "cause",
@@ -295,9 +296,8 @@ impl PendingContext {
             _ => None,
         };
         let pr = match case {
-            "fixes" | "gate_read" | "gate" | "gate_pass" | "language" | "tests" | "test_files" => {
-                Some(self.str("pr")?)
-            }
+            "fixes" | "gate_read" | "gate" | "gate_pass" | "gate_pass_asks" | "language"
+            | "tests" | "test_files" => Some(self.str("pr")?),
             _ => None,
         };
         let tests = match case {
@@ -311,6 +311,7 @@ impl PendingContext {
             // Issue 1665: the gate's reason is in the question, and the card says it in place.
             "gate"
             | "gate_pass"
+            | "gate_pass_asks"
             | "language"
             | "auto"
             | "auto_again"
@@ -422,6 +423,10 @@ impl PendingContext {
         let pr = format!("{}#{}", self.repo()?, self.pr()?);
         let case = if self.hand() {
             match self.cause()? {
+                // Issue 2865: one the person may pass instead, where their approval follows.
+                "no_test" | "protected_path" | "approved_changed" if self.pass_asks() => {
+                    "hand_pass_asks"
+                }
                 "no_test" | "tests_edited" | "protected_path" | "approved_changed" => "hand",
                 "told" => self.reason().map(|_| "hand")?,
                 _ => return None,
@@ -442,6 +447,12 @@ impl PendingContext {
         }))
     }
 
+    /// Issue 2865: whether the entry carries a case the person may pass, and the merge request
+    /// after that pass waits for their approval, unless one they gave before covers it.
+    fn pass_asks(&self) -> bool {
+        self.pass().is_some() && self.0["approval_follows"] == true
+    }
+
     /// The case of a stop `makibad` wrote (`belt::stop`), from its line and what its writer keeps.
     fn stop_case(&self, question: &str) -> Option<&'static str> {
         use crate::daemon::auto_refused::LINE as AUTO;
@@ -458,6 +469,7 @@ impl PendingContext {
             "pause" if question.contains(PAUSED_BY_LAUNCHES) => "pause_launch",
             "gate" if self.0["unavailable"] == true => "gate_read",
             "gate" if key.starts_with("language:") => "language",
+            "gate" if self.pass_asks() => "gate_pass_asks",
             "gate" if self.pass().is_some() => "gate_pass",
             "gate" if key.starts_with("gate:") => "gate",
             "tests" if self.list("helpers").is_some_and(|h| !h.is_empty()) => "test_files",

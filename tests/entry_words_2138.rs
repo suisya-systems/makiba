@@ -145,6 +145,17 @@ fn samples() -> Vec<(&'static str, &'static str, &'static str, Value)> {
                 json!({"pr": "o/p#7", "pass": {"case_sum": "1"}}),
             ),
         ),
+        // Issue 2865: a refusal whose pass the person's approval of the merge follows.
+        (
+            "gate_pass_asks",
+            "question",
+            q,
+            stop(
+                "gate",
+                "gate:x#2",
+                json!({"pr": "o/p#7", "pass": {"case_sum": "2"}, "approval_follows": true}),
+            ),
+        ),
         (
             "language",
             "question",
@@ -329,6 +340,13 @@ fn samples() -> Vec<(&'static str, &'static str, &'static str, Value)> {
     ] {
         all.push(("hand", "merge", q, hand(cause)));
     }
+    // Issue 2865: one the person may pass instead, whose pass their approval follows.
+    for cause in ["no_test", "protected_path", "approved_changed"] {
+        let mut context = hand(cause);
+        context["pass"] = json!({"case_sum": "2"});
+        context["approval_follows"] = json!(true);
+        all.push(("hand_pass_asks", "merge", q, context));
+    }
     all
 }
 
@@ -490,8 +508,10 @@ fn every_case_of_an_entry_of_makibads_own_has_words_in_japanese() {
     for case in cases {
         for part in PLAIN_PARTS {
             // A merge has no recommendation.
-            if matches!(case, "merge" | "merge_sign" | "merge_sign_limits" | "hand")
-                && matches!(part, "recommend" | "why")
+            if matches!(
+                case,
+                "merge" | "merge_sign" | "merge_sign_limits" | "hand" | "hand_pass_asks"
+            ) && matches!(part, "recommend" | "why")
             {
                 continue;
             }

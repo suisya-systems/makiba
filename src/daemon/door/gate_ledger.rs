@@ -180,7 +180,7 @@ pub(super) fn changed_while_gate_ran(
         && let Some(p) = &now.pin
         && Some(&p.digest) != v.manifest_digest.as_ref()
     {
-        Some("another verdict pinned a different test commit while the gate ran - ask the person")
+        Some("another verdict pinned a different test commit while the gate ran; ask again")
     } else if now.doors != rows.doors {
         Some("a list the person set at the door changed while the gate ran; ask again")
     } else if now.limits != rows.limits {
@@ -355,6 +355,23 @@ fn left_behind(read: Option<&(i64, Value)>) -> Value {
 /// the review, in the form `left_warning` takes. Issue 2848: no state holds anything then.
 pub(super) fn left_of_rows(rows: &ReviewRows) -> Value {
     json!({"left": left_behind(rows.read.as_ref())})
+}
+
+/// Issue 2865: what the newest round, whose state `r` was judged from `rows`, left to fix, whole,
+/// for a refusal whose `reason` does not name it yet: `gate_review_line` gives only how many
+/// findings there are. That is so for Blockers alone, which `left` leaves to the state, and under
+/// `human` for everything the state holds.
+pub(super) fn unnamed_left(r: &Value, rows: &ReviewRows, reason: &str) -> Option<String> {
+    if !["passed", "blockers"].contains(&r["state"].as_str().unwrap_or_default()) {
+        return None;
+    }
+    let line = if r["left"].is_null() {
+        left_warning(&json!({"left": left_behind(rows.row.as_ref())}))
+    } else {
+        left_warning(r)
+    }?
+    .line;
+    (!reason.contains(&line)).then_some(line)
 }
 
 /// Issue 2848: the newest diff review `rows` hold, by its own record, for a refusal whose review
@@ -2244,4 +2261,63 @@ pub(super) struct Judged {
     /// Issue 1759: the person's approval of a landing at an earlier head that carries to this
     /// head (`gate::approval_carries`), as read inside the verdict's transaction.
     pub(super) merge_carried: Option<MergeYes>,
+}
+
+#[cfg(test)]
+mod unnamed_left_tests {
+    use super::{ReviewRows, gate_review_line, json, left_of, unnamed_left};
+    use serde_json::Value;
+
+    const BLOCKER: &str = "[Blocker] b:2 - it is wrong - a fix";
+    const MAJOR: &str = "[Major] a:1 - a finding - a fix";
+
+    /// The state and the rows of a passed round of the head that found `lines`.
+    fn round(lines: &[&str]) -> (Value, ReviewRows) {
+        let count = |k: &str| lines.iter().filter(|l| l.starts_with(k)).count();
+        let (blocker, major) = (count("[Blocker]"), count("[Major]"));
+        let answer = json!({"verdict": "passed", "head": "a".repeat(40), "reader": "codex",
+                            "round": 1, "text": lines.join("\n"),
+                            "findings": {"blocker": blocker, "major": major, "minor": 0}});
+        let state = if blocker > 0 { "blockers" } else { "passed" };
+        let mut r = json!({"state": state, "head": "a".repeat(40), "reader": "codex",
+                           "round": 1, "allowed": 3, "findings": answer["findings"],
+                           "left": left_of(7, &answer)});
+        if r["left"].is_null() {
+            r.as_object_mut().unwrap().remove("left");
+        }
+        let rows = ReviewRows {
+            row: Some((7, answer)),
+            ..Default::default()
+        };
+        (r, rows)
+    }
+
+    /// Issue 2865: a refusal whose reason only counts the findings names them all, whatever kinds
+    /// are left, and once.
+    #[test]
+    fn a_refusal_names_every_finding_its_reason_only_counts() {
+        for lines in [&[BLOCKER][..], &[MAJOR], &[BLOCKER, MAJOR]] {
+            let (r, rows) = round(lines);
+            let reason = format!("refused; {}", gate_review_line(&r));
+            let line = unnamed_left(&r, &rows, &reason).unwrap();
+            for finding in lines {
+                assert!(!reason.contains(finding), "{reason}");
+                assert!(line.contains(finding), "{line}");
+            }
+            let named = format!("{reason}; {line}");
+            assert_eq!(unnamed_left(&r, &rows, &named), None);
+        }
+        let (r, rows) = round(&[]);
+        assert_eq!(unnamed_left(&r, &rows, "refused"), None);
+    }
+
+    /// What a state that is not the newest round's leaves is named elsewhere (`left_behind`).
+    #[test]
+    fn a_state_that_does_not_hold_the_round_names_nothing_here() {
+        let (mut r, rows) = round(&[BLOCKER, MAJOR]);
+        for state in ["none", "stale", "not-established", "not-required"] {
+            r["state"] = json!(state);
+            assert_eq!(unnamed_left(&r, &rows, "refused"), None, "{state}");
+        }
+    }
 }
