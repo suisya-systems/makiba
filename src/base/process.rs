@@ -85,72 +85,108 @@ pub fn in_boundary(tree: &Path, git: &Path, closed: &Path) -> io::Result<Vec<(u3
     system::in_boundary(tree, git, closed)
 }
 
-/// When a process began, as the system tells it.
+/// A process as a list of the system's names it.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Began {
-    /// In seconds and microseconds.
-    At(u64, u64),
-    /// It runs, and the system does not show it to this user.
-    Hidden,
-    /// It has ended.
-    Ended,
+struct Listed {
+    pid: u32,
+    /// When it began, in seconds and microseconds: it tells a pid given again from the process that
+    /// had it.
+    began: (i64, i32),
+    /// Whether it began before the list was asked for and had not begun to end when it was read.
+    runs: bool,
 }
 
-/// The most lists `settled` asks for.
+/// The bytes of one process in the list of `kern.proc.all`: a `kinfo_proc` of a 64-bit macOS, which
+/// libc does not declare.
+#[cfg(any(target_os = "macos", test))]
+const ROW: usize = 648;
+
+/// The processes in `bytes`, a list of `kern.proc.all` asked for at `asked_at` (since 1970) by the
+/// process `own`, which it must name.
+#[cfg(any(target_os = "macos", test))]
+fn listed(bytes: &[u8], asked_at: std::time::Duration, own: u32) -> io::Result<Vec<Listed>> {
+    /// `P_WEXIT` of `p_flag`: the process is ending.
+    const ENDING: i32 = 0x2000;
+    /// `SZOMB` of `p_stat`: it has ended and was not waited for.
+    const ENDED: u8 = 5;
+    let (rows, rest) = bytes.as_chunks::<ROW>();
+    let int = |row: &[u8; ROW], at: usize| {
+        i32::from_ne_bytes([row[at], row[at + 1], row[at + 2], row[at + 3]])
+    };
+    let asked_at = (
+        i64::try_from(asked_at.as_secs()).map_err(io::Error::other)?,
+        i32::try_from(asked_at.subsec_micros()).map_err(io::Error::other)?,
+    );
+    let mut found = Vec::new();
+    for row in rows {
+        // `p_starttime` is at 0, `p_flag` at 32, `p_stat` at 36 and `p_pid` at 40.
+        let mut seconds = [0; 8];
+        seconds.copy_from_slice(&row[..8]);
+        let began = (i64::from_ne_bytes(seconds), int(row, 8));
+        let runs = began < asked_at && int(row, 32) & ENDING == 0 && row[36] != ENDED;
+        let pid = u32::try_from(int(row, 40)).map_err(io::Error::other)?;
+        found.push(Listed { pid, began, runs });
+    }
+    if !rest.is_empty() || !found.iter().any(|p| p.pid == own) {
+        return Err(io::Error::other("the list of processes cannot be read"));
+    }
+    // The kernel itself has the pid 0.
+    found.retain(|p| p.pid > 0);
+    Ok(found)
+}
+
+/// The most times `settled` asks.
 #[cfg(any(target_os = "macos", test))]
 const MOST_LISTS: usize = 20;
 
 /// The processes `ask` says yes to. A process that ends before it is asked may have started
-/// another, so `list` is asked for again until every process it names that was not asked before
-/// still runs once it is asked. `began` tells a pid given again from the process that had it; one
-/// that is `Hidden` is asked again at every list.
+/// another, so each process is asked once, and the processes of a new `list` in their turn, until
+/// every one that was asked last ran before and still runs after.
 #[cfg(any(target_os = "macos", test))]
 fn settled(
-    mut list: impl FnMut() -> io::Result<Vec<u32>>,
-    mut began: impl FnMut(u32) -> io::Result<Began>,
+    mut list: impl FnMut() -> io::Result<Vec<Listed>>,
     mut ask: impl FnMut(u32) -> io::Result<bool>,
 ) -> io::Result<Vec<u32>> {
     let mut asked = std::collections::BTreeSet::new();
     let mut found = std::collections::BTreeSet::new();
+    let mut now = list()?;
     for _ in 0..MOST_LISTS {
-        let mut missed = false;
-        for pid in list()? {
-            let at = began(pid)?;
-            let new = asked.insert((pid, at));
-            if !new && at != Began::Hidden {
-                continue;
+        now.retain(|p| asked.insert(*p));
+        for p in &now {
+            if ask(p.pid)? {
+                found.insert(p.pid);
             }
-            if ask(pid)? {
-                found.insert(pid);
-            }
-            missed |= new && (at == Began::Ended || began(pid)? != at);
         }
-        if !missed {
+        let next = list()?;
+        let after: std::collections::BTreeSet<&Listed> = next.iter().collect();
+        if now.iter().all(|p| p.runs && after.contains(p)) {
             return Ok(found.into_iter().collect());
         }
+        now = next;
     }
     Err(io::Error::other("the list of processes does not settle"))
 }
 
-/// The whole list `fill` gives: it writes process ids into the room it is given and answers how
-/// many. A list that leaves no room to spare may be cut, and is asked for again with twice the room.
+/// The whole list `fill` gives: it writes bytes into the room it is given and answers how many. A
+/// list that has no room, or leaves none to spare, is asked for again with twice the room.
 #[cfg(any(target_os = "macos", test))]
 fn whole_list(
     mut room: usize,
-    mut fill: impl FnMut(&mut [libc::pid_t]) -> io::Result<usize>,
-) -> io::Result<Vec<u32>> {
-    /// More than any system runs.
-    const MOST: usize = 1 << 22;
+    mut fill: impl FnMut(&mut [u8]) -> io::Result<usize>,
+) -> io::Result<Vec<u8>> {
+    /// More than any system's list takes.
+    const MOST: usize = 1 << 28;
     while room <= MOST {
-        let mut buf: Vec<libc::pid_t> = vec![0; room];
-        let n = fill(&mut buf)?;
-        if n == 0 {
-            return Err(io::Error::other("the list of processes is empty"));
-        }
-        if n < room {
-            let pids = buf[..n].iter().filter_map(|p| u32::try_from(*p).ok());
-            return Ok(pids.filter(|p| *p > 0).collect());
+        let mut buf = vec![0; room];
+        match fill(&mut buf) {
+            Ok(n) if n < room => {
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            Ok(_) => {}
+            Err(e) if e.raw_os_error() == Some(libc::ENOMEM) => {}
+            Err(e) => return Err(e),
         }
         room *= 2;
     }
@@ -312,7 +348,7 @@ mod system {
 
 #[cfg(target_os = "macos")]
 mod system {
-    use super::{Began, settled, told_name, whole_list};
+    use super::{Listed, ROW, listed, settled, told_name, whole_list};
     use super::{Path, PathBuf, ToldBy, UnixStream, Variables, cmdline_in, environment_in, io};
     use std::ffi::{CStr, CString, OsString, c_char, c_int};
     use std::os::fd::AsRawFd;
@@ -468,7 +504,7 @@ mod system {
             yes(answer).map(|refused| !refused)
         };
         let mut any_sandboxed = false;
-        let found = settled(every_pid, began, |pid| {
+        let found = settled(every_process, |pid| {
             let pid = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
             // SAFETY: with no operation and no filter the call reads no further argument.
             let sandboxed = yes(unsafe { check(pid, std::ptr::null(), 0) })?;
@@ -488,41 +524,15 @@ mod system {
             .collect())
     }
 
-    fn every_pid() -> io::Result<Vec<u32>> {
-        whole_list(4096, |buf| {
-            let bytes = c_int::try_from(std::mem::size_of_val(buf)).map_err(io::Error::other)?;
-            // SAFETY: the buffer is `buf`, of the byte length given.
-            let n = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast(), bytes) };
-            // The call answers the number of ids it wrote.
-            usize::try_from(n).map_err(|_| io::Error::last_os_error())
-        })
-    }
-
-    /// When the process `pid` began.
-    fn began(pid: u32) -> io::Result<Began> {
-        // SAFETY: an all-zero proc_bsdinfo is a valid value (integers and byte arrays).
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as c_int;
-        // SAFETY: the buffer is `info`, of the length given.
-        let n = unsafe {
-            libc::proc_pidinfo(
-                c_int::try_from(pid).map_err(io::Error::other)?,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                (&mut info as *mut libc::proc_bsdinfo).cast(),
-                size,
-            )
-        };
-        if n == size {
-            return Ok(Began::At(info.pbi_start_tvsec, info.pbi_start_tvusec));
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::EPERM) => Ok(Began::Hidden),
-            // A process that ended and was not waited for is listed too.
-            Some(libc::ESRCH) => Ok(Began::Ended),
-            _ => Err(error),
-        }
+    /// Every process, by the sysctl `kern.proc.all`, which `ps` reads too.
+    fn every_process() -> io::Result<Vec<Listed>> {
+        let mut asked_at = std::time::Duration::ZERO;
+        let bytes = whole_list(2048 * ROW, |buf| {
+            asked_at = std::time::UNIX_EPOCH.elapsed().map_err(io::Error::other)?;
+            let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL];
+            sysctl(&mut name, buf)
+        })?;
+        listed(&bytes, asked_at, std::process::id())
     }
 
     /// The `KERN_PROCARGS2` buffer of `pid`.
@@ -610,70 +620,76 @@ mod system {
 mod tests {
     use super::*;
 
-    /// A process that ended before it was asked has the list asked for again, once: here 3, whose
-    /// place 4 took. Each process is asked once.
-    #[test]
-    fn the_lists_settle() {
-        let mut lists = vec![vec![1, 2, 3, 4], vec![1, 2, 3]];
-        let mut asked = Vec::new();
-        let found = settled(
-            || Ok(lists.pop().unwrap()),
-            |pid| match pid {
-                3 => Ok(Began::Ended),
-                _ => Ok(Began::At(u64::from(pid), 0)),
-            },
-            |pid| {
-                asked.push(pid);
-                Ok(pid == 1 || pid == 4)
-            },
-        );
-        assert_eq!(found.unwrap(), [1, 4]);
-        assert_eq!(asked, [1, 2, 3, 4]);
-        assert!(lists.is_empty());
+    /// The process `pid` that began at the second `began` and runs.
+    fn runs(pid: u32, began: i64) -> Listed {
+        let began = (began, 0);
+        let runs = true;
+        Listed { pid, began, runs }
     }
 
-    /// One list is enough where every process still runs once it is asked, whatever starts since.
+    /// `runs`, but ending, ended or begun since the list was asked for.
+    fn unsure(pid: u32, began: i64) -> Listed {
+        let mut process = runs(pid, began);
+        process.runs = false;
+        process
+    }
+
+    /// `settled` over `lists`, in their order, each of which it must ask for: the processes found,
+    /// of which `yes` says which pids at which question, and the pids asked.
+    fn over(lists: &[&[Listed]], yes: impl Fn(u32, usize) -> bool) -> (Vec<u32>, Vec<u32>) {
+        let mut lists = lists.iter();
+        let mut asked = Vec::new();
+        let found = settled(
+            || Ok(lists.next().expect("one list too many").to_vec()),
+            |pid| {
+                asked.push(pid);
+                Ok(yes(pid, asked.len()))
+            },
+        );
+        assert!(lists.next().is_none(), "one list too few");
+        (found.unwrap(), asked)
+    }
+
+    /// A process that is gone once it was asked has those of the new list asked: here 3, which
+    /// started 4. Each process is asked once.
+    #[test]
+    fn the_lists_settle() {
+        let first = [runs(1, 1), runs(2, 1), runs(3, 1)];
+        let then = [runs(1, 1), runs(2, 1), runs(4, 2)];
+        let (found, asked) = over(&[&first, &then, &then], |pid, _| pid == 1 || pid == 4);
+        assert_eq!(found, [1, 4]);
+        assert_eq!(asked, [1, 2, 3, 4]);
+    }
+
+    /// No other is asked where every process still runs once it was asked, whatever starts since.
     #[test]
     fn a_list_whose_processes_all_run_is_enough() {
-        let mut lists = vec![vec![1, 2, 3], vec![1, 2]];
-        let found = settled(
-            || Ok(lists.pop().unwrap()),
-            |pid| Ok(Began::At(u64::from(pid), 0)),
-            |pid| Ok(pid == 2),
-        );
-        assert_eq!(found.unwrap(), [2]);
-        assert_eq!(lists.len(), 1);
+        let first = [runs(1, 1), runs(2, 1)];
+        let then = [runs(1, 1), runs(2, 1), runs(3, 2)];
+        let (found, asked) = over(&[&first, &then], |pid, _| pid == 2);
+        assert_eq!(found, [2]);
+        assert_eq!(asked, [1, 2]);
     }
 
     /// A pid given again is another process: it is asked too.
     #[test]
     fn a_pid_given_again_is_asked_again() {
-        let mut starts = vec![9, 9, 9, 8];
-        let mut answers = vec![true, false];
-        let found = settled(
-            || Ok(vec![7]),
-            |_| Ok(Began::At(starts.pop().unwrap(), 0)),
-            |_| Ok(answers.pop().unwrap()),
-        );
-        assert_eq!(found.unwrap(), [7]);
-        assert!(starts.is_empty() && answers.is_empty());
+        let (first, then) = ([runs(7, 1)], [runs(7, 2)]);
+        let (found, asked) = over(&[&first, &then, &then], |_, nth| nth == 2);
+        assert_eq!(found, [7]);
+        assert_eq!(asked, [7, 7]);
     }
 
-    /// One whose start is not shown is asked at every list.
+    /// One that was ending, or that began since the list was asked for and so may have a pid given
+    /// again, has those of the new list asked: here 8. One already seen as ended asks for no more.
     #[test]
-    fn a_process_with_no_start_shown_is_asked_at_every_list() {
-        let mut lists = vec![vec![7], vec![7, 8]];
-        let mut answers = vec![true, false, false];
-        let found = settled(
-            || Ok(lists.pop().unwrap()),
-            |pid| match pid {
-                7 => Ok(Began::Hidden),
-                _ => Ok(Began::Ended),
-            },
-            |_| Ok(answers.pop().unwrap()),
-        );
-        assert_eq!(found.unwrap(), [7]);
-        assert!(lists.is_empty() && answers.is_empty());
+    fn a_process_that_may_not_have_run_has_the_list_asked_for_again() {
+        let first = [unsure(7, 1)];
+        for then in [[unsure(7, 1), runs(8, 1)], [runs(7, 1), runs(8, 1)]] {
+            let (found, asked) = over(&[&first, &then, &then], |pid, _| pid == 8);
+            assert_eq!(found, [8]);
+            assert_eq!(asked.last(), Some(&8));
+        }
     }
 
     /// What cannot be told is an error, never an empty list.
@@ -683,36 +699,73 @@ mod tests {
         let endless = settled(
             || {
                 next += 1;
-                Ok(vec![next])
+                Ok(vec![runs(next, 1)])
             },
-            |_| Ok(Began::Ended),
             |_| Ok(false),
         );
         assert!(endless.is_err());
         let failed = || io::Error::other("no");
-        let runs = |_| Ok(Began::At(1, 0));
-        assert!(settled(|| Err(failed()), runs, |_| Ok(false)).is_err());
-        assert!(settled(|| Ok(vec![1]), runs, |_| Err(failed())).is_err());
-        assert!(settled(|| Ok(vec![1]), |_| Err(failed()), |_| Ok(false)).is_err());
-        assert!(whole_list(4, |_| Ok(0)).is_err());
+        assert!(settled(|| Err(failed()), |_| Ok(false)).is_err());
+        assert!(settled(|| Ok(vec![runs(1, 1)]), |_| Err(failed())).is_err());
         assert!(whole_list(4, |_| Err(failed())).is_err());
-        assert!(whole_list(1 << 20, |buf| Ok(buf.len())).is_err());
+        assert!(whole_list(1 << 27, |buf| Ok(buf.len())).is_err());
     }
 
-    /// A list that fills its room is asked for again.
+    /// A list that has no room, or fills it, is asked for again.
     #[test]
     fn a_full_list_is_asked_for_again() {
         let mut rooms = Vec::new();
-        let pids = whole_list(2, |buf| {
+        let bytes = whole_list(2, |buf| {
             rooms.push(buf.len());
-            let n = buf.len().min(5);
-            for (i, p) in buf[..n].iter_mut().enumerate() {
-                *p = i as libc::pid_t;
+            match buf.len() {
+                2 => Err(io::Error::from_raw_os_error(libc::ENOMEM)),
+                n => {
+                    let n = n.min(5);
+                    buf[..n].fill(1);
+                    Ok(n)
+                }
             }
-            Ok(n)
         });
-        assert_eq!(pids.unwrap(), [1, 2, 3, 4]);
+        assert_eq!(bytes.unwrap(), [1; 5]);
         assert_eq!(rooms, [2, 4, 8]);
+    }
+
+    /// A row of the system's list says which process it is and whether it ran all the while.
+    #[test]
+    fn a_row_tells_a_process() {
+        let row = |pid: i32, began: (i64, i32), flag: i32, stat: u8| {
+            let mut row = vec![0; ROW];
+            row[..8].copy_from_slice(&began.0.to_ne_bytes());
+            row[8..12].copy_from_slice(&began.1.to_ne_bytes());
+            row[32..36].copy_from_slice(&flag.to_ne_bytes());
+            row[36] = stat;
+            row[40..44].copy_from_slice(&pid.to_ne_bytes());
+            row
+        };
+        let at = std::time::Duration::from_micros(9_000_005);
+        let rows = [
+            row(0, (1, 0), 0, 2),
+            row(1, (9, 4), 0x4004, 2),
+            row(2, (9, 5), 0, 2),
+            row(3, (1, 0), 0x2000, 2),
+            row(4, (1, 0), 0, 5),
+        ];
+        let told: Vec<_> = listed(&rows.concat(), at, 1)
+            .unwrap()
+            .iter()
+            .map(|p| (p.pid, p.began, p.runs))
+            .collect();
+        let expected = [
+            (1, (9, 4), true),
+            (2, (9, 5), false),
+            (3, (1, 0), false),
+            (4, (1, 0), false),
+        ];
+        assert_eq!(told, expected);
+        // A list that does not name the asking process, or is cut, is none.
+        assert!(listed(&rows.concat(), at, 5).is_err());
+        assert!(listed(&rows.concat()[..ROW * 2 + 1], at, 1).is_err());
+        assert!(listed(&[], at, 1).is_err());
     }
 
     /// A process that shows no name is still told.

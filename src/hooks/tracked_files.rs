@@ -1438,7 +1438,8 @@ impl State {
             unclear: strings(&v["unclear"]).unwrap_or_default(),
             unclear_others: BTreeSet::new(),
             index_names: BTreeSet::new(),
-            beside: strings(&v["beside"]).map(|names| names.into_iter().collect()),
+            // Anything but a list of names is not known.
+            beside: serde_json::from_value(v["beside"].clone()).ok(),
         }))
     }
 
@@ -4782,6 +4783,21 @@ mod tests {
             let loaded = State::load(&p.dir).unwrap().unwrap();
             assert_eq!(loaded.beside, answer);
             before = Some(loaded);
+        }
+        // What is no list of names is not known, never an empty list.
+        let at = p.dir.join(STATE);
+        let mut saved = read_object(&at).unwrap();
+        for malformed in [
+            json!([null]),
+            json!(["sh", 1]),
+            json!({}),
+            json!(""),
+            json!(false),
+        ] {
+            saved["beside"] = malformed.clone();
+            std::fs::write(&at, saved.to_string()).unwrap();
+            let loaded = State::load(&p.dir).unwrap().unwrap();
+            assert_eq!(loaded.beside, None, "{malformed}");
         }
     }
 
