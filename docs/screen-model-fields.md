@@ -48,7 +48,7 @@ Every sum (day, range, clause, overhead) still counts every task.
 The older entries are read page by page with `makiba screen page` (below), with `makiba status
 --json`, which has the recorded usage whole, or with `--usage-from` and `--usage-to`, of a period.
 
-Still not bounded (a later change): the items of a range and what is made from them (`row.bar`,
+Still not bounded here, but in interface 4 (below): the items of a range and what is made from them (`row.bar`,
 `groups[].issues`, `report`), `projects[].unseen.rows`, the rows of `usage.clauses`, and the lists
 of model names in a sum. What is open or listed now (questions, running tasks and the like) is
 given whole.
@@ -60,6 +60,8 @@ no answer grows with the record:
 
     makiba screen page --list <list> [--task <id>] [--range <id>] [--project <slug>]
                        [--clause <n>|none] [--group <key>] [--limit <1..200>] [--from <cursor>]
+                       [--lang <code>] [--sample]
+    makiba screen page --list open --of <name> [--limit <1..200>] [--from <cursor>]
                        [--lang <code>] [--sample]
 
 It prints one JSON object. It works with makibad down and writes nothing; `--sample` pages the
@@ -84,6 +86,7 @@ arguments, for the page after. A call that needs a flag or takes none is refused
 | 8 | `report` | `--range`, `--from` | waiting, not landed, landed | `{part, issue, pr, text, note}`: `part` is `waiting`, `unlanded` or `landed`; `note` is what is asked or why it did not land, else null | `{at, trigger, reason, language, waiting_total, unlanded_total, landed_total}` |
 | 9 | `unseen` | `--project` | the oldest first | `projects[].unseen.rows[]` without `paths`, with `files_total` | `{count, words, about, mark}`: the line of `mark` marks the landings up to the last one of this page, no later one |
 | 10 | `history` | `--task` | the newest first | an entry of `makiba screen history` | null |
+| 11 | `open` | `--of` | that of the list it names | an entry of that list of interface 4, whole; `pages.lists` names it in interface 4 alone, and "Page `open`" below says how it differs | null |
 
 **The size.** What is printed is at most 256,000 bytes, so a page may hold fewer entries than
 `--limit`. In a page a sum names at most 5 models, of at most 60 characters (`models_total` beside
@@ -94,7 +97,10 @@ not fit is the same. No `mark` of `unseen` reaches a landing that was too large 
 that one on it is null.
 
 **A list that moves.** Where a new record only puts an entry nearer the first page, no entry is
-given twice. The lists of approved work (`items`, `not_now`, `report`) can change their order or be
+given twice. One can be missed: a task not yet given that gets a new call while `tasks` is read page
+by page moves ahead of the cursor, and is missing until the list is read again from its start. One
+already given stays given once, and one that is still behind the cursor after its call is given in
+its place. The lists of approved work (`items`, `not_now`, `report`) can change their order or be
 written anew: the model gives each entry of `ranges` the cursors of their first pages, in
 `page_from`, and a cursor of a list that changed since is refused with exit 7. `not_now` and
 `report` count as changed whenever the proposal was read again or the report written again, also with
@@ -115,6 +121,75 @@ A failure prints nothing on standard output and its reason on standard error:
 | 2 | the call is out of form, or this makiba has no `page` |
 | 3 | there is no such task, approved work, project or clause in this read |
 | 7 | the list changed since the cursor: read the model again, then the first page |
+
+## Interface 4: a first answer with a bound
+
+    makiba screen model --interface 4 [--lang <code>] [--sample]
+
+It prints `{"interface": 4, "model": {...}}`, at most 2,000,000 bytes with its line end (Issue
+2836, `src/screen_first.rs`). Without the option the answer is interface 3, as this page describes
+it. Any other number is refused with exit 2, and so is the option on another part. The model is
+that of interface 3 but for what this section says.
+
+**What a page gives instead.** No part of the answer grows with the closed tasks, the past days or
+the landings:
+
+| | Place | In interface 4 |
+|---|---|---|
+| 1 | `usage` | `{words, period, overhead, tasks_total, running}`: `period` is null; `running` has the runs not closed that have a recorded call, each a sum as `usage.tasks[]` without `roles`, `rounds` and `since_last_round`. No `tasks`, `days` or `clauses`: pages `tasks`, `rounds`, `days`, `clauses`, `prs` |
+| 2 | `ranges[]` | no `items`, and no `issues` in `groups.folded[]`, whose `count` stays: page `items`; `row.bar` is null above 16 items |
+| 3 | `ranges[].report` | what page `report` gives as `about`, or null; `report_unread` is true where it could not be read, absent elsewhere |
+| 4 | `ranges[].proposal` | `not_now_total` in place of `not_now`: page `not_now` |
+| 5 | `projects[].unseen` | `{count, words, about}`, or null: page `unseen` gives the landings and their mark; `unseen_unread` is true where they could not be read, absent elsewhere |
+| 6 | `band.shown`, `failures.shown` | how many of the first `rows` are drawn before the fold |
+| 7 | `failures.words.more_stuck` | names at most five projects, then how many more |
+| 8 | `top.needs_you_in`, `top.failed_in`, `views.pull_requests.mark_names`, `pages.unread` | at most 50, with `<name>_total` beside it; `failed_in` has the projects with the most failures. A name of more than 200 bytes is counted and not given |
+| 9 | every sum | names at most five models, of at most 60 characters, with `models_total` |
+| 10 | `pages.lists` | has `open` too |
+
+**The lists of what is open** are given from their first entry as far as there is room. Beside the
+list `<name>` stand `<name>_total`, `<name>_left_out` and `<name>_next`: how many it has, how many of
+them are not given, and the cursor of the page of `open` that goes on after the last one given,
+null when nothing is left out. All entries of all lists together have 1,900,000 bytes. The lists are
+filled in this order, and each stops at its first entry that does not fit:
+
+`answers.entries`, `merges`, `hand_merges`, `setups`, `band.rows`, `failures.rows`, `ranges`,
+`one_off`, `usage.running`, `pull_requests`, `projects`, `settings.main`, `settings.rest`,
+`ready.needs_person`, `ready.rows`, `ready.held`, `ready.not_ready`, `ready.unranked`.
+
+`settings.main` is the `main` rows of all of `settings.groups` one after the other, and
+`settings.rest` the `rest` rows; their totals stand in `settings`, and a group is there once one of
+its rows is. The `project` of a group is null where the name has more than 200 bytes, with its first
+200 characters in `project_title`. `hand_merges`, `setups` and `settings` are absent where interface
+3 has none.
+
+**An entry that is too large** is one that takes more than those 1,900,000 bytes alone. A setting
+is counted with a group of its own, and a project with its number of landings at 20 digits, so that
+no older record makes an entry too large or pushes one out. In its place stands
+
+    {"too_large": true, "kind": "question", "title": "...", "id": "...", "words": "..."}
+
+in the answer and on the page alike, under 4,000 bytes and with no control, line or version.
+`title` has at most 200 characters; `id` is the same in every read and language while the entry is
+the same one; `words` names the command that prints it whole. `kind` is `question`, `step`,
+`merge`, `hand_merge`, `setup`, `failure`, `proposal`, `range`, `task`, `pull_request`, `project`,
+`setting` or `issue`.
+
+**Page `open`** (`makiba screen page --list open --of <name>`, `<name>` one of the lists above)
+gives the entries of one list whole, with their controls, or `too_large` by the same rule. It
+prints at most 2,000,000 bytes, gives what fits when `--limit` is absent, and cuts no text. The row
+of a setting carries its `project`, as a group does. An entry that came, went or moved since the
+cursor is a changed list: exit 7. A change inside an entry is none.
+
+**One entry whole**, for the person's shell; a screen never calls it, as it has no bound:
+
+    makiba screen entry --of <name> --id <id> [--lang <code>] [--sample]
+
+It prints `{"interface": 4, "of", "entry", "commands"}` as indented JSON. `commands` are the lines
+that act on what was printed, those the entry's own controls give; it is empty where the model
+offers no act. A setting's line has `<value>` where the value is to be typed. Every `makiba answer`
+line in `entry.lines` and in `commands` carries `--shown` with the version printed, so it answers no
+text that was not read. Where there is no such entry it exits 3.
 
 ## Answering the version that was shown
 

@@ -559,6 +559,8 @@ answer.explain.explained	More explanation: {text}
 outcome.dismiss	Dismiss
 phase.early	Phase: early
 phase.stable	Phase: stable
+# Issue 2836: an entry too large for the screen; {x} is the command that prints it whole.
+too_large.words	Too long to show here. To read all of it, and the commands that act on it, run in your shell: {x}
 unseen.count	{n} to look at later
 unseen.mark	Mark seen
 unseen.about	Changes that landed without you looking at them, in this project's early phase.
