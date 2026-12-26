@@ -107,6 +107,9 @@ hand.no_test	It declares no acceptance test, so makiba cannot land it.
 hand.tests_edited	It edits existing tests, so makiba cannot land it.
 hand.protected_path	It changes a protected path, so makiba cannot land it.
 hand.approved_changed	It no longer matches what you approved, so makiba cannot land it.
+hand.pass.no_test	It declares no acceptance test, so makiba does not land it unless you say so.
+hand.pass.protected_path	It changes a protected path, so makiba does not land it unless you say so.
+hand.pass.approved_changed	It no longer matches what you approved, so makiba does not land it unless you say so.
 conv.secretary	Secretary
 conv.with_secretary	{n} questions with the secretary
 conv.open	Open the conversation
@@ -359,6 +362,11 @@ own.gate_pass.if_yes	Answering alone lets nothing through: use the command makib
 own.gate_pass.if_no	The secretary sends it back to be fixed, and it is checked again.
 own.gate_pass.recommend	No.
 own.gate_pass.why	A refusal stands until its cause is gone.
+own.gate_pass_asks.question	The check before merging refused {pr} (the reason is shown below). Should it go in as it is?
+own.gate_pass_asks.if_yes	Answering alone lets nothing through: use the command makiba pass {id} yourself. The secretary then asks for the merge again, and makiba asks you to approve it, listing any warnings from the check (it does not ask if an approval you already gave covers this). Nothing is merged without your approval.
+own.gate_pass_asks.if_no	The secretary sends it back to be fixed, and it is checked again.
+own.gate_pass_asks.recommend	No.
+own.gate_pass_asks.why	A refusal stands until its cause is gone.
 own.language.question	{pr} changes the check on which languages may be used. Do you allow exactly the change shown below?
 own.language.if_yes	This change may go in. Only your own answer counts, not one the secretary passes on.
 own.language.if_no	The secretary has the change to that check taken out.
@@ -514,6 +522,9 @@ own.merge_sign_limits.if_no_screen	Nothing is merged, and the secretary is told 
 own.hand.question	Please merge {pr} yourself on GitHub.
 own.hand.if_yes	Once merged, work goes on by itself.
 own.hand.if_no	If you do not want this change in, tell the secretary.
+own.hand_pass_asks.question	Please merge {pr} yourself on GitHub.
+own.hand_pass_asks.if_yes	Once merged, work goes on by itself. Instead of merging it yourself, you can use the command makiba pass {id}: the secretary then asks for the merge again, and makiba asks you to approve it, listing any warnings from the check (it does not ask if an approval you already gave covers this). That way too, nothing is merged without your approval.
+own.hand_pass_asks.if_no	If you do not want this change in, tell the secretary.
 # Issue 1583: the update of makiba.
 update.button	Update to the latest release
 update.confirm	makiba shuts down and starts again. Work in progress pauses, then resumes.

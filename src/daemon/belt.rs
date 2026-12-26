@@ -827,18 +827,35 @@ pub(super) fn stop(w: &StateWriter, s: &Stop) -> Result<(i64, bool)> {
     // The newest entry of this subject stands, whatever its status, except one `makibad` itself
     // withdrew because the pull request had moved to another head (`head_recorded`): a pull
     // request that comes back to that head is stopped again, by a new entry.
-    let known: Option<(i64, bool)> = w
+    let known: Option<(i64, bool, bool)> = w
         .conn()
         .query_row(
             "SELECT id, status = 'withdrawn'
-                        AND coalesce(json_extract(context_json, '$.withdrawn_by') = 'makibad', 0)
+                        AND coalesce(json_extract(context_json, '$.withdrawn_by') = 'makibad', 0),
+                    status = 'escalated' AND kind = 'question'
              FROM pending WHERE json_extract(context_json, '$.range_id') = ?1
                AND json_extract(context_json, '$.key') = ?2 ORDER BY id DESC LIMIT 1",
             params![s.range, s.key],
             |r| r.try_into(),
         )
         .optional()?;
-    if let Some((id, false)) = known {
+    if let Some((id, false, open)) = known {
+        // Issue 2865: a refusal with no case has the same key whatever its reason, so a question
+        // the person has not answered takes this reading in place; its other marks stay.
+        if open && s.key.starts_with("gate:") {
+            let mut now = json!({
+                "background": s.background, "if_yes": s.if_yes, "if_no": s.if_no,
+                "recommend": s.recommend, "why": s.why, "recommend_answer": s.recommend_answer,
+            });
+            if let (Value::Object(c), Value::Object(m)) = (&mut now, &s.more) {
+                c.extend(m.clone());
+            }
+            w.conn().execute(
+                "UPDATE pending SET question = ?1, context_json = json_patch(context_json, ?2)
+                 WHERE id = ?3",
+                params![s.question, now.to_string(), id],
+            )?;
+        }
         return Ok((id, false));
     }
     let to: Option<String> = w.conn().query_row(
@@ -905,12 +922,13 @@ pub(super) struct HandMerge<'a> {
 }
 
 impl HandMerge<'_> {
-    /// The line every view of the entry shows.
-    fn question(&self) -> String {
+    /// The line every view of the entry shows; `more` is what the entry's context holds besides.
+    fn question(&self, more: &Value) -> String {
         let mut why = if self.cause == "told" {
             sentence(self.reason)
         } else {
-            crate::screen::Words::new("en").get(&format!("hand.{}", self.cause))
+            let asks = more["approval_follows"] == json!(true);
+            crate::screen::hand_cause(&crate::screen::Words::new("en"), self.cause, asks)
         };
         if let Some(d) = self.detail {
             why = format!("{why} What changed: {d}.");
@@ -935,7 +953,7 @@ pub(super) fn hand_merge(w: &StateWriter, h: &HandMerge, more: Value) -> Result<
         "reason": h.reason, "gate_event": h.gate_event,
         // Only the case this reading names: `more` gives it, else a rewritten entry loses its own,
         // so that no `makiba pass` passes a case the text no longer shows.
-        "key": null, "pass": null,
+        "key": null, "pass": null, "approval_follows": null,
         // As this reading says: a rewritten entry loses what it waited for before.
         "after_prs": Some(h.after_prs).filter(|p| !p.is_empty()),
     });
@@ -965,7 +983,7 @@ pub(super) fn hand_merge(w: &StateWriter, h: &HandMerge, more: Value) -> Result<
                 w.conn().execute(
                     "UPDATE pending SET question = ?1, context_json = json_patch(context_json, ?2)
                      WHERE id = ?3",
-                    params![h.question(), context.to_string(), id],
+                    params![h.question(&more), context.to_string(), id],
                 )?;
                 true
             }
@@ -983,7 +1001,7 @@ pub(super) fn hand_merge(w: &StateWriter, h: &HandMerge, more: Value) -> Result<
         "INSERT INTO pending (run_id, kind, question, context_json, status)
          VALUES ((SELECT id FROM runs WHERE task_id = ?1), 'merge', ?2, json_patch('{}', ?3),
                  'escalated')",
-        params![h.task, h.question(), context.to_string()],
+        params![h.task, h.question(&more), context.to_string()],
     )?;
     let id = w.conn().last_insert_rowid();
     replaces_asked(w, h.task, ["gate", "tests"], id)?;
@@ -1044,7 +1062,7 @@ pub(super) fn hand_alone(w: &StateWriter, h: &HandMerge, ordered: &[String]) -> 
     if new {
         let mut body = format!(
             "A hand-merge request, pending entry {id}: {} Put it to the person with its link; the merge closes it.",
-            h.question()
+            h.question(&Value::Null)
         );
         // One the person also ordered is said once, as the order: a close does not satisfy it.
         for pr in h.after_prs {
@@ -1075,7 +1093,7 @@ fn hand_stop(w: &StateWriter, s: &Stop, h: &HandMerge) -> Result<i64> {
         h,
         // `by` `makibad` marks a stop of the belt, as this is; one outside a range is none.
         json!({"by": "makibad", "range_id": s.range, "to": to, "stop_line": s.line, "key": s.key,
-               "pass": s.more["pass"]}),
+               "pass": s.more["pass"], "approval_follows": s.more["approval_follows"]}),
     )?;
     if new {
         event(
@@ -1084,7 +1102,7 @@ fn hand_stop(w: &StateWriter, s: &Stop, h: &HandMerge) -> Result<i64> {
             "makibad",
             s.task,
             json!({"range_id": s.range, "task_id": s.task, "line": s.line,
-                   "reason": h.question(), "pending_id": id}),
+                   "reason": h.question(&s.more), "pending_id": id}),
         )?;
         super::door::notice(
             w,
@@ -1094,7 +1112,7 @@ fn hand_stop(w: &StateWriter, s: &Stop, h: &HandMerge) -> Result<i64> {
                 "A stop on the belt (range {}, line {}), a hand-merge request, pending entry {id}: {} Put it to the person with its link; the merge closes it.",
                 s.range,
                 s.line,
-                h.question()
+                h.question(&s.more)
             ),
         )?;
     }
@@ -1307,16 +1325,25 @@ pub(super) fn gate_stop(w: &StateWriter, s: &GateStop) -> Result<Option<i64>> {
     gate_stop_asking(w, s, None, None, None)
 }
 
+/// A refusal the person may pass (`door::judge` decides).
+#[derive(Clone, Copy)]
+pub(super) struct Passable<'a> {
+    pub(super) verdict: &'a str,
+    /// Issue 2865: the merge request after the pass waits for the person's approval, unless one
+    /// they gave before covers it.
+    pub(super) approval_follows: bool,
+}
+
 /// Issue 948 (docs/design/stop-pass.md sections 3 and 4): `gate_stop` for the gate's own answer.
-/// With `verdict` (a refusal the person may pass: `door::judge` decides), a refusal of line `gate`
-/// under the key `gate:` carries the case the person's `makiba pass` lets past once (`pass`), and
-/// its key holds the case's sum; without, it is the stop of before, which no pass lets past.
+/// With `case` (a refusal the person may pass), a refusal of line `gate` under the key `gate:`
+/// carries the case the person's `makiba pass` lets past once (`pass`), and its key holds the
+/// case's sum; without, it is the stop of before, which no pass lets past.
 pub(super) fn refused_stop(
     w: &StateWriter,
     s: &GateStop,
-    verdict: Option<&str>,
+    case: Option<Passable>,
 ) -> Result<Option<i64>> {
-    gate_stop_asking(w, s, None, None, verdict)
+    gate_stop_asking(w, s, None, None, case)
 }
 
 /// Issue 1447: `refused_stop` of a refusal only the person's own merge passes: the hand-merge
@@ -1324,10 +1351,10 @@ pub(super) fn refused_stop(
 pub(super) fn hand_refused(
     w: &StateWriter,
     s: &GateStop,
-    verdict: Option<&str>,
+    case: Option<Passable>,
     hand: &HandMerge,
 ) -> Result<Option<i64>> {
-    gate_stop_with(w, s, None, None, verdict, Some(hand))
+    gate_stop_with(w, s, None, None, case, Some(hand))
 }
 
 /// The newest person's `stop_passed` of the gate with `case_sum` that a `stop_pass_used` claimed,
@@ -1370,9 +1397,9 @@ fn gate_stop_asking(
     s: &GateStop,
     language: Option<&str>,
     carried: Option<i64>,
-    verdict: Option<&str>,
+    case: Option<Passable>,
 ) -> Result<Option<i64>> {
-    gate_stop_with(w, s, language, carried, verdict, None)
+    gate_stop_with(w, s, language, carried, case, None)
 }
 
 fn gate_stop_with(
@@ -1380,7 +1407,7 @@ fn gate_stop_with(
     s: &GateStop,
     language: Option<&str>,
     carried: Option<i64>,
-    verdict: Option<&str>,
+    case: Option<Passable>,
     hand: Option<&HandMerge>,
 ) -> Result<Option<i64>> {
     let Some(range) = range_of(w, s.task)? else {
@@ -1497,7 +1524,10 @@ fn gate_stop_with(
             more,
         }
     } else if s.refused
-        && let Some(verdict) = verdict
+        && let Some(Passable {
+            verdict,
+            approval_follows,
+        }) = case
     {
         // Issue 948: the case the person's `makiba pass` lets past once. Its sum is in the key, so
         // another reason at this head is another entry; after a pass of this case was claimed,
@@ -1511,6 +1541,13 @@ fn gate_stop_with(
         let mut more = more;
         more["pass"] = pass;
         more["verdict"] = json!(verdict);
+        // Issue 2865: what the pass leads to.
+        let if_yes = if approval_follows {
+            more["approval_follows"] = json!(true);
+            "Pass it once with your own makiba pass <id> in your shell; the secretary then asks merge again at this head, and makiba asks you to approve that merge in an entry that lists any warnings of the gate, unless an approval you gave before covers it. An answer yes, relayed or your own, passes nothing."
+        } else {
+            "Pass it once with your own makiba pass <id> in your shell; the secretary then asks merge again at this head and the gate lets that one merge through. An answer yes, relayed or your own, passes nothing."
+        };
         Stop {
             range,
             task: Some(s.task),
@@ -1526,7 +1563,7 @@ fn gate_stop_with(
                 "makibad's merge gate refused the pull request of task {}: {}",
                 s.task, s.reason
             ),
-            if_yes: "Pass it once with your own makiba pass <id> in your shell; the secretary then asks merge again at this head and the gate lets that one merge through. An answer yes, relayed or your own, passes nothing.".into(),
+            if_yes: if_yes.into(),
             if_no: "The secretary sends the worker back to fix what the gate named; the new head is judged again.".into(),
             recommend: "No: fix what the gate named.",
             why: "A refusal stands until its reason is gone.",
@@ -1627,13 +1664,11 @@ fn gate_stop_with(
     } else {
         made.key.clone()
     };
-    // Issue 948: a `gate` stop that carries a case is the one refusal of its head; one still
-    // escalated for the same pull request and head under another `gate:` key asks about a reason
-    // the gate no longer gives, and is withdrawn. Issue 1447: a hand-merge request stands in the
-    // place of every question of its head (its own entry is none: its `pr` is a number).
-    if hand.is_some()
-        || (made.line == "gate" && made.key.starts_with("gate:") && made.key.contains('#'))
-    {
+    // Issue 948: a `gate` stop is the one refusal of its head (Issue 2865: with a case or without);
+    // one still escalated for the same pull request and head under another `gate:` key asks about
+    // a reason the gate no longer gives, and is withdrawn. Issue 1447: a hand-merge request stands
+    // in the place of every question of its head (its own entry is none: its `pr` is a number).
+    if hand.is_some() || (made.line == "gate" && made.key.starts_with("gate:")) {
         let keep = if hand.is_some() { "" } else { &made.key };
         w.conn().execute(
             "UPDATE pending SET status = 'withdrawn',
@@ -1680,7 +1715,7 @@ fn gate_stop_with(
         // of a head that was not its pull request's recorded head then (as `recorded_head` reads
         // it at that event) made no stop, and does not count either. Nor does one that waits for
         // a diff round, whether its worker was sent back or is only held (Issue 2511), or for the
-        // head's unfinished runs (Issue 2657).
+        // head's unfinished runs (Issue 2657), or that is only to be asked again (Issue 2865).
         let mut q = w.conn().prepare(&format!(
             "{CHAIN} SELECT e.kind, lower(json_extract(e.payload_json, '$.repo')) || '#'
                             || json_extract(e.payload_json, '$.pr')
@@ -1695,6 +1730,7 @@ fn gate_stop_with(
                     AND NOT coalesce(json_extract(e.payload_json, '$.review_round_asked'), 0)
                     AND NOT coalesce(json_extract(e.payload_json, '$.waits_for_round'), 0)
                     AND NOT coalesce(json_extract(e.payload_json, '$.waits_for_ci'), 0)
+                    AND NOT coalesce(json_extract(e.payload_json, '$.ask_again'), 0)
                     AND json_extract(e.payload_json, '$.head') = coalesce(
                       (SELECT json_extract(p.payload_json, '$.head_oid') FROM events p
                        WHERE p.kind IN ('pr_opened', 'fix_pushed') AND p.id < e.id

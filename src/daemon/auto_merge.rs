@@ -1965,6 +1965,12 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
             text(&verdict),
             text(&reason)
         ),
+        // Issue 2865: refused only because the state changed while the gate judged it.
+        "refused" if r["ask_again"] == json!(true) => format!(
+            "The gate refused it ({}): {}. The state changed while the gate judged it, so nothing is settled: call merge again for that head. There is nothing to ask the person.",
+            text(&verdict),
+            text(&reason)
+        ),
         "refused" => format!(
             "The gate refused it ({}): {}. Nothing runs.",
             text(&verdict),

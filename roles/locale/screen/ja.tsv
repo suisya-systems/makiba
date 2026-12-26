@@ -100,6 +100,9 @@ hand.no_test	受け入れテストの宣言がないため、makiba ではマー
 hand.tests_edited	既存のテストを変更しているため、makiba ではマージできません。
 hand.protected_path	保護されたパスを変更しているため、makiba ではマージできません。
 hand.approved_changed	承認した内容と変わったため、makiba ではマージできません。
+hand.pass.no_test	受け入れテストの宣言がないため、あなたの指示がない限り makiba はマージしません。
+hand.pass.protected_path	保護されたパスを変更しているため、あなたの指示がない限り makiba はマージしません。
+hand.pass.approved_changed	承認した内容と変わったため、あなたの指示がない限り makiba はマージしません。
 conv.secretary	窓口
 conv.open	会話を開く
 conv.waiting_input	入力待ち
@@ -357,6 +360,11 @@ own.gate_pass.if_yes	回答だけでは通りません。ご自身で makiba pas
 own.gate_pass.if_no	窓口が修正に差し戻し、直ったものを改めて確認します。
 own.gate_pass.recommend	いいえ。
 own.gate_pass.why	原因がなくなるまで、不合格のままです。
+own.gate_pass_asks.question	マージ前の確認で {pr} は不合格でした（理由は下に示します）。このまま取り込みますか?
+own.gate_pass_asks.if_yes	回答だけでは通りません。ご自身で makiba pass {id} を実行してください。窓口がもう一度マージを依頼し、makiba が承認してよいかをあなたに尋ねます。確認で出た警告があれば、そこに一覧で示します（すでにいただいた承認で足りる場合は尋ねません）。あなたの承認なしにはマージされません。
+own.gate_pass_asks.if_no	窓口が修正に差し戻し、直ったものを改めて確認します。
+own.gate_pass_asks.recommend	いいえ。
+own.gate_pass_asks.why	原因がなくなるまで、不合格のままです。
 own.language.question	{pr} は、使ってよい言語を調べる仕組みを変更します。下に示す変更を、そのまま許可しますか?
 own.language.if_yes	この変更の取り込みを認めます。有効なのはあなた自身の回答だけで、窓口が代わりに伝えた回答は無効です。
 own.language.if_no	窓口が、その仕組みへの変更を取り除かせます。
@@ -512,6 +520,9 @@ own.merge_sign_limits.if_no_screen	何もマージされません。窓口には
 own.hand.question	{pr} はご自身で GitHub でマージしてください。
 own.hand.if_yes	マージすれば自動で次に進みます。
 own.hand.if_no	この変更を取り込まない場合は、窓口に伝えてください。
+own.hand_pass_asks.question	{pr} はご自身で GitHub でマージしてください。
+own.hand_pass_asks.if_yes	マージすれば自動で次に進みます。ご自身でマージする代わりに makiba pass {id} を実行することもできます。その場合は窓口がもう一度マージを依頼し、makiba が承認してよいかをあなたに尋ねます。確認で出た警告があれば、そこに一覧で示します（すでにいただいた承認で足りる場合は尋ねません）。この方法でも、あなたの承認なしにはマージされません。
+own.hand_pass_asks.if_no	この変更を取り込まない場合は、窓口に伝えてください。
 # Issue 1583: the update of makiba.
 update.button	最新リリースに更新
 update.confirm	makiba はいったん終了して起動し直します。進行中の作業は一時中断し、そのあと再開します。

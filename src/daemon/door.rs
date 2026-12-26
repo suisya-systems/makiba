@@ -5319,16 +5319,36 @@ impl Door {
         let mut pass_waits: Option<i64> = None;
         // Issue 2848: the reason the case of a passable refusal is of, for the stop below.
         let mut passed_later: Option<String> = None;
+        // Issue 2865: what the review left and the reason only counts is named before the case is
+        // made, so that a pass is bound to it.
+        if !allow
+            && verdict != "unavailable"
+            && let Some(line) = review
+                .as_ref()
+                .and_then(|rv| unnamed_left(rv, &now.review, &reason))
+        {
+            reason = format!("{reason}; {line}");
+        }
+        // Issue 2865: the request after a pass waits for the person's approval, as the range's
+        // warning below and `Door::merge` ask for it, unless one they gave before covers it.
+        let approval_follows = passable
+            && (warn
+                || !warnings.is_empty()
+                || mode != "acceptance"
+                || range
+                    .as_ref()
+                    .is_none_or(|(_, m)| m.as_deref() != Some("acceptance")));
         if passable {
-            // Issue 2848: with something left, the refusal says that its pass lands nothing yet.
-            let refusal = if warnings.is_empty() {
-                reason.clone()
+            // Issues 2848 and 2865: the refusal says what its pass leads to, so that no pass is
+            // taken for a merge it did not speak of (the mode changed since, or it is an older one
+            // that said nothing).
+            let leads = if approval_follows {
+                "the head waits for their approval of its merge entry, unless an approval they \
+                 gave before covers it"
             } else {
-                format!(
-                    "{reason}; if the person passes this refusal, the head waits for their \
-                     approval of its merge entry"
-                )
+                "the next merge request at this head goes through"
             };
+            let refusal = format!("{reason}; if the person passes this refusal, {leads}");
             let case = crate::stop_pass::gate_case(&repo, pr, &head, &verdict, &refusal);
             let sum = case["case_sum"].as_str().unwrap_or_default().to_string();
             let found = match gate_pass(w.conn(), &sum) {
@@ -5539,6 +5559,10 @@ impl Door {
         {
             reason = refusal;
         }
+        // Issue 2865: a refusal that is only to be asked again, and waits for nothing of its own,
+        // is asked of nobody and does not count toward the pause: the secretary asks again, and
+        // the next judgment gives the settled reason.
+        let ask_again = asked_again && !(allow || waits || asked_back || held || waits_for_ci);
         // Every answer is a record: a refusal decided before the git checks too (no base, no
         // manifest: it is never the PR's pin).
         let mut payload = match &event {
@@ -5564,6 +5588,11 @@ impl Door {
         }
         if waits_for_ci {
             payload["waits_for_ci"] = json!(true);
+        }
+        if ask_again {
+            payload["ask_again"] = json!(true);
+            // No entry keeps the whole reason, with what the newest review left.
+            payload["reason"] = json!(reason);
         }
         if asked_back {
             // The newest command's and message's ids when the worker was first asked at this
@@ -5818,10 +5847,9 @@ impl Door {
                 }
             }
         }
-        if let Some(t) = now
-            .task
-            .as_deref()
-            .filter(|_| range.is_some() && !waits && !asked_back && !held && !waits_for_ci)
+        // Asked of nobody: the refusal waits for something, or is only to be asked again.
+        let unasked = waits || asked_back || held || waits_for_ci || ask_again;
+        if let Some(t) = now.task.as_deref().filter(|_| range.is_some() && !unasked)
             && (!allow || !stop_edited.is_empty() || !stop_lists.is_empty())
         {
             let stop = super::belt::GateStop {
@@ -5839,7 +5867,10 @@ impl Door {
             };
             // A refusal for the language check asks the gate's own question (Issue 339), so the
             // person's answer to the stop is the approval.
-            let case = Some(verdict.as_str()).filter(|_| passable);
+            let case = passable.then_some(super::belt::Passable {
+                verdict: &verdict,
+                approval_follows,
+            });
             let asked = match language_q
                 .as_deref()
                 .filter(|_| verdict == "language_check")
@@ -5865,8 +5896,9 @@ impl Door {
         }
         // An allowance of a head refused before: its gate stop is withdrawn with this verdict, and
         // its tests stop too when no edited test is reported any more. Issue 1663: a refusal that
-        // waits by itself withdraws the gate stop too, whose reason it no longer gives.
-        if (allow || waits || asked_back || held || waits_for_ci)
+        // waits by itself withdraws the gate stop too, whose reason it no longer gives. Issue 2865:
+        // so does one that is only to be asked again.
+        if (allow || unasked)
             && range.is_some()
             && let Err(e) = super::belt::gate_allowed(
                 w,
@@ -5914,6 +5946,9 @@ impl Door {
         }
         if waits_for_ci {
             answer["waits_for_ci"] = json!(true);
+        }
+        if ask_again {
+            answer["ask_again"] = json!(true);
         }
         Ok(Judged {
             answer,
@@ -8592,6 +8627,9 @@ impl Door {
             if let Some(ci) = j.answer.get("waits_for_ci") {
                 answer["waits_for_ci"] = ci.clone();
             }
+            if let Some(again) = j.answer.get("ask_again") {
+                answer["ask_again"] = again.clone();
+            }
             if let Some(rv) = &j.review {
                 answer["review"] = rv.clone();
             }
@@ -8994,12 +9032,19 @@ impl Door {
             } else {
                 "The gate refused"
             };
+            // Issue 2865: nothing to deal with when the state only changed meanwhile.
+            let again = j.answer.get("ask_again");
+            let next = if again.is_some() {
+                "The state changed while the gate judged it, so nothing is settled. The entry stays open: call merge again for that head. The gate then refuses the head, or brings the entry up to date for the person to approve again, or, if nothing needs their approval any more or if an approval they gave before covers it, merges."
+            } else {
+                "The entry stays open; deal with the cause, then the person approves it again."
+            };
             let told = notice(
                 &w,
                 crate::spec::AGENT_SECRETARY,
                 &task,
                 &format!(
-                    "{what} the person's approval of pending merge entry {id} ({repo}#{pr} at {}): {}. The entry stays open; deal with the cause, then the person approves it again.",
+                    "{what} the person's approval of pending merge entry {id} ({repo}#{pr} at {}): {}. {next}",
                     &head[..head.len().min(12)],
                     j.reason
                 ),
@@ -9012,6 +9057,9 @@ impl Door {
             let mut answer = json!({"status": status, "verdict": j.verdict, "allow": false, "reason": j.reason,
                                     "mode": j.mode, "repo": repo, "pr": pr, "head": head,
                                     "pending_id": id});
+            if let Some(again) = again {
+                answer["ask_again"] = again.clone();
+            }
             if let Some(rv) = &j.review {
                 answer["review"] = rv.clone();
             }
