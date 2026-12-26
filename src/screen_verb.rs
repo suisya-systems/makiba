@@ -6,7 +6,10 @@
 //!   this process's clock.
 //!   `model --sample` (Issue 2388) is `screen::model` of the made-up status of
 //!   `screen_sample`, read from no `state.db`.
+//!   `model --interface 4` (Issue 2836) is the model whose answer has a bound, in `screen_first`.
 //! - `page --list <list>` (Issue 2832): one page of a list of the model, in `screen_page`.
+//! - `entry --of <name> --id <id>` (Issue 2836): one entry of a list whole, for the person's shell,
+//!   in `screen_first`.
 //! - `history --task <t>`: `{"interface", "task", "history"}`, `screen::history` of every event of
 //!   the task, read through `makiba events --json` page by page.
 //! - `confirm --control <json> --typed <text>`: `{"interface", "line"}`, `screen::confirmed` of
@@ -23,6 +26,7 @@
 
 use crate::cli::PageFlags;
 use crate::screen::{self, INTERFACE, Words};
+use crate::screen_first;
 use crate::spec::ErrorKind;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -108,7 +112,7 @@ pub fn ask(
             Ok(Ask::Confirm { control, typed })
         }
         other => Err(format!(
-            "no part {other:?}: model, page, history or confirm"
+            "no part {other:?}: model, page, entry, history or confirm"
         )),
     }
 }
@@ -193,11 +197,29 @@ pub fn main(
     sample: bool,
     page: PageFlags,
 ) -> ExitCode {
+    // Issue 2836: the model that is asked for by its interface.
+    let first = part == "model" && page.interface.is_some();
     let asked = if part == "page" {
         if control.is_none() && typed.is_none() {
             return crate::screen_page::main(task, lang.map(code_of), sample, page);
         }
         Err("page takes no --control or --typed".into())
+    } else if part == "entry" || first {
+        let only = PageFlags {
+            interface: Some(screen_first::INTERFACE),
+            ..Default::default()
+        };
+        if task.is_some() || control.is_some() || typed.is_some() {
+            Err(format!("{part} takes no --task, --control or --typed"))
+        } else if !first {
+            let made = screen_first::entry(lang.map(code_of), sample, &page);
+            return crate::screen_page::finish(made);
+        } else if page == only {
+            let made = screen_first::answer(lang.map(code_of), sample);
+            return crate::screen_page::finish(made);
+        } else {
+            Err("model takes --interface 4 and no flag of page".into())
+        }
     } else if page != PageFlags::default() {
         Err(format!("{part} takes no flag of page"))
     } else {
