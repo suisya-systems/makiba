@@ -8,7 +8,8 @@
 //! - `issue_origin_recorded`, what makibad saw in an Issue's text: its lines `Request:` and
 //!   `Follow-up of`. Append-only, so no edit takes an origin away. `whole` says that a read of
 //!   GitHub gave the text and who wrote it; an Issue named as an origin and never read so leaves
-//!   the origin of its follow-ups unknown, which holds them like a mark.
+//!   the origin of its follow-ups unknown, which holds them like a mark. `reread` takes `whole`
+//!   back until the next read: an edit may add an origin, or the text is not trusted any more.
 //!
 //! A request only ever holds work back here: nothing of it is read as an approval.
 
@@ -103,6 +104,9 @@ pub(crate) struct Origins {
     requests: BTreeMap<Issue, BTreeSet<i64>>,
     follows: BTreeMap<Issue, BTreeSet<Issue>>,
     whole: BTreeSet<Issue>,
+    /// The newest record that took `whole` back from an Issue, and the newest record of all.
+    reread: BTreeMap<Issue, i64>,
+    newest: i64,
     /// The account recorded as makibad's own, by which its filings are opened.
     pub(crate) own: Option<i64>,
 }
@@ -136,10 +140,13 @@ impl Origins {
         for (id, repo, n) in filed {
             out.requests.entry(issue(&repo, n)).or_default().insert(id);
         }
-        let mut q =
-            c.prepare("SELECT payload_json FROM events WHERE kind = 'issue_origin_recorded'")?;
-        for p in q.query_map([], |r| r.get::<_, String>(0))? {
-            let p: Value = serde_json::from_str(&p?).unwrap_or_default();
+        let mut q = c.prepare(
+            "SELECT id, payload_json FROM events WHERE kind = 'issue_origin_recorded' ORDER BY id",
+        )?;
+        for p in q.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
+            let (id, p) = p?;
+            out.newest = id;
+            let p: Value = serde_json::from_str(&p).unwrap_or_default();
             let (Some(repo), Some(n)) = (p["repo"].as_str(), p["number"].as_i64()) else {
                 continue;
             };
@@ -157,9 +164,19 @@ impl Origins {
             );
             if p["whole"] == json!(true) {
                 out.whole.insert(own);
+            } else if p["reread"] == json!(true) {
+                out.whole.remove(&own);
+                out.reread.insert(own, id);
             }
         }
         Ok(out)
+    }
+
+    /// Mark the text `i`, just read, as read when no more than this was recorded (`AS_OF_KEY`).
+    pub(crate) fn stamp(&self, i: &mut Value) {
+        if self.asks() {
+            i[AS_OF_KEY] = json!(self.newest);
+        }
     }
 
     /// What holds work back: nothing while no request was ever held.
@@ -309,6 +326,21 @@ impl Origins {
         Ok(())
     }
 
+    /// Record that Issue `n` of `repo` must be read again, when a read had given it.
+    fn read_again(&mut self, w: &StateWriter, repo: &str, n: i64) -> Result<()> {
+        if self.whole.remove(&issue(repo, n)) {
+            write_event(
+                w,
+                "issue_origin_recorded",
+                "makibad",
+                None,
+                &json!({"repo": repo, "number": n, "requests": [], "follows": [],
+                        "whole": false, "reread": true}),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Whether everything `named` holds is recorded of Issue `n` of `repo`, but for requests that
     /// do not exist.
     pub(crate) fn knows(&self, repo: &str, n: i64, named: &Named) -> bool {
@@ -332,7 +364,32 @@ pub(crate) fn recorded(c: &Connection) -> rusqlite::Result<Origins> {
     Origins::all(c)
 }
 
-/// Record the origins `named` of Issue `n` of `repo`, read from an edit through the door.
+/// Before an edit of Issue `n` of `repo` is sent: record the origins it takes out, and, when it
+/// adds one, that the Issue must be read again. So an edit whose end is never recorded is found by
+/// the next read, also in an Issue closed by then.
+pub(crate) fn before_edit(
+    w: &StateWriter,
+    repo: &str,
+    n: i64,
+    taken: &Named,
+    added: &Named,
+) -> Result<()> {
+    if taken.is_empty() && added.is_empty() {
+        return Ok(());
+    }
+    w.transaction(|w| {
+        let mut known = Origins::all(w.conn())?;
+        if !taken.is_empty() {
+            known.note(w, repo, n, taken, false)?;
+        }
+        if !known.knows(repo, n, added) {
+            known.read_again(w, repo, n)?;
+        }
+        Ok(())
+    })
+}
+
+/// Record the origins `named` that an edit through the door added to Issue `n` of `repo`.
 pub(crate) fn note_edit(w: &StateWriter, repo: &str, n: i64, named: &Named) -> Result<()> {
     if named.is_empty() {
         return Ok(());
@@ -340,36 +397,47 @@ pub(crate) fn note_edit(w: &StateWriter, repo: &str, n: i64, named: &Named) -> R
     w.transaction(|w| Origins::all(w.conn())?.note(w, repo, n, named, false))
 }
 
+/// The key a read adds to an Issue's text while a request is held: the newest record of origins
+/// that was there before the read began.
+const AS_OF_KEY: &str = "makibaOriginsAsOf";
+
 /// Record the origins a complete read of `repo` brought: of each Issue whose text is trusted, and
-/// that a stranger's names none (`issue_authors::NO_FILING_KEY`). In the caller's transaction.
-/// Answers what holds work back from then on.
+/// that a stranger's names none (`issue_authors::NO_FILING_KEY`). Any other text gives no origin,
+/// and an Issue read before must then be read again. A text read before that was recorded does not
+/// answer for it. In the caller's transaction. Answers what holds work back from then on.
 pub(crate) fn see<'a>(
     w: &StateWriter,
     repo: &str,
     read: impl Iterator<Item = (i64, &'a Value)>,
 ) -> Result<Origins> {
     let mut known = Origins::all(w.conn())?;
-    let texts: Vec<(i64, Option<Named>)> = read
+    let texts: Vec<(i64, Option<Named>, bool)> = read
         .map(|(n, i)| {
             let of = if issue_authors::is_trusted(i) {
                 Some(named(i["body"].as_str().unwrap_or(""), repo))
             } else {
                 (i[issue_authors::NO_FILING_KEY] == json!(true)).then(Named::default)
             };
-            (n, of)
+            let old = i[AS_OF_KEY].as_i64().is_some_and(|as_of| {
+                let again = known.reread.get(&issue(repo, n));
+                again.is_some_and(|again| *again > as_of)
+            });
+            (n, of, !old)
         })
         .collect();
     let origins: BTreeSet<Issue> = texts
         .iter()
-        .filter_map(|(_, of)| of.as_ref())
+        .filter_map(|(_, of, _)| of.as_ref())
         .flat_map(|of| of.follows.iter().cloned())
         .chain(known.follows.values().flatten().cloned())
         .collect();
-    for (n, of) in &texts {
-        if let Some(of) = of
-            && (!of.is_empty() || origins.contains(&issue(repo, *n)))
-        {
-            known.note(w, repo, *n, of, true)?;
+    for (n, of, whole) in &texts {
+        match of {
+            Some(of) if !of.is_empty() || origins.contains(&issue(repo, *n)) => {
+                known.note(w, repo, *n, of, *whole)?;
+            }
+            Some(_) => {}
+            None => known.read_again(w, repo, *n)?,
         }
     }
     Ok(if known.asks() {
@@ -516,17 +584,16 @@ impl Hold {
     }
 }
 
-/// The first Issue draft `range` lists whose text its read `read` had and whose origin, as `origins`
-/// know it now, that read does not show.
+/// The first candidate of draft `range` whose text its read `read` had and whose origin, as
+/// `origins` know it now, that read does not show.
 pub(crate) fn outdated(
     c: &Connection,
     origins: &Origins,
     range: i64,
     read: i64,
     repo: &str,
-    listed: &[i64],
 ) -> rusqlite::Result<Option<i64>> {
-    if !origins.asks() || listed.is_empty() {
+    if !origins.asks() {
         return Ok(None);
     }
     let had: BTreeSet<i64> = c
@@ -538,17 +605,11 @@ pub(crate) fn outdated(
         .query_map(params![range, read], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let seen = seen_by(c, read)?;
-    Ok(listed
-        .iter()
-        .copied()
-        .filter(|n| had.contains(n))
-        .find(|n| {
-            let mark = origins.mark(repo, *n);
-            match &seen {
-                None => true,
-                Some(seen) => {
-                    !mark.is_empty() && !seen.get(n).is_some_and(|shown| mark.within(shown))
-                }
-            }
-        }))
+    Ok(had.into_iter().find(|n| {
+        let mark = origins.mark(repo, *n);
+        match &seen {
+            None => true,
+            Some(seen) => !mark.is_empty() && !seen.get(n).is_some_and(|shown| mark.within(shown)),
+        }
+    }))
 }

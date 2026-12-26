@@ -556,9 +556,9 @@ pub(super) fn approve(
         )
         .map(|l| serde_json::from_str(&l).unwrap_or_default())
         .map_err(|e| db(e.into()))?;
-    // Issue 2884: a listed Issue goes in only by an approval that was shown where it came from.
+    // Issue 2884: the approval is given on what is known now of where each Issue came from.
     let origins = Origins::load(w.conn()).map_err(|e| db(e.into()))?;
-    if let Some(n) = outdated(w, &origins, g.id, &listed).map_err(db)? {
+    if let Some(n) = outdated(w, &origins, g.id).map_err(db)? {
         return Err(refuse(
             ErrorKind::Stale,
             format!(

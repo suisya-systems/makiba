@@ -608,7 +608,7 @@ pub(super) type DueRead = (Spec, i64, Option<i64>, bool);
 /// and whether it is fresh. Due: no read since its proposal, approval, resume or the close of one
 /// of its tasks, or since the older reads were held back (`issue_authors::HOLDS`); a newest read
 /// that failed, after `RETRY_MS`; an active range's newest read older than the interval; a draft's
-/// read that does not show where an Issue it lists came from (`request_mark::outdated`). Fresh: no
+/// read that does not show where an Issue of it came from (`request_mark::outdated`). Fresh: no
 /// complete read since its proposal, approval or resume. First the fresh ones, oldest first, then
 /// the others, oldest first: an active range due again at every turn does not keep a fresh one
 /// unread (Issue 1139), and each is read in a job of its own (Issue 1157).
@@ -682,16 +682,13 @@ pub(super) fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
                 |r| Ok((r.get(0)?, r.get::<_, i64>(1)? == 1, r.get(2)?)),
             )
             .optional()?;
-        let listed: Vec<i64> = serde_json::from_str(&issues).unwrap_or_default();
         let is_due = match last {
             None => true,
             Some((through, complete, age)) => {
                 trigger > through
                     || (!complete && age >= RETRY_MS as f64)
                     || (status == "active" && age >= interval_ms as f64)
-                    || (status == "proposed"
-                        && complete
-                        && outdated(w, &origins, id, &listed)?.is_some())
+                    || (status == "proposed" && complete && outdated(w, &origins, id)?.is_some())
             }
         };
         if !is_due {
@@ -708,6 +705,7 @@ pub(super) fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
                    AND json_extract(e.payload_json, '$.range_id') = ?1))",
             [id],
         )? == 1;
+        let listed: Vec<i64> = serde_json::from_str(&issues).unwrap_or_default();
         let mut takes = Takes::parse(&takes).unwrap_or_default();
         // Issue 1430: a lane that names nothing is the whole goal ledger's.
         if listed.is_empty() && takes.0.is_empty() && is_lane(w.conn(), id)? {
@@ -743,17 +741,12 @@ pub(super) fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
     Ok(fresh_ones)
 }
 
-/// An Issue draft `id` lists whose origin the draft's newest complete read does not show.
-pub(super) fn outdated(
-    w: &StateWriter,
-    origins: &Origins,
-    id: i64,
-    listed: &[i64],
-) -> Result<Option<i64>> {
+/// An Issue of draft `id` whose origin the draft's newest complete read does not show.
+pub(super) fn outdated(w: &StateWriter, origins: &Origins, id: i64) -> Result<Option<i64>> {
     let c = w.conn();
     Ok(match (newest_complete_read(w, id)?, read_repo(c, id)?) {
         (Some(read), Some(repo)) if origins.asks() => {
-            request_mark::outdated(c, origins, id, read, &repo, listed)?
+            request_mark::outdated(c, origins, id, read, &repo)?
         }
         _ => None,
     })
@@ -855,6 +848,7 @@ pub(super) fn read(
     };
     let judge = |i: &mut Value, n: i64, answer: &issue_authors::Answer| {
         issue_authors::judge(i, n, answer, trusted);
+        known.stamp(i);
         if answer.text(n, trusted, own) == issue_authors::Text::Stranger {
             i[issue_authors::NO_FILING_KEY] = json!(true);
         }
