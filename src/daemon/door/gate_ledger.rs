@@ -297,7 +297,7 @@ pub(super) fn lost_warning(rv: &Value, lost: Option<&Lost>) -> Option<Warned> {
 pub(crate) fn left_warning(r: &Value) -> Option<Warned> {
     let left = &r["left"];
     let n = left["n"].as_i64()?;
-    // Issue 2829: `left` names its own round where that is not the state's (`left_behind`).
+    // Issue 2829: `left` names its own round where the state does not hold it (`left_behind`).
     let of = |k: &str| left[k].as_str().or(r[k].as_str());
     let head = of("head").unwrap_or_default();
     let head = &head[..head.len().min(12)];
@@ -336,9 +336,10 @@ fn left_of(id: i64, l: &Value) -> Value {
     }
 }
 
-/// Issue 2829: `left` while a round is lost: what the task's newest passed round left to fix, its
-/// Blockers included, since the state does not hold them then. The round's own head and reader go
-/// with it: the state's may be of a later round that is not established. Null for nothing left.
+/// Issues 2829 and 2848: `left` where the review state is not that of the newest passed round
+/// `read`: what that round left to fix, its Blockers included, since the state does not hold them.
+/// The round's own head and reader go with it, which `left_of` does not give: `head` in `left`
+/// says that the state does not hold it. Null for nothing left.
 fn left_behind(read: Option<&(i64, Value)>) -> Value {
     let Some((id, l)) = read else {
         return Value::Null;
@@ -350,15 +351,23 @@ fn left_behind(read: Option<&(i64, Value)>) -> Value {
     json!({"n": n, "findings": lines, "review": id, "head": l["head"], "reader": l["reader"]})
 }
 
-/// Issue 2810: what the task's last diff review left, for a refusal before the gate read the
-/// review: in the form `left_warning` takes, with the head that round read. Issue 2829: while a
-/// round is lost, that of the newest passed one.
-pub(super) fn left_of_rows(rows: &ReviewRows) -> Option<Value> {
-    if rows.lost.is_some() {
-        return Some(json!({"left": left_behind(rows.read.as_ref())}));
+/// Issue 2810: what the task's newest passed diff review left, for a refusal before the gate read
+/// the review, in the form `left_warning` takes. Issue 2848: no state holds anything then.
+pub(super) fn left_of_rows(rows: &ReviewRows) -> Value {
+    json!({"left": left_behind(rows.read.as_ref())})
+}
+
+/// Issue 2848: the newest diff review `rows` hold, by its own record, for a refusal whose review
+/// ended while the gate ran.
+pub(super) fn newest_review_line(rows: &ReviewRows) -> String {
+    match &rows.row {
+        Some((id, l)) => format!(
+            "the newest diff review now is of {}: {} (review {id})",
+            short_of(&l["head"]),
+            l["verdict"].as_str().unwrap_or("no verdict")
+        ),
+        None => "no diff review is recorded now".to_string(),
     }
-    let (id, l) = rows.row.as_ref()?;
-    Some(json!({"head": l["head"], "reader": l["reader"], "left": left_of(*id, l)}))
 }
 
 /// Issue 2810: the review state the gate will read for `head` of `task`'s pull request, for a
@@ -1394,6 +1403,29 @@ pub(super) enum Found {
     Ran(Box<super::gate::Verdict>, bool, Value),
 }
 
+/// The review state of the PR's head `head` (`review_state`) and `left`, what is left to fix, for
+/// the warning the person approves; its `review` is the round's own record, so that the approval
+/// holds for no other round. Issue 2810: a state `passed` or `blockers` is the newest round's, and
+/// so is what is left; Blockers alone are the state `blockers`, with its own warning; with more
+/// beside them, all are listed. Issue 2848: in every other state it is what the newest passed round
+/// left, so that no later attempt and no new commit hides it. A docs-only change needs no review.
+fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool) -> Value {
+    let mut r = review_state(rows, clone, base, head, docs);
+    let rv = &rows.review;
+    let left = match r["state"].as_str().unwrap_or_default() {
+        "passed" | "blockers" => rv
+            .row
+            .as_ref()
+            .map_or(Value::Null, |(id, l)| left_of(*id, l)),
+        "not-required" => Value::Null,
+        _ => left_behind(rv.read.as_ref()),
+    };
+    if !left.is_null() {
+        r["left"] = left;
+    }
+    r
+}
+
 /// The review state of the PR's head `head` (Issue 263), from the task's last diff review: `state`
 /// is `passed`, `blockers` (passed, with blockers found: not a pass), `none`, `stale`,
 /// `not-established` or `not-required` (only Markdown or `docs/` changed). A review of another
@@ -1403,7 +1435,7 @@ pub(super) enum Found {
 /// attempt that read nothing does not hide it; with none, the last diff review's. Issue 557: a
 /// docs-only PR needs no review, but when its task's worker ran a passed diff review of a head, a
 /// head after it is held the same way (stale unless carried), whatever that review found.
-fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool) -> Value {
+fn review_state(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool) -> Value {
     let mut r = json!({"state": "not-established", "head": head});
     if docs {
         r["state"] = json!("not-required");
@@ -1440,7 +1472,7 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
         .lost
         .as_ref()
         .map(|l| json!({"round": l.round, "head": l.head, "start": l.start}));
-    let Some((id, l)) = &rv.row else {
+    let Some((_, l)) = &rv.row else {
         r["state"] = json!("none");
         // Issue 2829: a warning of its own beside the state's (`lost_warning`).
         if let Some(lost) = lost {
@@ -1461,11 +1493,6 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
     {
         carry(&mut r, clone, base, rh, head, passed);
     }
-    // Issue 2829: while a round is lost, what is left is the newest passed round's, in every state.
-    let behind = rv.lost.as_ref().map(|_| left_behind(rv.read.as_ref()));
-    if let Some(left) = behind.as_ref().filter(|l| !l.is_null()) {
-        r["left"] = left.clone();
-    }
     if r["state"] == json!("stale") {
         return r;
     }
@@ -1484,13 +1511,6 @@ fn gate_review(rows: &GateRows, clone: &Path, base: &str, head: &str, docs: bool
         r["state"] = json!("not-established");
         r["reason"] = json!(l.words());
         r["lost"] = lost;
-    }
-    // Issue 2810: what the round left to fix, for the warning the person approves; `review` is the
-    // round's own record, so that the approval holds for no other round. Blockers alone are the
-    // state `blockers`, with its own warning; with more beside them, all are listed.
-    let left = left_of(*id, l);
-    if behind.is_none() && !left.is_null() {
-        r["left"] = left;
     }
     // Issue 1849: a carry over a resolved merge vouches for no test edit and no refactor claim.
     let resolved = !r["resolved"].is_null();
