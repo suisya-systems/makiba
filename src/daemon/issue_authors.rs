@@ -3,9 +3,10 @@
 //!
 //! An account is known by its numeric id, for a GraphQL actor of type `User` only. A text is
 //! trusted when its author and every account that edited it (or renamed the Issue) are in the
-//! project's list: the setting `issue_authors`, or while it was never set the one account makibad
-//! first found itself signed in with (`github_account_recorded`). What is missing, deleted, of
-//! another form or not known to be whole is not trusted.
+//! project's list: the setting `issue_authors`, or while it was never set the one account first
+//! recorded as makibad's own (`github_account_recorded`). Of two requests that ask for it at once,
+//! the first to record decides, and a verdict by the other's account is not used. What is missing,
+//! deleted, of another form or not known to be whole is not trusted.
 //!
 //! The callers read a text first and its authors after, so that every edit in the text is in the
 //! later answer: GitHub removes an edit from a history only past 100 of them, and a history that
@@ -68,7 +69,7 @@ pub(crate) fn shown(ids: &Ids) -> String {
     ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
 }
 
-/// The account makibad first found itself signed in with.
+/// The account first recorded as makibad's own.
 pub(crate) fn recorded(c: &Connection) -> rusqlite::Result<Option<i64>> {
     c.query_row(
         "SELECT json_extract(payload_json, '$.id') FROM events
@@ -473,11 +474,12 @@ impl Answer {
         by(&c["author"], trusted)
             && match c.get("lastEditedAt") {
                 Some(Value::Null) => true,
-                // Edited, by the first answer: a second that knows of no edit contradicts it.
-                Some(Value::String(_)) => self
-                    .comments
-                    .get(id)
-                    .is_some_and(|e| e["lastEditedAt"].is_string() && edits_trusted(e, trusted)),
+                // Edited, by the first answer: a second that knows of no edit, or of none as late,
+                // does not hold that one. GitHub writes every time in one form, in UTC.
+                Some(Value::String(first)) => self.comments.get(id).is_some_and(|e| {
+                    e["lastEditedAt"].as_str().is_some_and(|at| at >= first)
+                        && edits_trusted(e, trusted)
+                }),
                 _ => false,
             }
     }

@@ -1,8 +1,9 @@
 //! Issue 2884, beside `issue_authors_read.rs`: what the first account found is worth.
 //!
-//! - The account makibad first finds itself signed in with is recorded at once, before anything
+//! - The account a range read finds makibad signed in with is recorded at once, before anything
 //!   else is read: one another request finds while that read is still under way does not count.
-//! - A comment GitHub first says was edited and then knows no edit of is left out.
+//! - A comment GitHub first says was edited, and then knows no edit of, or none as late, is left
+//!   out.
 //! - An approval on a read older than the setting is refused as stale to the person; another
 //!   agent is refused the approval itself.
 //!
@@ -263,12 +264,20 @@ fn a_comment_known_as_edited_whose_edits_are_not_is_left_out() {
     let org = Org::new();
     org.dispatch("known");
     assert!(org.brief("known").contains("WORDS"), "by account 1 alone");
-    org.edits(Value::Null, &[]);
-    org.dispatch("unknown");
-    let brief = org.brief("unknown");
-    assert!(brief.contains("THE TEXT"), "{brief}");
-    assert!(!brief.contains("WORDS"), "{brief}");
-    assert!(brief.contains("Comments left out: 1"), "{brief}");
+    org.edits(json!("2026-12-01T00:00:01Z"), &[1, 1]);
+    org.dispatch("later");
+    assert!(org.brief("later").contains("WORDS"), "edited once more");
+    for (task, at, by) in [
+        ("none", Value::Null, &[] as &[i64]),
+        ("earlier", json!("2026-11-30T23:59:59Z"), &[1]),
+    ] {
+        org.edits(at, by);
+        org.dispatch(task);
+        let brief = org.brief(task);
+        assert!(brief.contains("THE TEXT"), "{task}: {brief}");
+        assert!(!brief.contains("WORDS"), "{task}: {brief}");
+        assert!(brief.contains("Comments left out: 1"), "{task}: {brief}");
+    }
 }
 
 #[test]
