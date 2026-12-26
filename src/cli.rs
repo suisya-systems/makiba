@@ -966,9 +966,11 @@ pub enum Command {
     /// call again with the same key and the same request. 2 and 4 speak of this call alone: after
     /// a call that ended not known, only 0 or 5 says what became of it.
     ///
-    /// A program that hands over requests a person makes with one press waits until makiba#2884 has
-    /// landed: before it, a range that takes Issues by a label or a goal clause is kept from an
-    /// Issue filed for a request by the secretary's rules alone.
+    /// A program that hands over requests a person makes with one press waits until makibad itself
+    /// keeps an Issue filed for a request out of every range before the person's later word, which
+    /// is what is left of makiba#2884. Its part on who wrote an Issue does not do that: the
+    /// secretary's Issues are by an account makibad trusts. Until then a range that takes Issues by
+    /// a label or a goal clause is kept from such an Issue by the secretary's rules alone.
     Request {
         /// The caller's own name of the request, 32 characters 0-9a-f: the same request again
         /// takes the same key.
