@@ -5319,13 +5319,13 @@ impl Door {
         let mut pass_waits: Option<i64> = None;
         // Issue 2848: the reason the case of a passable refusal is of, for the stop below.
         let mut passed_later: Option<String> = None;
-        // Issue 2865: Blockers alone, which the state counts, are named before the case is made, so
-        // that a pass is bound to them.
+        // Issue 2865: what the review left and the reason only counts is named before the case is
+        // made, so that a pass is bound to it.
         if !allow
             && verdict != "unavailable"
             && let Some(line) = review
                 .as_ref()
-                .and_then(|rv| blockers_line(rv, &now.review))
+                .and_then(|rv| unnamed_left(rv, &now.review, &reason))
         {
             reason = format!("{reason}; {line}");
         }
