@@ -111,6 +111,6 @@ fn the_duties_walk_the_entries_once_however_many_requests_are_open() {
 fn the_skill_says_what_to_do_about_a_filing_not_known_yet() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/skills/issue/SKILL.md");
     let skill = std::fs::read_to_string(path).unwrap();
-    let line = "   A filing whose answer is not known may still be on its way, and the list does not show it yet: before you take the next name for that Issue, wait a minute, ask again under the same name, and list again. Take the next name for it only when the answer is still not known and the list does not have it.";
+    let line = "   A filing whose answer is not known may still be on its way, and the list does not show it yet: do not take the next name for that Issue. Wait a minute, ask again under the same name, and list again. When the answer is still not known and the list does not have it, ask the person about the request (step 1) whether to file it again, and take the next name for it only on their yes, after one more look at the list.";
     assert!(skill.lines().any(|l| l == line));
 }
