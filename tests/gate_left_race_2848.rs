@@ -184,7 +184,6 @@ struct Case {
     db: PathBuf,
     door: Arc<Door>,
     secretary: String,
-    person: String,
     base: String,
     head: String,
 }
@@ -230,7 +229,6 @@ impl Case {
             )
             .unwrap();
         let secretary = issue_key(&w, Role::Secretary, "secretary", None, None).unwrap();
-        let person = issue_key(&w, Role::Person, "person", None, None).unwrap();
         let door = Arc::new(Door::new(w, Arc::new(Stub::new()), "claude_code".into()));
         let mut c = Case {
             _tmp: tmp,
@@ -240,7 +238,6 @@ impl Case {
             db,
             door,
             secretary,
-            person,
             base: String::new(),
             head: String::new(),
         };
@@ -417,9 +414,9 @@ fn a_finding_a_round_clears_while_the_gate_runs_is_not_named() {
     }
 }
 
-/// Such a refusal is only to be asked again: its question offers no pass, which no later judgment
-/// would match, and `makiba pass` of it is refused. The next request, with no round between, is
-/// refused for what the newest round found, by a question of its own that can be passed.
+/// Such a refusal is only to be asked again: the person is asked nothing (Issue 2865), so no pass
+/// is offered that no later judgment would match. The next request, with no round between, is
+/// refused for what the newest round found, by a question that can be passed.
 #[test]
 fn a_refusal_to_be_asked_again_offers_no_pass() {
     for (name, during) in [
@@ -431,21 +428,13 @@ fn a_refusal_to_be_asked_again_offers_no_pass() {
         c.ends_during(during);
         let reason = c.refused();
         assert!(reason.contains(CHANGED), "{reason}");
-        let (first, context) = c.stop();
-        assert!(context["pass"].is_null(), "{context}");
-        let args = json!({"id": first, "shown": "0"});
-        let v = c
-            .door
-            .handle(Some(&c.person), "pass", args, None, false)
-            .map(|v| v.to_string());
-        assert!(v.is_err(), "{v:?}");
+        assert_eq!(c.count("SELECT count(*) FROM pending"), 0);
 
         let reason = c.refused();
         assert!(!reason.contains(CHANGED), "{reason}");
         let found = during.map_or("not established", |_| "1 blocker(s) found");
         assert!(reason.contains(found), "{reason}");
-        let (second, context) = c.stop();
-        assert_ne!(first, second);
+        let (_, context) = c.stop();
         assert!(context["pass"].is_object(), "{context}");
         assert_eq!(
             c.count("SELECT count(*) FROM events WHERE kind = 'merge_attempted'"),
