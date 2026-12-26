@@ -54,6 +54,9 @@ pub const TRUST_FILE: &str = ".github/trust-paths";
 pub const MAKIBA_DIR: &str = ".makiba/";
 /// Issue 2330: the places of the trust list; the list is their union (`trust_list`).
 pub const TRUST_FILES: [&str; 2] = [TRUST_FILE, ".makiba/trust-paths"];
+/// Issue 2900: the places of the list of files whose change holds a task until its design is
+/// approved (Issue 2812).
+pub const HOLD_FILES: [&str; 2] = [".github/design-hold", ".makiba/design-hold"];
 /// Issue 2053: the registry whose named tests are on the trust list without being written there.
 pub(crate) const LINES_FILE: &str = "src/lines.rs";
 /// Trust boundaries of every project, whatever its list says.
@@ -527,6 +530,26 @@ pub fn trust_list_changed(paths: &[String]) -> Option<&'static str> {
     TRUST_FILES
         .into_iter()
         .find(|f| paths.iter().any(|p| p == f))
+}
+
+/// Issue 2900: each file of `HOLD_FILES` that `head` holds otherwise than a merge base of `base` and
+/// `head` does. Every merge base is read, as in `drops_lines_name`: in a criss-cross history one
+/// may lack a file that another holds and `head` deleted. `None` when git fails.
+pub(crate) fn hold_lists_changed(repo: &Path, base: &str, head: &str) -> Option<Vec<&'static str>> {
+    let bases = git(repo, &["merge-base", "--all", base, head])?;
+    let bases = String::from_utf8_lossy(&bases);
+    let mut out = Vec::new();
+    for file in HOLD_FILES {
+        let entry = |rev: &str| git(repo, &["ls-tree", "-z", rev, "--", file]);
+        let at_head = entry(head)?;
+        for mb in bases.split_whitespace() {
+            if entry(mb)? != at_head {
+                out.push(file);
+                break;
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Whether two entries (a path, or a folder ending in `/`) name a common path.
