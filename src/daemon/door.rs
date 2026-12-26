@@ -9001,7 +9001,7 @@ impl Door {
             // Issue 2865: nothing to deal with when the state only changed meanwhile.
             let again = j.answer.get("ask_again");
             let next = if again.is_some() {
-                "The state changed while the gate judged it, so nothing is settled. The entry stays open: call merge again for that head. The gate then refuses the head, or brings the entry up to date for the person to approve again, or, if an approval they gave before covers it, merges."
+                "The state changed while the gate judged it, so nothing is settled. The entry stays open: call merge again for that head. The gate then refuses the head, or brings the entry up to date for the person to approve again, or, if nothing needs their approval any more or if an approval they gave before covers it, merges."
             } else {
                 "The entry stays open; deal with the cause, then the person approves it again."
             };
