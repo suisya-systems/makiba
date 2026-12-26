@@ -109,7 +109,7 @@ fn issue_authors_setting(w: &StateWriter, actor: &str, action: &str, args: &Valu
     );
     if let Some(id) = recorded.filter(|id| !ids.contains(id)) {
         v["warning"] = json!(format!(
-            "the list lacks makibad's own account ({id}): the Issues the secretary files are left out"
+            "the list lacks what makibad recorded as its own account ({id}): Issues filed from it are left out, the secretary's too while makibad is signed in with it"
         ));
     }
     Ok(v)

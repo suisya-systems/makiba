@@ -551,10 +551,11 @@ impl<T: Send + 'static> Job<T> {
 
 impl Job {
     pub(super) fn finish(&mut self, w: &StateWriter, agent: &str) -> Result<bool> {
-        // The account the read found is recorded by itself first, whatever comes of the read.
-        if self.finished()
-            && let Some(id) = self.done.as_ref().and_then(|o| o.account)
-        {
+        // Asked once: an outcome that comes after this waits for the next call.
+        if !self.finished() {
+            return Ok(false);
+        }
+        if let Some(id) = self.done.as_ref().and_then(|o| o.account) {
             issue_authors::record_account(w, id)?;
         }
         self.settle(w, |w, through, activation, o| {

@@ -473,10 +473,11 @@ impl Answer {
         by(&c["author"], trusted)
             && match c.get("lastEditedAt") {
                 Some(Value::Null) => true,
+                // Edited, by the first answer: a second that knows of no edit contradicts it.
                 Some(Value::String(_)) => self
                     .comments
                     .get(id)
-                    .is_some_and(|e| edits_trusted(e, trusted)),
+                    .is_some_and(|e| e["lastEditedAt"].is_string() && edits_trusted(e, trusted)),
                 _ => false,
             }
     }

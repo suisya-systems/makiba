@@ -2237,23 +2237,23 @@ impl Belt {
             let naming = Arc::clone(&self.naming);
             let job = Job::start(through, activation, move |cancel| {
                 // Issue 2884: with no list and no account recorded, whose text is trusted is asked
-                // of GitHub first; the account is recorded with the outcome. A project with no
-                // repository is not asked about: its range ends.
+                // of GitHub, and nothing else: the account is recorded at once, and the range,
+                // still due, is read next by what is then recorded. A project with no repository
+                // is not asked about: its range ends.
                 let mut account = None;
-                let f = read::repository(&spec, &repos_dir).and_then(|repo| {
-                    let trusted = match &spec.authors {
-                        Some(ids) => ids.clone(),
-                        None => {
-                            let id = super::issue_authors::account(&gh, cancel, None)
-                                .map_err(|e| (e, false))?;
-                            account = Some(id);
-                            BTreeSet::from([id])
-                        }
-                    };
-                    read(&gh, &spec, repo, &trusted, &waiting, &naming, cancel)
+                let f = read::repository(&spec, &repos_dir).and_then(|repo| match &spec.authors {
+                    Some(trusted) => {
+                        read(&gh, &spec, repo, trusted, &waiting, &naming, cancel).map(Some)
+                    }
+                    None => {
+                        let id = super::issue_authors::account(&gh, cancel, None)
+                            .map_err(|e| (e, false))?;
+                        account = Some(id);
+                        Ok(None)
+                    }
                 });
                 Outcome {
-                    range: Some((spec, f)),
+                    range: f.transpose().map(|f| (spec, f)),
                     account,
                     clones: Vec::new(),
                 }

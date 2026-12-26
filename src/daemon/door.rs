@@ -1672,7 +1672,8 @@ impl Door {
                 let (account, read) = read_issue(&args, origin.as_deref(), n, authors);
                 let w = self.writer();
                 // Issue 2884: recorded in a transaction of its own, so that it stands when the
-                // dispatch is refused.
+                // dispatch is refused. When another was recorded meanwhile, that one stands and
+                // `dispatch` refuses this verdict.
                 if let Some(id) = account {
                     super::issue_authors::record_account(&w, id).map_err(internal)?;
                 }
@@ -1831,7 +1832,8 @@ impl Door {
         // old bytes (or its absence) come back when its record does not stand.
         let mut undo = Vec::new();
         let read_first = match v {
-            Verb::Range => approves_older_list(&w, &args),
+            // Any other role is refused the approval itself.
+            Verb::Range if role == Role::Person => approves_older_list(&w, &args),
             _ => Ok(Value::Null),
         };
         let r = match v {
