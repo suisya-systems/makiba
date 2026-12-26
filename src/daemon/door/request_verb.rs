@@ -66,6 +66,15 @@ struct Asked<'a> {
 }
 
 fn asked(args: &Value) -> Result<Asked<'_>, DoorError> {
+    // The door's own check of the names lets `idem` through, which every tool's schema has.
+    if let Some(other) = args
+        .as_object()
+        .and_then(|m| m.keys().find(|k| !ARGS.contains(&k.as_str())))
+    {
+        return Err(usage(format!(
+            "request takes no argument {other:?}; nothing was done"
+        )));
+    }
     let key = str_arg(args, "key")?;
     if !key_ok(key) {
         return Err(usage("key is 32 characters 0-9a-f"));

@@ -43,6 +43,7 @@ use rusqlite::{Connection, params};
 /// `notice_asking` takes only these.
 pub const ACTS: &[(&str, &[&str])] = &[("pr", &["pr_opened", "fix_pushed"])];
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 /// The most bytes of the block pushed to the secretary.
 const TEXT_MAX: usize = 8 * 1024;
@@ -299,25 +300,33 @@ fn requests_open(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
     let open = st
         .query_map([], |r| <(i64, String, String, i64)>::try_from(r))?
         .collect::<Result<Vec<_>, _>>()?;
+    if open.is_empty() {
+        return Ok(Vec::new());
+    }
+    // One walk over the entries, however many requests are open.
     let mut entries = conn.prepare(
-        "SELECT id, status,
-                CASE WHEN json_valid(context_json)
-                     THEN json_extract(context_json, '$.answer_message') END
+        "SELECT json_extract(context_json, '$.request'), id, status,
+                json_extract(context_json, '$.answer_message')
          FROM pending
          WHERE status <> 'withdrawn'
            AND CASE WHEN json_valid(context_json)
-                    THEN json_extract(context_json, '$.request') END = ?1
+                    THEN json_type(context_json, '$.request') END = 'integer'
          ORDER BY id",
     )?;
+    let mut asked: BTreeMap<i64, Vec<(i64, String, Option<i64>)>> = BTreeMap::new();
+    for row in entries.query_map([], |r| <(i64, i64, String, Option<i64>)>::try_from(r))? {
+        let (request, entry, status, answer) = row?;
+        asked
+            .entry(request)
+            .or_default()
+            .push((entry, status, answer));
+    }
     let mut out = Vec::new();
     for (id, source, at, message) in open {
         let mut record = format!(
             "request {id} (from {source}, received {at}; read it with show, id {message}) is not ended"
         );
-        let asked = entries
-            .query_map([id], |r| <(i64, String, Option<i64>)>::try_from(r))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (entry, status, answer) in asked {
+        for (entry, status, answer) in asked.remove(&id).unwrap_or_default() {
             record.push_str(&match (status.as_str(), answer) {
                 ("answered", Some(m)) => format!("; entry {entry} answered: show, id {m}"),
                 ("open", _) => format!("; entry {entry} is not put to the person yet"),
