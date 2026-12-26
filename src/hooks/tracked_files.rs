@@ -685,10 +685,15 @@ fn clean_id(p: &Places, rel: &str, bytes: &[u8]) -> Result<String, String> {
 /// The index: per path, its entries (mode, blob, stage).
 type Index = BTreeMap<String, Vec<(String, String, u8)>>;
 
-fn read_index(p: &Places) -> Result<Index, String> {
+/// The index, and each of its names in git's own bytes (Issue 2867).
+fn read_index(p: &Places) -> Result<(Index, BTreeSet<Vec<u8>>), String> {
     let out = git_ok(p, &["ls-files", "-s", "-z"])?;
     let mut idx = Index::new();
+    let mut names = BTreeSet::new();
     for rec in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        if let Some(tab) = rec.iter().position(|b| *b == b'\t') {
+            names.insert(rec[tab + 1..].to_vec());
+        }
         let rec = String::from_utf8_lossy(rec);
         let Some((meta, path)) = rec.split_once('\t') else {
             continue;
@@ -702,24 +707,46 @@ fn read_index(p: &Places) -> Result<Index, String> {
             ));
         }
     }
-    Ok(idx)
+    Ok((idx, names))
+}
+
+/// Issue 2867: whether the shown form of `name` may stand for another name too: it holds the
+/// character a byte that is not UTF-8 is shown with. Any other name is its own shown form alone.
+fn unclear(name: &[u8]) -> bool {
+    String::from_utf8_lossy(name).contains(char::REPLACEMENT_CHARACTER)
+}
+
+/// What `read_others` tells.
+struct Others {
+    /// As shown.
+    all: BTreeSet<String>,
+    /// Those that are not UTF-8, as shown.
+    odd: BTreeSet<String>,
+    /// Issue 2867: the `unclear` ones, in git's own bytes.
+    unclear: BTreeSet<Vec<u8>>,
 }
 
 /// Issue 2364: the files git does not track and does not ignore (the run's own excludes, which
 /// hide the sandbox's stubs, included), as git lists them.
-fn read_others(p: &Places) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+fn read_others(p: &Places) -> Result<Others, String> {
     let out = git_ok(p, &["ls-files", "--others", "--exclude-standard", "-z"])?;
-    let mut all = BTreeSet::new();
-    let mut odd = BTreeSet::new();
+    let mut others = Others {
+        all: BTreeSet::new(),
+        odd: BTreeSet::new(),
+        unclear: BTreeSet::new(),
+    };
     for name in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         let shown = String::from_utf8_lossy(name).into_owned();
         // A name that is not UTF-8 cannot be probed or removed by its shown form.
         if std::str::from_utf8(name).is_err() {
-            odd.insert(shown.clone());
+            others.odd.insert(shown.clone());
         }
-        all.insert(shown);
+        if unclear(name) {
+            others.unclear.insert(name.to_vec());
+        }
+        others.all.insert(shown);
     }
-    Ok((all, odd))
+    Ok(others)
 }
 
 /// Issue 2364: the files git ignores, a folder it ignores whole as one entry ending in `/`, so
@@ -990,6 +1017,14 @@ fn tree_of(p: &Places, commit: &str) -> Result<BTreeMap<String, (String, String)
         }
     }
     Ok(t)
+}
+
+/// Issue 2867: the names in `commit`'s tree, in git's own bytes.
+fn tree_names(p: &Places, commit: &str) -> Result<Vec<Vec<u8>>, String> {
+    let args = ["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit];
+    let out = git_ok(p, &args)?;
+    let names = out.split(|b| *b == 0).filter(|r| !r.is_empty());
+    Ok(names.map(<[u8]>::to_vec).collect())
 }
 
 // --- Files in the worktree --------------------------------------------------------------------
@@ -1306,6 +1341,13 @@ struct State {
     in_git: Option<BTreeSet<String>>,
     /// Issue 2364: the names of `others` that are not UTF-8, as shown there; not saved.
     odd: BTreeSet<String>,
+    /// Issue 2867: the `unclear` names git listed at this state, tracked or not, each its own
+    /// bytes, escaped; empty in a state an older binary saved.
+    unclear: BTreeSet<String>,
+    /// Issue 2867: the untracked ones of `unclear`, in git's own bytes; not saved.
+    unclear_others: BTreeSet<Vec<u8>>,
+    /// Issue 2867: the names of `index`, in git's own bytes; not saved.
+    index_names: BTreeSet<Vec<u8>>,
 }
 
 impl State {
@@ -1354,6 +1396,9 @@ impl State {
             ignore_files: IgnoreFiles::from_json(&v["ignore_files"]),
             in_git: strings(&v["in_git"]),
             odd: BTreeSet::new(),
+            unclear: strings(&v["unclear"]).unwrap_or_default(),
+            unclear_others: BTreeSet::new(),
+            index_names: BTreeSet::new(),
         }))
     }
 
@@ -1373,7 +1418,7 @@ impl State {
             "keep_missing": self.keep_missing, "added": self.added, "others": self.others,
             "ignored": self.ignored,
             "ignore_files": self.ignore_files.as_ref().map(IgnoreFiles::json),
-            "in_git": self.in_git,
+            "in_git": self.in_git, "unclear": self.unclear,
         });
         let part = dir.join(format!("{STATE}.part"));
         std::fs::write(&part, v.to_string()).map_err(|e| format!("{}: {e}", part.display()))?;
@@ -1389,8 +1434,14 @@ impl State {
         also: &[String],
     ) -> Result<State, String> {
         let head = read_head(p)?;
-        let index = read_index(p)?;
-        let (others, odd) = read_others(p)?;
+        let (index, index_names) = read_index(p)?;
+        let others = read_others(p)?;
+        let unclear = index_names
+            .iter()
+            .filter(|n| unclear(n))
+            .chain(&others.unclear)
+            .map(|n| n.escape_ascii().to_string())
+            .collect();
         let (ignored, folders) = read_ignored(p)?;
         let root = Dir::open_root(&p.tree)?;
         let ignore_files = IgnoreFiles::take(p, &root, prev, &head, &folders);
@@ -1423,11 +1474,14 @@ impl State {
             files,
             keep_missing,
             added: BTreeSet::new(),
-            others: Some(others),
+            others: Some(others.all),
             ignored: Some(ignored),
             ignore_files,
             in_git: read_in_git(p),
-            odd,
+            odd: others.odd,
+            unclear,
+            unclear_others: others.unclear,
+            index_names,
         })
     }
 
@@ -1630,10 +1684,15 @@ fn inode_of(p: &Places, rel: &str) -> Option<String> {
     Some(format!("/inode/{}/{}", m.dev(), m.ino()))
 }
 
-/// The file at `rel` itself, a link not followed, by its device and inode.
-fn own_inode(p: &Places, rel: &str) -> Option<(u64, u64)> {
-    let m = std::fs::symlink_metadata(p.tree.join(rel)).ok()?;
-    Some((m.dev(), m.ino()))
+/// The file at `name` itself, a link not followed, by its device and inode; `None` when nothing is
+/// there. Issue 2867: `name` is git's own bytes, and any other failure is no answer.
+fn own_inode(p: &Places, name: &[u8]) -> std::io::Result<Option<(u64, u64)>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match std::fs::symlink_metadata(p.tree.join(std::ffi::OsStr::from_bytes(name))) {
+        Ok(m) => Ok(Some((m.dev(), m.ino()))),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The records of `sub` that can be read, in their order.
@@ -3316,17 +3375,23 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         _ => BTreeSet::new(),
     };
     // The files the paths of the index and of HEAD lead to: a shown file git holds by another
-    // name, one the filesystem takes for the same, is one of them.
-    let mut held: BTreeSet<(u64, u64)> = BTreeSet::new();
-    if !lost.is_empty() {
-        let head = head_blobs(p, &c, &mut head_tree)?;
-        held.extend(
-            c.index
-                .keys()
-                .chain(head.keys())
-                .filter_map(|rel| own_inode(p, rel)),
-        );
-    }
+    // name, one the filesystem takes for the same, is one of them. Issue 2867: `None` when one of
+    // them cannot be looked up, so that no shown file can be told not to be git's.
+    let held: Option<BTreeSet<(u64, u64)>> = if lost.is_empty() {
+        None
+    } else {
+        let head = match &c.head {
+            Some(h) => tree_names(p, h)?,
+            None => Vec::new(),
+        };
+        let found: std::io::Result<Vec<_>> = c
+            .index_names
+            .iter()
+            .chain(&head)
+            .map(|name| own_inode(p, name))
+            .collect();
+        found.ok().map(|f| f.into_iter().flatten().collect())
+    };
     // The paths a kept patch of a git-only step names.
     let patched: BTreeSet<String> = git_recs
         .iter()
@@ -3369,19 +3434,45 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         })
     };
     let mut generated: Vec<String> = Vec::new();
-    let mut untold: Vec<String> = Vec::new();
+    // Issue 2867: a file shown under a folder git ignored whole at E, whose shown name may be
+    // another's: `new_paths`, which compares names as shown, cannot tell it. One whose name is not
+    // UTF-8 can never be judged; any other is judged below when no writer ran, as every file under
+    // such a folder is.
+    let whole = |rel: &str| {
+        let ignored = e.ignored.iter().flatten();
+        ignored
+            .filter(|d| d.ends_with('/'))
+            .any(|d| rel.starts_with(d.as_str()))
+    };
+    let mut untold: BTreeSet<String> = c
+        .unclear_others
+        .iter()
+        .filter(|n| any_writer || std::str::from_utf8(n).is_err())
+        .filter(|n| !e.unclear.contains(&n.escape_ascii().to_string()))
+        .map(|n| String::from_utf8_lossy(n).into_owned())
+        .filter(|rel| whole(rel))
+        .collect();
     for (rel, ignored_folder) in new_paths(e, &c, &last) {
-        // A nested repository is one entry, ending in `/`. A name that is not UTF-8 leads nowhere
-        // as shown, so it is told by the names git holds alone, all such shown alike.
-        let by_loss = ignored_folder.as_ref().is_some_and(|f| lost.contains(f))
-            && !rel.ends_with('/')
-            && !c.index.contains_key(&rel)
-            && !head_blobs(p, &c, &mut head_tree)?.contains_key(&rel)
-            && (c.odd.contains(&rel) || own_inode(p, &rel).is_some_and(|i| !held.contains(&i)));
+        if untold.contains(&rel) {
+            continue;
+        }
         if c.odd.contains(&rel) {
-            if !by_loss {
-                untold.push(rel);
-            }
+            untold.insert(rel);
+            continue;
+        }
+        // A nested repository is one entry, ending in `/`.
+        let shown_by_loss =
+            ignored_folder.as_ref().is_some_and(|f| lost.contains(f)) && !rel.ends_with('/');
+        // Whether git is told not to hold the file, by any name.
+        let by_loss = shown_by_loss
+            && match (&held, own_inode(p, rel.as_bytes())) {
+                (_, Ok(None)) => continue,
+                (Some(held), Ok(Some(file))) => !held.contains(&file),
+                _ => false,
+            };
+        // Issue 2867: before a git step is asked, which knows nothing of the file's other names.
+        if shown_by_loss && !by_loss && any_writer {
+            untold.insert(rel);
             continue;
         }
         // Issue 2846: only a patch's name could make a git step accept it, so one that is left is
@@ -3411,7 +3502,7 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             // Its bytes may be older than the batch, shown by a change of the ignore rules: never
             // a generator's (Issue 2365).
             if any_writer && !by_loss {
-                untold.push(rel);
+                untold.insert(rel);
             }
         } else if by_generator
             && matches!(cf.kind, Kind::File | Kind::Exec)
@@ -3427,6 +3518,7 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         }
     }
     if !untold.is_empty() {
+        let untold: Vec<String> = untold.into_iter().collect();
         let cause = format!(
             "a new file the check cannot judge: {} (a name that is not UTF-8, or a file under a folder git ignored before, while a Bash call ran and the ignore rules changed)",
             untold.join(", ")

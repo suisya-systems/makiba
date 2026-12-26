@@ -1,6 +1,7 @@
-//! Issue 2230: the worker rules say where the `Refactor-Only:` and `Acceptance-Test:` lines
-//! stand: in the message's last paragraph, with the other trailers and no blank line between
-//! them, where git reads trailers; and how to check it.
+//! Issue 2230: the worker rules say where the `Refactor-Only:` line stands: in the message's last
+//! paragraph, with the other trailers and no blank line between them, where git reads trailers;
+//! and how to check it. An `Acceptance-Test:` line that stands elsewhere is refused by the commit
+//! hook in those words (tests/test_commit_hook.rs), so the rules no longer say it (Issue 2864).
 //!
 //! The rules are read as the agent reads them: written by `write_rules` into a temporary share
 //! folder, with every run of whitespace collapsed to one space so that line wrapping does not
@@ -22,8 +23,6 @@ fn the_worker_rules_say_where_the_trailer_stands() {
     let section = rest.split(" ## ").next().unwrap();
 
     for phrase in [
-        "Git reads trailers only from a message's last paragraph: put each such line there, with \
-         the other trailers and no blank line between them",
         "`Refactor-Only: <what is restructured and why behaviour is unchanged>` in its message's \
          last paragraph, with the other trailers and no blank line between them",
         "`git log -1 --format='%(trailers)'`",

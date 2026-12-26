@@ -4726,6 +4726,8 @@ impl Door {
         let mut warnings: Vec<String> = Vec::new();
         // Issue 1603: beside each, in the same order, the parts it was made of.
         let mut parts: Vec<Value> = Vec::new();
+        // Issue 2848: the head is refused only because the rows changed while the gate ran.
+        let mut asked_again = false;
         let (mut verdict, reason, mut allow, event) = match found {
             Found::Before(why) => ("rejected".to_string(), why, false, None),
             Found::Unavailable(why) => (
@@ -4738,6 +4740,14 @@ impl Door {
                 // What changed while the gate ran: a new CI result, or a first pin of another test.
                 if let Some(why) = changed_while_gate_ran(rows, &now, &v) {
                     ask_again(&mut v, why);
+                    asked_again = true;
+                }
+                // Issue 2848: a review that ended meanwhile refuses the head (`ask_again`), and the
+                // state judged from the older rows stands no longer: the review counts as not read.
+                // The reason names the newest record.
+                let reviews_changed = now.review != rows.review;
+                if reviews_changed {
+                    v.reason = format!("{}; {}", v.reason, newest_review_line(&now.review));
                 }
                 // Issue 2331: a change of makiba's lists alone is the person's entry under
                 // acceptance; under human nothing changes, so the kind is dropped there.
@@ -4782,7 +4792,7 @@ impl Door {
                 } else {
                     v.reason.clone()
                 };
-                review = Some(rv);
+                review = (!reviews_changed).then_some(rv);
                 (v.result.clone(), reason, allow, Some(v))
             }
         };
@@ -4834,13 +4844,16 @@ impl Door {
         // Issue 2810: a finding left to fix holds the head for the person's approval of its merge
         // entry, which accepts what is left for that head; also on a head refused here that a gate
         // pass (Issue 948) lets through below. A refusal before the gate read the review is held to
-        // what the task's last one left. Beside a Blocker the head stays refused, and its reason
-        // names what is left, so that a pass is bound to it; only a change of the lists alone has
-        // the person's entry then. Under human every head has one.
+        // what the task's newest passed one left. Beside a Blocker the head stays refused, and its
+        // reason names what is left, so that a pass is bound to it; only a change of the lists alone
+        // has the person's entry then. Under human every head has one.
         // Issue 2829: a review round whose answer was lost is named in every refusal, so that no
         // pass the person gave before it, or for another one, is bound to this reason. A docs-only
-        // change needs no review and is judged as before. While a round is lost, what the last
-        // passed one left is shown under human too: the state no longer holds its Blockers.
+        // change needs no review and is judged as before.
+        // Issue 2848: what the review state does not hold (`apart`: a round is lost or not
+        // established, the head is stale, or the review was not read) is shown under human too,
+        // Blockers included. A head refused by now names it in its reason, so that a pass is bound
+        // to it, and warns only once a pass lets the head through, below.
         let lost = now
             .review
             .lost
@@ -4857,15 +4870,19 @@ impl Door {
         {
             reason = format!("{reason}; {words}");
         }
-        let unread = (review.is_none() && verdict != "unavailable")
-            .then(|| left_of_rows(&now.review))
-            .flatten();
-        if (mode == "acceptance" || lost.is_some())
-            && let Some(rv) = review.as_ref().or(unread.as_ref())
+        let unread =
+            (review.is_none() && verdict != "unavailable").then(|| left_of_rows(&now.review));
+        if let Some(rv) = review.as_ref().or(unread.as_ref())
+            && let apart = rv["left"]["head"].is_string()
+            && (mode == "acceptance" || apart)
             && let Some(Warned { line, part }) = left_warning(rv)
         {
             if rv["state"] == json!("blockers") && !lists_only {
                 reason = format!("{reason}; {line}");
+            } else if apart && !allow {
+                parts.push(part);
+                reason = format!("{reason}; {line}");
+                warnings.push(line);
             } else {
                 warn = true;
                 parts.push(part);
@@ -5272,7 +5289,10 @@ impl Door {
         // failed, edited tests, the Issue 513 lines, the language question and an acceptance that
         // failed by construction keep their own ways: a refusal that still waits for one of them,
         // whatever its verdict, is no case to pass, and its stop carries none.
+        // Issue 2848: nor is one that is only to be asked again: the next judgment has another
+        // reason, which no pass of this one would match.
         let passable = !allow
+            && !asked_again
             && range.is_some()
             && verdict != "unavailable"
             && verdict != "tests_edited"
@@ -5284,8 +5304,19 @@ impl Door {
             && now.latest_ci.as_ref() == Some(&("passed".to_string(), head.clone()));
         let mut pass: Option<(i64, i64, String)> = None;
         let mut pass_waits: Option<i64> = None;
+        // Issue 2848: the reason the case of a passable refusal is of, for the stop below.
+        let mut passed_later: Option<String> = None;
         if passable {
-            let case = crate::stop_pass::gate_case(&repo, pr, &head, &verdict, &reason);
+            // Issue 2848: with something left, the refusal says that its pass lands nothing yet.
+            let refusal = if warnings.is_empty() {
+                reason.clone()
+            } else {
+                format!(
+                    "{reason}; if the person passes this refusal, the head waits for their \
+                     approval of its merge entry"
+                )
+            };
+            let case = crate::stop_pass::gate_case(&repo, pr, &head, &verdict, &refusal);
             let sum = case["case_sum"].as_str().unwrap_or_default().to_string();
             let found = match gate_pass(w.conn(), &sum) {
                 Ok(f) => f,
@@ -5297,11 +5328,14 @@ impl Door {
             if let Some((event, pending)) = found {
                 if via == "merge" {
                     allow = true;
+                    // Issue 2848: what is left, named beside the refusal, waits for the entry.
+                    warn |= !warnings.is_empty();
                     pass = Some((event, pending, sum));
                 } else {
                     pass_waits = Some(event);
                 }
             }
+            passed_later = Some(refusal);
         }
         if let Some((id, range_mode)) = &range {
             let approved = range_mode.as_deref().unwrap_or("human");
@@ -5485,6 +5519,12 @@ impl Door {
             reason = format!(
                 "{reason}; nobody is asked: makibad asks again once CI has finished at that head"
             );
+        }
+        // Issue 2848: only a refusal that is put to the person speaks of their pass.
+        if let Some(refusal) = passed_later
+            && !(allow || waits || asked_back || held || waits_for_ci)
+        {
+            reason = refusal;
         }
         // Every answer is a record: a refusal decided before the git checks too (no base, no
         // manifest: it is never the PR's pin).

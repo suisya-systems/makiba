@@ -293,7 +293,9 @@ fn a_shown_file_git_holds_by_another_name_still_stops() {
 }
 
 /// The names themselves, where the filesystem takes them for one: another letter case, and a
-/// letter in its other Unicode spelling, in the file's name or in a folder's above it.
+/// letter in its other Unicode spelling, in the file's name or in a folder's above it. The disk is
+/// asked for each pair: one that tells the names apart, as some do letter case, holds two files,
+/// and the one shown is left.
 #[cfg(target_os = "macos")]
 #[test]
 fn the_other_names_of_a_file_head_holds_still_stop() {
@@ -309,11 +311,18 @@ fn the_other_names_of_a_file_head_holds_still_stop() {
         let as_named = "core.precomposeunicode=false";
         git(&r.tree, &["-c", as_named, "add", "-A"]);
         r.commit();
+        let one_file = r.tree.join(shown).exists();
         git(&r.tree, &["-c", as_named, "rm", "-q", "--", held]);
         r.write(".gitignore", "build/\n");
         r.put(shown, "new\n");
         let out = r.bash("rm -f .gitignore");
-        r.stops_over_b(out, task);
+        if one_file {
+            r.stops_over_b(out, task);
+        } else {
+            assert_eq!(out.0, 0, "{task}: {:.400}", out.1);
+            assert_eq!(r.stopped(), Vec::<String>::new(), "{task}");
+            assert!(r.tree.join(shown).exists(), "{task}");
+        }
     }
 }
 
