@@ -306,6 +306,11 @@ pub fn main(args: &[String]) -> ExitCode {
     if name == Some("auto-refused") {
         return auto_refused::main(args.get(1).map(String::as_str));
     }
+    // The end of a turn, at which the tracked-files check looks for the end of the background
+    // commands: it never refuses, and may ask the agent to go on.
+    if name == Some("tracked-files") && args.get(1).is_some_and(|a| a == "turn-end") {
+        return tracked_files::turn_end();
+    }
     let Some(&(_, hook, _, redact)) = HOOKS.iter().find(|(n, ..)| Some(*n) == name) else {
         let names: Vec<&str> = HOOKS
             .iter()
