@@ -5,6 +5,7 @@ Run: python3 tools/source_scans.py, from anywhere in the checkout. It runs the c
 below, the three tools, one `cargo nextest run` over the scanning targets and the scanning Python
 tests. All of them run even after a failure. Exit 0: all passed; 1: a check failed; 2: nothing was
 run (cargo-nextest is missing, or an untracked file is one a git-listing scan would not see).
+It builds the crate: a heavy build. `--help` or `-h` says so; any other argument is refused (exit 2).
 
 A test file is a *candidate* for scanning when its text names the checkout's root and lists files
 (CHECKOUT and LISTING). Every candidate is classified, by a line of its own in the file,
@@ -20,6 +21,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ("check_language.py", "check_test_executables.py", "shell_lint.py")
+USAGE = """Usage: python3 tools/source_scans.py [-h|--help]
+Runs the checks that scan tracked files. It builds the crate and runs tests with `cargo nextest run`:
+a heavy build, so get the full-suite grant first where one is asked for.
+Exit 0: all passed; 1: a check failed; 2: nothing was run."""
 
 CHECKOUT = re.compile(
     r'CARGO_MANIFEST_DIR|__file__|Path::new\("(?:src|tests|docs|roles|skills|tools|scripts|\.github)\b'
@@ -215,4 +220,12 @@ def main(root=ROOT, run=None):
 
 
 if __name__ == "__main__":
+    # The whole list is compared, so that nothing starts on a word this command does not know.
+    args = sys.argv[1:]
+    if args in (["-h"], ["--help"]):
+        print(USAGE)
+        sys.exit(0)
+    if args:
+        print(f"source_scans: unknown argument(s): {shlex.join(args)}; see --help", file=sys.stderr)
+        sys.exit(2)
     sys.exit(main())
