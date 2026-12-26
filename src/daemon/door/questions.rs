@@ -581,11 +581,10 @@ pub(super) fn limit_findings(
     Ok(())
 }
 
-/// Issue 1835: refuses an add of `question` for `task` that would leave an entry that accepts a
-/// review's findings with another permission beside it, which makibad's words for it do not name,
-/// or with no reason the close can take. Judged on what the open entry of that question holds and
-/// `context`, the parts this add gives, together.
-pub(super) fn findings_alone(
+/// Issues 1835, 2868: refuses an add of `question` for `task` that would leave an entry that
+/// accepts a known limit with what `only_the_limit` refuses. Judged on what the open entry of that
+/// question holds and `context`, the parts this add gives, together.
+pub(super) fn limit_alone(
     c: &Connection,
     task: &str,
     question: &str,
@@ -608,13 +607,58 @@ pub(super) fn findings_alone(
     if let Value::Object(given) = context {
         fields.extend(given.clone());
     }
-    let all = PendingContext::of(Value::Object(fields));
-    if !all
-        .accepts_limit()
-        .is_some_and(|l| l["findings"].is_array())
-    {
+    only_the_limit(&PendingContext::of(Value::Object(fields)))
+}
+
+/// Issue 2868: `only_the_limit` for the entry `id` as it is stored: one an older makibad let hold
+/// both is neither escalated nor answered yes (`yes`). An escalate judges only an open entry; the
+/// refusal of any other status is its own.
+pub(super) fn limit_alone_held(c: &Connection, id: i64, yes: bool) -> Result<(), DoorError> {
+    let row: Option<(String, PendingContext)> = c
+        .query_row(
+            "SELECT status, context_json FROM pending WHERE id = ?1 AND kind = 'question'",
+            [id],
+            |r| Ok((r.get(0)?, r.get::<_, PendingContext>(1)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((status, context)) = row else {
         return Ok(());
-    }
+    };
+    let next = match (yes, status.as_str()) {
+        (false, "open") => "withdraw it and ask again with the limit alone",
+        (false, _) => return Ok(()),
+        // The person's yes in place of their own no: an answered entry cannot be withdrawn.
+        (true, "answered") => {
+            "nothing was recorded and the answer no stands: tell the secretary what you meant"
+        }
+        (true, _) => {
+            "nothing was recorded: tell the secretary to withdraw the entry and ask again with \
+             the limit alone"
+        }
+    };
+    only_the_limit(&context).map_err(|e| {
+        refuse(
+            ErrorKind::Conflict,
+            format!("pending entry {id} takes no yes as it is: {}", e.message),
+            next,
+        )
+    })
+}
+
+/// Issues 1835, 2868: refuses an entry holding `all` that accepts a known limit when another
+/// permission stands beside it, which makibad's words for it do not name. One that accepts a
+/// review's findings is also about no stop of makibad's, and has a reason the close can take.
+fn only_the_limit(all: &PendingContext) -> Result<(), DoorError> {
+    let Some(limit) = all.accepts_limit() else {
+        return Ok(());
+    };
+    let findings = limit["findings"].is_array();
+    let what = if findings {
+        "a review's findings"
+    } else {
+        "a known limit"
+    };
     let v = all.value();
     let mut beside: Vec<&str> = ["review_rounds", "review_kind", "edits_tests"]
         .into_iter()
@@ -623,21 +667,21 @@ pub(super) fn findings_alone(
     if v["kind"] == "design" {
         beside.push("stop_kind design");
     }
-    if !v["asks_line"].is_null() && v["asks_line"] != "own" {
+    if findings && !v["asks_line"].is_null() && v["asks_line"] != "own" {
         beside.push("stop_line other than own");
     }
     if !beside.is_empty() {
         return Err(refuse(
             ErrorKind::Usage,
             format!(
-                "an entry that accepts a review's findings takes no {}",
+                "an entry that accepts {what} takes no {}",
                 beside.join(", no ")
             ),
             "makibad words such an entry, and its words name no other permission: ask that in a \
              question of its own",
         ));
     }
-    if !all.part("why").is_some_and(one_line) {
+    if findings && !all.part("why").is_some_and(one_line) {
         return Err(refuse(
             ErrorKind::Usage,
             "an entry that accepts a review's findings takes a why of one line, not blank",
@@ -1663,6 +1707,10 @@ pub(super) fn question(
             format!("pending entry {id} is {status} already"),
             "",
         ));
+    }
+    // Issue 2868: no yes to a known limit grants what the entry's words do not name.
+    if answer == "yes" {
+        limit_alone_held(w.conn(), id, true)?;
     }
     // A typed answer reaches the terminal before its transaction: typed, a change could reach the
     // worker beside an earlier answer pushed meanwhile, so a change is stored, never typed.

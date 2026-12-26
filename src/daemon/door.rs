@@ -3215,7 +3215,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             {
                 m.insert("accepts_limit".into(), limit);
             }
-            findings_alone(c, task, q, &context)?;
+            limit_alone(c, task, q, &context)?;
             // Issue 2029: with covers of a raised unasked question, an entry that already holds
             // the question is linked to the turn, neither refused nor made a second time.
             let linking = covering(c, role, args)?;
@@ -3344,6 +3344,8 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
                 ));
             }
             if action == "escalate" {
+                // Issue 2868: first, since the parts an add would fill in are refused for it.
+                limit_alone_held(c, id, false)?;
                 missing_context(c, id)?;
                 // Issue 2418: an entry for more rounds is put to the person only with the open
                 // findings of the denial in force now.
