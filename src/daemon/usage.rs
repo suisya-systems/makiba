@@ -838,7 +838,7 @@ pub fn read_json_in(
     c: &rusqlite::Connection,
     period: Option<&PeriodAsk>,
 ) -> std::result::Result<Option<serde_json::Value>, ReadError> {
-    read_calls(c, period, None)
+    read_calls(c, period, Of::All)
 }
 
 /// Whether this ledger records calls at all: an older one has no table for them.
@@ -871,7 +871,7 @@ pub fn read_tasks(
     c: &rusqlite::Connection,
     only: &[String],
 ) -> rusqlite::Result<serde_json::Value> {
-    let mut v = match read_calls(c, None, Some(only)) {
+    let mut v = match read_calls(c, None, Of::Tasks(only)) {
         Ok(v) => v.unwrap_or_default(),
         Err(ReadError::Sql(e)) => return Err(e),
         Err(ReadError::Period(_)) => unreachable!("no period was asked"),
@@ -893,28 +893,71 @@ pub fn read_landings(c: &rusqlite::Connection) -> rusqlite::Result<serde_json::V
     )
 }
 
-/// `read_json_in`, or with `only` what `read_tasks` says.
+/// `tasks` (those of `open` with a recorded call, without their review rounds), `overhead`,
+/// `prices` and `tasks_total`, the number of tasks with a recorded call, for the screen's first
+/// answer (Issue 2836): it reads no call of another task. `None` where no call is recorded.
+pub fn read_first(
+    c: &rusqlite::Connection,
+    open: &[String],
+) -> rusqlite::Result<Option<serde_json::Value>> {
+    use serde_json::json;
+    if !recorded(c)? {
+        return Ok(None);
+    }
+    let total: i64 = c.query_row("SELECT count(DISTINCT task_id) FROM usage_calls", [], |r| {
+        r.get(0)
+    })?;
+    let read = match read_calls(c, None, Of::First(open)) {
+        Ok(v) => v,
+        Err(ReadError::Sql(e)) => return Err(e),
+        Err(ReadError::Period(_)) => unreachable!("no period was asked"),
+    };
+    let mut v = match read {
+        Some(v) => v,
+        None if total == 0 => return Ok(None),
+        None => json!({"tasks": [], "overhead": null, "prices": prices(c)?}),
+    };
+    v["tasks_total"] = json!(total);
+    Ok(Some(v))
+}
+
+/// Whose calls `read_calls` reads.
+#[derive(Clone, Copy)]
+enum Of<'a> {
+    All,
+    /// These tasks', for `read_tasks`.
+    Tasks(&'a [String]),
+    /// These tasks' and those of no task, for `read_first`, with no review round.
+    First(&'a [String]),
+}
+
+/// `read_json_in`, or what `read_tasks` and `read_first` say.
 fn read_calls(
     c: &rusqlite::Connection,
     period: Option<&PeriodAsk>,
-    only: Option<&[String]>,
+    of: Of,
 ) -> std::result::Result<Option<serde_json::Value>, ReadError> {
     use serde_json::{Value, json};
     if !recorded(c)? {
         return Ok(None);
     }
     let bounds = resolve(c, period)?;
-    let named = only.map(|tasks| json!(tasks).to_string());
-    let mut by_task = match &named {
-        None => rounds(c, &bounds)?,
-        Some(tasks) => rounds_of(c, &bounds, Some(tasks))?,
+    let named = match of {
+        Of::All => None,
+        Of::Tasks(tasks) | Of::First(tasks) => Some(json!(tasks).to_string()),
+    };
+    let mut by_task = match (of, &named) {
+        (Of::First(_), _) => HashMap::new(),
+        (_, None) => rounds(c, &bounds)?,
+        (_, Some(tasks)) => rounds_of(c, &bounds, Some(tasks))?,
     };
     // One pass over the calls: each is counted to its task's role and model, and, where the task
     // has review rounds, to a round (a reader's by its id, the worker's by its time).
-    // With `only`, the condition stands alone, so that the index of the tasks answers it.
-    let whose = match only {
-        Some(_) => "task_id IN (SELECT value FROM json_each(?3))",
-        None => "?3 IS NULL",
+    // With tasks named, the condition stands alone, so that the index of the tasks answers it.
+    let whose = match of {
+        Of::All => "?3 IS NULL",
+        Of::Tasks(_) => "task_id IN (SELECT value FROM json_each(?3))",
+        Of::First(_) => "(task_id IN (SELECT value FROM json_each(?3)) OR task_id IS NULL)",
     };
     let mut q = c.prepare(&format!(
         "SELECT task_id, role, model, input, output, cache_write, cache_read,
@@ -1024,7 +1067,7 @@ fn read_calls(
                 let mut v = json!({"mode": r.mode, "round": r.round, "verdict": r.verdict,
                        "running": r.running, "worker": model_rows(&r.worker),
                        "reviewer": model_rows(&r.reviewer)});
-                if only.is_some() {
+                if named.is_some() {
                     v["started"] = json!(r.started);
                 }
                 v
@@ -1037,8 +1080,14 @@ fn read_calls(
         v["task_id"] = json!(t);
         tasks.push(v);
     }
-    if only.is_some() {
-        return Ok(Some(json!({"tasks": tasks, "prices": prices(c)?})));
+    match of {
+        Of::All => {}
+        Of::Tasks(_) => return Ok(Some(json!({"tasks": tasks, "prices": prices(c)?}))),
+        Of::First(_) => {
+            return Ok(Some(
+                json!({"tasks": tasks, "overhead": overhead, "prices": prices(c)?}),
+            ));
+        }
     }
     // Issue 2482: the person's prices and the calls by day, for the screen's cost.
     // Issue 2483: the clause each task's Issue named at dispatch and the pull requests that landed.

@@ -13,6 +13,7 @@ use crate::daemon::belt::read::{
     design_waits,
 };
 use crate::daemon::belt::{CHAIN, NESTED_LIMIT, TAKES, end_told, event, fill, issue_ref};
+use crate::daemon::issue_authors;
 
 /// One candidate as stored.
 pub(super) struct Candidate {
@@ -147,17 +148,33 @@ pub(super) fn admit(
             .map(|(n, _)| *n),
     );
     // A follow-up of `set`: created after the approval, with a line `Follow-up of #<n>` naming an
-    // Issue of `set` or one the range dispatched (belt.md 2.1).
-    let follow_of = |i: &Value, set: &BTreeSet<i64>| -> bool {
+    // Issue of `set` or one the range dispatched (belt.md 2.1). One whose own text is not trusted
+    // is found too, so that it is listed as left out.
+    let follow_of = |i: &Value, set: &BTreeSet<i64>, through: &dyn Fn(i64) -> bool| -> bool {
         let after = approved_at.is_some_and(|at| {
             i["createdAt"]
                 .as_str()
                 .is_some_and(|c| as_time(c) > as_time(at))
         });
         after
-            && local_refs_on_lines(i["body"].as_str().unwrap_or(""), "follow-up of", &f.repo)
+            && local_refs_on_lines(issue_authors::body_to_match(i), "follow-up of", &f.repo)
                 .iter()
-                .any(|f| set.contains(f) || dispatched_in(w, s.id, *f).unwrap_or(false))
+                .any(|f| {
+                    through(*f) && (set.contains(f) || dispatched_in(w, s.id, *f).unwrap_or(false))
+                })
+    };
+    // With `inside`, an Issue is taken only through one whose text is trusted (Issue 2884).
+    let trusted = |n: i64| -> bool {
+        match open.get(&n) {
+            Some(i) => issue_authors::is_trusted(i),
+            None => {
+                f.parents.contains(&n)
+                    || f.views
+                        .get(&n)
+                        .and_then(Option::as_ref)
+                        .is_some_and(issue_authors::is_trusted)
+            }
+        }
     };
     // With `inside`, a follow-up the range takes only as one stays out when it is triaged
     // `backlog` (the label, or a line `Triage: backlog`: it waits for its `Taken up when:`
@@ -245,7 +262,7 @@ pub(super) fn admit(
     while more_to_find {
         let more: Vec<(i64, &Value)> = open
             .iter()
-            .filter(|(n, i)| !numbers.contains(n) && follow_of(i, &seeds))
+            .filter(|(n, i)| !numbers.contains(n) && follow_of(i, &seeds, &trusted))
             .map(|(n, i)| (*n, *i))
             .collect();
         more_to_find = !more.is_empty();
@@ -284,6 +301,21 @@ pub(super) fn admit(
             });
             continue;
         };
+        // Issue 2884: before every check that quotes a line of the body; the range's own records
+        // come first. Neither its title nor its text is kept.
+        if !issue_authors::is_trusted(i) {
+            out.push(Candidate {
+                issue: n,
+                title: String::new(),
+                body: String::new(),
+                comments: Vec::new(),
+                why: Some(records_why(w, s, n)?.unwrap_or_else(|| issue_authors::WHY.into())),
+                clause: u32::MAX,
+                waits: None,
+                follow_up: followed.contains(&n),
+            });
+            continue;
+        }
         let body = i["body"].as_str().unwrap_or("").to_string();
         let labels = i["labels"].as_array().map_or(0, Vec::len);
         let comments: Vec<Value> = i["comments"].as_array().cloned().unwrap_or_default();
@@ -301,7 +333,7 @@ pub(super) fn admit(
                 None => format!("built_by_merged_pr #{pr}"),
             });
         }
-        if why.is_none() && !listed && !inside && follow_of(i, &members) {
+        if why.is_none() && !listed && !inside && follow_of(i, &members, &|_| true) {
             // With `ask`, a follow-up found on the way is not in the range (belt.md Q3).
             why = Some("follow_up (ask)".into());
         }
@@ -444,13 +476,7 @@ pub(super) fn admit(
             issue: n,
             title: i["title"].as_str().unwrap_or("").to_string(),
             body,
-            comments: comments
-                .iter()
-                .map(|c| {
-                    json!({"author": c["author"]["login"].as_str().unwrap_or("-"),
-                           "at": c["createdAt"], "body": c["body"]})
-                })
-                .collect(),
+            comments: super::named::gh_comments(i),
             waits: waits.filter(|_| why.is_none()),
             follow_up: followed.contains(&n),
             why,
@@ -571,9 +597,21 @@ pub(super) fn record(
             .optional()?;
         // A range that ended meanwhile is not read any more.
         if let Some((status, approved_at)) = row.filter(|(st, _)| st != "ended") {
+            // Issue 2884: a read judged by accounts no longer in force is not used.
+            let changed;
+            let fetched = match fetched {
+                Ok(f)
+                    if issue_authors::in_force(w.conn(), &s.slug)?.as_ref() != Some(&f.authors) =>
+                {
+                    changed = (issue_authors::CHANGED.to_string(), false);
+                    Err(&changed)
+                }
+                other => other.as_ref(),
+            };
             match fetched {
                 Err((error, fatal)) => {
                     eprintln!("makibad: range {}: the read failed: {error}", s.id);
+                    issue_authors::tell_unread(w, s.id, &s.slug, error)?;
                     event(
                         w,
                         "range_read",
@@ -606,9 +644,8 @@ pub(super) fn record(
                             f.open
                                 .iter()
                                 .find(|i| i["number"].as_i64() == Some(n))
-                                .cloned()
-                                .or_else(|| f.views.get(&n).cloned().flatten())
-                                .map(|v| v["body"].as_str().unwrap_or("").to_string())
+                                .or_else(|| f.views.get(&n)?.as_ref())
+                                .and_then(issue_authors::body)
                         });
                     let read = event(
                         w,
@@ -616,7 +653,7 @@ pub(super) fn record(
                         "makibad",
                         None,
                         json!({"range_id": s.id, "complete": true, "through": through,
-                               "activation": activation, "repo": f.repo,
+                               "authors": true, "activation": activation, "repo": f.repo,
                                "candidate_refs": refs.join(","), "follow_ups": follow_ups,
                                "design_waits": waits, "follow_up_of": links,
                                "named_text": named_text(&cands, &f.open)}),

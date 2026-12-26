@@ -468,6 +468,21 @@ impl<'a> Ctx<'a> {
 
 /// The screen's model of one read of `makiba status --json` at `now_ms` (milliseconds since 1970).
 pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
+    // Issue 2482: the tokens and their cost at the person's prices, only where some are recorded.
+    // Last of the model's parts: it keeps the tasks the parts above name.
+    model_with(status, now_ms, words, |parts| {
+        crate::screen_usage::part(status, parts, words)
+    })
+}
+
+/// The screen's model with the `usage` that `usage` makes beside its other parts, which it is
+/// given: interfaces 3 and 4 (Issue 2836) differ there, and share every row, count and word.
+pub(crate) fn model_with(
+    status: &Value,
+    now_ms: i64,
+    words: &Words,
+    usage: impl FnOnce(&Value) -> Option<Value>,
+) -> Value {
     let projects = arr(&status["projects"])
         .iter()
         .filter_map(|p| {
@@ -591,9 +606,7 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     if status["settings"].is_array() {
         model["settings"] = settings_part(&c);
     }
-    // Issue 2482: the tokens and their cost at the person's prices, only where some are recorded.
-    // Last of the model's parts but the settings: it keeps the tasks the parts above name.
-    if let Some(usage) = crate::screen_usage::part(status, &model, words) {
+    if let Some(usage) = usage(&model) {
         model["usage"] = usage;
     }
     age_words(&c, &mut model);
@@ -823,7 +836,11 @@ fn project_rows(c: &Ctx, ranges: &Value, failures: &Value) -> Value {
                 Some("stable") => json!(c.w.get("phase.stable")),
                 _ => Value::Null,
             };
-            let unseen = read.map_or(Value::Null, |p| unseen(c, slug, arr(&p["unseen"])));
+            // Issue 2836: a read that counted the landings (`status_local::read_first`) has no rows.
+            let unseen = read.map_or(Value::Null, |p| match p["unseen_count"].as_u64() {
+                Some(count) => unseen_counted(c.w, count),
+                None => unseen(c, slug, arr(&p["unseen"])),
+            });
             json!({"slug": slug, "repo": repo, "shared_with": others, "heading_words": heading,
                    "phase": phase, "phase_words": phase_words, "unseen": unseen,
                    "no_repo_words": no_repo, "range_id": of("id"), "range_words": of("heading"),
@@ -909,8 +926,16 @@ fn unseen(c: &Ctx, slug: &str, list: &[Value]) -> Value {
         })
         .collect();
     let line = seen_line(newest, slug);
-    json!({"count": rows.len(), "words": c.w.fill("unseen.count", &[n(rows.len())]),
-           "about": c.w.get("unseen.about"), "rows": rows, "mark": control(c, "unseen.mark", line)})
+    let mut v = unseen_counted(c.w, rows.len() as u64);
+    v["rows"] = json!(rows);
+    v["mark"] = control(c, "unseen.mark", line);
+    v
+}
+
+/// What says that `count` landings wait to be looked at, with none of them named.
+pub(crate) fn unseen_counted(w: &Words, count: u64) -> Value {
+    json!({"count": count, "words": w.fill("unseen.count", &[n(count)]),
+           "about": w.get("unseen.about")})
 }
 
 /// The line that marks the landings of project `slug` up to `newest`, a row's `mark`, as seen.
@@ -1108,13 +1133,28 @@ pub(crate) fn own_words(w: &Words, plain: &mut Value) {
         }
         _ => {}
     }
-    let merge = matches!(case, "merge" | "merge_sign" | "merge_sign_limits" | "hand");
+    let merge = matches!(
+        case,
+        "merge" | "merge_sign" | "merge_sign_limits" | "hand" | "hand_pass_asks"
+    );
     for part in crate::pending::PLAIN_PARTS {
         plain[part] = if merge && matches!(part, "recommend" | "why") {
             Value::Null
         } else {
             json!(w.fill(&format!("own.{case}.{part}"), &values))
         };
+    }
+}
+
+/// Why the person is asked to merge by hand, for the cause `cause` of a hand-merge request.
+/// Issue 2865: with `asks` (the case `hand_pass_asks`) the entry offers a pass too, so its words
+/// do not say that makiba cannot land it.
+pub(crate) fn hand_cause(w: &Words, cause: &str, asks: bool) -> String {
+    match cause {
+        "no_test" | "protected_path" | "approved_changed" if asks => {
+            w.get(&format!("hand.pass.{cause}"))
+        }
+        _ => w.get(&format!("hand.{cause}")),
     }
 }
 
@@ -1458,7 +1498,7 @@ fn landing(p: &Value) -> Option<((String, i64), u8)> {
     // Only a stop makibad wrote has a case (`pending::PendingContext::own`).
     let fixed = &p["plain"]["fixed"];
     let rank = match str_of(&fixed["case"])? {
-        "gate" | "gate_pass" | "language" => 1,
+        "gate" | "gate_pass" | "gate_pass_asks" | "language" => 1,
         "tests" | "test_files" => 3,
         "gate_read" => 4,
         _ => return None,
@@ -1734,7 +1774,10 @@ fn hand_merges(c: &Ctx) -> Vec<Value> {
             // The secretary's own line for a case it told; else the cause's words.
             let reason = match str_of(&m["cause"]) {
                 Some("told") | None => m["reason"].clone(),
-                Some(cause) => json!(c.w.get(&format!("hand.{cause}"))),
+                Some(cause) => {
+                    let asks = p["plain"]["fixed"]["case"] == "hand_pass_asks";
+                    json!(hand_cause(c.w, cause, asks))
+                }
             };
             let mut detail = vec![
                 json!(project),
@@ -1900,7 +1943,7 @@ fn project_ok(slug: &str) -> bool {
 }
 
 /// The command that sets `key`; `word` is its value as one shell word.
-fn config_line(key: &str, word: &str, project: Option<&str>) -> String {
+pub(crate) fn config_line(key: &str, word: &str, project: Option<&str>) -> String {
     let of = project.map_or_else(String::new, |p| format!(" --project {p}"));
     format!("makiba config set {key} {word}{of}")
 }

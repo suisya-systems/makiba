@@ -33,6 +33,18 @@ pub(super) struct ReadIssue {
     model: Option<&'static str>,
     /// The goal clause its `## Goal clause` section names (Issue 2483), kept in `delegate_sent`.
     clause: Option<u32>,
+    /// Issue 2884: whether its text is only by the accounts `authors`, the ones the project took
+    /// text from when it was read. When not, the fields above are empty.
+    trusted: bool,
+    authors: super::issue_authors::Ids,
+}
+
+/// The accounts the dispatch's project takes text from (`issue_authors::in_force`).
+pub(super) fn dispatch_authors(
+    w: &StateWriter,
+    args: &Value,
+) -> rusqlite::Result<Option<super::issue_authors::Ids>> {
+    super::issue_authors::in_force(w.conn(), dispatch_project(args))
 }
 
 /// The Issue a dispatch names, or why it could not be read (Issue 317).
@@ -78,22 +90,56 @@ fn dispatch_project(args: &Value) -> &str {
 }
 
 /// Read Issue `n` of the dispatch's project with `gh issue view`, outside the door's lock: its
-/// title, body and comments, in the form a range's brief has (`belt::issue_text`).
-pub(super) fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRead {
-    // One deadline for the whole read: finding the repository, then `gh`.
+/// title, body and comments, in the form a range's brief has (`belt::issue_text`). `authors`: the
+/// accounts whose text is taken; with `None`, the account `gh` is signed in with, which is asked
+/// for and answered too, to be recorded.
+pub(super) fn read_issue(
+    args: &Value,
+    origin: Option<&str>,
+    n: i64,
+    authors: Option<super::issue_authors::Ids>,
+) -> (Option<i64>, IssueRead) {
+    // One deadline for the whole read: the account, finding the repository, then `gh`.
     let started = Instant::now();
+    if let Some(ids) = authors {
+        return (None, read_issue_by(args, origin, n, ids, started));
+    }
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let deadline = Some(started + ISSUE_READ_TIMEOUT);
+    match super::issue_authors::account(&super::gh::program(), &never, deadline) {
+        Ok(id) => {
+            let ids = super::issue_authors::Ids::from([id]);
+            (Some(id), read_issue_by(args, origin, n, ids, started))
+        }
+        Err(why) => (None, Err(why)),
+    }
+}
+
+fn read_issue_by(
+    args: &Value,
+    origin: Option<&str>,
+    n: i64,
+    trusted: super::issue_authors::Ids,
+    started: Instant,
+) -> IssueRead {
     let slug = dispatch_project(args);
     let repos = super::prepare::Places::from_env(Path::new("")).repos;
-    let repo = super::triage::repo_of_within(slug, origin, &repos, ISSUE_READ_TIMEOUT).ok_or_else(
-        || format!("project {slug} has no GitHub repository, or its clone did not say in time"),
-    )?;
+    let left = ISSUE_READ_TIMEOUT.saturating_sub(started.elapsed());
+    let repo = super::triage::repo_of_within(slug, origin, &repos, left).ok_or_else(|| {
+        format!("project {slug} has no GitHub repository, or its clone did not say in time")
+    })?;
     let left = ISSUE_READ_TIMEOUT.saturating_sub(started.elapsed());
     if left.is_zero() {
         return Err("gh timed out".into());
     }
     let program = super::gh::program();
+    let never = std::sync::atomic::AtomicBool::new(false);
+    // Issue 2884: who wrote a text is asked after the text is read, in what is left of the time.
+    let authors_of = |numbers: &[i64]| {
+        let deadline = Some(started + ISSUE_READ_TIMEOUT);
+        super::issue_authors::read(&program, &repo, numbers, &never, deadline)
+    };
     let view = |n: i64, left: Duration| -> Result<Value, String> {
-        let never = std::sync::atomic::AtomicBool::new(false);
         let text = super::gh::run_gh_for(
             &program,
             &[
@@ -115,7 +161,18 @@ pub(super) fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRea
         })?;
         serde_json::from_str(&text).map_err(|_| "gh issue view wrote no JSON".to_string())
     };
-    let v = view(n, left)?;
+    let mut v = view(n, left)?;
+    super::issue_authors::judge(&mut v, n, &authors_of(&[n])?, &trusted);
+    if !super::issue_authors::is_trusted(&v) {
+        return Ok(ReadIssue {
+            title: String::new(),
+            text: String::new(),
+            model: None,
+            clause: None,
+            trusted: false,
+            authors: trusted,
+        });
+    }
     let comments = super::belt::named::gh_comments(&v);
     let title = v["title"].as_str().unwrap_or("");
     let body = v["body"].as_str().unwrap_or("");
@@ -126,6 +183,7 @@ pub(super) fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRea
     if !refs.is_empty() || asks {
         let mut read = Vec::new();
         let (refs, mut unread) = super::belt::named::limit(refs);
+        let mut views = Vec::new();
         for m in refs {
             let left = ISSUE_READ_TIMEOUT.saturating_sub(started.elapsed());
             let got = if left.is_zero() {
@@ -134,8 +192,24 @@ pub(super) fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRea
                 view(m, left)
             };
             match got {
-                Ok(v) => read.push(super::belt::named::issue_of(m, &v)),
+                Ok(v) => views.push((m, v)),
                 Err(why) => unread.push((m, why)),
+            }
+        }
+        let numbers: Vec<i64> = views.iter().map(|(m, _)| *m).collect();
+        let answer = authors_of(&numbers);
+        for (m, mut v) in views {
+            match &answer {
+                Ok(answer) => super::issue_authors::judge(&mut v, m, answer, &trusted),
+                Err(why) => {
+                    unread.push((m, why.clone()));
+                    continue;
+                }
+            }
+            if super::issue_authors::is_trusted(&v) {
+                read.push(super::belt::named::issue_of(m, &v));
+            } else {
+                unread.push((m, super::belt::named::NOT_TAKEN_FROM.into()));
             }
         }
         let ledger = asks.then(|| (repo.as_str(), super::belt::named::ledger_text(&repo)));
@@ -146,6 +220,8 @@ pub(super) fn read_issue(args: &Value, origin: Option<&str>, n: i64) -> IssueRea
         text,
         model: super::belt::issue_model(body),
         clause: crate::work_discovery::goals::named_clause(body),
+        trusted: true,
+        authors: trusted,
     })
 }
 
@@ -393,6 +469,30 @@ pub(super) fn dispatch(
                 .ok_or_else(|| usage("issue is an Issue number"))?,
         ),
     };
+    // Issue 2884: the Issue's text is taken only by accounts the project trusts now, whatever
+    // changed while GitHub was asked.
+    if let (Some(n), Some(Ok(read))) = (issue, issue_read) {
+        let key = super::settings::ISSUE_AUTHORS_KEY;
+        let now = super::issue_authors::in_force(w.conn(), project).map_err(internal)?;
+        if now.as_ref() != Some(&read.authors) {
+            return Err(refuse(
+                ErrorKind::Conflict,
+                format!("Issue #{n}: {}", super::issue_authors::CHANGED),
+                "dispatch again",
+            ));
+        }
+        if !read.trusted {
+            return Err(refuse(
+                ErrorKind::Conflict,
+                format!(
+                    "Issue #{n} is not only by accounts project {project} takes Issues from ({key})"
+                ),
+                format!(
+                    "the person adds an account with makiba config set {key} <ids> --project {project}; a dispatch without the Issue still works"
+                ),
+            ));
+        }
+    }
     // Issue 1548: what a code task of an early project is told, or nothing.
     let early = match kind {
         "code" => super::belt::early_line(w.conn(), project).map_err(internal)?,

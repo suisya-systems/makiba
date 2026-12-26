@@ -105,7 +105,7 @@ fn the_merge_to_approve_stands_for_a_stop_about_its_tests() {
 
 #[test]
 fn a_refusal_stands_for_the_merge_to_approve_and_the_tests_stop() {
-    for case in ["gate", "gate_pass", "language"] {
+    for case in ["gate", "gate_pass", "gate_pass_asks", "language"] {
         let pending = [
             stop(1, "t1", "test_files", "o/r#7"),
             approval(2, "t1", "o/r", 7),

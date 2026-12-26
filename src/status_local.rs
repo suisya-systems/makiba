@@ -341,18 +341,97 @@ pub fn read_without_usage(path: &Path) -> Result<Value, String> {
     read_as_in(path, Reader::Person, None, false)
 }
 
+/// What the screen's first answer is made from (Issue 2836), all of one state of the ledger: the
+/// person's read, with
+/// - `unseen_count` in place of a project's `unseen`: the landings are counted, not read;
+/// - `read_at`, the time of the read;
+/// - `setups`, the kept setup proposals, which `read` does not hold;
+/// - `usage`, where `with_usage`: `daemon::usage::read_first` of the runs of this read and of the
+///   items of its ranges, their ids taken before the mask.
+pub fn read_first(path: &Path, with_usage: bool) -> Result<Value, String> {
+    let sql = |e: rusqlite::Error| format!("cannot read {}: {e}", path.display());
+    let (conn, mut v) = read_open(path, Reader::Person, Landings::Counted)?;
+    v["read_at"] = json!(read_time(&conn).map_err(sql)?);
+    v["setups"] = crate::daemon::door::setups(&conn).map_err(sql)?.into();
+    if with_usage {
+        fn list(v: &Value) -> &[Value] {
+            v.as_array().map_or(&[], Vec::as_slice)
+        }
+        let items = list(&v["ranges"]).iter().flat_map(|r| list(&r["items"]));
+        let mut tasks: Vec<String> = list(&v["runs"])
+            .iter()
+            .chain(items)
+            .filter_map(|t| t["task_id"].as_str().map(String::from))
+            .collect();
+        tasks.sort();
+        tasks.dedup();
+        if let Some(usage) = crate::daemon::usage::read_first(&conn, &tasks).map_err(sql)? {
+            v["usage"] = usage;
+        }
+    }
+    Mask::new(&conn).value(&mut v);
+    Ok(v)
+}
+
+/// How a read gives the landings the person has not looked at.
+#[derive(Clone, Copy, PartialEq)]
+enum Landings {
+    /// Each whole, in `projects[].unseen`.
+    Read,
+    /// Their number, in `projects[].unseen_count`.
+    Counted,
+}
+
+/// The number of rows `daemon::door::phase_unseen` gives for `project`, by its rule: the landings
+/// the phase let through, one per pull request, whose first one is after the person's mark. It
+/// takes no path, reason or title out of SQLite, which grow with every landing, and fails as
+/// `phase_unseen` does where one of them is no text.
+fn count_unseen(conn: &Connection, project: &str) -> rusqlite::Result<usize> {
+    let seen: i64 = crate::daemon::language::get(conn, project, "phase_seen")?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut landed = conn.prepare(
+        "SELECT json_extract(a.payload_json, '$.repo'), json_extract(a.payload_json, '$.pr'), m.id,
+                typeof(json_extract(a.payload_json, '$.phase_passed')) = 'text'
+                  AND typeof(json_extract(m.payload_json, '$.title')) IN ('text', 'null')
+                  AND typeof(json_extract(a.payload_json, '$.phase_passed_why')) IN ('text', 'null')
+         FROM events m
+         CROSS JOIN events a ON a.id = json_extract(m.payload_json, '$.attempt')
+         JOIN runs r ON r.task_id = json_extract(a.payload_json, '$.task_id')
+         JOIN projects p ON p.id = r.project_id
+         WHERE m.kind = 'pr_merged' AND a.kind = 'merge_attempted' AND p.slug = ?1
+           AND json_extract(a.payload_json, '$.phase_passed') IS NOT NULL
+         ORDER BY m.id",
+    )?;
+    let mut rows = landed.query([project])?;
+    let mut known = std::collections::HashSet::new();
+    let mut count = 0;
+    while let Some(r) = rows.next()? {
+        let (repo, pr, mark, texts): (String, i64, i64, bool) = r.try_into()?;
+        if !texts {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        if known.insert((repo, pr)) && mark > seen {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 /// `read(..)["conversation_language"]` (English where none is known) and the time of this read,
 /// with nothing else read (Issue 2832).
 pub fn language_and_now(path: &Path) -> Result<(String, String), String> {
     let conn = open(path)?;
     let sql = |e: rusqlite::Error| format!("cannot read {}: {e}", path.display());
     let lang = crate::daemon::language::conversation_language(&conn).map_err(sql)?;
-    let now = conn
-        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| {
-            r.get(0)
-        })
-        .map_err(sql)?;
+    let now = read_time(&conn).map_err(sql)?;
     Ok((lang.unwrap_or_else(|| "en".into()), now))
+}
+
+fn read_time(conn: &Connection) -> rusqlite::Result<String> {
+    conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| {
+        r.get(0)
+    })
 }
 
 /// Whether `task` has a run or a recorded call (Issue 2832): the list of tasks names both.
@@ -441,6 +520,31 @@ fn read_as_in(
     period: Option<&crate::daemon::usage::PeriodAsk>,
     with_usage: bool,
 ) -> Result<Value, String> {
+    let (conn, mut v) = read_open(path, reader, Landings::Read)?;
+    // Issue 2407: the tokens of each task's sessions and the overhead, absent when none.
+    // Issue 2506: of a period's calls when one is asked.
+    if with_usage
+        && let Some(usage) =
+            crate::daemon::usage::read_json_in(&conn, period).map_err(|e| match e {
+                crate::daemon::usage::ReadError::Period(m) => m,
+                crate::daemon::usage::ReadError::Sql(e) => {
+                    format!("cannot read {}: {e}", path.display())
+                }
+            })?
+    {
+        v["usage"] = usage;
+    }
+    Mask::new(&conn).value(&mut v);
+    Ok(v)
+}
+
+/// The status read without `usage` and not yet masked, with the connection it was read over: what
+/// its caller reads there is of the same state of the ledger.
+fn read_open(
+    path: &Path,
+    reader: Reader,
+    landings: Landings,
+) -> Result<(Connection, Value), String> {
     let conn = open(path)?;
     let row = conn.query_row(
         "SELECT pid, subscribed, heartbeat_at,
@@ -480,9 +584,15 @@ fn read_as_in(
                 "phase": crate::daemon::door::project_phase(&conn, &slug).unwrap_or_default()});
             // Issue 1545: absent when there is nothing the person has not looked at.
             // Issue 2832: a read that failed is said, so that it is not taken for "nothing".
-            match crate::daemon::door::phase_unseen(&conn, &slug) {
-                Ok(unseen) if unseen.is_empty() => {}
-                Ok(unseen) => project["unseen"] = unseen.into(),
+            let found = match landings {
+                Landings::Read => crate::daemon::door::phase_unseen(&conn, &slug)
+                    .map(|rows| (!rows.is_empty()).then(|| ("unseen", rows.into()))),
+                Landings::Counted => count_unseen(&conn, &slug)
+                    .map(|count| (count > 0).then(|| ("unseen_count", json!(count)))),
+            };
+            match found {
+                Ok(None) => {}
+                Ok(Some((key, unseen))) => project[key] = unseen,
                 Err(_) => project["unseen_unread"] = json!(true),
             }
             project
@@ -531,17 +641,6 @@ fn read_as_in(
     if !duties.is_empty() {
         v["duties"] = json!(duties);
     }
-    // Issue 2407: the tokens of each task's sessions and the overhead, absent when none.
-    // Issue 2506: of a period's calls when one is asked.
-    if with_usage
-        && let Some(usage) =
-            crate::daemon::usage::read_json_in(&conn, period).map_err(|e| match e {
-                crate::daemon::usage::ReadError::Period(m) => m,
-                crate::daemon::usage::ReadError::Sql(e) => sql(e),
-            })?
-    {
-        v["usage"] = usage;
-    }
     // Issue 2393: the task the secretary marked as under way, absent when none.
     if let Some((label, since)) = crate::daemon::secretary::standing_mark(&conn).map_err(sql)? {
         v["secretary_task"] = json!({"label": label, "since": since});
@@ -561,8 +660,7 @@ fn read_as_in(
     let slugs: Vec<String> = self::projects(&conn).into_iter().map(|p| p.0).collect();
     let settings = crate::daemon::settings::read(&conn, &slugs, mode.as_deref(), running);
     v["settings"] = settings.map_err(sql)?.into();
-    Mask::new(&conn).value(&mut v);
-    Ok(v)
+    Ok((conn, v))
 }
 
 /// The lookup of an Issue's words (Issue 1532) for the person's command, which uses no module of
@@ -1374,7 +1472,8 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         if merge.is_object()
             && let Some(plain) = m.get_mut("plain").filter(|p| p["fixed"].is_object())
         {
-            plain["shown"] = json!(merge_shown(&words, &merge));
+            let asks = plain["fixed"]["case"] == "hand_pass_asks";
+            plain["shown"] = json!(merge_shown(&words, &merge, asks));
         }
         m.insert("merge".into(), merge);
         // The stop it is (belt.md 7): words `makibad` writes, never a screen's, so also printed
@@ -1479,8 +1578,9 @@ fn hand_after(
 /// The lines a merge entry's plain words keep in view (Issue 1552), from its `merge` object: the
 /// pull request's title when one is recorded; then why it must be merged by hand (the secretary's
 /// own line for `told`), or else how many warnings there are, when there are any, and the build
-/// manifests its test commit declares (Issue 2401), when it declares any.
-fn merge_shown(words: &crate::screen::Words, merge: &Value) -> Vec<String> {
+/// manifests its test commit declares (Issue 2401), when it declares any. `asks` as
+/// `screen::hand_cause` takes it.
+fn merge_shown(words: &crate::screen::Words, merge: &Value, asks: bool) -> Vec<String> {
     let mut lines: Vec<String> = merge["title"]
         .as_str()
         .map(String::from)
@@ -1489,7 +1589,7 @@ fn merge_shown(words: &crate::screen::Words, merge: &Value) -> Vec<String> {
     if merge["hand"] == true {
         match merge["cause"].as_str() {
             Some("told") => lines.extend(merge["reason"].as_str().map(String::from)),
-            Some(cause) => lines.push(words.get(&format!("hand.{cause}"))),
+            Some(cause) => lines.push(crate::screen::hand_cause(words, cause, asks)),
             None => {}
         }
         return lines;

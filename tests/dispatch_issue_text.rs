@@ -52,7 +52,10 @@ fn init() -> PathBuf {
         let home = HOME.get_or_init(|| tempfile::tempdir().unwrap());
         let root = std::fs::canonicalize(home.path()).unwrap();
         let script = root.join("gh");
-        common::exe::write(&script, STAND_IN);
+        common::exe::write(
+            &script,
+            common::issue_authors::answers(STAND_IN, common::issue_authors::Known::PerRepository),
+        );
         for d in ["answers", "repos", "workers", "docs"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
@@ -142,7 +145,7 @@ fn an_issue_named_by_dispatch_is_in_the_launch_prompt() {
         &org.answers.join("issue-42.json"),
         &json!({"title": "Widgets lose their color",
                 "body": "BODY-317: the widget turns grey after a restart.",
-                "comments": [{"author": {"login": "someone"},
+                "comments": [{"id": "C1", "author": {"login": "someone"},
                               "body": "COMMENT-317: also after an upgrade.",
                               "createdAt": "2026-11-02T00:00:00Z"}]}),
     );
@@ -175,6 +178,9 @@ fn a_dispatch_without_an_issue_keeps_its_brief_and_reads_nothing() {
     assert_eq!(answer["status"], json!("queued"), "{answer}");
     assert_eq!(org.brief("t1"), BRIEF);
     assert_eq!(org.calls(), "");
+    // Nor is GitHub asked who wrote an Issue of its project.
+    let asked = std::fs::read_to_string(init().join("authors-calls")).unwrap_or_default();
+    assert!(!asked.contains("o/p317b#"), "{asked}");
 }
 
 #[test]

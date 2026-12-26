@@ -2,10 +2,14 @@
 //! reads their text and puts it in the worker's brief, so that the worker has no reason to reach
 //! GitHub or the door for it. Pure text work here; the reads are made by the callers.
 
+use crate::daemon::issue_authors::LEFT_OUT_KEY;
 use serde_json::{Value, json};
 
 /// The most Issues one brief carries the text of; the rest are named as not read.
 pub(in crate::daemon) const MAX_NAMED: usize = 12;
+/// Why a named Issue's text is not in a brief: it is not all by accounts the project trusts.
+pub(in crate::daemon) const NOT_TAKEN_FROM: &str =
+    "it is not only by accounts the project takes text from";
 /// The most characters of one Issue's body, one comment's body or the ledger a brief carries.
 const MAX_TEXT: usize = 30_000;
 
@@ -53,14 +57,17 @@ fn cut(text: &str) -> String {
     format!("{head}\n[cut here: ask the secretary for the rest]")
 }
 
-/// The comments of a `gh` Issue read, each `{author, at, body}`, as a brief's Issue text takes
-/// them.
+/// The comments of a judged `gh` Issue read, each `{author, at, body}` or the stub of one left
+/// out (`issue_authors::judge`), as a brief's Issue text takes them.
 pub(in crate::daemon) fn gh_comments(v: &Value) -> Vec<Value> {
     v["comments"]
         .as_array()
         .map(|cs| {
             cs.iter()
                 .map(|c| {
+                    if c.get(LEFT_OUT_KEY).is_some() {
+                        return c.clone();
+                    }
                     json!({"author": c["author"]["login"].as_str().unwrap_or("-"),
                            "at": c["createdAt"], "body": c["body"]})
                 })
