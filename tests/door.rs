@@ -479,7 +479,8 @@ fn each_role_is_listed_exactly_the_tools_of_its_verbs() {
             "mark",
             "issue",
             "pull",
-            "job_log"
+            "job_log",
+            "request_end"
         ])
     );
     let limited = set(&["report", "send", "show", "inbox"]);

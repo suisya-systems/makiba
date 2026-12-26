@@ -412,7 +412,7 @@ fn a_v15_ledger_keeps_its_calls_and_takes_a_call_of_no_launch() {
         "v15 takes no call of no launch"
     );
     db::migrate(&mut conn).unwrap();
-    assert_eq!(n(&conn, "SELECT MAX(version) FROM schema_migrations"), 16);
+    assert_eq!(n(&conn, "SELECT MAX(version) FROM schema_migrations"), 17);
     let kept: (
         String,
         i64,
@@ -487,7 +487,7 @@ fn a_v14_ledger_is_brought_through_v15_and_v16() {
     )
     .unwrap();
     db::migrate(&mut conn).unwrap();
-    assert_eq!(n(&conn, "SELECT MAX(version) FROM schema_migrations"), 16);
+    assert_eq!(n(&conn, "SELECT MAX(version) FROM schema_migrations"), 17);
     conn.execute(
         "INSERT INTO usage_calls (call_id, task_id, role, model, at)
          VALUES ('r1', 't1', 'reviewer', 'm', 'T')",
