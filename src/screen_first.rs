@@ -224,6 +224,11 @@ fn cut_names(model: &mut Value, w: &Words) {
     few(&mut model["top"], "needs_you_in", itself);
     few(&mut model["views"]["pull_requests"], "mark_names", itself);
     few(&mut model["pages"], "unread", |v| itself(&v["project"]));
+    // A scan names at most four of its reads; the record holds that field to no form.
+    let cut = arr(&model["ready"]["truncated"]);
+    if cut.len() > NAMES || cut.iter().any(|v| itself(v) > NAME_BYTES) {
+        few(&mut model["ready"], "truncated", itself);
+    }
     if let Some(all) = model["top"]["failed_in"].as_object() {
         let mut most: Vec<(&String, &Value)> = all.iter().collect();
         most.sort_by_key(|(name, count)| (Reverse(count.as_i64()), *name));

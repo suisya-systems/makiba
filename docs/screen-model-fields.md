@@ -147,7 +147,8 @@ the landings:
 | 9 | every sum | names at most five models, of at most 60 characters, with `models_total` |
 | 10 | `pages.lists` | has `open` too |
 | 11 | `top.organization` | null where the name has more than 200 bytes, with its first 200 characters in `organization_title` |
-| 12 | any other text outside the lists | at most 2,000 characters, the last one then `…` |
+| 12 | `ready.truncated` | as row 8, but `truncated_total` is there only where a name is not given |
+| 13 | any other text outside the lists | at most 2,000 characters, the last one then `…` |
 
 **The lists of what is open** are given from their first entry as far as there is room. Beside the
 list `<name>` stand `<name>_total`, `<name>_left_out` and `<name>_next`: how many it has, how many of

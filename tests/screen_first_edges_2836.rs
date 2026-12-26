@@ -95,13 +95,25 @@ fn a_name_or_a_text_of_any_length_around_the_lists_leaves_the_answer_in_its_boun
         json!({"pid": 4242, "project": "p", "build": "abc", "branch": long, "tip": "def",
                "landings": 1, "src_changes": 1}),
     );
+    o.event(
+        "work_discovery_scanned",
+        json!({"trigger": "run_closed", "status": "candidates_found", "error": null,
+               "candidate_count": 0, "candidates": [], "candidates_not_recorded": 0,
+               "left_out": [], "left_out_not_recorded": 0,
+               "input_truncated": format!("{},{}", "x".repeat(201), "x,".repeat(500_000))}),
+    );
     let old = o.read(&["model"]);
     assert_eq!(old["model"]["top"]["organization"], json!(long));
+    let names = |m: &Value| m["ready"]["truncated"].as_array().unwrap().len();
+    assert_eq!(names(&old["model"]), 500_001);
 
     let m = o.first();
     assert!(m["top"]["organization"].is_null());
     let title = json!("\u{e9}".repeat(200));
     assert_eq!(m["top"]["organization_title"], title);
+    assert_eq!(names(&m), 50);
+    assert_eq!(m["ready"]["truncated"][0], json!("x"));
+    assert_eq!(m["ready"]["truncated_total"], json!(500_001));
     let texts = ["/build_words", "/behind_words", "/update/now_words"];
     for at in texts {
         let text = m.pointer(at).unwrap().as_str().unwrap();
@@ -186,4 +198,23 @@ fn an_issue_a_new_scan_gives_another_title_is_another_entry() {
     assert_eq!(o.read(&on)["entries"][0]["issue"], json!(6));
     scan("Do it well");
     assert_eq!(o.screen(&on).status.code(), Some(7));
+
+    // The same of one too large to show, which its command reads by its id.
+    let id = |title: &str| {
+        scan(title);
+        let e = o.read(&page)["entries"][0].take();
+        assert_eq!(e["too_large"], json!(true));
+        e["id"].as_str().unwrap().to_string()
+    };
+    let whole = |id: &str| {
+        let args = ["entry", "--of", "ready.rows", "--id", id];
+        o.screen(&args).status.code()
+    };
+    // Six bytes a character when printed: the time of a read goes by the characters.
+    let long = "\u{1}".repeat(320_000);
+    let before = id(&format!("a{long}"));
+    assert_eq!(whole(&before), Some(0));
+    let after = id(&format!("b{long}"));
+    assert_eq!(whole(&before), Some(3));
+    assert_eq!(whole(&after), Some(0));
 }
