@@ -41,7 +41,10 @@ fn init() -> PathBuf {
         let home = HOME.get_or_init(|| tempfile::tempdir().unwrap());
         let root = std::fs::canonicalize(home.path()).unwrap();
         let script = root.join("gh");
-        common::exe::write(&script, STAND_IN);
+        common::exe::write(
+            &script,
+            common::issue_authors::answers(STAND_IN, common::issue_authors::Known::Flat),
+        );
         for d in ["answers", "repos", "workers", "docs", "knowledge", "share"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
@@ -60,7 +63,8 @@ fn init() -> PathBuf {
         answer(
             8,
             json!({"title": "Eight", "body": "Body of eight.",
-                   "comments": [{"author": {"login": "someone"}, "createdAt": "2026-12-01T00:00:00Z",
+                   "comments": [{"id": "C1", "author": {"login": "someone"},
+                                 "createdAt": "2026-12-01T00:00:00Z",
                                  "body": "A comment on eight."}]}),
         );
         answer(

@@ -33,6 +33,7 @@ pub mod gh;
 pub mod hook_refused;
 pub mod hooks_program;
 pub mod inbox;
+mod issue_authors;
 mod keep;
 pub mod landing;
 pub mod language;
@@ -518,6 +519,8 @@ fn serve_until(
             .map_err(crate::db::Error::from)?;
         // Issue 1228: a restart the earlier image did not mark is carried out by this start.
         restart_done(w)?;
+        // Issue 2884: before the door opens and before any pass.
+        issue_authors::hold_old_reads(w)?;
         Ok(())
     })
     .map_err(|e| e.to_string())?;

@@ -12,11 +12,13 @@ use crate::daemon::belt::read::{CloneCheck, admitted_dependencies, read_repo};
 use crate::daemon::belt::{
     CHAIN, FIX_DUE, NOT_TAKEN, WAITING, early_line, event, index_line, issue_ref,
 };
+use crate::daemon::issue_authors::{HOLDS, LEFT_OUT_KEY};
 
 // ---- the fill ------------------------------------------------------------------------------
 
 /// The newest read of a range, when it may be dispatched from: complete, and started after the
-/// range's newest approval or resume. Its event id.
+/// range's newest approval or resume and after what holds older reads back
+/// (`issue_authors::HOLDS`). Its event id.
 pub(super) fn fresh_read(w: &StateWriter, id: i64) -> Result<Option<i64>> {
     Ok(fresh_read_in(w.conn(), id)?)
 }
@@ -24,14 +26,18 @@ pub(super) fn fresh_read(w: &StateWriter, id: i64) -> Result<Option<i64>> {
 /// `fresh_read` on a connection, for the read surface (Issue 613).
 pub(super) fn fresh_read_in(c: &Connection, id: i64) -> rusqlite::Result<Option<i64>> {
     c.query_row(
-        "SELECT e.id FROM events e WHERE e.kind = 'range_read'
-           AND json_extract(e.payload_json, '$.range_id') = ?1
-           AND json_extract(e.payload_json, '$.complete') = 1
-           AND json_extract(e.payload_json, '$.activation') IS (
+        &format!(
+            "SELECT r.id FROM events r WHERE r.kind = 'range_read'
+           AND json_extract(r.payload_json, '$.range_id') = ?1
+           AND json_extract(r.payload_json, '$.complete') = 1
+           AND json_extract(r.payload_json, '$.activation') IS (
                SELECT max(a.id) FROM events a WHERE a.kind IN ('range_approved','range_resumed')
                  AND json_extract(a.payload_json, '$.range_id') = ?1)
-           AND e.id = (SELECT max(n.id) FROM events n WHERE n.kind = 'range_read'
-                         AND json_extract(n.payload_json, '$.range_id') = ?1)",
+           AND r.id = (SELECT max(n.id) FROM events n WHERE n.kind = 'range_read'
+                         AND json_extract(n.payload_json, '$.range_id') = ?1)
+           AND coalesce(json_extract(r.payload_json, '$.through'), 0) >=
+               (SELECT coalesce(max(e.id), 0) FROM events e WHERE {HOLDS})"
+        ),
         [id],
         |r| r.get(0),
     )
@@ -564,7 +570,8 @@ pub(super) fn brief(head: &str, n: &Next, early: &str) -> String {
 }
 
 /// An Issue as a brief carries it after its head, a range's or a dispatch's own (Issue 317): its
-/// title, body and comments, each comment `{author, at, body}`.
+/// title, body and comments, each comment `{author, at, body}`, and how many were left out
+/// (Issue 2884).
 pub(in crate::daemon) fn issue_text(
     issue: i64,
     title: &str,
@@ -572,9 +579,17 @@ pub(in crate::daemon) fn issue_text(
     comments: &[Value],
 ) -> String {
     let mut b = format!("\n\nIssue #{issue}: {title}\n\n{}\n", body.trim_end());
-    if !comments.is_empty() {
+    let (out, kept): (Vec<&Value>, Vec<&Value>) =
+        comments.iter().partition(|c| c.get(LEFT_OUT_KEY).is_some());
+    if !out.is_empty() {
+        b.push_str(&format!(
+            "\nComments left out: {}, not only by accounts the project takes text from. Ask the secretary if you need them.\n",
+            out.len()
+        ));
+    }
+    if !kept.is_empty() {
         b.push_str("\nComments:\n");
-        for c in comments {
+        for c in kept {
             b.push_str(&format!(
                 "- {} ({}):\n{}\n",
                 c["author"].as_str().unwrap_or("-"),
