@@ -5105,13 +5105,16 @@ impl Door {
         let list_warnings = event.as_ref().map_or_else(Vec::new, |v| {
             let changed = v.list_changed.map(safety_list_warning_of);
             let dropped = v.names_dropped.then(safety_names_warning);
+            // Issue 2900: each design-hold list, whatever else the pull request changes.
+            let held = v.hold_changed.iter().map(|f| makiba_list_warning(f));
             // Issue 2331: each other list a change of makiba's lists alone touches.
             let lists = v
                 .makiba_lists
                 .iter()
-                .filter(|f| v.list_changed != Some(**f))
+                .filter(|f| v.list_changed != Some(**f) && !v.hold_changed.contains(f))
                 .map(|f| makiba_list_warning(f));
-            changed.into_iter().chain(dropped).chain(lists).collect()
+            let first = changed.into_iter().chain(dropped);
+            first.chain(held).chain(lists).collect()
         });
         for Warned { line, part } in list_warnings {
             if allow {
@@ -5450,9 +5453,9 @@ impl Door {
             && language.is_empty()
             && !order.holds()
             && !order.person_holds()
-            && !event
-                .as_ref()
-                .is_some_and(|v| v.list_changed.is_some() || v.names_dropped);
+            && !event.as_ref().is_some_and(|v| {
+                v.list_changed.is_some() || v.names_dropped || !v.hold_changed.is_empty()
+            });
         let mut asked_back = false;
         let mut held = false;
         if unread_only && let Some(t) = now.task.as_deref() {
