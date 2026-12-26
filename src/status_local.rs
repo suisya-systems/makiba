@@ -1374,7 +1374,8 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         if merge.is_object()
             && let Some(plain) = m.get_mut("plain").filter(|p| p["fixed"].is_object())
         {
-            plain["shown"] = json!(merge_shown(&words, &merge));
+            let asks = plain["fixed"]["case"] == "hand_pass_asks";
+            plain["shown"] = json!(merge_shown(&words, &merge, asks));
         }
         m.insert("merge".into(), merge);
         // The stop it is (belt.md 7): words `makibad` writes, never a screen's, so also printed
@@ -1479,8 +1480,9 @@ fn hand_after(
 /// The lines a merge entry's plain words keep in view (Issue 1552), from its `merge` object: the
 /// pull request's title when one is recorded; then why it must be merged by hand (the secretary's
 /// own line for `told`), or else how many warnings there are, when there are any, and the build
-/// manifests its test commit declares (Issue 2401), when it declares any.
-fn merge_shown(words: &crate::screen::Words, merge: &Value) -> Vec<String> {
+/// manifests its test commit declares (Issue 2401), when it declares any. `asks` as
+/// `screen::hand_cause` takes it.
+fn merge_shown(words: &crate::screen::Words, merge: &Value, asks: bool) -> Vec<String> {
     let mut lines: Vec<String> = merge["title"]
         .as_str()
         .map(String::from)
@@ -1489,7 +1491,7 @@ fn merge_shown(words: &crate::screen::Words, merge: &Value) -> Vec<String> {
     if merge["hand"] == true {
         match merge["cause"].as_str() {
             Some("told") => lines.extend(merge["reason"].as_str().map(String::from)),
-            Some(cause) => lines.push(words.get(&format!("hand.{cause}"))),
+            Some(cause) => lines.push(crate::screen::hand_cause(words, cause, asks)),
             None => {}
         }
         return lines;

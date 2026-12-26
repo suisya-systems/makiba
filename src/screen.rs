@@ -1108,13 +1108,28 @@ pub(crate) fn own_words(w: &Words, plain: &mut Value) {
         }
         _ => {}
     }
-    let merge = matches!(case, "merge" | "merge_sign" | "merge_sign_limits" | "hand");
+    let merge = matches!(
+        case,
+        "merge" | "merge_sign" | "merge_sign_limits" | "hand" | "hand_pass_asks"
+    );
     for part in crate::pending::PLAIN_PARTS {
         plain[part] = if merge && matches!(part, "recommend" | "why") {
             Value::Null
         } else {
             json!(w.fill(&format!("own.{case}.{part}"), &values))
         };
+    }
+}
+
+/// Why the person is asked to merge by hand, for the cause `cause` of a hand-merge request.
+/// Issue 2865: with `asks` (the case `hand_pass_asks`) the entry offers a pass too, so its words
+/// do not say that makiba cannot land it.
+pub(crate) fn hand_cause(w: &Words, cause: &str, asks: bool) -> String {
+    match cause {
+        "no_test" | "protected_path" | "approved_changed" if asks => {
+            w.get(&format!("hand.pass.{cause}"))
+        }
+        _ => w.get(&format!("hand.{cause}")),
     }
 }
 
@@ -1458,7 +1473,7 @@ fn landing(p: &Value) -> Option<((String, i64), u8)> {
     // Only a stop makibad wrote has a case (`pending::PendingContext::own`).
     let fixed = &p["plain"]["fixed"];
     let rank = match str_of(&fixed["case"])? {
-        "gate" | "gate_pass" | "language" => 1,
+        "gate" | "gate_pass" | "gate_pass_asks" | "language" => 1,
         "tests" | "test_files" => 3,
         "gate_read" => 4,
         _ => return None,
@@ -1734,7 +1749,10 @@ fn hand_merges(c: &Ctx) -> Vec<Value> {
             // The secretary's own line for a case it told; else the cause's words.
             let reason = match str_of(&m["cause"]) {
                 Some("told") | None => m["reason"].clone(),
-                Some(cause) => json!(c.w.get(&format!("hand.{cause}"))),
+                Some(cause) => {
+                    let asks = p["plain"]["fixed"]["case"] == "hand_pass_asks";
+                    json!(hand_cause(c.w, cause, asks))
+                }
             };
             let mut detail = vec![
                 json!(project),

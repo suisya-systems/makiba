@@ -180,7 +180,7 @@ pub(super) fn changed_while_gate_ran(
         && let Some(p) = &now.pin
         && Some(&p.digest) != v.manifest_digest.as_ref()
     {
-        Some("another verdict pinned a different test commit while the gate ran - ask the person")
+        Some("another verdict pinned a different test commit while the gate ran; ask again")
     } else if now.doors != rows.doors {
         Some("a list the person set at the door changed while the gate ran; ask again")
     } else if now.limits != rows.limits {
@@ -355,6 +355,15 @@ fn left_behind(read: Option<&(i64, Value)>) -> Value {
 /// the review, in the form `left_warning` takes. Issue 2848: no state holds anything then.
 pub(super) fn left_of_rows(rows: &ReviewRows) -> Value {
     json!({"left": left_behind(rows.read.as_ref())})
+}
+
+/// Issue 2865: the Blockers of the review state `r`, judged from `rows`, whole, when they are all
+/// that is left: `gate_review_line` gives only how many they are.
+pub(super) fn blockers_line(r: &Value, rows: &ReviewRows) -> Option<String> {
+    if r["state"] != json!("blockers") || !r["left"].is_null() {
+        return None;
+    }
+    left_warning(&json!({"left": left_behind(rows.row.as_ref())})).map(|w| w.line)
 }
 
 /// Issue 2848: the newest diff review `rows` hold, by its own record, for a refusal whose review
