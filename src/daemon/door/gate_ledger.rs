@@ -2067,6 +2067,21 @@ pub(super) fn gate_outside(rows: &GateRows, repo: &str, pr: i64, head: &str) -> 
         }
         Err(_) => {}
     }
+    // Issue 2900: the design-hold lists it changes. A read that fails refuses, and is named beside
+    // an earlier refusal too, so that no pass of that refusal hides it.
+    match super::design_approval::hold_lists_changed(&clone, &base, head) {
+        Some(files) => v.hold_changed = files,
+        None => {
+            let why =
+                "the gate could not read whether this pull request changes a design-hold list";
+            v.reason = if v.result == "rejected" {
+                format!("{}; {why}", v.reason)
+            } else {
+                why.into()
+            };
+            v.result = "rejected".into();
+        }
+    }
     // The merge order (Issue 331): read here, with no lock held, as every fetch of the gate. A
     // read that fails is never read as "not check-adding".
     let others: Vec<(String, i64)> = rows.others.iter().map(|o| (o.task.clone(), o.pr)).collect();

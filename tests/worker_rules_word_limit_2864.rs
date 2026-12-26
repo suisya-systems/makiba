@@ -9,7 +9,7 @@ use makiba::agents::{Role, rules_for};
 
 /// The most words of `roles/worker/rules.md`, counted as `wc -w` counts them. The aim of the Issue
 /// is 2,900.
-const LIMIT: usize = 4340;
+const LIMIT: usize = 4043;
 
 #[test]
 fn the_worker_rules_keep_to_the_word_limit() {

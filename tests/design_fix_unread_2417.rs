@@ -16,7 +16,6 @@
 
 mod common;
 
-use makiba::agents::{Role as AgentRole, rules_path, write_rules};
 use makiba::base::stub::Stub;
 use makiba::daemon::door::{Door, Response, issue_key};
 use makiba::db::writer::{RunUpsert, StateWriter};
@@ -601,19 +600,4 @@ fn a_design_of_sixty_files_names_fifty_of_them_to_the_diff_reader() {
     assert!(p.contains("src/f48.rs"), "{p}");
     assert!(!p.contains("src/f49.rs"), "{p}");
     assert!(p.contains("and 10 more"), "{p}");
-}
-
-#[test]
-fn the_installed_worker_rules_say_the_fix_unread_answer() {
-    root();
-    write_rules(AgentRole::Worker).unwrap();
-    let text = std::fs::read_to_string(rules_path(AgentRole::Worker)).unwrap();
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    for phrase in [
-        "answers `fix-unread`",
-        "a `FIX D<n>` verdict on each fix",
-        "no further design round runs without the person's yes",
-    ] {
-        assert!(text.contains(phrase), "{phrase:?} is missing");
-    }
 }

@@ -2017,6 +2017,11 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/commit_conflict_marks_sides_2608.rs",
                 func: None,
             },
+            // A call's record stays open until its end is seen.
+            Holder::Test {
+                file: "tests/call_record_end.rs",
+                func: None,
+            },
         ],
     },
     Entry {

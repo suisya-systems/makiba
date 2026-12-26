@@ -1021,12 +1021,78 @@ fn fix_unread_answer(f: &Value, allowed: Option<i64>, base: &str, head: &str) ->
         "fixes": f["fixes"],
         "text": format!(
             "No round ran. Round {} left no Blocker and {} Major(s), and the design states {n} \
-             fix(es) under Fixes: makibad records design_fix_unread. Go on with this design as \
-             after a round with neither Blocker nor Major: each diff round asks its reader a \
-             FIX D<n> verdict on each fix until one answers it.",
+             fix(es) under Fixes: makibad records design_fix_unread. Each full diff round asks its \
+             reader a FIX D<n> verdict on each fix until one answers it (a short round on words \
+             or comments alone does not).",
             f["round"], f["majors"]
         ),
+        "next": FIX_UNREAD_NEXT,
     })
+}
+
+// Issue 2873: what the worker does after an answer that asks for another step than the usual one,
+// told in the answer (`next`) and not in its rules. Words alone: no code reads them.
+
+const NOT_ESTABLISHED_NEXT: &str =
+    "Do not call review again at once: report the reason and wait for the secretary.";
+
+const UNAVAILABLE_NEXT: &str = "This round was not counted. If this call was itself the one more \
+    call after an unavailable answer, report blocked with the reason. Else call review once more, \
+    later in the turn, after any other work you have left.";
+
+const FIX_UNREAD_NEXT: &str = "Go on as after a round with neither Blocker nor Major: report the \
+    design with this answer. A design that touches a trust boundary still waits for the person's \
+    approval.";
+
+/// Issue 2873: what the worker does after a counted, passed design round `round` that left
+/// `blocker` and `major` findings, when it was the last of its allowance: how a call past it may
+/// still go on, as `design_approval::fix_unread` and `extra_round` judge that call, or that none
+/// can. `None` before the last round and after one that left neither.
+fn last_design_next(
+    w: &StateWriter,
+    task: &str,
+    round: i64,
+    allowed: Option<i64>,
+    blocker: i64,
+    major: i64,
+) -> rusqlite::Result<Option<String>> {
+    use super::design_approval::{FIX_BYTES, FIXES_MAX};
+    if allowed.is_none_or(|a| round < a) || (blocker == 0 && major == 0) {
+        return Ok(None);
+    }
+    let max = super::review::rounds_max(w.conn(), task, "design")?;
+    let fix_unread = major <= FIXES_MAX as i64 && design_fix_record(w.conn(), task)?.is_none();
+    let extra = round == max && allowed == Some(max);
+    if blocker > 0 || !(fix_unread || extra) {
+        let why = if round >= max {
+            "no further design round runs without the person's yes"
+        } else {
+            "only the secretary raises the allowance"
+        };
+        return Ok(Some(format!(
+            "Report blocked with the design and the findings: {why}."
+        )));
+    }
+    let spent = format!("The design rounds are spent, with no Blocker and {major} Major(s) left. ");
+    let stop = " But if the same finding stayed through three rounds, or a fix would undo the \
+                last round's fix, report blocked instead, as your rules say.";
+    Ok(Some(if fix_unread {
+        format!(
+            "{spent}In the whole design, in place of any earlier `Fixes:` part, write a line \
+             `Fixes:` alone, then one line `- <fix>` per Major (no tab or other control \
+             character, at most {FIXES_MAX} lines of at most {FIX_BYTES} bytes), then a blank \
+             line, and call review once more: makibad runs one extra round or answers \
+             fix-unread.{stop}"
+        )
+    } else {
+        format!(
+            "{spent}If the design's `Files:` touch no trust boundary and no existing test, write \
+             in the whole design, in place of any earlier `Fixes:` part, a line `Fixes:` alone, \
+             then one line `- <fix>` per Major, then a blank line, and call review once more: \
+             makibad runs one extra round, or denies the call when it cannot. Else report blocked \
+             with the design and the findings.{stop}"
+        )
+    }))
 }
 
 /// Issue 2417: the design fixes of `task` a diff round asks a verdict on, with the design's files:
@@ -1944,7 +2010,9 @@ impl Door {
         if let Some(why) = plan.none() {
             let w = self.writer();
             let why = super::review::scrub(why);
-            return fail(&w, Ok(base_answer("not-established", "none", &why)));
+            let mut answer = base_answer("not-established", "none", &why);
+            answer["next"] = json!(NOT_ESTABLISHED_NEXT);
+            return fail(&w, Ok(answer));
         }
         // Issue 2269: the changes the person accepted at design, read from the ledger, which the
         // snapshot gives a refactor-only diff round's reader.
@@ -2214,8 +2282,9 @@ impl Door {
                 Err(refuse(
                     ErrorKind::Conflict,
                     format!(
-                        "REVIEW_ROUND_DENIED (kind={mode} used={used} allowed={}): do not call review again; report the remaining findings and your judgment to the secretary and stop{}",
+                        "REVIEW_ROUND_DENIED (kind={mode} used={used} allowed={}): do not call review again; report blocked with {}the remaining findings and your judgment: a design problem, or separate issues surfacing one after another{}",
                         allowed_json(allowed),
+                        if design { "your design, " } else { "" },
                         open_words(open.as_ref())
                     ),
                     if design && used >= max {
@@ -2568,6 +2637,19 @@ impl Door {
         }
         if let Some(r) = &a.reason {
             answer["reason"] = json!(r);
+        }
+        // Issue 2873: the next step, where it is not the usual one.
+        let next = if uncounted {
+            Some(UNAVAILABLE_NEXT.to_string())
+        } else if !a.established {
+            Some(NOT_ESTABLISHED_NEXT.to_string())
+        } else if let Some([blocker, major, _]) = a.findings.filter(|_| design && counted) {
+            last_design_next(w, task, round, allowed, blocker, major).map_err(|e| e.to_string())?
+        } else {
+            None
+        };
+        if let Some(next) = next {
+            answer["next"] = json!(next);
         }
         let r: Response = Ok(answer);
         if !record(w, actor, "review", args, idem, &r) {

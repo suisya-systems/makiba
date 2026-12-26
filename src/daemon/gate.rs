@@ -1145,6 +1145,7 @@ pub const LISTS_ONLY: &str = "lists_only";
 pub fn makiba_lists() -> Vec<&'static str> {
     let mut out = Vec::new();
     out.extend(super::design_approval::TRUST_FILES);
+    out.extend(super::design_approval::HOLD_FILES);
     out.extend(super::landing::CHECK_FILES);
     out.extend(super::serial::FOLDERS_FILES);
     out.extend(REPO_CHECKS);
@@ -2089,6 +2090,9 @@ pub struct Verdict {
     /// Issue 1535: the pull request's own change touches the list of safety tests: the file it
     /// changes (Issue 2330: of `design_approval::TRUST_FILES`).
     pub list_changed: Option<&'static str>,
+    /// Issue 2900: each file of `design_approval::HOLD_FILES` the pull request's own change
+    /// touches, whatever else it changes; the door names each under either mode.
+    pub hold_changed: Vec<&'static str>,
     /// Issue 2053: it drops a test `src/lines.rs` names, which takes it off that list.
     pub names_dropped: bool,
     /// Issue 2331: the lists a pull request whose own change is only makiba's lists changes

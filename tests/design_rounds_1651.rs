@@ -560,13 +560,8 @@ fn the_installed_worker_rules_say_the_three_rounds() {
     write_rules(AgentRole::Worker).unwrap();
     let text = std::fs::read_to_string(rules_path(AgentRole::Worker)).unwrap();
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    for phrase in [
-        "call `review` again with the whole fixed design, by yourself",
-        "three design rounds in all",
-        "no further design round runs without the person's yes",
-    ] {
-        assert!(text.contains(phrase), "{phrase:?} is missing");
-    }
+    let phrase = "call `review` again with the whole fixed design, by yourself";
+    assert!(text.contains(phrase), "{phrase:?} is missing");
     assert!(
         !text.contains("you have one design round"),
         "the old rule stays"
