@@ -143,7 +143,6 @@ fn edited(who: &mut Value, editors: &[Value]) {
 }
 
 struct Org {
-    _one: MutexGuard<'static, ()>,
     tmp: tempfile::TempDir,
     answers: PathBuf,
     slug: String,
@@ -155,6 +154,8 @@ struct Org {
     belt: RefCell<Belt>,
     /// Each Issue: what `gh issue` answers of it, and who wrote it.
     issues: RefCell<BTreeMap<i64, (Value, Value)>>,
+    /// The last field: fields drop in order, and `belt` stops before the next case begins.
+    _one: MutexGuard<'static, ()>,
 }
 
 impl Org {

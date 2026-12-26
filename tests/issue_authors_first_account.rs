@@ -82,7 +82,6 @@ fn init() -> PathBuf {
 }
 
 struct Org {
-    _one: MutexGuard<'static, ()>,
     _tmp: tempfile::TempDir,
     answers: PathBuf,
     w: StateWriter,
@@ -90,6 +89,8 @@ struct Org {
     person: String,
     secretary: String,
     belt: Belt,
+    /// The last field: fields drop in order, and `belt` stops before the next case begins.
+    _one: MutexGuard<'static, ()>,
 }
 
 /// A whole history of edits by accounts `by`.
