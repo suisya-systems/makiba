@@ -2236,9 +2236,25 @@ impl Belt {
             let (gh, repos_dir, id) = (self.gh.clone(), self.repos_dir.clone(), spec.id);
             let naming = Arc::clone(&self.naming);
             let job = Job::start(through, activation, move |cancel| {
-                let f = read(&gh, &spec, &waiting, &repos_dir, &naming, cancel);
+                // Issue 2884: with no list and no account recorded, whose text is trusted is asked
+                // of GitHub first; the account is recorded with the outcome. A project with no
+                // repository is not asked about: its range ends.
+                let mut account = None;
+                let f = read::repository(&spec, &repos_dir).and_then(|repo| {
+                    let trusted = match &spec.authors {
+                        Some(ids) => ids.clone(),
+                        None => {
+                            let id = super::issue_authors::account(&gh, cancel, None)
+                                .map_err(|e| (e, false))?;
+                            account = Some(id);
+                            BTreeSet::from([id])
+                        }
+                    };
+                    read(&gh, &spec, repo, &trusted, &waiting, &naming, cancel)
+                });
                 Outcome {
                     range: Some((spec, f)),
+                    account,
                     clones: Vec::new(),
                 }
             });
@@ -2279,6 +2295,7 @@ impl Belt {
         // the project's clone, the worker's `origin` (belt.md 4.3).
         self.clones = Some(Job::start(0, None, move |cancel| Outcome {
             range: None,
+            account: None,
             clones: checks
                 .iter()
                 .filter_map(|c| check_clone(&gh, &repos_dir, c, cancel))
@@ -2369,6 +2386,7 @@ fn newest_event_at(c: &Connection, run: i64, kind: &str) -> rusqlite::Result<Opt
 #[cfg(test)]
 pub(in crate::daemon) mod tests {
     use super::*;
+    use crate::daemon::issue_authors::TRUSTED_KEY;
 
     #[test]
     fn the_condition_parses_its_four_words_and_refuses_others() {
@@ -2634,16 +2652,21 @@ pub(in crate::daemon) mod tests {
             listed: vec![31, 32],
             takes: Takes::default(),
             follow_inside: false,
+            dispatched: BTreeSet::new(),
+            authors: None,
         };
         let issue = |n: i64| {
             json!({"number": n, "title": "t", "body": "Depends on the belt's step 2.",
-                   "labels": [], "comments": [], "createdAt": "2026-11-01T00:00:00Z"})
+                   "labels": [], "comments": [], "createdAt": "2026-11-01T00:00:00Z",
+                   (TRUSTED_KEY): true})
         };
         let f = Fetched {
             repo: "o/p".into(),
             open: vec![issue(31), issue(32)],
             prs: Vec::new(),
             views: BTreeMap::new(),
+            parents: BTreeSet::new(),
+            authors: BTreeSet::new(),
         };
         range(
             &w,
@@ -2673,10 +2696,12 @@ pub(in crate::daemon) mod tests {
             listed: Vec::new(),
             takes: Takes::parse("label:bug").unwrap(),
             follow_inside: false,
+            dispatched: BTreeSet::new(),
+            authors: None,
         };
         let issue = |n: i64, body: &str, at: &str| {
             json!({"number": n, "title": "t", "body": body, "labels": [{"name": "bug"}],
-                   "comments": [], "createdAt": at})
+                   "comments": [], "createdAt": at, (TRUSTED_KEY): true})
         };
         let f = Fetched {
             repo: "o/p".into(),
@@ -2686,6 +2711,8 @@ pub(in crate::daemon) mod tests {
             ],
             prs: Vec::new(),
             views: BTreeMap::new(),
+            parents: BTreeSet::new(),
+            authors: BTreeSet::new(),
         };
         let c = admit(&w, &spec, &f, Some("2026-11-22T00:00:00Z")).unwrap();
         let why = |n: i64| c.iter().find(|c| c.issue == n).unwrap().why.clone();
@@ -2713,10 +2740,12 @@ pub(in crate::daemon) mod tests {
             listed: vec![1],
             takes: Takes::default(),
             follow_inside: true,
+            dispatched: BTreeSet::new(),
+            authors: None,
         };
         let issue = |n: i64, body: &str| {
             json!({"number": n, "title": "t", "body": body, "labels": [], "comments": [],
-                   "createdAt": "2026-11-23T00:00:00Z"})
+                   "createdAt": "2026-11-23T00:00:00Z", (TRUSTED_KEY): true})
         };
         let f = Fetched {
             repo: "o/p".into(),
@@ -2730,6 +2759,8 @@ pub(in crate::daemon) mod tests {
             ],
             prs: Vec::new(),
             views: BTreeMap::new(),
+            parents: BTreeSet::new(),
+            authors: BTreeSet::new(),
         };
         let c = admit(&w, &spec, &f, Some("2026-11-22T00:00:00Z")).unwrap();
         let why = |n: i64| {
@@ -2770,10 +2801,12 @@ pub(in crate::daemon) mod tests {
             listed: vec![1],
             takes: Takes::default(),
             follow_inside: true,
+            dispatched: BTreeSet::new(),
+            authors: None,
         };
         let issue = |n: i64, body: &str, at: &str| {
             json!({"number": n, "title": "t", "body": body, "labels": [], "comments": [],
-                   "createdAt": at})
+                   "createdAt": at, (TRUSTED_KEY): true})
         };
         let f = Fetched {
             repo: "o/p".into(),
@@ -2786,6 +2819,8 @@ pub(in crate::daemon) mod tests {
             ],
             prs: Vec::new(),
             views: BTreeMap::new(),
+            parents: BTreeSet::new(),
+            authors: BTreeSet::new(),
         };
         let c = admit(&w, &spec, &f, Some("2026-11-22T00:00:00.500Z")).unwrap();
         let has = |n: i64| c.iter().any(|c| c.issue == n);
@@ -4053,6 +4088,7 @@ pub(in crate::daemon) mod tests {
         );
         let o = Outcome {
             range: None,
+            account: None,
             clones: vec![InClone {
                 task: "dep".into(),
                 merge: "m11".into(),

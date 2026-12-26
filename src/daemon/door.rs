@@ -58,9 +58,9 @@ mod tools;
 
 use super::{
     admit, ahead, approved_steps, auto_merge, auto_refused, belt, call, curator, delivery,
-    design_approval, dispatch, exe, gate, gh, language, main_checks, park, person_key, prepare,
-    project, prompts, prwatch, push, push_gate, read_extend, required_checks, review, run_repo,
-    secretary, settings, setup, suite, transfer, triage,
+    design_approval, dispatch, exe, gate, gh, issue_authors, language, main_checks, park,
+    person_key, prepare, project, prompts, prwatch, push, push_gate, read_extend, required_checks,
+    review, run_repo, secretary, settings, setup, suite, transfer, triage,
 };
 use config_verb::*;
 pub(crate) use dispatch_verb::*;
@@ -1667,9 +1667,15 @@ impl Door {
         let (w, issue) = match (v, dispatch_issue(&args)) {
             (Verb::Dispatch, Some(n)) => {
                 let origin = dispatch_origin(&w, &args).map_err(internal)?;
+                let authors = dispatch_authors(&w, &args).map_err(internal)?;
                 drop(w);
-                let read = read_issue(&args, origin.as_deref(), n);
+                let (account, read) = read_issue(&args, origin.as_deref(), n, authors);
                 let w = self.writer();
+                // Issue 2884: recorded in a transaction of its own, so that it stands when the
+                // dispatch is refused.
+                if let Some(id) = account {
+                    super::issue_authors::record_account(&w, id).map_err(internal)?;
+                }
                 // The same request may have been recorded while the lock was released.
                 if let Some(idem) = idem
                     && let Some(first) = replay(&w, &actor, idem).map_err(internal)?
@@ -1824,7 +1830,12 @@ impl Door {
         // A decided candidate's file, or a placed ledger, is written outside the transaction: its
         // old bytes (or its absence) come back when its record does not stand.
         let mut undo = Vec::new();
+        let read_first = match v {
+            Verb::Range => approves_older_list(&w, &args),
+            _ => Ok(Value::Null),
+        };
         let r = match v {
+            Verb::Range if read_first.is_err() => read_first,
             Verb::Candidate => candidate(&w, &actor, &args, &mut undo),
             Verb::Goal => goal(&w, &actor, &args, &mut undo),
             Verb::Dispatch => dispatch(&w, &self.agent, &actor, &args, issue.as_ref()),
@@ -6381,6 +6392,27 @@ fn triage_lanes_setting(w: &StateWriter, actor: &str, action: &str, args: &Value
     .map_err(internal)?;
     super::belt::keep_setting_lanes(w).map_err(internal)?;
     Ok(json!({"key": key, "project": project, "value": n.to_string()}))
+}
+
+/// Refuse an approval of a range that names a read begun before its project's `issue_authors` was
+/// last set (Issue 2884): a longer list may take in an Issue the person was shown as left out.
+/// Asked in the approval's own transaction, so a set made while GitHub was asked counts too.
+fn approves_older_list(w: &StateWriter, args: &Value) -> Response {
+    let number = |name: &str| args.get(name).and_then(Value::as_i64);
+    if args.get("action").and_then(Value::as_str) == Some("approve")
+        && let (Some(id), Some(read)) = (number("id"), number("read"))
+        && super::issue_authors::set_since(w.conn(), id, read).map_err(internal)?
+    {
+        return Err(refuse(
+            ErrorKind::Stale,
+            format!(
+                "{} was set after the read shown ({read}) of range {id} began",
+                super::settings::ISSUE_AUTHORS_KEY
+            ),
+            "makibad reads the range again by itself; look at it again then (makiba range approve shows it) and approve that",
+        ));
+    }
+    Ok(Value::Null)
 }
 
 /// `config get|set merge_approval_mode --project <slug>` (Issue 1547). A project with no setting

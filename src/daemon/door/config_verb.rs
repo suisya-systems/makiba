@@ -66,6 +66,55 @@ pub(super) fn config(
     Ok(r)
 }
 
+/// `config get|set issue_authors --project <slug>` (Issue 2884): the numeric ids of the GitHub
+/// accounts the project takes Issues and comments from. Only the person's own key sets it. `get`
+/// answers the list in force and the account makibad recorded as its own.
+fn issue_authors_setting(w: &StateWriter, actor: &str, action: &str, args: &Value) -> Response {
+    let key = super::settings::ISSUE_AUTHORS_KEY;
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| usage(format!("{key} is a project's: name it with --project")))?;
+    plain_name("project", project)?;
+    let recorded = super::issue_authors::recorded(w.conn()).map_err(internal)?;
+    if action == "get" {
+        let ids = super::issue_authors::in_force(w.conn(), project).map_err(internal)?;
+        let value = ids.map(|ids| super::issue_authors::shown(&ids));
+        return Ok(
+            json!({"key": key, "project": project, "value": value, "recorded_account": recorded}),
+        );
+    }
+    if actor != crate::spec::AGENT_PERSON {
+        return Err(refuse(
+            ErrorKind::Denied,
+            format!("only the person sets {key}, with the person key"),
+            format!("the person runs makiba config set {key} in their own shell"),
+        ));
+    }
+    let ids = super::issue_authors::value(str_arg(args, "value")?).map_err(usage)?;
+    active_project(w, project)?;
+    let value = super::issue_authors::shown(&ids);
+    write_event(
+        w,
+        "config_set",
+        actor,
+        None,
+        &json!({"project": project, "key": key, "value": value}),
+    )
+    .map_err(internal)?;
+    let mut v = json!({"key": key, "project": project, "value": value});
+    v["applies"] = json!(
+        "at once: nothing starts from the project's ranges until makibad has read them again, which it does by itself"
+    );
+    if let Some(id) = recorded.filter(|id| !ids.contains(id)) {
+        v["warning"] = json!(format!(
+            "the list lacks makibad's own account ({id}): the Issues the secretary files are left out"
+        ));
+    }
+    Ok(v)
+}
+
 fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     let key = str_arg(args, "key")?;
     if key == super::project::READS_KEY {
@@ -86,6 +135,14 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
             return Err(usage(format!("action is get or set, not {action:?}")));
         }
         return triage_lanes_setting(w, actor, action, args);
+    }
+    // Issue 2884: whose Issues and comments a project takes, with no screen row yet.
+    if key == super::settings::ISSUE_AUTHORS_KEY {
+        let action = str_arg(args, "action")?;
+        if !["get", "set"].contains(&action) {
+            return Err(usage(format!("action is get or set, not {action:?}")));
+        }
+        return issue_authors_setting(w, actor, action, args);
     }
     // Issue 2394: one of makiba's four lists, set at the door for a project, with no screen row.
     if super::design_approval::DOOR_KEYS.contains(&key) {

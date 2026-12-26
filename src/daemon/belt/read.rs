@@ -1,6 +1,7 @@
 //! The read of a range: what it takes, dependencies, the clone checks, the jobs, and the read of its Issues and pull requests.
 
 use crate::daemon::gh::{GhError, run_gh};
+use crate::daemon::issue_authors;
 use crate::db::Result;
 use crate::db::writer::StateWriter;
 use rusqlite::{Connection, OptionalExtension};
@@ -73,7 +74,7 @@ impl Takes {
             Cond::NoLabel(l) => !labels.contains(l),
             Cond::Milestone(m) => issue["milestone"]["title"].as_str() == Some(m.as_str()),
             Cond::ClauseAtMost(n) => {
-                crate::work_discovery::goals::named_clause(issue["body"].as_str().unwrap_or(""))
+                crate::work_discovery::goals::named_clause(issue_authors::body_to_match(issue))
                     .is_some_and(|c| c <= *n)
             }
             Cond::Every => true,
@@ -254,15 +255,25 @@ pub(super) struct Spec {
     pub(super) takes: Takes,
     /// `follow_ups` is `inside`: the dependencies of a follow-up are read too.
     pub(super) follow_inside: bool,
+    /// The Issues the range and those it replaced dispatched: a follow-up of one is the range's.
+    pub(super) dispatched: BTreeSet<i64>,
+    /// The accounts the project takes text from (`issue_authors::in_force`); `None` when no list
+    /// is set and no account is recorded: the read asks which account makibad is signed in with.
+    pub(super) authors: Option<issue_authors::Ids>,
 }
 
 /// What a read brings back from GitHub. `views`: an Issue read by itself (a listed one not open,
-/// a dependency not open), `None` when it could not be read.
+/// a dependency not open), `None` when it could not be read. Each Issue of `open` and `views` is
+/// judged (`issue_authors::judge`).
 pub(super) struct Fetched {
     pub(super) repo: String,
     pub(super) open: Vec<Value>,
     pub(super) prs: Vec<Value>,
     pub(super) views: BTreeMap<i64, Option<Value>>,
+    /// The Issues of `Spec::dispatched` not open any more whose text is trusted.
+    pub(super) parents: BTreeSet<i64>,
+    /// The accounts the texts were judged by: the read counts only while they are in force.
+    pub(super) authors: issue_authors::Ids,
 }
 
 /// The key `read` adds to an open Issue that a merged pull request already built (Issue 782):
@@ -338,6 +349,8 @@ pub(super) type ReadResult = std::result::Result<Fetched, (String, bool)>;
 
 pub(super) struct Outcome {
     pub(super) range: Option<(Spec, ReadResult)>,
+    /// The account the read found makibad signed in with, when it asked.
+    pub(super) account: Option<i64>,
     /// A dependency's merge found in the project's clone after a fetch of its default branch.
     pub(super) clones: Vec<InClone>,
 }
@@ -502,17 +515,7 @@ impl<T: Send + 'static> Job<T> {
         w: &StateWriter,
         record: impl FnOnce(&StateWriter, i64, Option<i64>, &T) -> Result<()>,
     ) -> Result<bool> {
-        let mut finished = self.done.is_some();
-        if !finished {
-            match self.rx.try_recv() {
-                Ok(o) => {
-                    self.done = Some(o);
-                    finished = true;
-                }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => finished = true,
-            }
-        }
+        let finished = self.finished();
         if finished {
             if let Some(o) = &self.done {
                 let (through, activation) = (self.through, self.activation);
@@ -521,6 +524,21 @@ impl<T: Send + 'static> Job<T> {
             self.stop();
         }
         Ok(finished)
+    }
+
+    /// Whether the thread is done; its outcome, when it sent one, is then in `done`.
+    fn finished(&mut self) -> bool {
+        if self.done.is_some() {
+            return true;
+        }
+        match self.rx.try_recv() {
+            Ok(o) => {
+                self.done = Some(o);
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => true,
+        }
     }
 
     pub(super) fn stop(&mut self) {
@@ -533,6 +551,12 @@ impl<T: Send + 'static> Job<T> {
 
 impl Job {
     pub(super) fn finish(&mut self, w: &StateWriter, agent: &str) -> Result<bool> {
+        // The account the read found is recorded by itself first, whatever comes of the read.
+        if self.finished()
+            && let Some(id) = self.done.as_ref().and_then(|o| o.account)
+        {
+            issue_authors::record_account(w, id)?;
+        }
         self.settle(w, |w, through, activation, o| {
             record(w, through, activation, o, agent)
         })
@@ -580,11 +604,11 @@ pub(super) type DueRead = (Spec, i64, Option<i64>, bool);
 
 /// The ranges whose read is due, each with the newest trigger event id, the range's activation
 /// and whether it is fresh. Due: no read since its proposal, approval, resume or the close of one
-/// of its tasks; a newest read that failed, after `RETRY_MS`; an active range's newest read older
-/// than the interval. Fresh: no complete read since its proposal, approval or resume. First the
-/// fresh ones, oldest first, then the others, oldest first: an active range due again at every
-/// turn does not keep a fresh one unread (Issue 1139), and each is read in a job of its own
-/// (Issue 1157).
+/// of its tasks, or since the older reads were held back (`issue_authors::HOLDS`); a newest read
+/// that failed, after `RETRY_MS`; an active range's newest read older than the interval. Fresh: no
+/// complete read since its proposal, approval or resume. First the fresh ones, oldest first, then
+/// the others, oldest first: an active range due again at every turn does not keep a fresh one
+/// unread (Issue 1139), and each is read in a job of its own (Issue 1157).
 pub(super) fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
     type Due = (i64, String, String, Option<String>, String, String, String);
     let ranges: Vec<Due> = {
@@ -624,8 +648,10 @@ pub(super) fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
                        (SELECT r.id FROM runs r WHERE r.range_id IN (SELECT id FROM chain)))
                    OR (e.kind = 'landed_in_clone' AND e.run_id IN
                        (SELECT l.run FROM ({landers}) l JOIN runs o ON o.task_id = l.waiting
-                        WHERE o.range_id IN (SELECT id FROM chain)))",
-                landers = crate::daemon::ahead::LANDERS
+                        WHERE o.range_id IN (SELECT id FROM chain)))
+                   OR {holds}",
+                landers = crate::daemon::ahead::LANDERS,
+                holds = issue_authors::HOLDS,
             ),
             [id],
         )?;
@@ -676,13 +702,25 @@ pub(super) fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
         if listed.is_empty() && takes.0.is_empty() && is_lane(w.conn(), id)? {
             takes = Takes(vec![Cond::Every]);
         }
+        let dispatched: BTreeSet<i64> = w
+            .conn()
+            .prepare(&format!(
+                "{CHAIN} SELECT CAST(json_extract(payload_json, '$.issue') AS INTEGER) FROM events
+                 WHERE kind = 'belt_dispatched'
+                   AND json_extract(payload_json, '$.range_id') IN (SELECT id FROM chain)
+                   AND json_extract(payload_json, '$.issue') IS NOT NULL"
+            ))?
+            .query_map([id], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
         let spec = Spec {
             id,
+            authors: issue_authors::in_force(w.conn(), &slug)?,
             slug,
             origin,
             listed,
             takes,
             follow_inside: follow_ups == "inside",
+            dispatched,
         };
         if fresh {
             fresh_ones.push((spec, trigger, activation, true));
@@ -724,18 +762,27 @@ pub(super) fn gh_json(
     serde_json::from_str(&text).map_err(|_| format!("gh {} {} wrote no JSON", args[0], args[1]))
 }
 
-/// One read, on the job's thread. The error's flag: the project has no GitHub repository (the
-/// range cannot be read at all, `scan_error`). `naming`: the searches' answers kept between reads.
+/// The GitHub repository of a range's project. The error's flag, here and in `read`: the project
+/// has none (the range cannot be read at all, `scan_error`).
+pub(super) fn repository(
+    s: &Spec,
+    repos_dir: &Path,
+) -> std::result::Result<String, (String, bool)> {
+    crate::daemon::triage::repo_of(&s.slug, s.origin.as_deref(), repos_dir)
+        .ok_or_else(|| (format!("project {} has no GitHub repository", s.slug), true))
+}
+
+/// One read of `repo`, on the job's thread. `naming`: the searches' answers kept between reads.
+/// `trusted`: the accounts whose text is taken; every text is read first and its authors after.
 pub(super) fn read(
     gh: &str,
     s: &Spec,
+    repo: String,
+    trusted: &issue_authors::Ids,
     waiting: &[i64],
-    repos_dir: &Path,
     naming: &Mutex<NamingCache>,
     cancel: &AtomicBool,
 ) -> ReadResult {
-    let repo = crate::daemon::triage::repo_of(&s.slug, s.origin.as_deref(), repos_dir)
-        .ok_or_else(|| (format!("project {} has no GitHub repository", s.slug), true))?;
     let host = format!("github.com/{repo}");
     let list = |what: &str,
                 limit: usize,
@@ -768,6 +815,15 @@ pub(super) fn read(
         ISSUE_LIMIT,
         "number,title,body,labels,milestone,comments,createdAt",
     )?;
+    let authors_of = |numbers: &[i64]| -> std::result::Result<_, (String, bool)> {
+        issue_authors::read(gh, &repo, numbers, cancel, None).map_err(|e| (e, false))
+    };
+    let numbers: Vec<i64> = open.iter().filter_map(|i| i["number"].as_i64()).collect();
+    let answer = authors_of(&numbers)?;
+    for i in &mut open {
+        let n = i["number"].as_i64().unwrap_or(0);
+        issue_authors::judge(i, n, &answer, trusted);
+    }
     let prs = list("pr", PR_LIMIT, "number,closingIssuesReferences")?;
     // Merged pull requests, most recently updated first, with the search `search` (Issue 782),
     // at most `limit` of them.
@@ -797,7 +853,11 @@ pub(super) fn read(
         .ok_or_else(|| ("gh pr list returned no array".to_string(), false))
     };
     // An open Issue the range could admit: listed, taken by `takes`, or a follow-up with `inside`.
+    // One whose text is not trusted is left out, so nothing more is read for it.
     let admissible = |i: &Value| -> bool {
+        if !issue_authors::is_trusted(i) {
+            return false;
+        }
         let n = i["number"].as_i64().unwrap_or(0);
         let follow_up = s.follow_inside
             && !refs_on_lines(i["body"].as_str().unwrap_or(""), "follow-up of").is_empty();
@@ -893,6 +953,49 @@ pub(super) fn read(
     // Issue 2454: the text of the Issues each admissible Issue names, and the ledger it asks for.
     let snapshot = open.clone();
     let mut looked: BTreeMap<i64, Option<Value>> = BTreeMap::new();
+    for i in open.iter().filter(|i| admissible(i)) {
+        let own = i["number"].as_i64().unwrap_or(0);
+        let refs = crate::daemon::belt::named::refs(i["body"].as_str().unwrap_or(""), own);
+        for n in crate::daemon::belt::named::limit(refs).0 {
+            if open_numbers.contains(&n) || looked.contains_key(&n) || looked.len() >= NAMED_VIEWS {
+                continue;
+            }
+            let v = gh_json(
+                gh,
+                &[
+                    "issue",
+                    "view",
+                    &n.to_string(),
+                    "--repo",
+                    &host,
+                    "--json",
+                    "number,title,state,body,comments",
+                ],
+                cancel,
+            )
+            .ok();
+            if cancel.load(Ordering::SeqCst) {
+                return Err(("cancelled".into(), false));
+            }
+            looked.insert(n, v);
+        }
+    }
+    // Their authors, asked together. When that fails they are named as not read; the read goes on.
+    let numbers: Vec<i64> = looked
+        .iter()
+        .filter(|(_, v)| v.is_some())
+        .map(|(n, _)| *n)
+        .collect();
+    let answer = authors_of(&numbers).ok();
+    if cancel.load(Ordering::SeqCst) {
+        return Err(("cancelled".into(), false));
+    }
+    for (n, v) in &mut looked {
+        match (&answer, v.as_mut()) {
+            (Some(a), Some(i)) => issue_authors::judge(i, *n, a, trusted),
+            _ => *v = None,
+        }
+    }
     let mut ledger: Option<std::result::Result<String, String>> = None;
     for i in &mut open {
         if !admissible(i) {
@@ -909,34 +1012,11 @@ pub(super) fn read(
         let (refs, mut unread) = crate::daemon::belt::named::limit(refs);
         for n in refs {
             let found = snapshot.iter().find(|o| o["number"].as_i64() == Some(n));
-            let v = match found {
-                Some(v) => Some(v.clone()),
-                None => {
-                    if !looked.contains_key(&n) && looked.len() < NAMED_VIEWS {
-                        let v = gh_json(
-                            gh,
-                            &[
-                                "issue",
-                                "view",
-                                &n.to_string(),
-                                "--repo",
-                                &host,
-                                "--json",
-                                "number,title,state,body,comments",
-                            ],
-                            cancel,
-                        )
-                        .ok();
-                        if cancel.load(Ordering::SeqCst) {
-                            return Err(("cancelled".into(), false));
-                        }
-                        looked.insert(n, v);
-                    }
-                    looked.get(&n).cloned().flatten()
+            match found.or_else(|| looked.get(&n).and_then(Option::as_ref)) {
+                Some(v) if issue_authors::is_trusted(v) => {
+                    read.push(crate::daemon::belt::named::issue_of(n, v))
                 }
-            };
-            match v {
-                Some(v) => read.push(crate::daemon::belt::named::issue_of(n, &v)),
+                Some(_) => unread.push((n, crate::daemon::belt::named::NOT_TAKEN_FROM.into())),
                 None => unread.push((n, "it could not be read".to_string())),
             }
         }
@@ -973,28 +1053,58 @@ pub(super) fn read(
         }
         views.insert(n, v);
     }
+    // The Issues the range dispatched that are not open any more and that a follow-up names: one
+    // is followed only when its own text is trusted.
+    let closed_parents: BTreeSet<i64> = open
+        .iter()
+        .filter(|_| s.follow_inside)
+        .flat_map(|i| local_refs_on_lines(issue_authors::body_to_match(i), "follow-up of", &repo))
+        .filter(|n| s.dispatched.contains(n) && !open_numbers.contains(n))
+        .collect();
+    let mut asked = closed_parents.clone();
+    asked.extend(views.iter().filter(|(_, v)| v.is_some()).map(|(n, _)| *n));
+    let answer = authors_of(&asked.into_iter().collect::<Vec<_>>())?;
+    let parents: BTreeSet<i64> = closed_parents
+        .into_iter()
+        .filter(|n| answer.issue(*n, trusted))
+        .collect();
+    for (n, v) in &mut views {
+        if let Some(i) = v {
+            issue_authors::judge(i, *n, &answer, trusted);
+        }
+    }
     // The Issues of the range's open design-only waits and the `Follow-up of` chains above what
-    // they depend on (Issue 542): each such Issue not open is read by itself, once.
+    // they depend on (Issue 542): each such Issue not open is read by itself, once. The body of
+    // one not trusted is taken as not read.
+    let mut failed = None;
     design_waits(&repo, waiting, |n| {
         if let Some(i) = open.iter().find(|i| i["number"].as_i64() == Some(n)) {
-            return Some(i["body"].as_str().unwrap_or("").to_string());
+            return issue_authors::body(i);
         }
-        if !cancel.load(Ordering::SeqCst) && !views.contains_key(&n) {
-            views.insert(n, view(n));
+        if !cancel.load(Ordering::SeqCst) && failed.is_none() && !views.contains_key(&n) {
+            let mut v = view(n);
+            if let Some(i) = &mut v {
+                match authors_of(&[n]) {
+                    Ok(answer) => issue_authors::judge(i, n, &answer, trusted),
+                    Err(e) => failed = Some(e),
+                }
+            }
+            views.insert(n, v);
         }
-        views
-            .get(&n)
-            .cloned()
-            .flatten()
-            .map(|v| v["body"].as_str().unwrap_or("").to_string())
+        views.get(&n)?.as_ref().and_then(issue_authors::body)
     });
     if cancel.load(Ordering::SeqCst) {
         return Err(("cancelled".into(), false));
+    }
+    if let Some(e) = failed {
+        return Err(e);
     }
     Ok(Fetched {
         repo,
         open,
         prs,
         views,
+        parents,
+        authors: trusted.clone(),
     })
 }
