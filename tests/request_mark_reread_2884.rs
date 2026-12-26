@@ -35,8 +35,9 @@ const NEEDS: &str = "Needs the person: a word to start this\n";
 /// Why #21 is left out while #20 does not count as read.
 const NOT_READ: &str = "origin not known (#20 could not be read): only a range that lists #21, approved by the person after that, takes it";
 
-/// `state.json` holds the Issues by number (`no_view`: its text cannot be read by itself), and
-/// `refuse`: a write is refused. While the file `hold` is there, an answer on who wrote the texts
+/// `state.json` holds the Issues by number, and `refuse`: a write is refused. Of an Issue,
+/// `no_view`: its text cannot be read by itself; `no_answer`: a question who wrote it fails;
+/// `every_other`: each second such question gets no author. While the file `hold` is there, an answer on who wrote the texts
 /// waits, and `held` says that one does; `hold_write` and `held_write` do the same for a write.
 const STAND_IN: &str = r##"#!/usr/bin/env python3
 import json, os, re, sys, time
@@ -78,7 +79,17 @@ elif a[:2] == ["api", "graphql"]:
     for x in a:
         m = re.fullmatch(r"n(\d+)=(\d+)", x)
         if m:
-            out["i" + m[1]] = issues[m[2]]["who"]
+            i = issues[m[2]]
+            if i.get("no_answer"):
+                fail("no answer")
+            if i.get("every_other"):
+                asked = os.path.join(root, "asked")
+                if os.path.exists(asked):
+                    os.remove(asked)
+                    i["who"]["author"] = None
+                else:
+                    open(asked, "w").close()
+            out["i" + m[1]] = i["who"]
     print(json.dumps({"data": {"repository": out, "nodes": []}}))
 else:
     rest, sent = a[3:], None
@@ -160,6 +171,12 @@ struct Org {
 impl Org {
     /// An organization with one project, request 1 and the ordinary Issue #1.
     fn new() -> Org {
+        let org = Org::without_a_request();
+        org.request();
+        org
+    }
+
+    fn without_a_request() -> Org {
         let one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
         let root = init();
         let answers = root.join("answers");
@@ -183,27 +200,53 @@ impl Org {
             tmp,
         };
         org.save(&json!({"issues": {}, "refuse": false}));
-        org.call(
-            &org.person,
+        org.put(1, "");
+        org
+    }
+
+    /// Request 1 is handed over.
+    fn request(&self) {
+        self.call(
+            &self.person,
             "request",
             json!({"key": format!("{:032x}", 1), "from": "sample-dm", "words_by": "person",
                    "text": "Make the page faster."}),
         )
         .unwrap();
-        org.put(1, "");
-        org
     }
 
     /// #20 and its follow-up #21, both read by an active range; #21 waits for #50.
     fn with_a_parent_read() -> (Org, i64) {
         let org = Org::new();
+        let id = org.reads_a_parent();
+        (org, id)
+    }
+
+    fn reads_a_parent(&self) -> i64 {
+        self.put(50, NEEDS);
+        self.put(20, NEEDS);
+        self.put(21, "Follow-up of #20\nDepends on #50\n");
+        let id = self.propose(json!({"takes": "label:bug"}));
+        let read = self.read(id, 0);
+        self.approve(id, read).unwrap();
+        self.dispatched(id, 1);
+        self.read_again(id);
+        assert_eq!(self.why(id, 21), "waits_for #50");
+        id
+    }
+
+    /// The same, but the range, which also lists `listed`, dispatched #20, and #20 is closed.
+    fn with_a_dispatched_parent(listed: Value) -> (Org, i64) {
+        let org = Org::new();
         org.put(50, NEEDS);
-        org.put(20, NEEDS);
+        org.put(20, "");
         org.put(21, "Follow-up of #20\nDepends on #50\n");
-        let id = org.propose(json!({"takes": "label:bug"}));
+        let id =
+            org.propose(json!({"issues": listed, "takes": "label:bug", "follow_ups": "inside"}));
         let read = org.read(id, 0);
         org.approve(id, read).unwrap();
-        org.dispatched(id, 1);
+        org.dispatched(id, 20);
+        org.close(20);
         org.read_again(id);
         assert_eq!(org.why(id, 21), "waits_for #50");
         (org, id)
@@ -502,21 +545,43 @@ fn a_closed_parent_read_only_for_the_brief_and_not_trusted_holds_its_follow_up()
 
 #[test]
 fn a_closed_parent_the_range_dispatched_holds_its_follow_up_when_only_its_author_is_read() {
-    let org = Org::new();
-    org.put(50, NEEDS);
-    org.put(20, "");
-    org.put(21, "Follow-up of #20\nDepends on #50\n");
-    let id = org.propose(json!({"takes": "label:bug", "follow_ups": "inside"}));
-    let read = org.read(id, 0);
-    org.approve(id, read).unwrap();
-    org.dispatched(id, 20);
-    org.close(20);
-    org.read_again(id);
+    let (org, id) = Org::with_a_dispatched_parent(json!([]));
     org.change(20, |i| {
         i["who"]["author"] = Value::Null;
         i["no_view"] = json!(true);
     });
     org.still_waits(id, NOT_READ);
+}
+
+#[test]
+fn a_text_that_cannot_be_read_does_not_hide_that_its_author_is_not_known() {
+    // Listed too, so the read also asks for the text of #20 by itself, and gets none.
+    let (org, id) = Org::with_a_dispatched_parent(json!([20]));
+    org.change(20, |i| {
+        i["who"]["author"] = Value::Null;
+        i["no_view"] = json!(true);
+    });
+    org.still_waits(id, NOT_READ);
+}
+
+#[test]
+fn a_trusted_answer_does_not_hide_a_doubt_later_in_the_same_read() {
+    // Each read asks for #20 at least twice: for the brief of #21, and as a parent.
+    let (org, id) = Org::with_a_dispatched_parent(json!([]));
+    org.change(20, |i| i["every_other"] = json!(true));
+    org.still_waits(id, NOT_READ);
+}
+
+#[test]
+fn a_failed_question_who_wrote_a_closed_parent_holds_its_follow_up() {
+    let (org, id) = Org::with_a_parent_read();
+    org.close(20);
+    org.read_again(id);
+    org.change(20, |i| i["no_answer"] = json!(true));
+    org.still_waits(id, NOT_READ);
+    // GitHub answers again, and nothing was wrong.
+    org.change(20, |i| i["no_answer"] = json!(false));
+    org.dispatched(id, 21);
 }
 
 // ---- B. The origins an edit adds ----------------------------------------------------------------
@@ -562,6 +627,21 @@ fn a_read_that_began_before_the_edit_does_not_settle_a_parent_never_read_before(
         org.answers.join("held").exists().then_some(())
     });
     org.change(20, |i| i["who"]["author"] = user(ME));
+    org.name_the_request().unwrap();
+    org.close(20);
+    std::fs::remove_file(org.answers.join("hold")).unwrap();
+    org.still_waits(id, &waits_for_approval(21));
+}
+
+#[test]
+fn a_read_that_began_before_the_first_request_does_not_answer_for_an_edit_after_it() {
+    let org = Org::without_a_request();
+    let id = org.reads_a_parent();
+    std::fs::write(org.answers.join("hold"), "").unwrap();
+    org.until("a read under way", || {
+        org.answers.join("held").exists().then_some(())
+    });
+    org.request();
     org.name_the_request().unwrap();
     org.close(20);
     std::fs::remove_file(org.answers.join("hold")).unwrap();

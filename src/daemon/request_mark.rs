@@ -416,39 +416,43 @@ pub(crate) fn withdraw(w: &StateWriter, repo: &str, n: i64, id: i64) -> Result<(
     Ok(())
 }
 
+/// The key a read adds to an Issue when any of its questions who wrote the text got no answer, or
+/// one that is neither trusted nor a stranger's.
+pub(crate) const DOUBT_KEY: &str = "makibaOriginInDoubt";
+
 /// Record the origins a complete read of `repo` brought: of each Issue whose text is trusted, and
-/// that a stranger's names none (`issue_authors::NO_FILING_KEY`). Any other text gives no origin,
-/// and an Issue read before must then be read again. In the caller's transaction. Answers what
-/// holds work back from then on.
+/// that a stranger's names none (`issue_authors::NO_FILING_KEY`). Any other text gives no origin.
+/// One like that, or in doubt (`DOUBT_KEY`), does not count as read, and an Issue read before must
+/// then be read again. In the caller's transaction. Answers what holds work back from then on.
 pub(crate) fn see<'a>(
     w: &StateWriter,
     repo: &str,
     read: impl Iterator<Item = (i64, &'a Value)>,
 ) -> Result<Origins> {
     let mut known = Origins::all(w.conn())?;
-    let texts: Vec<(i64, Option<Named>)> = read
+    let texts: Vec<(i64, Named, bool)> = read
         .map(|(n, i)| {
-            let of = if issue_authors::is_trusted(i) {
-                Some(named(i["body"].as_str().unwrap_or(""), repo))
+            let trusted = issue_authors::is_trusted(i);
+            let clear = trusted || i[issue_authors::NO_FILING_KEY] == json!(true);
+            let of = if trusted {
+                named(i["body"].as_str().unwrap_or(""), repo)
             } else {
-                (i[issue_authors::NO_FILING_KEY] == json!(true)).then(Named::default)
+                Named::default()
             };
-            (n, of)
+            (n, of, clear && i[DOUBT_KEY] != json!(true))
         })
         .collect();
     let origins: BTreeSet<Issue> = texts
         .iter()
-        .filter_map(|(_, of)| of.as_ref())
-        .flat_map(|of| of.follows.iter().cloned())
+        .flat_map(|(_, of, _)| of.follows.iter().cloned())
         .chain(known.follows.values().flatten().cloned())
         .collect();
-    for (n, of) in &texts {
-        match of {
-            Some(of) if !of.is_empty() || origins.contains(&issue(repo, *n)) => {
-                known.note(w, repo, *n, of, By::Whole)?;
-            }
-            Some(_) => {}
-            None => known.read_again(w, repo, *n)?,
+    for (n, of, clear) in &texts {
+        if !clear {
+            known.note(w, repo, *n, of, By::Text)?;
+            known.read_again(w, repo, *n)?;
+        } else if !of.is_empty() || origins.contains(&issue(repo, *n)) {
+            known.note(w, repo, *n, of, By::Whole)?;
         }
     }
     Ok(if known.asks() {

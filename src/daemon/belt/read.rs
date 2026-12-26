@@ -7,6 +7,7 @@ use crate::db::Result;
 use crate::db::writer::StateWriter;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -265,7 +266,8 @@ pub(super) struct Spec {
 
 /// What a read brings back from GitHub. `views`: an Issue read by itself (a listed one not open,
 /// a dependency not open), `None` when it could not be read. Each Issue of `open` and `views` is
-/// judged (`issue_authors::judge`).
+/// judged (`issue_authors::judge`), but for one of which the read has nothing but a doubt who wrote
+/// it (`request_mark::DOUBT_KEY`): it has its number alone.
 pub(super) struct Fetched {
     pub(super) repo: String,
     pub(super) open: Vec<Value>,
@@ -838,13 +840,25 @@ pub(super) fn read(
         ISSUE_LIMIT,
         "number,title,body,labels,milestone,comments,createdAt",
     )?;
-    let authors_of = |numbers: &[i64]| -> std::result::Result<_, (String, bool)> {
-        issue_authors::read(gh, &repo, numbers, cancel, None).map_err(|e| (e, false))
-    };
     // A project whose list was set before any account was recorded still needs makibad's own.
     let own = match known.own {
         None if known.asks() => issue_authors::account(gh, cancel, None).ok(),
         own => own,
+    };
+    // The one place of a read that asks who wrote the texts. So it notes every Issue in doubt, for
+    // where its follow-ups came from (Issue 2884), whatever the asker does with the answer: no
+    // answer came, or it is neither trusted nor a stranger's.
+    let doubts = RefCell::new(BTreeSet::new());
+    let authors_of = |numbers: &[i64]| -> std::result::Result<_, (String, bool)> {
+        use issue_authors::Text::{Stranger, Trusted};
+        let answer = issue_authors::read(gh, &repo, numbers, cancel, None);
+        let clear = |n: &i64| {
+            let of = answer.as_ref().map(|a| a.text(*n, trusted, own));
+            matches!(of, Ok(Trusted | Stranger))
+        };
+        let in_doubt = numbers.iter().copied().filter(|n| !clear(n));
+        doubts.borrow_mut().extend(in_doubt);
+        answer.map_err(|e| (e, false))
     };
     let judge = |i: &mut Value, n: i64, answer: &issue_authors::Answer| {
         issue_authors::judge(i, n, answer, trusted);
@@ -1026,7 +1040,7 @@ pub(super) fn read(
     }
     for (n, v) in &mut looked {
         match (&answer, v.as_mut()) {
-            (Some(a), Some(i)) => judge(i, *n, a),
+            (Some(a), Some(i)) => issue_authors::judge(i, *n, a, trusted),
             _ => *v = None,
         }
     }
@@ -1098,27 +1112,14 @@ pub(super) fn read(
     let mut asked = closed_parents.clone();
     asked.extend(views.iter().filter(|(_, v)| v.is_some()).map(|(n, _)| *n));
     let answer = authors_of(&asked.into_iter().collect::<Vec<_>>())?;
-    let (parents, not_trusted): (BTreeSet<i64>, BTreeSet<i64>) = closed_parents
+    let parents: BTreeSet<i64> = closed_parents
         .into_iter()
-        .partition(|n| answer.issue(*n, trusted));
+        .filter(|n| answer.issue(*n, trusted))
+        .collect();
     for (n, v) in &mut views {
         if let Some(i) = v {
             judge(i, *n, &answer);
         }
-    }
-    // What was found of an Issue on the way counts for where its follow-ups came from too (Issue
-    // 2884): a text read for a brief, and a parent whose text is not trusted, its text not read.
-    for (n, v) in looked {
-        if v.is_some() {
-            views.entry(n).or_insert(v);
-        }
-    }
-    for n in not_trusted {
-        views.entry(n).or_insert_with(|| {
-            let mut i = json!({"number": n});
-            judge(&mut i, n, &answer);
-            Some(i)
-        });
     }
     // The Issues of the range's open design-only waits and the `Follow-up of` chains above what
     // they depend on (Issue 542): each such Issue not open is read by itself, once. The body of
@@ -1184,6 +1185,17 @@ pub(super) fn read(
                 views.insert(n, v);
             }
         }
+    }
+    // Every doubt goes with the read, also of an Issue whose text it does not have.
+    for n in doubts.take() {
+        let i = match open.iter_mut().find(|i| i["number"].as_i64() == Some(n)) {
+            Some(i) => i,
+            None => {
+                let view = views.entry(n).or_default();
+                view.get_or_insert_with(|| json!({"number": n}))
+            }
+        };
+        i[request_mark::DOUBT_KEY] = json!(true);
     }
     Ok(Fetched {
         repo,
