@@ -767,6 +767,11 @@ pub const STATUS_FIELDS: &[(&str, &str)] = &[
         "yes, no or none; null when not set or another value",
     ),
     (
+        "pending[].request",
+        "the number of the request for new work the entry asks about (Issue 2882), null for any \
+         other entry",
+    ),
+    (
         "pending[].shell",
         "a step for the person's own shell (Issue 2176), null for another entry: `step` \
          (setting or restart), `key`, `project` and `value` of a setting, `how` (down_up or \
