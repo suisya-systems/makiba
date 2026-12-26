@@ -1,6 +1,7 @@
-//! Issue 2884: an Issue that a read had given once is read again as an origin when its text may
-//! have changed (fixes A and B), and a draft is shown again when an origin of any Issue of it was
-//! found since (fix C). `tests/request_mark_2884.rs` declares the hold itself.
+//! Issue 2884: an Issue that a read had given once is read again as an origin when its text is not
+//! trusted any more (A), the origins an edit adds are recorded before it is sent and withdrawn only
+//! when GitHub refused it (B), and a draft is shown again when an origin of any Issue of it was
+//! found since (C). `tests/request_mark_2884.rs` declares the hold itself.
 //!
 //! The door and the belt run in this process on the stand-in base, `gh` is a stand-in script over
 //! one file, and the cases run one at a time, as there. In the cases of A and B #21, a follow-up of
@@ -31,9 +32,12 @@ const OTHER: i64 = 2;
 const REPO: &str = "o/again";
 const REQUEST: &str = "Request: (makiba-request-1)\n";
 const NEEDS: &str = "Needs the person: a word to start this\n";
+/// Why #21 is left out while #20 does not count as read.
+const NOT_READ: &str = "origin not known (#20 could not be read): only a range that lists #21, approved by the person after that, takes it";
 
-/// `state.json` holds the Issues by number, and `refuse`: a write is refused. While the file `hold`
-/// is there, an answer on who wrote the texts waits, and `held` says that one does.
+/// `state.json` holds the Issues by number (`no_view`: its text cannot be read by itself), and
+/// `refuse`: a write is refused. While the file `hold` is there, an answer on who wrote the texts
+/// waits, and `held` says that one does; `hold_write` and `held_write` do the same for a write.
 const STAND_IN: &str = r##"#!/usr/bin/env python3
 import json, os, re, sys, time
 
@@ -48,23 +52,28 @@ def fail(why):
     print("gh: " + why, file=sys.stderr)
     sys.exit(1)
 
+def wait(name):
+    hold = os.path.join(root, "hold" + name)
+    if os.path.exists(hold):
+        open(os.path.join(root, "held" + name), "w").close()
+        while os.path.exists(hold):
+            time.sleep(0.02)
+    with open(path) as h:
+        return json.load(h)
+
 if a[0] == "pr":
     print("[]")
 elif a[:2] == ["issue", "list"]:
     of = a[a.index("--state") + 1].upper()
     print(json.dumps([i for i in issues.values() if i["state"] == of]))
 elif a[:2] == ["issue", "view"]:
-    if a[2] not in issues:
+    if a[2] not in issues or issues[a[2]].get("no_view"):
         fail("no answer")
     print(json.dumps(issues[a[2]]))
 elif a == ["api", "--hostname", "github.com", "user"]:
     print(json.dumps({"id": 1, "type": "User"}))
 elif a[:2] == ["api", "graphql"]:
-    hold = os.path.join(root, "hold")
-    if os.path.exists(hold):
-        open(os.path.join(root, "held"), "w").close()
-        while os.path.exists(hold):
-            time.sleep(0.02)
+    issues = wait("")["issues"]
     out = {}
     for x in a:
         m = re.fullmatch(r"n(\d+)=(\d+)", x)
@@ -75,7 +84,9 @@ else:
     rest, sent = a[3:], None
     if rest[0] == "--method":
         rest, sent = [rest[2]], json.load(open(rest[4]))
-    i = issues[rest[0].split("/")[4]]
+    if sent is not None:
+        state = wait("_write")
+    i = state["issues"][rest[0].split("/")[4]]
     if sent is not None:
         if state["refuse"]:
             fail("Validation Failed (HTTP 422)")
@@ -245,30 +256,60 @@ impl Org {
             .handle(Some(key), verb, args, None, key == self.secretary)
     }
 
-    /// The secretary's edit that writes the line `Request:` into #20.
-    fn name_the_request(&self) -> Result<Value, DoorError> {
-        let text = self.state()["issues"]["20"]["body"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        self.call(
-            &self.secretary,
-            "issue",
-            json!({"action": "edit", "repo": REPO, "number": 20, "body_sha": sha256_hex(&text),
-                   "body": format!("{text}{REQUEST}")}),
-        )
+    /// The text of #20 on GitHub.
+    fn text(&self) -> String {
+        let v = self.state();
+        v["issues"]["20"]["body"].as_str().unwrap().to_string()
     }
 
-    /// `act`, while no record of an origin can be written: only one that names none can.
-    fn with_lost_records<T>(&self, act: impl FnOnce() -> T) -> T {
-        let sql = |s: &str| self.w.conn().execute_batch(s).unwrap();
-        sql("CREATE TRIGGER lost BEFORE INSERT ON events
+    /// The secretary's edit that writes the line `Request:` into #20.
+    fn name_the_request(&self) -> Result<Value, DoorError> {
+        let text = self.text();
+        let args = json!({"action": "edit", "repo": REPO, "number": 20,
+                          "body_sha": sha256_hex(&text), "body": format!("{text}{REQUEST}")});
+        self.door
+            .handle(Some(&self.secretary), "issue", args, None, true)
+    }
+
+    /// The same edit; `meanwhile` runs after makibad sent it and before it reaches GitHub.
+    fn name_the_request_slowly(&self, meanwhile: impl FnOnce()) -> Result<Value, DoorError> {
+        std::fs::write(self.answers.join("hold_write"), "").unwrap();
+        let text = self.text();
+        let args = json!({"action": "edit", "repo": REPO, "number": 20,
+                          "body_sha": sha256_hex(&text), "body": format!("{text}{REQUEST}")});
+        let (door, key) = (&self.door, self.secretary.as_str());
+        std::thread::scope(|s| {
+            let edit = s.spawn(move || door.handle(Some(key), "issue", args, None, true));
+            self.until("an edit on its way", || {
+                self.answers.join("held_write").exists().then_some(())
+            });
+            meanwhile();
+            std::fs::remove_file(self.answers.join("hold_write")).unwrap();
+            edit.join().unwrap()
+        })
+    }
+
+    fn refuse_writes(&self) {
+        let mut v = self.state();
+        v["refuse"] = json!(true);
+        self.save(&v);
+    }
+
+    fn sql(&self, s: &str) {
+        self.w.conn().execute_batch(s).unwrap();
+    }
+
+    /// From here on no record of an origin can be written, until `records_kept`.
+    fn records_lost(&self) {
+        self.sql(
+            "CREATE TRIGGER lost BEFORE INSERT ON events
              WHEN NEW.kind = 'issue_origin_recorded'
-               AND json_array_length(NEW.payload_json, '$.requests') > 0
-             BEGIN SELECT RAISE(ABORT, 'lost'); END");
-        let out = act();
-        sql("DROP TRIGGER lost");
-        out
+             BEGIN SELECT RAISE(ABORT, 'lost'); END",
+        );
+    }
+
+    fn records_kept(&self) {
+        self.sql("DROP TRIGGER lost");
     }
 
     fn propose(&self, more: Value) -> i64 {
@@ -433,10 +474,7 @@ fn a_parent_read_before_and_then_renamed_by_a_stranger_holds_its_follow_up() {
     org.change(20, |i| {
         i["who"]["timelineItems"] = whole(vec![json!({"actor": user(OTHER)})]);
     });
-    org.still_waits(
-        id,
-        "origin not known (#20 could not be read): only a range that lists #21, approved by the person after that, takes it",
-    );
+    org.still_waits(id, NOT_READ);
     // Trusted again, its text says where the follow-up came from.
     org.change(20, |i| i["who"]["timelineItems"] = whole(vec![]));
     org.read_again(id);
@@ -447,49 +485,126 @@ fn a_parent_read_before_and_then_renamed_by_a_stranger_holds_its_follow_up() {
 fn a_parent_whose_author_is_not_known_any_more_holds_its_follow_up_until_it_is() {
     let (org, id) = Org::with_a_parent_read();
     org.change(20, |i| i["who"]["author"] = Value::Null);
-    org.still_waits(
-        id,
-        "origin not known (#20 could not be read): only a range that lists #21, approved by the person after that, takes it",
-    );
+    org.still_waits(id, NOT_READ);
     // It names no request after all.
     org.change(20, |i| i["who"]["author"] = user(ME));
     org.dispatched(id, 21);
 }
 
-// ---- B. An edit whose record was lost -----------------------------------------------------------
+#[test]
+fn a_closed_parent_read_only_for_the_brief_and_not_trusted_holds_its_follow_up() {
+    let (org, id) = Org::with_a_parent_read();
+    org.close(20);
+    org.read_again(id);
+    org.change(20, |i| i["who"]["author"] = Value::Null);
+    org.still_waits(id, NOT_READ);
+}
 
 #[test]
-fn an_edit_whose_record_was_lost_is_found_in_a_parent_closed_since() {
+fn a_closed_parent_the_range_dispatched_holds_its_follow_up_when_only_its_author_is_read() {
+    let org = Org::new();
+    org.put(50, NEEDS);
+    org.put(20, "");
+    org.put(21, "Follow-up of #20\nDepends on #50\n");
+    let id = org.propose(json!({"takes": "label:bug", "follow_ups": "inside"}));
+    let read = org.read(id, 0);
+    org.approve(id, read).unwrap();
+    org.dispatched(id, 20);
+    org.close(20);
+    org.read_again(id);
+    org.change(20, |i| {
+        i["who"]["author"] = Value::Null;
+        i["no_view"] = json!(true);
+    });
+    org.still_waits(id, NOT_READ);
+}
+
+// ---- B. The origins an edit adds ----------------------------------------------------------------
+
+#[test]
+fn an_edit_whose_origins_cannot_be_recorded_is_not_sent() {
+    let (org, _) = Org::with_a_parent_read();
+    let before = org.text();
+    org.records_lost();
+    let e = org.name_the_request().unwrap_err();
+    org.records_kept();
+    assert!(e.message.contains("nothing was sent"), "{e:?}");
+    assert_eq!(org.text(), before);
+}
+
+#[test]
+fn a_read_while_the_edit_is_on_its_way_and_a_record_lost_after_it_let_nothing_through() {
     let (org, id) = Org::with_a_parent_read();
-    org.with_lost_records(|| org.name_the_request().unwrap());
+    org.name_the_request_slowly(|| {
+        org.read_again(id);
+        org.records_lost();
+    })
+    .unwrap();
+    org.records_kept();
     org.close(20);
     org.still_waits(id, &waits_for_approval(21));
 }
 
 #[test]
-fn a_read_that_began_before_such_an_edit_does_not_answer_for_it() {
-    let (org, id) = Org::with_a_parent_read();
+fn a_read_that_began_before_the_edit_does_not_settle_a_parent_never_read_before() {
+    let org = Org::new();
+    org.put(50, NEEDS);
+    org.put(20, NEEDS);
+    org.change(20, |i| i["who"]["author"] = Value::Null);
+    org.put(21, "Follow-up of #20\nDepends on #50\n");
+    let id = org.propose(json!({"takes": "label:bug"}));
+    let read = org.read(id, 0);
+    org.approve(id, read).unwrap();
+    org.dispatched(id, 1);
     // A read has the old text of #20, and waits for who wrote it.
     std::fs::write(org.answers.join("hold"), "").unwrap();
     org.until("a read under way", || {
         org.answers.join("held").exists().then_some(())
     });
-    org.with_lost_records(|| org.name_the_request().unwrap());
+    org.change(20, |i| i["who"]["author"] = user(ME));
+    org.name_the_request().unwrap();
     org.close(20);
     std::fs::remove_file(org.answers.join("hold")).unwrap();
     org.still_waits(id, &waits_for_approval(21));
 }
 
 #[test]
-fn an_edit_github_refused_costs_one_more_read_and_holds_nothing_after_it() {
+fn an_edit_github_refused_holds_nothing_after_it() {
     let (org, id) = Org::with_a_parent_read();
-    let mut v = org.state();
-    v["refuse"] = json!(true);
-    org.save(&v);
-    let e = org.name_the_request().unwrap_err();
+    org.refuse_writes();
+    let e = org
+        .name_the_request_slowly(|| {
+            org.read_again(id);
+            assert_eq!(org.why(id, 21), waits_for_approval(21));
+        })
+        .unwrap_err();
     assert!(e.message.contains("nothing was written"), "{e:?}");
     org.close(50);
     org.dispatched(id, 21);
+}
+
+#[test]
+fn a_refused_edit_takes_back_nothing_a_read_saw_meanwhile() {
+    let (org, id) = Org::with_a_parent_read();
+    org.refuse_writes();
+    org.name_the_request_slowly(|| {
+        let text = format!("{}{REQUEST}", org.text());
+        org.change(20, |i| i["body"] = json!(text));
+        org.read_again(id);
+    })
+    .unwrap_err();
+    org.close(20);
+    org.still_waits(id, &waits_for_approval(21));
+}
+
+#[test]
+fn a_refused_edit_whose_withdrawal_is_lost_leaves_the_issue_held() {
+    let (org, id) = Org::with_a_parent_read();
+    org.refuse_writes();
+    org.name_the_request_slowly(|| org.records_lost())
+        .unwrap_err();
+    org.records_kept();
+    org.still_waits(id, &waits_for_approval(21));
 }
 
 // ---- C. A draft that lists nothing --------------------------------------------------------------

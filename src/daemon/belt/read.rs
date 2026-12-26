@@ -848,7 +848,6 @@ pub(super) fn read(
     };
     let judge = |i: &mut Value, n: i64, answer: &issue_authors::Answer| {
         issue_authors::judge(i, n, answer, trusted);
-        known.stamp(i);
         if answer.text(n, trusted, own) == issue_authors::Text::Stranger {
             i[issue_authors::NO_FILING_KEY] = json!(true);
         }
@@ -1027,7 +1026,7 @@ pub(super) fn read(
     }
     for (n, v) in &mut looked {
         match (&answer, v.as_mut()) {
-            (Some(a), Some(i)) => issue_authors::judge(i, *n, a, trusted),
+            (Some(a), Some(i)) => judge(i, *n, a),
             _ => *v = None,
         }
     }
@@ -1099,14 +1098,27 @@ pub(super) fn read(
     let mut asked = closed_parents.clone();
     asked.extend(views.iter().filter(|(_, v)| v.is_some()).map(|(n, _)| *n));
     let answer = authors_of(&asked.into_iter().collect::<Vec<_>>())?;
-    let parents: BTreeSet<i64> = closed_parents
+    let (parents, not_trusted): (BTreeSet<i64>, BTreeSet<i64>) = closed_parents
         .into_iter()
-        .filter(|n| answer.issue(*n, trusted))
-        .collect();
+        .partition(|n| answer.issue(*n, trusted));
     for (n, v) in &mut views {
         if let Some(i) = v {
             judge(i, *n, &answer);
         }
+    }
+    // What was found of an Issue on the way counts for where its follow-ups came from too (Issue
+    // 2884): a text read for a brief, and a parent whose text is not trusted, its text not read.
+    for (n, v) in looked {
+        if v.is_some() {
+            views.entry(n).or_insert(v);
+        }
+    }
+    for n in not_trusted {
+        views.entry(n).or_insert_with(|| {
+            let mut i = json!({"number": n});
+            judge(&mut i, n, &answer);
+            Some(i)
+        });
     }
     // The Issues of the range's open design-only waits and the `Follow-up of` chains above what
     // they depend on (Issue 542): each such Issue not open is read by itself, once. The body of

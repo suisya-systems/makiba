@@ -171,13 +171,16 @@ impl Door {
                 return r;
             }
         };
-        if let Shows::Edited(n) = write.shows
-            && let Err(e) =
-                request_mark::before_edit(&w, &target.repo, n, &write.taken, &write.added)
-        {
-            return Err(internal(format!(
-                "where the Issue came from could not be recorded ({e}); nothing was sent"
-            )));
+        let mut added = None;
+        if let Shows::Edited(n) = write.shows {
+            match request_mark::before_edit(&w, &target.repo, n, &write.taken, &write.added) {
+                Ok(id) => added = id.map(|id| (n, id)),
+                Err(e) => {
+                    return Err(internal(format!(
+                        "where the Issue came from could not be recorded ({e}); nothing was sent"
+                    )));
+                }
+            }
         }
         let unknown: Response = Err(refuse(ErrorKind::Unavailable, UNKNOWN, LOOK));
         let Some(id) = insert_command(&w, actor, verb, args, idem, "accepted", &unknown) else {
@@ -186,16 +189,14 @@ impl Door {
         drop(w);
         let r = write.send(&self.state, id, &target.repo);
         let w = self.writer();
-        let may_stand = match &r {
-            Ok(_) => true,
-            Err(e) => e.message.contains(UNKNOWN),
-        };
-        // Lost here, the next read of a range finds them in the text: `before_edit` asked for it.
-        if may_stand
-            && let Shows::Edited(n) = write.shows
-            && let Err(e) = request_mark::note_edit(&w, &target.repo, n, &write.added)
+        // Only a refusal of GitHub's has one of these kinds (`send_once`). Lost here, or after any
+        // other failure, the Issue stays marked.
+        if let Some((n, id)) = added
+            && let Err(e) = &r
+            && matches!(e.kind, ErrorKind::Conflict | ErrorKind::NotFound)
+            && let Err(e) = request_mark::withdraw(&w, &target.repo, n, id)
         {
-            eprintln!("makibad: the origins an edit added were not recorded: {e}");
+            eprintln!("makibad: the origins a refused edit named stay recorded: {e}");
         }
         finish_command(&w, id, &self.kept(&w, &r, &target.repo));
         drop(turn);
