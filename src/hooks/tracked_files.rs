@@ -11,7 +11,7 @@
 //! and accepts what a kept patch put back forward only as a file tool's bytes. Since Issue 2365 a
 //! new file a Bash call the person declared as a project's generator wrote (`MAKIBA_GENERATORS`,
 //! its whole line byte for byte) is kept and certified instead, when no other Bash call may have
-//! written it.
+//! written it and E was complete when it was taken (`State::beside`).
 //!
 //! Its folder is `MAKIBA_TRACKED_DIR` (`<state>/git-hooks/tracked-files/<task>`, made by makibad,
 //! outside the worker's write surface); the run's repository `MAKIBA_RUN_GIT` and its worktree
@@ -1374,6 +1374,19 @@ struct State {
     unclear_others: BTreeSet<Vec<u8>>,
     /// Issue 2867: the names of `index`, in git's own bytes; not saved.
     index_names: BTreeSet<Vec<u8>>,
+    /// Whether this state was complete when it was taken: the names of the run's processes that were
+    /// there (`beside`), none when it was. `None` when that is not known, as in a state an older
+    /// binary saved.
+    beside: Option<Vec<String>>,
+}
+
+/// The names of the run's processes now, for `State::beside`: `None` where the system cannot tell,
+/// or where the project declares no generator, whose files alone it is read for.
+fn beside(p: &Places) -> Option<Vec<String>> {
+    generators().filter(|declared| !declared.is_empty())?;
+    let found = crate::base::process::in_boundary(&p.tree, &p.git, &p.dir).ok()?;
+    let names: BTreeSet<String> = found.into_iter().map(|(_, name)| name).collect();
+    Some(names.into_iter().collect())
 }
 
 impl State {
@@ -1425,6 +1438,7 @@ impl State {
             unclear: strings(&v["unclear"]).unwrap_or_default(),
             unclear_others: BTreeSet::new(),
             index_names: BTreeSet::new(),
+            beside: strings(&v["beside"]).map(|names| names.into_iter().collect()),
         }))
     }
 
@@ -1444,7 +1458,7 @@ impl State {
             "keep_missing": self.keep_missing, "added": self.added, "others": self.others,
             "ignored": self.ignored,
             "ignore_files": self.ignore_files.as_ref().map(IgnoreFiles::json),
-            "in_git": self.in_git, "unclear": self.unclear,
+            "in_git": self.in_git, "unclear": self.unclear, "beside": self.beside,
         });
         let part = dir.join(format!("{STATE}.part"));
         std::fs::write(&part, v.to_string()).map_err(|e| format!("{}: {e}", part.display()))?;
@@ -1459,6 +1473,18 @@ impl State {
         generation: &str,
         also: &[String],
     ) -> Result<State, String> {
+        State::take_beside(p, prev, generation, also, || beside(p))
+    }
+
+    /// `take`, with what answers `beside`: asked once, before anything else is read.
+    fn take_beside(
+        p: &Places,
+        prev: Option<&State>,
+        generation: &str,
+        also: &[String],
+        beside: impl FnOnce() -> Option<Vec<String>>,
+    ) -> Result<State, String> {
+        let beside = beside();
         let head = read_head(p)?;
         let (index, index_names) = read_index(p)?;
         let others = read_others(p)?;
@@ -1508,6 +1534,7 @@ impl State {
             unclear,
             unclear_others: others.unclear,
             index_names,
+            beside,
         })
     }
 
@@ -2556,14 +2583,17 @@ fn lone_reversal(p: &Places, payload: &Value, patches: &[String]) -> Value {
     }
 }
 
+/// The lines the person declared as generators; `None` for an unset or ill-formed declaration.
+fn generators() -> Option<Vec<String>> {
+    let declared = std::env::var(GENERATORS).ok()?;
+    serde_json::from_str(&declared).ok()
+}
+
 /// Issue 2365: whether the Bash call `payload` describes is one the person declared as a generator:
 /// run from the worktree's root, its whole line, trimmed, equal byte for byte to a declared one.
 /// An unset or ill-formed declaration declares none.
 fn generator(p: &Places, payload: &Value) -> bool {
-    let Some(declared) = std::env::var(GENERATORS)
-        .ok()
-        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
-    else {
+    let Some(declared) = generators() else {
         return false;
     };
     let tree = p.tree.display().to_string();
@@ -3146,6 +3176,18 @@ fn turn_ended(dir: &Path, payload: &Value, there: &[Rec]) -> Result<Option<Strin
 }
 
 // --- PostToolUse ------------------------------------------------------------------------------
+
+/// What a refusal adds where a generator's new files were removed since the state before was not
+/// complete: the names of its `beside`, or that it does not say.
+fn incomplete_words(beside: Option<&[String]>) -> String {
+    match beside {
+        Some(names) => format!(
+            "; at the last state the check accepted before this, a process of this run was still there: {}. If it has ended, run the generator again now, with no other call beside it; if not, wait for its end, or report blocked naming it",
+            names.join(", ")
+        ),
+        None => "; the check could not tell whether a process of this run was still there: run the generator again once, then report blocked".into(),
+    }
+}
 
 fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
     let id = super::field(payload, "/tool_use_id");
@@ -3879,7 +3921,9 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         && bash_recs
             .iter()
             .all(|r| r.b("generator") || r.b("git_only"));
-    let by_generator = generator_ran && !patching;
+    // Its new files are told only against a state that was complete when it was taken.
+    let complete = e.beside.as_ref().is_some_and(Vec::is_empty);
+    let by_generator = generator_ran && !patching && complete;
     // Issue 2824: nor is it the generator's when a file tool's call of the batch, or one whose end
     // was not seen, is on it, by whatever name: the bytes may be that call's.
     let file_recs: Vec<&Rec> = done
@@ -4144,6 +4188,12 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         why.push_str(&format!(
             ". Removed as new files: {}; a kept patch was applied or taken out beside the project's declared generator, so the check cannot tell which of the two made them; run the generator again alone, after the git step has ended",
             made.join(", ")
+        ));
+    } else if !made.is_empty() && generator_ran && !complete {
+        why.push_str(&format!(
+            ". Removed as new files: {}{}",
+            made.join(", "),
+            incomplete_words(e.beside.as_deref())
         ));
     } else if !made.is_empty() {
         why.push_str(&format!(
@@ -4691,6 +4741,47 @@ mod tests {
             background(dir, 1_000, now.clone());
             turn_ended(dir, &stop(&[], prompt), &[one_of(dir)]).unwrap();
             assert!(one_of(dir).b("ended"), "{now}: before");
+        }
+    }
+
+    /// Every state has an answer of its own to whether it is complete, asked before the rest of it
+    /// is read, and gives it back when it is loaded.
+    #[test]
+    fn each_state_says_for_itself_whether_it_is_complete() {
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("tree");
+        let dir = temp.path().join("dir");
+        let git = temp.path().join("git");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = std::process::Command::new("git")
+            .args(["init", "-q", "--separate-git-dir"])
+            .args([&git, &tree])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status();
+        assert!(made.unwrap().success());
+        let p = Places { dir, git, tree };
+        let mut before: Option<State> = None;
+        let answers = [
+            Some(vec![]),
+            Some(vec!["sh".to_string()]),
+            None,
+            Some(vec![]),
+        ];
+        for (n, answer) in answers.into_iter().enumerate() {
+            let rel = format!("{n}.txt");
+            let state = State::take_beside(&p, before.as_ref(), "g", &[], || {
+                std::fs::write(p.tree.join(&rel), "x\n").unwrap();
+                answer.clone()
+            })
+            .unwrap();
+            assert_eq!(state.beside, answer);
+            assert!(state.others.as_ref().unwrap().contains(&rel), "{rel}");
+            state.save(&p.dir).unwrap();
+            let loaded = State::load(&p.dir).unwrap().unwrap();
+            assert_eq!(loaded.beside, answer);
+            before = Some(loaded);
         }
     }
 

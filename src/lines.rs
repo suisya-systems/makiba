@@ -2022,6 +2022,11 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/call_record_end.rs",
                 func: None,
             },
+            // A generator's files are kept only against a complete state.
+            Holder::Test {
+                file: "tests/generator_state_beside.rs",
+                func: None,
+            },
         ],
     },
     Entry {

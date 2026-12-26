@@ -15,7 +15,7 @@
 
 use std::io;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Whom `peer_pid` names on this system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +76,91 @@ pub const SHOWS_ARGV: bool = system::SHOWS_ARGV;
 /// on macOS. None where the system does not show it to this user.
 pub fn cwd(pid: u32) -> Option<PathBuf> {
     system::cwd(pid)
+}
+
+/// The processes whose sandbox lets them write the folders `tree` and `git` and not the folder
+/// `closed`, each with its pid and name: by `sandbox_check` on macOS, where the three folders must be
+/// there and an error says that the system could not tell. On any other system the list is empty.
+pub fn in_boundary(tree: &Path, git: &Path, closed: &Path) -> io::Result<Vec<(u32, String)>> {
+    system::in_boundary(tree, git, closed)
+}
+
+/// When a process began, as the system tells it.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Began {
+    /// In seconds and microseconds.
+    At(u64, u64),
+    /// It runs, and the system does not show it to this user.
+    Hidden,
+    /// It has ended.
+    Ended,
+}
+
+/// The most lists `settled` asks for.
+#[cfg(any(target_os = "macos", test))]
+const MOST_LISTS: usize = 20;
+
+/// The processes `ask` says yes to. A process that ends before it is asked may have started
+/// another, so `list` is asked for again until every process it names that was not asked before
+/// still runs once it is asked. `began` tells a pid given again from the process that had it; one
+/// that is `Hidden` is asked again at every list.
+#[cfg(any(target_os = "macos", test))]
+fn settled(
+    mut list: impl FnMut() -> io::Result<Vec<u32>>,
+    mut began: impl FnMut(u32) -> io::Result<Began>,
+    mut ask: impl FnMut(u32) -> io::Result<bool>,
+) -> io::Result<Vec<u32>> {
+    let mut asked = std::collections::BTreeSet::new();
+    let mut found = std::collections::BTreeSet::new();
+    for _ in 0..MOST_LISTS {
+        let mut missed = false;
+        for pid in list()? {
+            let at = began(pid)?;
+            let new = asked.insert((pid, at));
+            if !new && at != Began::Hidden {
+                continue;
+            }
+            if ask(pid)? {
+                found.insert(pid);
+            }
+            missed |= new && (at == Began::Ended || began(pid)? != at);
+        }
+        if !missed {
+            return Ok(found.into_iter().collect());
+        }
+    }
+    Err(io::Error::other("the list of processes does not settle"))
+}
+
+/// The whole list `fill` gives: it writes process ids into the room it is given and answers how
+/// many. A list that leaves no room to spare may be cut, and is asked for again with twice the room.
+#[cfg(any(target_os = "macos", test))]
+fn whole_list(
+    mut room: usize,
+    mut fill: impl FnMut(&mut [libc::pid_t]) -> io::Result<usize>,
+) -> io::Result<Vec<u32>> {
+    /// More than any system runs.
+    const MOST: usize = 1 << 22;
+    while room <= MOST {
+        let mut buf: Vec<libc::pid_t> = vec![0; room];
+        let n = fill(&mut buf)?;
+        if n == 0 {
+            return Err(io::Error::other("the list of processes is empty"));
+        }
+        if n < room {
+            let pids = buf[..n].iter().filter_map(|p| u32::try_from(*p).ok());
+            return Ok(pids.filter(|p| *p > 0).collect());
+        }
+        room *= 2;
+    }
+    Err(io::Error::other("the list of processes has no end"))
+}
+
+/// The name a process is told by: its own, or its pid where it shows none.
+#[cfg(any(target_os = "macos", test))]
+fn told_name(pid: u32, name: Option<String>) -> String {
+    name.unwrap_or_else(|| format!("process {pid}"))
 }
 
 /// The arguments of a `KERN_PROCARGS2` buffer as `/proc/<pid>/cmdline` holds them. Compiled on
@@ -162,7 +247,7 @@ pub(super) fn variables<'a>(words: impl IntoIterator<Item = &'a [u8]>) -> Variab
 
 #[cfg(target_os = "linux")]
 mod system {
-    use super::{PathBuf, ToldBy, UnixStream, Variables, io, variables};
+    use super::{Path, PathBuf, ToldBy, UnixStream, Variables, io, variables};
     use std::os::fd::AsRawFd;
 
     pub const TOLD_BY: ToldBy = ToldBy::Opener;
@@ -219,14 +304,19 @@ mod system {
     pub fn cwd(pid: u32) -> Option<PathBuf> {
         std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
     }
+
+    pub fn in_boundary(_: &Path, _: &Path, _: &Path) -> io::Result<Vec<(u32, String)>> {
+        Ok(Vec::new())
+    }
 }
 
 #[cfg(target_os = "macos")]
 mod system {
-    use super::{PathBuf, ToldBy, UnixStream, Variables, cmdline_in, environment_in, io};
-    use std::ffi::{OsString, c_int};
+    use super::{Began, settled, told_name, whole_list};
+    use super::{Path, PathBuf, ToldBy, UnixStream, Variables, cmdline_in, environment_in, io};
+    use std::ffi::{CStr, CString, OsString, c_char, c_int};
     use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
     pub const TOLD_BY: ToldBy = ToldBy::LastUser;
     pub const SHOWS_ARGV: bool = true;
@@ -333,6 +423,108 @@ mod system {
         (end > 0).then(|| OsString::from_vec(path[..end].to_vec()).into())
     }
 
+    /// `sandbox_check` of libSystem, which no public header declares: whether the sandbox of a
+    /// process refuses an operation (1) or not (0). With no operation: whether it has a sandbox.
+    type SandboxCheck = unsafe extern "C" fn(libc::pid_t, *const c_char, c_int, ...) -> c_int;
+
+    /// The filter of `sandbox_check` that says the next argument is a path
+    /// (`SANDBOX_FILTER_PATH`), and the flag that keeps the question out of the system's log
+    /// (`SANDBOX_CHECK_NO_REPORT`).
+    const PATH_QUIETLY: c_int = 1 | 0x4000_0000;
+
+    fn sandbox_check() -> io::Result<SandboxCheck> {
+        // SAFETY: the name is a C string, and the default handle needs no other.
+        let at = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"sandbox_check".as_ptr()) };
+        if at.is_null() {
+            return Err(io::Error::other("the system has no sandbox_check"));
+        }
+        // SAFETY: the symbol is a C function of this type.
+        Ok(unsafe { std::mem::transmute::<*mut libc::c_void, SandboxCheck>(at) })
+    }
+
+    pub fn in_boundary(tree: &Path, git: &Path, closed: &Path) -> io::Result<Vec<(u32, String)>> {
+        let check = sandbox_check()?;
+        // The question is right only of a path that is there, by its real name.
+        let real = |path: &Path| -> io::Result<CString> {
+            let real = std::fs::canonicalize(path)?;
+            CString::new(real.as_os_str().as_bytes()).map_err(io::Error::other)
+        };
+        let (tree, git, closed) = (real(tree)?, real(git)?, real(closed)?);
+        let yes = |answer: c_int| match answer {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(io::Error::other(format!("sandbox_check answered {other}"))),
+        };
+        let may_write = |pid: libc::pid_t, path: &CStr| {
+            // SAFETY: the operation and the path are C strings that live through the call.
+            let answer = unsafe {
+                check(
+                    pid,
+                    c"file-write-data".as_ptr(),
+                    PATH_QUIETLY,
+                    path.as_ptr(),
+                )
+            };
+            yes(answer).map(|refused| !refused)
+        };
+        let mut any_sandboxed = false;
+        let found = settled(every_pid, began, |pid| {
+            let pid = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
+            // SAFETY: with no operation and no filter the call reads no further argument.
+            let sandboxed = yes(unsafe { check(pid, std::ptr::null(), 0) })?;
+            any_sandboxed |= sandboxed;
+            Ok(sandboxed
+                && may_write(pid, &tree)?
+                && may_write(pid, &git)?
+                && !may_write(pid, &closed)?)
+        })?;
+        // The system's own programs run in sandboxes: with none, the call tells nothing.
+        if !any_sandboxed {
+            return Err(io::Error::other("sandbox_check finds no sandbox"));
+        }
+        Ok(found
+            .into_iter()
+            .map(|pid| (pid, told_name(pid, name(pid))))
+            .collect())
+    }
+
+    fn every_pid() -> io::Result<Vec<u32>> {
+        whole_list(4096, |buf| {
+            let bytes = c_int::try_from(std::mem::size_of_val(buf)).map_err(io::Error::other)?;
+            // SAFETY: the buffer is `buf`, of the byte length given.
+            let n = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast(), bytes) };
+            // The call answers the number of ids it wrote.
+            usize::try_from(n).map_err(|_| io::Error::last_os_error())
+        })
+    }
+
+    /// When the process `pid` began.
+    fn began(pid: u32) -> io::Result<Began> {
+        // SAFETY: an all-zero proc_bsdinfo is a valid value (integers and byte arrays).
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as c_int;
+        // SAFETY: the buffer is `info`, of the length given.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                c_int::try_from(pid).map_err(io::Error::other)?,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
+        };
+        if n == size {
+            return Ok(Began::At(info.pbi_start_tvsec, info.pbi_start_tvusec));
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EPERM) => Ok(Began::Hidden),
+            // A process that ended and was not waited for is listed too.
+            Some(libc::ESRCH) => Ok(Began::Ended),
+            _ => Err(error),
+        }
+    }
+
     /// The `KERN_PROCARGS2` buffer of `pid`.
     fn procargs_buffer(pid: u32) -> io::Result<Vec<u8>> {
         let pid = c_int::try_from(pid).map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -376,7 +568,7 @@ mod system {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod system {
-    use super::{PathBuf, ToldBy, UnixStream, Variables, io};
+    use super::{Path, PathBuf, ToldBy, UnixStream, Variables, io};
 
     pub const TOLD_BY: ToldBy = ToldBy::Nobody;
     pub const SHOWS_ARGV: bool = false;
@@ -407,5 +599,136 @@ mod system {
 
     pub fn cwd(_pid: u32) -> Option<PathBuf> {
         None
+    }
+
+    pub fn in_boundary(_: &Path, _: &Path, _: &Path) -> io::Result<Vec<(u32, String)>> {
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A process that ended before it was asked has the list asked for again, once: here 3, whose
+    /// place 4 took. Each process is asked once.
+    #[test]
+    fn the_lists_settle() {
+        let mut lists = vec![vec![1, 2, 3, 4], vec![1, 2, 3]];
+        let mut asked = Vec::new();
+        let found = settled(
+            || Ok(lists.pop().unwrap()),
+            |pid| match pid {
+                3 => Ok(Began::Ended),
+                _ => Ok(Began::At(u64::from(pid), 0)),
+            },
+            |pid| {
+                asked.push(pid);
+                Ok(pid == 1 || pid == 4)
+            },
+        );
+        assert_eq!(found.unwrap(), [1, 4]);
+        assert_eq!(asked, [1, 2, 3, 4]);
+        assert!(lists.is_empty());
+    }
+
+    /// One list is enough where every process still runs once it is asked, whatever starts since.
+    #[test]
+    fn a_list_whose_processes_all_run_is_enough() {
+        let mut lists = vec![vec![1, 2, 3], vec![1, 2]];
+        let found = settled(
+            || Ok(lists.pop().unwrap()),
+            |pid| Ok(Began::At(u64::from(pid), 0)),
+            |pid| Ok(pid == 2),
+        );
+        assert_eq!(found.unwrap(), [2]);
+        assert_eq!(lists.len(), 1);
+    }
+
+    /// A pid given again is another process: it is asked too.
+    #[test]
+    fn a_pid_given_again_is_asked_again() {
+        let mut starts = vec![9, 9, 9, 8];
+        let mut answers = vec![true, false];
+        let found = settled(
+            || Ok(vec![7]),
+            |_| Ok(Began::At(starts.pop().unwrap(), 0)),
+            |_| Ok(answers.pop().unwrap()),
+        );
+        assert_eq!(found.unwrap(), [7]);
+        assert!(starts.is_empty() && answers.is_empty());
+    }
+
+    /// One whose start is not shown is asked at every list.
+    #[test]
+    fn a_process_with_no_start_shown_is_asked_at_every_list() {
+        let mut lists = vec![vec![7], vec![7, 8]];
+        let mut answers = vec![true, false, false];
+        let found = settled(
+            || Ok(lists.pop().unwrap()),
+            |pid| match pid {
+                7 => Ok(Began::Hidden),
+                _ => Ok(Began::Ended),
+            },
+            |_| Ok(answers.pop().unwrap()),
+        );
+        assert_eq!(found.unwrap(), [7]);
+        assert!(lists.is_empty() && answers.is_empty());
+    }
+
+    /// What cannot be told is an error, never an empty list.
+    #[test]
+    fn what_cannot_be_told_is_an_error() {
+        let mut next = 0;
+        let endless = settled(
+            || {
+                next += 1;
+                Ok(vec![next])
+            },
+            |_| Ok(Began::Ended),
+            |_| Ok(false),
+        );
+        assert!(endless.is_err());
+        let failed = || io::Error::other("no");
+        let runs = |_| Ok(Began::At(1, 0));
+        assert!(settled(|| Err(failed()), runs, |_| Ok(false)).is_err());
+        assert!(settled(|| Ok(vec![1]), runs, |_| Err(failed())).is_err());
+        assert!(settled(|| Ok(vec![1]), |_| Err(failed()), |_| Ok(false)).is_err());
+        assert!(whole_list(4, |_| Ok(0)).is_err());
+        assert!(whole_list(4, |_| Err(failed())).is_err());
+        assert!(whole_list(1 << 20, |buf| Ok(buf.len())).is_err());
+    }
+
+    /// A list that fills its room is asked for again.
+    #[test]
+    fn a_full_list_is_asked_for_again() {
+        let mut rooms = Vec::new();
+        let pids = whole_list(2, |buf| {
+            rooms.push(buf.len());
+            let n = buf.len().min(5);
+            for (i, p) in buf[..n].iter_mut().enumerate() {
+                *p = i as libc::pid_t;
+            }
+            Ok(n)
+        });
+        assert_eq!(pids.unwrap(), [1, 2, 3, 4]);
+        assert_eq!(rooms, [2, 4, 8]);
+    }
+
+    /// A process that shows no name is still told.
+    #[test]
+    fn a_process_with_no_name_is_told_by_its_pid() {
+        assert_eq!(told_name(7, None), "process 7");
+        assert_eq!(told_name(7, Some("sh".into())), "sh");
+    }
+
+    /// This process may write all three folders, so it is not in the boundary, and the system can
+    /// tell.
+    #[test]
+    fn a_process_outside_the_boundary_is_not_told() {
+        let temp = tempfile::tempdir().unwrap();
+        let at = temp.path();
+        let found = in_boundary(at, at, at).unwrap();
+        assert!(found.iter().all(|(pid, _)| *pid != std::process::id()));
     }
 }
