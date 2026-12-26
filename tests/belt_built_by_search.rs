@@ -103,7 +103,10 @@ fn init() -> PathBuf {
         let home = HOME.get_or_init(|| tempfile::tempdir().unwrap());
         let root = std::fs::canonicalize(home.path()).unwrap();
         let script = root.join("gh");
-        common::exe::write(&script, STAND_IN);
+        common::exe::write(
+            &script,
+            common::issue_authors::answers(STAND_IN, common::issue_authors::Known::PerRepository),
+        );
         for d in [
             "answers", "goals", "repos", "origins", "workers", "docs", "share", "config",
         ] {

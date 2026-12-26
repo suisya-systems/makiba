@@ -145,7 +145,7 @@ fn org() -> Org {
     let read = event(
         "range_read",
         None,
-        json!({"range_id": range, "complete": true, "activation": approved}),
+        json!({"range_id": range, "complete": true, "activation": approved, "authors": true}),
     );
     for (position, issue) in [(0, 1), (1, 2), (2, 3)] {
         w.conn()

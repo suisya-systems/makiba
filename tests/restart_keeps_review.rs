@@ -145,7 +145,7 @@ fn org() -> Org {
         &w,
         "range_read",
         None,
-        json!({"range_id": range, "complete": true, "activation": approved}),
+        json!({"range_id": range, "complete": true, "activation": approved, "authors": true}),
     );
     for issue in &issues {
         w.conn()

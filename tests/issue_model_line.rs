@@ -63,7 +63,10 @@ fn init() -> PathBuf {
         let home = HOME.get_or_init(|| tempfile::tempdir().unwrap());
         let root = std::fs::canonicalize(home.path()).unwrap();
         let script = root.join("gh");
-        common::exe::write(&script, STAND_IN);
+        common::exe::write(
+            &script,
+            common::issue_authors::answers(STAND_IN, common::issue_authors::Known::PerRepository),
+        );
         // SAFETY: before this call returns no test of this file has started a thread of its own.
         unsafe {
             std::env::set_var("MAKIBA_GH", &script);
@@ -130,7 +133,7 @@ fn issue(number: i64, body: &str, comment: &str) -> Value {
     let comments = if comment.is_empty() {
         json!([])
     } else {
-        json!([{"author": {"login": "someone"}, "body": comment,
+        json!([{"id": "C1", "author": {"login": "someone"}, "body": comment,
                 "createdAt": "2026-11-02T00:00:00Z"}])
     };
     json!({"number": number, "title": format!("Issue {number}"), "body": body, "labels": [],
@@ -399,6 +402,17 @@ fn only_opus_or_sonnet_alone_on_the_bodys_model_lines_is_read() {
             "body {body:?}, comment {comment:?}"
         );
     }
+    // The comment of #11 is in its brief, and is still no line of the body.
+    let brief: String = org
+        .conn()
+        .query_row(
+            "SELECT l.brief FROM run_launch l JOIN runs r ON r.id = l.run_id
+             WHERE r.task_id = ?1",
+            [format!("r{id}-11")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(brief.contains("Model: sonnet"), "{brief}");
 }
 
 /// T4: a dispatch outside a range reads the line of the Issue it names; a model it names wins.

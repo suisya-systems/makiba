@@ -68,7 +68,10 @@ fn init() -> PathBuf {
         let home = HOME.get_or_init(|| tempfile::tempdir().unwrap());
         let root = std::fs::canonicalize(home.path()).unwrap();
         let script = root.join("gh");
-        common::exe::write(&script, STAND_IN);
+        common::exe::write(
+            &script,
+            common::issue_authors::answers(STAND_IN, common::issue_authors::Known::PerRepository),
+        );
         for d in [
             "answers", "goals", "repos", "origins", "workers", "docs", "share", "config",
         ] {
@@ -121,7 +124,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn issue(number: i64, title: &str, body: &str, comment: &str) -> Value {
     json!({"number": number, "title": title, "body": body, "labels": [], "milestone": null,
            "createdAt": "2026-11-01T00:00:00Z", "updatedAt": "2026-11-01T00:00:00Z",
-           "comments": [{"author": {"login": "someone"}, "body": comment,
+           "comments": [{"id": "C1", "author": {"login": "someone"}, "body": comment,
                          "createdAt": "2026-11-02T00:00:00Z"}]})
 }
 
