@@ -73,8 +73,8 @@ pub(super) use pull_request::*;
 pub use questions::*;
 use reports::*;
 pub use review_rounds::Rounds;
-pub(crate) use review_rounds::lost_ended_round;
 use review_rounds::*;
+pub(crate) use review_rounds::{lost_ended_round, newest_round_lost};
 use run_verbs::*;
 pub use setup_proposal::*;
 pub(super) use suite_grant::*;
@@ -5400,15 +5400,19 @@ impl Door {
         // still on the task (`on_task`) and that turn was only a blocked report: then the
         // refusal stands and nobody is asked (`held`). Issue 2511: a task with no diff review at
         // all is the same. In both, a round that ended at this head and left it unread is the
-        // person's stop, and while one runs the worker is not told to run another.
+        // person's stop, and while one runs the worker is not told to run another. Issue 2857: the
+        // door knows which one runs. A start is put there before its commit, and taken out after
+        // the round's end is committed or could not be written; this transaction holds the write
+        // lock, so a start with no end that is not there has lost its round.
         let state = review.as_ref().and_then(|rv| rv["state"].as_str());
         let never = state == Some("none");
         let (mut unread, mut running) = (false, false);
         if (never || state == Some("stale"))
             && let Some(t) = now.task.as_deref()
         {
-            match rounds_at(w, t, &head) {
-                Ok((ended, open)) => (unread, running) = (!ended, open),
+            let now_runs = self.reviewing.lock().get(t).copied().flatten();
+            match rounds_at(w, t, &head, now_runs) {
+                Ok((over, runs)) => (unread, running) = (!over, runs),
                 Err(e) => {
                     let _ = w.rollback();
                     return Err(internal(e));
@@ -8568,6 +8572,15 @@ impl Door {
                 return fail(&w, Err(e));
             }
         }
+        // Issue 2857: the check below, made before the gate judges for a request that follows a
+        // refusal that waited for a round: the gate may tell the worker to run one, which takes
+        // the run out of review, and the report asked on would then not be found. The gate's own
+        // record of this request is not there yet either, so another request's is seen.
+        let after_round = auto && args["auto"]["after_round"].is_i64();
+        if after_round && let Err(e) = auto_still_waits(&w, args, &repo, pr, &head) {
+            let _ = w.rollback();
+            return Err(e);
+        }
         let j = match self.judge(&w, actor, &repo, pr, &head, &rows, found, "merge") {
             Ok(j) => j,
             Err(e) => return fail(&w, Err(e)),
@@ -8577,7 +8590,10 @@ impl Door {
         // Issue 872: for the set time since the wait's start (a hold made and lifted while the
         // gate ran starts it again); else nothing of it is recorded. Checked before merge_check,
         // whose refusal is not recorded for makibad's request either.
-        if auto && let Err(e) = auto_still_waits(&w, args, &repo, pr, &head) {
+        if auto
+            && !after_round
+            && let Err(e) = auto_still_waits(&w, args, &repo, pr, &head)
+        {
             let _ = w.rollback();
             return Err(e);
         }
