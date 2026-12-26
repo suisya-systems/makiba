@@ -971,7 +971,7 @@ fn attr(v: &str) -> String {
 
 /// A body in which no tag of a wrapper, nor of the channel Claude Code shows it in, opens or
 /// closes (Issue 1743): such a tag gets a backslash after its `<`, whatever its case and spaces.
-fn escape(body: &str) -> String {
+pub(super) fn escape(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     for (i, c) in body.char_indices() {
         out.push(c);

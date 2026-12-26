@@ -180,16 +180,16 @@ pub fn stale_plain(
     Ok(changed || at_creation != read)
 }
 
-/// The open and escalated questions whose plain words are stale ([`stale_plain`]), each with its
-/// task, in the order they were made (Issue 2122).
+/// The open and escalated questions whose plain words are stale ([`stale_plain`]), each with what it
+/// is about, `task <id>` or `request <n>` (Issue 2882), in the order they were made (Issue 2122).
 pub(super) fn stale_entries(c: &Connection) -> rusqlite::Result<Vec<(i64, String)>> {
     let mut st = c.prepare(
         "SELECT p.id, r.task_id, p.context_json, p.created_at
-         FROM pending p JOIN runs r ON r.id = p.run_id
+         FROM pending p LEFT JOIN runs r ON r.id = p.run_id
          WHERE p.status IN ('open', 'escalated') AND p.kind = 'question' AND p.prompt_text IS NULL
          ORDER BY p.id",
     )?;
-    let rows: Vec<(i64, String, PendingContext, String)> = st
+    let rows: Vec<(i64, Option<String>, PendingContext, String)> = st
         .query_map([], |r| {
             Ok((
                 r.get(0)?,
@@ -201,8 +201,13 @@ pub(super) fn stale_entries(c: &Connection) -> rusqlite::Result<Vec<(i64, String
         .collect::<rusqlite::Result<_>>()?;
     let mut stale = Vec::new();
     for (id, task, context, created_at) in rows {
+        let about = match (task, context.request()) {
+            (Some(task), _) => format!("task {task}"),
+            (None, Some(request)) => format!("request {request}"),
+            (None, None) => continue,
+        };
         if stale_plain(c, &context, &created_at)? {
-            stale.push((id, task));
+            stale.push((id, about));
         }
     }
     Ok(stale)

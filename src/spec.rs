@@ -208,6 +208,7 @@ pub const MESSAGE_KINDS: &[&str] = &[
     "report_done",
     "report_blocked",
     "notice",
+    "request",
 ];
 
 /// The kinds of a pending entry (`pending.kind`, spec section 5; `merge` since migration v12).
@@ -294,6 +295,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "recommend",
     "recommend_answer",
     "repo",
+    "request",
     "requested_by",
     "review_kind",
     "review_rounds",
@@ -1517,6 +1519,8 @@ pub enum Verb {
     Issue,
     Pull,
     JobLog,
+    Request,
+    RequestEnd,
 }
 
 impl Verb {
@@ -1569,6 +1573,8 @@ impl Verb {
         Verb::Issue,
         Verb::Pull,
         Verb::JobLog,
+        Verb::Request,
+        Verb::RequestEnd,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1621,6 +1627,8 @@ impl Verb {
             Verb::Issue => "issue",
             Verb::Pull => "pull",
             Verb::JobLog => "job_log",
+            Verb::Request => "request",
+            Verb::RequestEnd => "request_end",
         }
     }
 }
@@ -2000,6 +2008,20 @@ pub const VERBS: &[VerbSpec] = &[
         roles: ONLY_SECRETARY,
         tool: true,
         meaning: "Read the log of a CI job of a registered project through makibad.",
+    },
+    VerbSpec {
+        verb: Verb::Request,
+        forms: &["--key <key> --from <word> --words-by person|ai"],
+        roles: &[],
+        tool: false,
+        meaning: "Hand the secretary a request for new work, read from standard input; it is no approval.",
+    },
+    VerbSpec {
+        verb: Verb::RequestEnd,
+        forms: &[],
+        roles: ONLY_SECRETARY,
+        tool: true,
+        meaning: "End a request for new work with the Issues filed for it, or with why there is none.",
     },
 ];
 

@@ -33,6 +33,9 @@
 //!   parked run's entry, and one of no task, shown as `-`, count too): the person asked for more
 //!   explanation of an entry still put to them (`door::takes_explain_sql`), and no
 //!   `pending_explained` of it follows the newest `pending_explain_asked`.
+//! - `request_open` (Issue 2882), read over the requests for new work and shown as `-` after every
+//!   other duty: a request `request_end` has not ended (`door::request_verb`). It names the
+//!   request's message and its questions to the person, and holds none of its text.
 
 use rusqlite::{Connection, params};
 
@@ -78,7 +81,7 @@ impl Duty {
     }
 }
 
-/// Every open duty, by task and then kind.
+/// Every open duty, by task and then kind; the open requests come last.
 pub fn read(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
     let mut out = Vec::new();
     let mut runs = conn.prepare(
@@ -271,6 +274,65 @@ pub fn read(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
     out.extend(explain_owed(conn)?);
     // By task, each task's kinds in the order they are read (a stable sort).
     out.sort_by(|a, b| a.task.cmp(&b.task));
+    // Last, so that many requests push no other duty out of the block's bytes.
+    out.extend(requests_open(conn)?);
+    Ok(out)
+}
+
+/// Issue 2882: `request_open`, each request for new work not ended, oldest first, with every
+/// question asked about it that was not withdrawn. `makiba status` may read a ledger not migrated
+/// yet, which has no requests.
+fn requests_open(conn: &Connection) -> rusqlite::Result<Vec<Duty>> {
+    let there: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                        WHERE type = 'table' AND name = 'person_requests')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !there {
+        return Ok(Vec::new());
+    }
+    let mut st = conn.prepare(
+        "SELECT id, source, received_at, message_id FROM person_requests
+         WHERE ended_at IS NULL ORDER BY id",
+    )?;
+    let open = st
+        .query_map([], |r| <(i64, String, String, i64)>::try_from(r))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut entries = conn.prepare(
+        "SELECT id, status,
+                CASE WHEN json_valid(context_json)
+                     THEN json_extract(context_json, '$.answer_message') END
+         FROM pending
+         WHERE status <> 'withdrawn'
+           AND CASE WHEN json_valid(context_json)
+                    THEN json_extract(context_json, '$.request') END = ?1
+         ORDER BY id",
+    )?;
+    let mut out = Vec::new();
+    for (id, source, at, message) in open {
+        let mut record = format!(
+            "request {id} (from {source}, received {at}; read it with show, id {message}) is not ended"
+        );
+        let asked = entries
+            .query_map([id], |r| <(i64, String, Option<i64>)>::try_from(r))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (entry, status, answer) in asked {
+            record.push_str(&match (status.as_str(), answer) {
+                ("answered", Some(m)) => format!("; entry {entry} answered: show, id {m}"),
+                ("open", _) => format!("; entry {entry} is not put to the person yet"),
+                ("escalated", _) => format!("; entry {entry} waits for the person"),
+                (other, _) => format!("; entry {entry} is {other}"),
+            });
+        }
+        out.push(Duty {
+            task: "-".into(),
+            kind: "request_open",
+            record,
+            ends: "end it with request_end",
+            judgment: true,
+        });
+    }
     Ok(out)
 }
 

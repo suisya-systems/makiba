@@ -50,6 +50,7 @@ mod pull_request;
 mod pull_verb;
 mod questions;
 mod reports;
+mod request_verb;
 mod review_rounds;
 mod run_verbs;
 mod setup_proposal;
@@ -1120,6 +1121,7 @@ fn more_args(v: Verb) -> &'static [&'static str] {
         Verb::Events => &["after", "limit"],
         Verb::Pass => &["id", "shown"],
         Verb::Upgrade => &["version"],
+        Verb::Request => request_verb::ARGS,
         Verb::Setup => &[
             "action",
             "repo",
@@ -1333,6 +1335,13 @@ impl Door {
             let _ = record(&w, UNKNOWN_ACTOR, verb, &kept, None, &r);
             return r;
         };
+        // Issue 2882: a request is known by its own key, whose bytes are compared; a replay by
+        // the token alone would answer for another text, or with another verb's answer.
+        if verb == Verb::Request.as_str() && idem.is_some() {
+            return Err(usage(
+                "request takes no idem: its own key names it; nothing was done",
+            ));
+        }
         if let Some(idem) = idem
             && let Some(first) = replay(&w, &actor, idem).map_err(internal)?
         {
@@ -1380,7 +1389,8 @@ impl Door {
                 message,
                 "the person makes it in their own shell with the person key",
             ));
-            let _ = record(&w, &actor, verb, &args, idem, &r);
+            let kept = withheld(&w, &self.state, verb, &args);
+            let _ = record(&w, &actor, verb, &kept, idem, &r);
             return r;
         }
         // Issue 2173: an explain is the person's own word, never typed, and only for an entry put
@@ -1502,6 +1512,9 @@ impl Door {
         }
         if v == Verb::Pass {
             return stop_pass(&w, &actor, &args, idem);
+        }
+        if v == Verb::Request {
+            return request_verb::request(&w, &actor, &args);
         }
         if v == Verb::Upgrade {
             return upgrade(&w, &self.state, &actor, &args, idem);
@@ -2579,6 +2592,9 @@ fn run(
         Verb::Pull => Err(internal("pull is handled by the door's handle")),
         // And those of `job_log` (Issue 2763).
         Verb::JobLog => Err(internal("job_log is handled by the door's handle")),
+        // Its record holds no text (Issue 2882): `handle` calls `request`.
+        Verb::Request => Err(internal("request is handled by the door's handle")),
+        Verb::RequestEnd => request_verb::request_end(w, actor, args),
         Verb::Close => close(w, actor, role, args),
         Verb::Show => show(w, actor, args),
         Verb::Inbox => {
@@ -3125,6 +3141,8 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             }
             Ok(json!({"covers": key, "why": why}))
         }
+        // Issue 2882: a question about a request for new work, which belongs to no task.
+        "add" if args.get("request").is_some_and(|r| !r.is_null()) => request_verb::ask(w, args),
         "add" => {
             let task = str_arg(args, "task")?;
             let q = str_arg(args, "question")?;

@@ -230,13 +230,17 @@ fn read_issue_by(
 const BRIEF_ARGS: [(&str, &str); 2] = [("brief", "the brief"), ("brief_head", "the brief head")];
 
 /// The arguments a refused caller's record keeps (Issue 2049): where `private_brief` refuses a
-/// `dispatch` or a `range`, its briefs are left out of them.
+/// `dispatch` or a `range`, its briefs are left out of them. Issue 2882: a `request`'s text is left
+/// out always, for its length and its sum.
 pub(super) fn withheld<'a>(
     w: &StateWriter,
     state: &Path,
     verb: &str,
     args: &'a Value,
 ) -> Cow<'a, Value> {
+    if verb == Verb::Request.as_str() {
+        return Cow::Owned(request_verb::kept_args(args));
+    }
     // Issues 2723, 2733, 2763: every text of an `issue`, `pull` or `job_log` call, the names of its
     // arguments too.
     if [Verb::Issue, Verb::Pull, Verb::JobLog]

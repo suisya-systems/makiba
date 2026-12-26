@@ -52,11 +52,11 @@ pub(super) fn config(
             let stale: Vec<String> = super::language::stale_entries(w.conn())
                 .map_err(internal)?
                 .into_iter()
-                .map(|(id, task)| format!("#{id} (task {task})"))
+                .map(|(id, about)| format!("#{id} ({about})"))
                 .collect();
             if !stale.is_empty() {
                 body.push_str(&format!(
-                    " Pending entries {} hold plain words in another language, so the person is shown their English question: add plain again in {value:?} with pending add (the same task and question) for each.",
+                    " Pending entries {} hold plain words in another language, so the person is shown their English question: add plain again in {value:?} with pending add (the same task or request, and question) for each.",
                     stale.join(", ")
                 ));
             }

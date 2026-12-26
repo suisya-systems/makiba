@@ -1392,6 +1392,8 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         m.insert("context".into(), context(&parsed, screen));
         // Issue 1754: the hold whose question for the person this entry is; null for any other.
         m.insert("hold".into(), json!(parsed.hold()));
+        // Issue 2882: the request for new work the entry asks about; null for any other.
+        m.insert("request".into(), json!(parsed.request()));
         // Issue 2139: what a transfer entry asks to copy, in fields of their own; null for any
         // other entry.
         let transfer = match parsed.transfer() {

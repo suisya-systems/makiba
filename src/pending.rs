@@ -63,6 +63,7 @@ impl PendingContext {
         "recommend",
         "recommend_answer",
         "repo",
+        "request",
         "requested_by",
         "set_aside",
         "shell",
@@ -137,6 +138,12 @@ impl PendingContext {
     /// `door::shell_step` wrote them; `None` for any other entry.
     pub fn shell(&self) -> Option<&Value> {
         Some(&self.0["shell"]).filter(|s| s.is_object() && self.str("by") == Some(BY_SHELL))
+    }
+
+    /// The request for new work the entry asks about (Issue 2882), by its id, as `pending add`
+    /// with `request` wrote it; `None` for any other entry.
+    pub fn request(&self) -> Option<i64> {
+        self.0["request"].as_i64()
     }
 
     /// When makibad saw a shell step done (Issue 2176): the time of what showed it.

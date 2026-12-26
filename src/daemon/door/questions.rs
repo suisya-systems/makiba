@@ -1544,7 +1544,7 @@ impl Question {
 }
 
 /// `text` with `> ` before each of its lines, whatever ends them.
-fn quoted(text: &str) -> String {
+pub(super) fn quoted(text: &str) -> String {
     let mut out = String::from("> ");
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1583,7 +1583,16 @@ pub(super) fn question(
         .get("note")
         .and_then(Value::as_str)
         .filter(|n| !n.is_empty());
-    let row: Option<(String, String, Option<String>, String, bool, bool)> = w
+    type Row = (
+        String,
+        String,
+        Option<String>,
+        String,
+        bool,
+        bool,
+        Option<i64>,
+    );
+    let row: Option<Row> = w
         .conn()
         .query_row(
             "SELECT p.kind, p.status, r.task_id, p.question,
@@ -1595,14 +1604,16 @@ pub(super) fn question(
                                      OR json_extract(p.context_json, '$.stop_line') IN
                                         ('auto_mode', 'starved_project', 'deps_fetch'),
                                      0)),
-                    p.prompt_text IS NOT NULL
+                    p.prompt_text IS NOT NULL,
+                    CASE WHEN p.run_id IS NULL AND json_valid(p.context_json)
+                         THEN json_extract(p.context_json, '$.request') END
              FROM pending p LEFT JOIN runs r ON r.id = p.run_id WHERE p.id = ?1",
             params![id, UP_BY],
             |r| r.try_into(),
         )
         .optional()
         .map_err(internal)?;
-    let Some((kind, status, task, question, belt_stop, screen)) = row else {
+    let Some((kind, status, task, question, belt_stop, screen, request)) = row else {
         return Err(refuse(
             ErrorKind::NotFound,
             format!("no pending entry {id}"),
@@ -1676,17 +1687,21 @@ pub(super) fn question(
     // A stop makibad wrote itself (a gate refusal, a budget; belt.md section 5) is answered to
     // the secretary, who acts on it; it may be a stop of a whole range, with no task. So is an
     // entry `makiba up` wrote for the person (Issue 664, `up_needs_person`), which has no run.
-    // Issue 2045: so is the abandon question of a task, so that its answer wakes no worker.
+    // Issue 2045: so is the abandon question of a task, so that its answer wakes no worker. Issue
+    // 2882: so is a question about a request for new work, which the secretary asked.
     let to_worker = retry && !auto_mode_ends(w.conn(), id).map_err(internal)?;
     let abandon = task
         .as_deref()
         .is_some_and(|t| question == abandon_question(t));
-    if (belt_stop || abandon) && kind == "question" && !to_worker {
+    if (belt_stop || abandon || request.is_some()) && kind == "question" && !to_worker {
         // Issue 1743: the secretary takes the person's message as their word, so no line of the
         // question can pass for their answer or note.
         let mut body = format!("Answer to pending entry {id} (quoted below): {answer}");
         if let Some(note) = note {
             body.push_str(&format!("\nNote: {note}"));
+        }
+        if let Some(request) = request {
+            body.push_str(&format!("\nIt is about request {request}."));
         }
         body.push_str(&format!("\n{}", quoted(&question)));
         return Ok(Some(Question {
