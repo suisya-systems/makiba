@@ -9,13 +9,15 @@
 //! local origin publishes `refs/pull/<n>/head`, the project's clone sits in the repositories
 //! folder, and `gh` is a stand-in script (`MAKIBA_GH`). The door is called in process; no makibad
 //! loop runs, the test calls `AutoMerge::pass` itself. Every case runs under `merge_approval_mode`
-//! `acceptance`; the pull request only adds a test, with no test commit.
+//! `acceptance`; the pull request only adds a test, with no test commit. A round that runs is a
+//! real `review` call whose stand-in reader waits (Issue 2857: the gate reads from the door which
+//! round runs).
 
 mod common;
 
 use makiba::base::stub::Stub;
 use makiba::daemon::auto_merge::{self, AutoMerge};
-use makiba::daemon::door::{Door, issue_key};
+use makiba::daemon::door::{Door, Response, issue_key};
 use makiba::db::writer::{NewEvent, RunUpsert, StateWriter};
 use makiba::spec::Role;
 use rusqlite::Connection;
@@ -23,6 +25,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Once, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -55,6 +58,16 @@ esac
 echo "unexpected call: $*" >&2; exit 2
 "#;
 
+/// The reader: it waits until `.go` is there, then answers that it read the diff and found nothing.
+const READER: &str = r#"#!/bin/sh
+if [ "$1" = login ]; then exit 0; fi
+: > "$0.waiting"
+i=0
+while [ ! -e "$0.go" ] && [ "$i" -lt 3000 ]; do sleep 0.02; i=$((i + 1)); done
+echo '{"type":"item.completed","item":{"type":"command_execution","command":"cat MAKIBA_REVIEW.diff","exit_code":0,"status":"completed"}}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"FINDINGS: blocker=0 major=0 minor=0"}}'
+"#;
+
 static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
 static INIT: Once = Once::new();
 
@@ -70,6 +83,9 @@ fn init() -> PathBuf {
             std::env::set_var("MAKIBA_GH", &script);
             std::env::set_var("FAKE_GH_DIR", home.path());
             std::env::set_var("MAKIBA_REPOS_DIR", home.path().join("repos"));
+            std::env::set_var("MAKIBA_WORKERS_DIR", home.path().join("workers"));
+            std::env::set_var("MAKIBA_DOCS_DIR", home.path().join("docs"));
+            std::env::set_var("MAKIBA_SHARE_DIR", home.path().join("share"));
             std::env::set_var("MAKIBA_MERGE_APPROVAL_MODE", "acceptance");
             std::env::remove_var(auto_merge::AFTER_ENV);
         }
@@ -113,9 +129,36 @@ struct Case {
     db: PathBuf,
     door: Arc<Door>,
     secretary: String,
+    /// The key of the worker of `t1`.
+    worker: String,
     base: String,
     /// The pull requests' head: it only adds a test, and its CI passed.
     head: String,
+}
+
+/// A diff round of the worker of `t1` whose reader waits. It is let go when this is dropped, also
+/// when an assertion before it fails.
+struct Held {
+    go: PathBuf,
+    round: Option<JoinHandle<Response>>,
+}
+
+impl Held {
+    /// The reader answers, and the round is answered as passed.
+    fn passes(mut self) {
+        std::fs::write(&self.go, "").unwrap();
+        let v = self.round.take().unwrap().join().unwrap();
+        assert_eq!(v.as_ref().unwrap()["verdict"], json!("passed"), "{v:?}");
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.go, "");
+        if let Some(round) = self.round.take() {
+            let _ = round.join();
+        }
+    }
 }
 
 impl Case {
@@ -220,8 +263,26 @@ impl Case {
             )
             .unwrap();
         let secretary = issue_key(&w, Role::Secretary, "secretary", None, None).unwrap();
-        let door = Arc::new(Door::new(w, Arc::new(Stub::new()), "claude_code".into()));
-        let c = Case {
+        let bin = |name: &str| state.join("bin").join(name);
+        for (name, text) in [
+            ("reader/codex", READER),
+            ("fresh/claude", "#!/bin/sh\nexit 1\n"),
+            // It drops its own arguments and runs the reader as its child, as bubblewrap does.
+            (
+                "boundary/bwrap",
+                "#!/bin/sh\nwhile [ $# -gt 0 ]; do a=$1; shift; [ \"$a\" = -- ] && break; done\n\"$@\"\nexit $?\n",
+            ),
+        ] {
+            std::fs::create_dir_all(bin(name).parent().unwrap()).unwrap();
+            common::exe::write(&bin(name), text);
+        }
+        let door = Arc::new(
+            Door::new(w, Arc::new(Stub::new()), "claude_code".into())
+                .with_review_programs(bin("reader/codex"), bin("fresh/claude"))
+                .with_review_boundary(bin("boundary/bwrap"))
+                .with_review_waits(vec![Duration::from_millis(5)]),
+        );
+        let mut c = Case {
             _tmp: tmp,
             name: name.into(),
             repo: format!("o/{name}"),
@@ -230,11 +291,71 @@ impl Case {
             db,
             door,
             secretary,
+            worker: String::new(),
             base,
             head,
         };
         c.pull_request("t1", 7);
+        let run: i64 = c
+            .conn()
+            .query_row("SELECT id FROM runs WHERE task_id = 't1'", [], |r| r.get(0))
+            .unwrap();
+        c.worker = issue_key(
+            &StateWriter::open(&c.db).unwrap(),
+            Role::Worker,
+            &makiba::spec::worker_agent_id("t1"),
+            Some(run),
+            Some("t1-s1"),
+        )
+        .unwrap();
         c
+    }
+
+    /// The worker of `t1` runs a diff round at the head, through the door, whose reader waits.
+    fn holds_a_round(&self) -> Held {
+        let home = std::fs::canonicalize(init()).unwrap();
+        let state = self.db.parent().unwrap();
+        let worktree = home.join("workers").join(&self.name).join("t1");
+        makiba::daemon::run_repo::create(
+            &home.join("repos").join(&self.name),
+            &makiba::daemon::run_repo::dir(&state.join("settings"), "t1"),
+            &worktree,
+            "makiba/t1",
+            "main",
+            &state.join("git-hooks"),
+        )
+        .unwrap();
+        let origin = self.origin.to_str().unwrap();
+        git_in(&worktree, &["fetch", "-q", origin, "feature"]);
+        git_in(&worktree, &["reset", "-q", "--hard", &self.head]);
+        let c = self.conn();
+        c.execute(
+            "UPDATE runs SET branch = 'makiba/t1' WHERE task_id = 't1'",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE run_launch SET worktree = ?1 WHERE spawn_id = 't1-s1'",
+            [worktree.to_str().unwrap()],
+        )
+        .unwrap();
+
+        let reader = state.join("bin/reader/codex");
+        let (door, worker) = (Arc::clone(&self.door), self.worker.clone());
+        let held = Held {
+            go: reader.with_extension("go"),
+            round: Some(std::thread::spawn(move || {
+                let args = json!({"kind": "diff"});
+                door.handle(Some(&worker), "review", args, None, true)
+            })),
+        };
+        // A hang watchdog only.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !reader.with_extension("waiting").exists() {
+            assert!(Instant::now() < deadline, "the reader never waited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        held
     }
 
     /// `task`, a code task of the range at work, has PR `pr` at the head: CI passed there and it
@@ -598,14 +719,13 @@ fn a_done_report_at_a_head_no_review_read_sends_the_worker_back_and_a_passed_rou
 fn a_first_round_still_running_is_waited_for_and_told_to_nobody() {
     let c = Case::new("never2");
     let mut m = no_time(&c);
-    let started = c.round_starts();
+    let round = c.holds_a_round();
     c.settle(&mut m, 1, "while the round runs");
     c.judged_unreviewed();
     c.waits_and_asks_nobody();
     assert!(c.told().is_empty(), "{:?}", c.told());
 
-    c.review_answers("t1", "passed");
-    c.round_ends(started);
+    round.passes();
     let report = c.reports_done();
     c.settle(&mut m, 2, "after the report");
     c.asked_again_after(report, "accepted");
@@ -615,7 +735,7 @@ fn a_first_round_still_running_is_waited_for_and_told_to_nobody() {
 #[test]
 fn a_refusal_that_waits_for_a_round_does_not_count_toward_the_pause() {
     let c = Case::new("never3");
-    c.round_starts();
+    let _round = c.holds_a_round();
     c.refused(7);
     assert!(c.stops().is_empty(), "{:?}", c.stops());
 

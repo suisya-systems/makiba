@@ -34,7 +34,9 @@
 //! `acceptance_gate` record's `waits_for_round`) is asked for again once its worker reported done
 //! after that refusal, naming no newer head: once per such report (`round_idem`), under every other
 //! condition above. Where the round passed the gate allows it; where it did not, or never ran, the
-//! gate stops it as it did before, so no such refusal waits for good.
+//! gate stops it as it did before, so no such refusal waits for good. Issue 2857: with no such
+//! report, it is asked for again once per start of makibad while the head's newest round is one the
+//! makibad before left without an answer (`lost_with_makibad`), so that its worker is told.
 //!
 //! A head the gate refused because a workflow run or a check there has not finished (Issue 2657:
 //! the `acceptance_gate` record's `waits_for_ci`) is asked for again once all of them have, read
@@ -149,13 +151,16 @@ pub(super) struct Waiting {
 }
 
 /// Issue 2511: a refusal of the gate that waited for a diff round of the head, and the done report
-/// that followed it.
+/// that followed it, or (Issue 2857) the start of makibad that did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RoundReported {
     /// The refusal's `acceptance_gate` record.
     pub gate: i64,
-    /// The report's `worker_reported` event: the request's idem names it.
+    /// The report's `worker_reported` event, or makibad's `dispatcher_started`: the request's
+    /// idem names it.
     pub report: i64,
+    /// Issue 2857: whether `report` is makibad's start.
+    pub restarted: bool,
 }
 
 /// Issue 2252: a refusal of the gate for edited tests that the yes to pending entries covers.
@@ -433,29 +438,83 @@ fn tests_yes_due(
 /// has not asked on that report. A report that names another head, not held at origin already
 /// (`head_covered`), asks nothing: that head is still to be pushed. Whatever the round gave, the
 /// gate judges again: it allows a head that is read, and stops one that is not.
+///
+/// Issue 2857: or once makibad has started again, while no done report followed that refusal:
+/// `lost_with_makibad`.
 fn round_due(
     c: &Connection,
     task: &str,
     (repo, pr, head): (&str, i64, &str),
     record: Option<i64>,
 ) -> Result<Option<RoundReported>> {
-    let row: Option<(i64, bool)> = c
+    let row: Option<(i64, bool, bool)> = c
         .query_row(
-            "SELECT id, json_type(payload_json, '$.waits_for_round') IS 'true' FROM events
+            "SELECT id, json_type(payload_json, '$.waits_for_round') IS 'true',
+                    json_extract(payload_json, '$.review_round_asked') IS NOT NULL FROM events
              WHERE kind = 'acceptance_gate'
                AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                AND json_extract(payload_json, '$.pr') = ?2
                AND lower(json_extract(payload_json, '$.head')) = lower(?3)
                AND json_extract(payload_json, '$.via') = 'merge'
-               AND (?4 IS NULL OR id = ?4)
              ORDER BY id DESC LIMIT 1",
-            params![repo, pr, head, record],
+            params![repo, pr, head],
             |q| q.try_into(),
         )
         .optional()?;
-    let Some((gate, true)) = row else {
+    let Some((gate, true, told)) = row else {
         return Ok(None);
     };
+    // Issue 2857: another request judged the head since.
+    if record.is_some_and(|r| r != gate) {
+        return Ok(None);
+    }
+    let due = match reported_since(c, task, head, gate)? {
+        Some(report) => Some((report, false)),
+        None if told => None,
+        None => lost_with_makibad(c, task, head, gate)?.map(|start| (start, true)),
+    };
+    let Some((report, restarted)) = due else {
+        return Ok(None);
+    };
+    let asked: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'merge' AND actor = 'makibad'
+           AND idem = ?1)",
+        [round_idem(repo, pr, head, report)],
+        |q| q.get(0),
+    )?;
+    Ok((!asked).then_some(RoundReported {
+        gate,
+        report,
+        restarted,
+    }))
+}
+
+/// Issue 2857: the start of this makibad (its `dispatcher_started`), when the refusal `gate` of
+/// `head` came before it and waits for a round that ended with the makibad before: the newest diff
+/// round at the head started before it and is not over, and no done report of `task` came after the
+/// refusal (such a report asks by itself, `reported_since`). This only asks the gate again, which
+/// reads from the door whether a round runs.
+fn lost_with_makibad(c: &Connection, task: &str, head: &str, gate: i64) -> Result<Option<i64>> {
+    let start: Option<i64> = c.query_row(
+        "SELECT max(id) FROM events WHERE kind = 'dispatcher_started'",
+        [],
+        |q| q.get(0),
+    )?;
+    let Some(start) = start.filter(|s| *s > gate) else {
+        return Ok(None);
+    };
+    let reported: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events e JOIN runs r ON r.id = e.run_id
+           WHERE r.task_id = ?1 AND e.kind = 'worker_reported' AND e.id > ?2
+             AND json_extract(e.payload_json, '$.state') = 'done')",
+        params![task, gate],
+        |q| q.get(0),
+    )?;
+    Ok((!reported && door::newest_round_lost(c, task, head, start)?).then_some(start))
+}
+
+/// Issue 2511: the done report of `task` after the refusal `gate` of `head`, as `round_due` says.
+fn reported_since(c: &Connection, task: &str, head: &str, gate: i64) -> Result<Option<i64>> {
     let newest: Option<(i64, String)> = c
         .query_row(
             "SELECT e.id, e.payload_json FROM events e JOIN runs r ON r.id = e.run_id
@@ -473,16 +532,7 @@ fn round_due(
         .as_str()
         .is_some_and(|h| !h.eq_ignore_ascii_case(head))
         && payload["head_covered"] != json!(true);
-    if payload["state"] != json!("done") || newer_head {
-        return Ok(None);
-    }
-    let asked: bool = c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM commands WHERE verb = 'merge' AND actor = 'makibad'
-           AND idem = ?1)",
-        [round_idem(repo, pr, head, report)],
-        |q| q.get(0),
-    )?;
-    Ok((!asked).then_some(RoundReported { gate, report }))
+    Ok((payload["state"] == json!("done") && !newer_head).then_some(report))
 }
 
 /// Issue 2657: whether the wait of `head` of `repo#pr` for its unfinished runs and checks is over;
@@ -1733,6 +1783,7 @@ impl AutoMerge {
             if let Some(r) = &wt.after_round {
                 auto["after_round"] = json!(r.gate);
                 auto["round_report"] = json!(r.report);
+                auto["round_restarted"] = json!(r.restarted);
             }
             if let Some(id) = wt.after_gate {
                 if self
@@ -2013,6 +2064,9 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
             list(&auto["tests_paths"]),
             list(&auto["tests_entries"])
         )
+    } else if auto["round_restarted"] == json!(true) {
+        "the gate's refusal of that head waits for a diff round, and makibad has started again since, with no answer of the round started there"
+            .to_string()
     } else if auto["after_round"].is_i64() {
         "the gate refused that head until a diff round reads it, and its worker has reported done since"
             .to_string()

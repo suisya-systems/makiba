@@ -350,23 +350,60 @@ fn head_read(w: &StateWriter, task: &str, head: &str) -> rusqlite::Result<bool> 
     )
 }
 
-/// Issue 2511: the diff rounds of `task` started on `head`: whether one ended, counted or not (one
-/// of a makibad that did not record ends counts as ended), and whether one has not. A round
-/// makibad's stop cut off has no end until the task's next round.
-pub(super) fn rounds_at(w: &StateWriter, task: &str, head: &str) -> rusqlite::Result<(bool, bool)> {
+/// Issue 2857: each diff round of task `?1` started on head `?2`: its start's id, whether it is
+/// `over`, and whether an end of it is `recorded`. One of a makibad that did not record ends is
+/// over. One makibad's stop cut off is not: it has no end until the task's next round of either
+/// kind, whose admission ends it as `stopped` (`end_stopped`), which says nothing of the head.
+const ROUNDS_AT: &str = "SELECT s.id AS id,
+         coalesce(json_extract(s.payload_json, '$.ended_recorded'), 0) = 0
+           OR EXISTS (SELECT 1 FROM events e WHERE e.id > s.id
+                AND e.kind IN ('codex_round_ended', 'codex_round_unavailable')
+                AND json_extract(e.payload_json, '$.started') = s.id
+                AND coalesce(json_extract(e.payload_json, '$.cause'), '') != 'stopped') AS over,
+         EXISTS (SELECT 1 FROM events e WHERE e.id > s.id
+           AND e.kind IN ('codex_round_ended', 'codex_round_unavailable')
+           AND json_extract(e.payload_json, '$.started') = s.id) AS recorded
+    FROM events s WHERE s.kind = 'codex_round_started'
+     AND json_extract(s.payload_json, '$.task') = ?1
+     AND coalesce(json_extract(s.payload_json, '$.mode'), 'diff') = 'diff'
+     AND lower(json_extract(s.payload_json, '$.head')) = lower(?2)";
+
+/// Issue 2511: the diff rounds of `task` started on `head`: whether one is over, counted or not,
+/// and whether one runs now. Issue 2857: which one runs is the door's to know (`running`, its
+/// start): a start with no end is also what a round leaves whose makibad stopped, or whose end
+/// could not be written.
+pub(super) fn rounds_at(
+    w: &StateWriter,
+    task: &str,
+    head: &str,
+    running: Option<i64>,
+) -> rusqlite::Result<(bool, bool)> {
     w.conn().query_row(
-        "SELECT coalesce(max(ended), 0), coalesce(max(NOT ended), 0) FROM (
-           SELECT coalesce(json_extract(s.payload_json, '$.ended_recorded'), 0) = 0
-                  OR EXISTS (SELECT 1 FROM events e WHERE e.id > s.id
-                      AND e.kind IN ('codex_round_ended', 'codex_round_unavailable')
-                      AND json_extract(e.payload_json, '$.started') = s.id) AS ended
-             FROM events s WHERE s.kind = 'codex_round_started'
-              AND json_extract(s.payload_json, '$.task') = ?1
-              AND coalesce(json_extract(s.payload_json, '$.mode'), 'diff') = 'diff'
-              AND lower(json_extract(s.payload_json, '$.head')) = lower(?2))",
-        params![task, head],
+        &format!(
+            "SELECT coalesce(max(over), 0), coalesce(max(NOT recorded AND id IS ?3), 0)
+               FROM ({ROUNDS_AT})"
+        ),
+        params![task, head, running],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
+}
+
+/// Issue 2857: whether the newest diff round of `task` started on `head` started before the event
+/// `before` and is not over: with `before` the start of this makibad, no answer of it will come.
+pub(crate) fn newest_round_lost(
+    c: &rusqlite::Connection,
+    task: &str,
+    head: &str,
+    before: i64,
+) -> rusqlite::Result<bool> {
+    let lost: Option<bool> = c
+        .query_row(
+            &format!("SELECT id < ?3 AND NOT over FROM ({ROUNDS_AT}) ORDER BY id DESC LIMIT 1"),
+            params![task, head, before],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(lost.unwrap_or(false))
 }
 
 /// Issues 2414, 2814: the most findings a diff round asks its reader about, and the most bytes of
