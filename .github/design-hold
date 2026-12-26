@@ -1,0 +1,15 @@
+scripts/acceptance-check.sh
+src/hooks/
+src/lines.rs
+src/agents/
+src/daemon/gate.rs
+src/daemon/merge.rs
+src/daemon/auto_merge.rs
+src/daemon/required_checks.rs
+src/daemon/ready.rs
+src/daemon/push.rs
+src/daemon/run_repo.rs
+src/daemon/person_key.rs
+src/daemon/approval_key_log.rs
+src/daemon/design_approval.rs
+src/daemon/launch.rs
