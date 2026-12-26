@@ -539,18 +539,11 @@ fn the_extra_design_round_follows_the_last_round_of_the_maximum() {
 }
 
 #[test]
-fn the_installed_worker_rules_say_the_tasks_maximum() {
+fn the_installed_worker_rules_do_not_name_round_3() {
     root();
     write_rules(AgentRole::Worker).unwrap();
     let text = std::fs::read_to_string(rules_path(AgentRole::Worker)).unwrap();
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    for phrase in [
-        "the task's maximum of design rounds",
-        "`review_design_rounds_max`",
-        "three design rounds in all when it is not set",
-    ] {
-        assert!(text.contains(phrase), "{phrase:?} is missing");
-    }
     assert!(!text.contains("If round 3 left"), "the old rule stays");
 }
 

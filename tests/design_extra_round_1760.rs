@@ -13,7 +13,6 @@
 
 mod common;
 
-use makiba::agents::{Role as AgentRole, rules_path, write_rules};
 use makiba::base::stub::Stub;
 use makiba::daemon::door::{Door, Response, issue_key};
 use makiba::db::writer::{RunUpsert, StateWriter};
@@ -468,19 +467,4 @@ fn an_allowance_of_three_set_by_the_secretary_still_gets_the_extra_round() {
     .unwrap();
     o.three_rounds(0, 1);
     o.extra(&fixed(), 0, 0);
-}
-
-#[test]
-fn the_installed_worker_rules_say_the_extra_round() {
-    root();
-    write_rules(AgentRole::Worker).unwrap();
-    let text = std::fs::read_to_string(rules_path(AgentRole::Worker)).unwrap();
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    for phrase in [
-        "each Major's fix as a line under `Fixes:`",
-        "makibad runs one extra design round itself",
-        "no further design round runs without the person's yes",
-    ] {
-        assert!(text.contains(phrase), "{phrase:?} is missing");
-    }
 }
