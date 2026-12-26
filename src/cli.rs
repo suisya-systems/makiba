@@ -396,10 +396,11 @@ pub struct Makiba {
     pub verb: Command,
 }
 
-/// The flags only `makiba screen page` takes (Issue 2832, `src/screen_page.rs`).
+/// The flags of `makiba screen page` (Issue 2832, `src/screen_page.rs`), and those that ask for
+/// interface 4 of the model and for one entry of it (Issue 2836, `src/screen_first.rs`).
 #[derive(clap::Args, Debug, Clone, Default, PartialEq)]
 pub struct PageFlags {
-    /// The list a page is read of (`page`): one of the model's `pages.lists`.
+    /// The list a page is read of (`page`): one of the model's `pages.lists`, or `open`.
     #[arg(long)]
     pub list: Option<String>,
     /// The approved work whose list is read (`page`).
@@ -414,12 +415,23 @@ pub struct PageFlags {
     /// The folded group whose Issues are read (`page`).
     #[arg(long)]
     pub group: Option<String>,
-    /// At most this many entries, 1 to 200; 50 when absent (`page`).
+    /// At most this many entries, 1 to 200; when absent 50, or all that fit for `open` (`page`).
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
     pub limit: Option<u32>,
     /// The cursor the page before, or the model, gave (`page`).
     #[arg(long)]
     pub from: Option<String>,
+    /// The list of what is open that is read, such as `answers.entries` (`page` of `open`,
+    /// `entry`).
+    #[arg(long)]
+    pub of: Option<String>,
+    /// The entry that is read whole, by the id an entry too large to show names (`entry`).
+    #[arg(long)]
+    pub id: Option<String>,
+    /// 4 asks for the model whose answer is held to 2,000,000 bytes; without it, the model is
+    /// that of interface 3 (`model`).
+    #[arg(long)]
+    pub interface: Option<i64>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -512,11 +524,11 @@ pub enum Command {
         action: String,
         file: PathBuf,
     },
-    /// The screen's model, one page of a list of it, one task's history, or the line of a typed
-    /// confirmation, as JSON with an interface version (Issue 939). Read from state.db without
-    /// makibad; acts on nothing.
+    /// The screen's model, one page of a list of it, one entry of it whole, one task's history, or
+    /// the line of a typed confirmation, as JSON with an interface version (Issue 939). Read from
+    /// state.db without makibad; acts on nothing.
     Screen {
-        #[arg(value_parser = ["model", "page", "history", "confirm"])]
+        #[arg(value_parser = ["model", "page", "entry", "history", "confirm"])]
         part: String,
         /// The task whose history or rounds are read (`history`, `page`).
         #[arg(long)]
@@ -527,11 +539,12 @@ pub enum Command {
         /// The text the person typed (`confirm`).
         #[arg(long, allow_hyphen_values = true)]
         typed: Option<String>,
-        /// The display language (`model`, `page`, `history`); else the conversation language.
+        /// The display language (`model`, `page`, `entry`, `history`); else the conversation
+        /// language.
         #[arg(long)]
         lang: Option<String>,
-        /// Print the model, or a page, of a made-up status with no name of anyone's work, read
-        /// from no state (`model`, `page`; Issue 2388).
+        /// Print the model, a page or an entry of a made-up status with no name of anyone's work,
+        /// read from no state (`model`, `page`, `entry`; Issue 2388).
         #[arg(long)]
         sample: bool,
         #[command(flatten)]

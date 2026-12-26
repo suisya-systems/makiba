@@ -468,6 +468,21 @@ impl<'a> Ctx<'a> {
 
 /// The screen's model of one read of `makiba status --json` at `now_ms` (milliseconds since 1970).
 pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
+    // Issue 2482: the tokens and their cost at the person's prices, only where some are recorded.
+    // Last of the model's parts: it keeps the tasks the parts above name.
+    model_with(status, now_ms, words, |parts| {
+        crate::screen_usage::part(status, parts, words)
+    })
+}
+
+/// The screen's model with the `usage` that `usage` makes beside its other parts, which it is
+/// given: interfaces 3 and 4 (Issue 2836) differ there, and share every row, count and word.
+pub(crate) fn model_with(
+    status: &Value,
+    now_ms: i64,
+    words: &Words,
+    usage: impl FnOnce(&Value) -> Option<Value>,
+) -> Value {
     let projects = arr(&status["projects"])
         .iter()
         .filter_map(|p| {
@@ -591,9 +606,7 @@ pub fn model(status: &Value, now_ms: i64, words: &Words) -> Value {
     if status["settings"].is_array() {
         model["settings"] = settings_part(&c);
     }
-    // Issue 2482: the tokens and their cost at the person's prices, only where some are recorded.
-    // Last of the model's parts but the settings: it keeps the tasks the parts above name.
-    if let Some(usage) = crate::screen_usage::part(status, &model, words) {
+    if let Some(usage) = usage(&model) {
         model["usage"] = usage;
     }
     age_words(&c, &mut model);
@@ -823,7 +836,11 @@ fn project_rows(c: &Ctx, ranges: &Value, failures: &Value) -> Value {
                 Some("stable") => json!(c.w.get("phase.stable")),
                 _ => Value::Null,
             };
-            let unseen = read.map_or(Value::Null, |p| unseen(c, slug, arr(&p["unseen"])));
+            // Issue 2836: a read that counted the landings (`status_local::read_first`) has no rows.
+            let unseen = read.map_or(Value::Null, |p| match p["unseen_count"].as_u64() {
+                Some(count) => unseen_counted(c.w, count),
+                None => unseen(c, slug, arr(&p["unseen"])),
+            });
             json!({"slug": slug, "repo": repo, "shared_with": others, "heading_words": heading,
                    "phase": phase, "phase_words": phase_words, "unseen": unseen,
                    "no_repo_words": no_repo, "range_id": of("id"), "range_words": of("heading"),
@@ -909,8 +926,16 @@ fn unseen(c: &Ctx, slug: &str, list: &[Value]) -> Value {
         })
         .collect();
     let line = seen_line(newest, slug);
-    json!({"count": rows.len(), "words": c.w.fill("unseen.count", &[n(rows.len())]),
-           "about": c.w.get("unseen.about"), "rows": rows, "mark": control(c, "unseen.mark", line)})
+    let mut v = unseen_counted(c.w, rows.len() as u64);
+    v["rows"] = json!(rows);
+    v["mark"] = control(c, "unseen.mark", line);
+    v
+}
+
+/// What says that `count` landings wait to be looked at, with none of them named.
+pub(crate) fn unseen_counted(w: &Words, count: u64) -> Value {
+    json!({"count": count, "words": w.fill("unseen.count", &[n(count)]),
+           "about": w.get("unseen.about")})
 }
 
 /// The line that marks the landings of project `slug` up to `newest`, a row's `mark`, as seen.
@@ -1918,7 +1943,7 @@ fn project_ok(slug: &str) -> bool {
 }
 
 /// The command that sets `key`; `word` is its value as one shell word.
-fn config_line(key: &str, word: &str, project: Option<&str>) -> String {
+pub(crate) fn config_line(key: &str, word: &str, project: Option<&str>) -> String {
     let of = project.map_or_else(String::new, |p| format!(" --project {p}"));
     format!("makiba config set {key} {word}{of}")
 }

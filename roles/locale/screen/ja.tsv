@@ -568,6 +568,8 @@ answer.explain.explained	詳しい説明: {text}
 outcome.dismiss	閉じる
 phase.early	段階: 初期
 phase.stable	段階: 安定
+# Issue 2836: an entry too large for the screen; {x} is the command that prints it whole.
+too_large.words	長すぎるため、ここには表示できません。全文と、これに対して実行できるコマンドは、あなたのシェルで次を実行すると読めます: {x}
 unseen.count	あとで見る {n} 件
 unseen.mark	見たことにする
 unseen.about	このプロジェクトの初期の段階で、あなたが見ないまま取り込まれた変更です。
