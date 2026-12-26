@@ -83,6 +83,7 @@ answer.kind_decision	A decision
 answer.kind_question	A question
 answer.kind_permission	A permission request
 answer.kind_shell	A step in your own shell
+answer.kind_request	Question about your request
 answer.background	Show the background
 answer.if_yes	If yes
 answer.if_no	If no

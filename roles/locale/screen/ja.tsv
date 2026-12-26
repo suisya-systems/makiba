@@ -78,6 +78,7 @@ answer.kind_decision	判断
 answer.kind_question	質問
 answer.kind_permission	許可の依頼
 answer.kind_shell	ご自身のシェルで実行
+answer.kind_request	依頼についての確認
 answer.background	背景を表示
 answer.if_yes	はいの場合
 answer.if_no	いいえの場合

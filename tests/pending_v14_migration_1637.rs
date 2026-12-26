@@ -93,5 +93,5 @@ fn v14_keeps_every_row_and_admits_set_aside() {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(version, 16);
+    assert_eq!(version, 17);
 }

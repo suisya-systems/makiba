@@ -179,6 +179,8 @@ pub(super) fn tool(v: Verb) -> Value {
                         json!({"type": "array", "items": {"type": "string"}}),
                     ),
                     ("plain".into(), plain_schema()),
+                    // Issue 2882: the request for new work a question is about.
+                    ("request".into(), json!({"type": "integer", "description": "add only, in place of task: the number of an open request for new work the question is about. It then takes question, all five context parts, plain once a conversation language is set, and owner, and nothing else; at most 10 questions a request. The person's answer comes to you."})),
                 ]
                 .into_iter()
                 .chain(CONTEXT_PARTS.map(|p| (p.into(), text.clone()))),
@@ -479,6 +481,18 @@ pub(super) fn tool(v: Verb) -> Value {
                 ("words".into(), text.clone()),
             ]),
             &["repo", "job"],
+        ),
+        Verb::RequestEnd => (
+            "The secretary: end a request for new work (a message of kind request, listed in your duties as request_open). id is the request's number. Give exactly one of issues, the 1 to 10 Issues filed for it, each <owner>/<name>#<number> of an active project, or why, when there is none: one or two sentences in the person's language, at most 600 characters. Refused, with nothing changed: a request ended already, and one a pending entry still asks the person about (withdraw it first). A request ends once.",
+            Map::from_iter([
+                ("id".into(), json!({"type": "integer"})),
+                (
+                    "issues".into(),
+                    json!({"type": "array", "items": {"type": "string"}}),
+                ),
+                ("why".into(), text.clone()),
+            ]),
+            &["id"],
         ),
         _ => ("Not built yet.", Map::new(), &[]),
     };

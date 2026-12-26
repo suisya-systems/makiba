@@ -80,7 +80,7 @@ fn writer_migrates_a_pre_m2_database() {
         1
     );
     assert!(has_table(c, "event_deliveries"));
-    assert_eq!(count(c, "SELECT MAX(version) FROM schema_migrations"), 16);
+    assert_eq!(count(c, "SELECT MAX(version) FROM schema_migrations"), 17);
 }
 
 #[test]
@@ -138,7 +138,7 @@ fn failed_v4_migration_is_rolled_back_and_can_be_retried() {
     conn.execute_batch(
         "DROP TABLE agents; DROP TABLE commands; DROP TABLE run_launch; DROP TABLE messages;
          DROP TABLE pending; DROP TABLE pr_watches; DROP TABLE dispatcher;
-         DELETE FROM schema_migrations WHERE version IN (4, 5, 7);
+         DELETE FROM schema_migrations WHERE version IN (4, 5, 7, 17);
          CREATE TABLE commands (x INTEGER);",
     )
     .unwrap();
@@ -163,8 +163,15 @@ fn failed_v4_migration_is_rolled_back_and_can_be_retried() {
     assert!(has_table(&conn, "agents"));
     assert_eq!(
         count(&conn, "SELECT MAX(version) FROM schema_migrations"),
-        16
+        17
     );
+    // Issue 2882: the `messages` made again takes the newest kind.
+    conn.execute_batch(
+        "INSERT INTO events (kind) VALUES ('message_sent');
+         INSERT INTO messages (event_id, sender, recipient, kind, body)
+         VALUES ((SELECT max(id) FROM events), 'makibad', 'secretary', 'request', 'b');",
+    )
+    .unwrap();
 }
 
 #[test]

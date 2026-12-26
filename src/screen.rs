@@ -1276,6 +1276,9 @@ fn answers(c: &Ctx) -> Value {
                 "answer.kind_decision"
             } else if p["kind"] == "prompt" || p["plain"]["fixed"]["case"] == "permission_unknown" {
                 "answer.kind_permission"
+            } else if p["request"].is_i64() {
+                // Issue 2882: a question about a request for new work, which has no task.
+                "answer.kind_request"
             } else {
                 "answer.kind_question"
             };

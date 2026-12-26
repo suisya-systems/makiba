@@ -955,6 +955,55 @@ pub enum Command {
     /// Restart makibad onto the installed binary; the runs and terminals are kept. Needs the
     /// person key (Issue 1228).
     Restart,
+    /// Hand the secretary a request for new work, with the person's key. The text comes by standard
+    /// input: UTF-8, 1 to 16384 bytes. It is a wish and no approval: the secretary files Issues for
+    /// it or ends it with why there is none, and starts no task on it.
+    ///
+    /// Exit 0, with a line {"at", "key", "new"}: the request is held under this key; `new` says
+    /// whether by this call. 2: the call is malformed. 4: the caller is not the person. 5: another
+    /// text, --from or --words-by is held under this key, and stays. After 2, 4 and 5 this call
+    /// wrote no request. Any other end (6 when makibad does not answer in 30 seconds) says nothing:
+    /// call again with the same key and the same request. 2 and 4 speak of this call alone: after
+    /// a call that ended not known, only 0 or 5 says what became of it.
+    ///
+    /// A program that hands over requests a person makes with one press waits until makibad itself
+    /// keeps an Issue filed for a request out of every range before the person's later word, which
+    /// is what is left of makiba#2884. Its part on who wrote an Issue does not do that: the
+    /// secretary's Issues are by an account makibad trusts. Until then a range that takes Issues by
+    /// a label or a goal clause is kept from such an Issue by the secretary's rules alone.
+    Request {
+        /// The caller's own name of the request, 32 characters 0-9a-f: the same request again
+        /// takes the same key.
+        #[arg(long)]
+        key: String,
+        /// The program that hands it over: 1 to 32 characters a-z, 0-9 and -, the first a letter.
+        #[arg(long)]
+        from: String,
+        /// Who wrote the words: the person, or an AI whose draft the person pressed.
+        #[arg(long, value_parser = ["person", "ai"])]
+        words_by: String,
+    },
+}
+
+/// The longest text of a request, in bytes (`daemon::door::request_verb`, which checks it again).
+const REQUEST_TEXT_MAX: u64 = 16 * 1024;
+
+/// The text of a `makiba request`, as it stands on `input`: no more than the most a request holds
+/// is read, and one byte that shows an excess.
+fn request_text(input: impl std::io::Read) -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    input
+        .take(REQUEST_TEXT_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read standard input: {e}"))?;
+    if bytes.len() as u64 > REQUEST_TEXT_MAX {
+        return Err(format!(
+            "the text of a request is at most {REQUEST_TEXT_MAX} bytes; nothing was sent"
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| "the text of a request is UTF-8; nothing was sent".to_string())
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -1352,6 +1401,17 @@ pub fn request(c: Command) -> Result<(&'static str, Value), String> {
         // `shown` is put in by `main`, from the case it printed.
         Command::Pass { pending_id, .. } => ("pass", json!({"id": pending_id})),
         Command::Restart => ("restart", json!({})),
+        Command::Request {
+            key,
+            from,
+            words_by,
+        } => {
+            let text = request_text(std::io::stdin().lock())?;
+            (
+                "request",
+                json!({"key": key, "from": from, "words_by": words_by, "text": text}),
+            )
+        }
     })
 }
 
@@ -1368,6 +1428,25 @@ fn wait_for(verb: &str) -> Duration {
 /// Send one request to the door and read its answer line.
 fn ask(verb: &str, args: Value) -> Result<Value, (ErrorKind, String)> {
     ask_idem(verb, args, None).map_err(|(kind, message, _)| (kind, message))
+}
+
+/// As `ask`, with one deadline for the whole exchange (Issue 2882): the socket's own time runs
+/// anew at each read, so a door that answers byte by byte would hold the caller without end. Past
+/// it the outcome is not known.
+fn ask_by(verb: &'static str, args: Value, limit: Duration) -> Result<Value, (ErrorKind, String)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(ask(verb, args));
+    });
+    rx.recv_timeout(limit).unwrap_or_else(|_| {
+        Err((
+            ErrorKind::Unavailable,
+            format!(
+                "makibad gave no answer in {} seconds: whether it holds the request is not known",
+                limit.as_secs()
+            ),
+        ))
+    })
 }
 
 /// As `ask`, with the request's `idem` when given. The third part of a failure says whether the
@@ -2009,7 +2088,11 @@ pub fn main(c: Command) -> ExitCode {
             }
         }
     }
-    match ask(verb, request) {
+    let answer = match verb {
+        "request" => ask_by(verb, request, wait_for(verb)),
+        _ => ask(verb, request),
+    };
+    match answer {
         Ok(answer) if answer["ok"] == json!(true) => {
             println!("{}", answer["result"]);
             exit(EXIT_OK)

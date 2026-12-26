@@ -27,15 +27,16 @@ use std::sync::Arc;
 const NOW_MS: i64 = 1_797_206_400_000;
 
 /// The places that write a row of `pending` outside test modules, and how many each file has.
-/// `src/daemon/door.rs` has two whose words are an agent's (`pending add` and a merge hold, which
-/// refuse to escalate without them), two of `makibad`'s own (`makiba up`, a merge), and the step
-/// for the person's own shell (Issue 2176), whose words are built from its parts.
+/// `src/daemon/door.rs` has three whose words are an agent's (`pending add` and a merge hold, which
+/// refuse to escalate without them, and `pending add` about a request for new work, Issue 2882,
+/// which refuses to be made without them), two of `makibad`'s own (`makiba up`, a merge), and the
+/// step for the person's own shell (Issue 2176), whose words are built from its parts.
 const INSERTS: [(&str, usize); 8] = [
     ("daemon/admit.rs", 1),
     ("daemon/auto_refused.rs", 1),
     ("daemon/belt.rs", 2),
     ("daemon/deps_fetch.rs", 1),
-    ("daemon/door.rs", 5),
+    ("daemon/door.rs", 6),
     ("daemon/prompts.rs", 1),
     ("daemon/tracked_files.rs", 1),
     ("daemon/triage.rs", 1),
@@ -686,6 +687,82 @@ fn the_entries_of_the_real_writers_are_shown_in_japanese() {
     // What the yes to the stop is about stays in view.
     let why = entries[2]["context"]["why"].clone();
     assert_eq!(entries[2]["plain"]["shown"], json!([why]), "{status}");
+}
+
+/// Issue 2882: a question about a request for new work belongs to no task and its words are the
+/// secretary's: the real writer keeps them, and `status` and the screen show the plain ones in the
+/// person's language, under a heading of its own.
+#[test]
+fn a_question_about_a_request_is_shown_in_the_persons_language() {
+    for (language, heading, plain) in [
+        (
+            "en",
+            "Question about your request",
+            json!({"question": "Is this for loom?", "if_yes": "It is filed for loom.",
+                   "if_no": "Nothing is filed.", "recommend": "Yes.",
+                   "why": "loom holds the page.", "language": "en"}),
+        ),
+        (
+            "ja",
+            "\u{4f9d}\u{983c}\u{306b}\u{3064}\u{3044}\u{3066}\u{306e}\u{78ba}\u{8a8d}",
+            json!({"question": "\u{3053}\u{308c}\u{306f} loom \u{306e}\u{4f9d}\u{983c}\u{3067}\u{3059}\u{304b}\u{ff1f}",
+                   "if_yes": "loom \u{306b}\u{767b}\u{9332}\u{3057}\u{307e}\u{3059}\u{3002}",
+                   "if_no": "\u{4f55}\u{3082}\u{767b}\u{9332}\u{3057}\u{307e}\u{305b}\u{3093}\u{3002}",
+                   "recommend": "\u{306f}\u{3044}\u{3002}",
+                   "why": "loom \u{306b}\u{3042}\u{308a}\u{307e}\u{3059}\u{3002}", "language": "ja"}),
+        ),
+    ] {
+        let org = Org::new();
+        org.w
+            .append_event(&NewEvent {
+                kind: "config_set",
+                actor: Some("person"),
+                payload: Some(
+                    &json!({"project": "", "key": "conversation_language", "value": language}),
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+        let person = issue_key(&org.w, Role::Person, "person", None, None).unwrap();
+        let secretary = issue_key(&org.w, Role::Secretary, "secretary", None, None).unwrap();
+        let door = Door::new(
+            StateWriter::open(&org.state.join("state.db")).unwrap(),
+            Arc::new(Stub::new()),
+            "fake".into(),
+        );
+        let call = |key: &str, verb: &str, args: Value, tool: bool| {
+            door.handle(Some(key), verb, args, None, tool)
+                .unwrap_or_else(|e| panic!("{verb}: {:?} {}", e.kind, e.message))
+        };
+        let request = json!({"key": "0123456789abcdef0123456789abcdef", "from": "sample-dm",
+                             "words_by": "ai", "text": "Make the page faster."});
+        call(&person, "request", request, false);
+        let add = json!({"action": "add", "request": 1,
+                         "question": "Which repository is request 1 for?",
+                         "background": "It names none.",
+                         "if_yes": "It is filed in example-org/loom.",
+                         "if_no": "Nothing is filed.", "recommend": "yes",
+                         "why": "loom holds the page it speaks of.", "plain": plain});
+        let id = call(&secretary, "pending", add, true)["id"].clone();
+        let escalate = json!({"action": "escalate", "id": id});
+        call(&secretary, "pending", escalate, true);
+
+        let status = org.status();
+        let entry = &status["pending"][0];
+        assert_eq!(entry["request"], json!(1), "{status}");
+        let model = screen::model(&status, NOW_MS, &Words::new(language));
+        let shown = &model["answers"]["entries"][0];
+        assert_eq!(shown["heading"], json!(heading), "{shown}");
+        for part in PLAIN_PARTS {
+            assert_eq!(entry["plain"][part], plain[part], "{part}: {entry}");
+            let drawn = shown[part].as_str().unwrap_or_default();
+            assert_eq!(
+                drawn.split('\n').next(),
+                plain[part].as_str(),
+                "{part}: {shown}"
+            );
+        }
+    }
 }
 
 /// Issue 2401: a merge entry whose gate event names the build manifests its test commit declares
