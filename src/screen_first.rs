@@ -333,8 +333,9 @@ fn items(name: &str, all: Vec<(Value, usize, Option<String>)>, w: &Words) -> Vec
 }
 
 /// What makes an entry of interface 3 the same one in the next read, whatever its language and
-/// whatever else changed inside it. Of an Issue it is all that a scan recorded of it here: one with
-/// another title or clause is another entry, so a cursor or an id given before is refused.
+/// whatever else changed inside it. An Issue in `ready` has no id of its own: the facts below tell
+/// it, so one with another title or clause is another entry, and one with another size or other
+/// blockers is the same (docs/screen-model-fields.md, "Page `open`").
 fn identity(name: &str, e: &Value, project: Option<&str>) -> Value {
     match name {
         "setups" => json!([e["repo"], e["read"]]),

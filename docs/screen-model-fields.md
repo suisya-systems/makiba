@@ -182,9 +182,14 @@ the same one; `words` names the command that prints it whole. `kind` is `questio
 gives the entries of one list whole, with their controls, or `too_large` by the same rule. It
 prints at most 2,000,000 bytes, gives what fits when `--limit` is absent, and cuts no text. The row
 of a setting carries its `project`, as a group does. An entry that came, went or moved since the
-cursor is a changed list: exit 7. A change inside an entry is none, but in the lists of `ready`: an
-Issue has no other mark there than all that the scan recorded of it, so one that a new scan gives
-another title, clause or reason is another entry, with another `id`.
+cursor is a changed list: exit 7. A change inside an entry is none.
+
+An Issue in a list of `ready` has no id of its own. What makes it the same entry there is its
+repository and number with those of these facts that the entry has: its title as recorded, its
+projects, its range, its goal clause, the kind and the reason it is left out for, and what it needs
+of the person. With another one of these it is another entry, with another `id`. Everything else a
+new scan may give it (its size, its priority and `why`, whether it is suggested, its blockers) is a
+change inside the entry: the cursor and the `id` stay good, and the next read shows the new facts.
 
 **One entry whole**, for the person's shell; a screen never calls it, as it has no bound:
 
