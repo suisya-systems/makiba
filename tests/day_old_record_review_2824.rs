@@ -12,6 +12,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[path = "common/look_again.rs"]
+mod look_again;
+
 const MINUTES: u64 = 120_000;
 const TWO_DAYS: u64 = 2 * 86_400_000;
 /// The command line the person declared as a generator.
@@ -189,6 +192,10 @@ impl Run {
 /// gives the path a certificate while the old Write is open.
 #[test]
 fn a_generator_does_not_vouch_for_the_file_of_an_open_write() {
+    look_again::once_more(beside_an_open_write);
+}
+
+fn beside_an_open_write() {
     for (age, held) in [(MINUTES, false), (TWO_DAYS, false), (0, true)] {
         let case = format!("{age} {held}");
         let r = Run::new();
@@ -207,6 +214,7 @@ fn a_generator_does_not_vouch_for_the_file_of_an_open_write() {
         std::fs::write(r.tree.join("generated.txt"), "generated\n").unwrap();
         std::fs::write(&new, "old write's\n").unwrap();
         let (code, err) = r.post("Bash", &generate, "toolu_generator");
+        look_again::answered(code, &err);
         let certs = certified(&r.dir);
         let vouched = |text: &str| certs.iter().any(|c| c.raw == blob_id(text.as_bytes()));
         assert!(!vouched("old write's\n"), "{case}: the generator vouched");
@@ -252,6 +260,10 @@ fn a_generator_does_not_vouch_for_a_hard_link_to_the_file_of_an_open_edit() {
 /// The same when the Edit ends first, so that it waits in the batch for the generator's end.
 #[test]
 fn a_generator_does_not_vouch_for_a_hard_link_to_the_file_of_a_posted_edit() {
+    look_again::once_more(beside_a_posted_edit);
+}
+
+fn beside_a_posted_edit() {
     let r = Run::new();
     let old = r.tree.join("a.txt");
     let new = r.tree.join("new.txt");
@@ -265,6 +277,7 @@ fn a_generator_does_not_vouch_for_a_hard_link_to_the_file_of_a_posted_edit() {
     let (code, err) = r.post("Edit", &edit, "toolu_edit");
     assert_eq!(code, 0, "{err}");
     let (code, err) = r.post("Bash", &generate, "toolu_generator");
+    look_again::answered(code, &err);
     assert!(!r.sourceless("two\n"), "the generator vouched");
     assert!(code == 2 && !new.exists(), "{code} {err}");
     assert!(r.sourceless("generated\n"), "{err}");
@@ -431,6 +444,10 @@ fn a_record_that_cannot_be_read_holds_a_patch_back_for_a_day() {
 /// that terminal vouches for the file. Then its record goes.
 #[test]
 fn a_relaunch_leaves_no_judged_calls_file_to_a_generator() {
+    look_again::once_more(after_a_relaunch);
+}
+
+fn after_a_relaunch() {
     for age in [MINUTES, TWO_DAYS] {
         let r = Run::new();
         r.pre("Bash", &json!({"command": "./other"}), "toolu_other");
@@ -450,6 +467,7 @@ fn a_relaunch_leaves_no_judged_calls_file_to_a_generator() {
         r.pre("Bash", &generate, "toolu_next_generator");
         std::fs::write(&new, "generated\n").unwrap();
         let (code, err) = r.post("Bash", &generate, "toolu_next_generator");
+        look_again::answered(code, &err);
         assert!(code == 0 && r.sourceless("generated\n"), "{age}: {err}");
     }
 }

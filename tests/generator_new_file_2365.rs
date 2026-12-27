@@ -29,6 +29,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+#[path = "common/look_again.rs"]
+mod look_again;
+
 /// The generator the project declares: it makes `gen/out.txt`.
 const GEN: &str = "sh gen.sh";
 /// A generator that drops the ignore line for `ignored/` and writes nothing under it.
@@ -266,8 +269,16 @@ fn declared(commands: &[&str]) -> String {
 
 #[test]
 fn a_declared_generators_new_file_stays_and_the_push_lets_it_through() {
-    let r = run("declared", &declared(&[GEN]));
+    look_again::once_more(stays_and_is_let_through);
+}
+
+fn stays_and_is_let_through() {
+    // Each start has a branch, a state and a worktree of its own.
+    static STARTS: AtomicU64 = AtomicU64::new(0);
+    let task = format!("declared-{}", STARTS.fetch_add(1, Ordering::SeqCst));
+    let r = run(&task, &declared(&[GEN]));
     let out = r.bash(GEN);
+    look_again::answered(out.code, &out.err);
     assert_eq!(out.code, 0, "the declared generator's call passes: {out:?}");
     assert_eq!(
         std::fs::read_to_string(r.path("gen/out.txt")).unwrap(),

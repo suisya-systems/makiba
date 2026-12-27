@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "common/look_again.rs"]
+mod look_again;
+
 /// Ten lines, so that a change of the first and one of the last are hunks of their own.
 const LINES: &str = "one\n2\n3\n4\n5\n6\n7\n8\n9\nten\n";
 const BACK: &str = "git apply -R .makiba-keep/change.patch";
@@ -292,8 +295,13 @@ fn a_file_made_beside_a_reversal_not_followed_is_not_the_generators() {
 /// do; run again alone, the generator is taken at its word.
 #[test]
 fn a_generators_file_stays_unless_a_kept_patch_is_applied_beside_it() {
+    look_again::once_more(stays_unless_beside_a_patch);
+}
+
+fn stays_unless_beside_a_patch() {
     let made = |r: &Run| r.put("gen.txt", "made\n");
     let taken = |r: &Run, out: (i32, String), what: &str| {
+        look_again::answered(out.0, &out.1);
         assert_eq!(out.0, 0, "{what}: {}", out.1);
         assert_eq!(r.read("gen.txt").as_deref(), Some("made\n"), "{what}");
         let certified = std::fs::read_to_string(r.dir.join("certified")).unwrap_or_default();
