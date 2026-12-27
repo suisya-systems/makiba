@@ -265,20 +265,28 @@ fn a_bash_call_that_never_posted_does_not_break_the_chain() {
     assert_eq!(r.push_check(), None);
 }
 
-/// An Edit whose result is not the bytes its input determines, with no Bash call near it.
+/// An Edit whose result is not the bytes its input determines, with no Bash call near it: the push
+/// refuses a later Edit that starts from them, and lets it through once the whole file is written.
 #[test]
 fn an_edit_whose_bytes_differ_from_its_input_with_no_bash() {
-    let r = run("c4");
-    assert_eq!(r.write("docs/notes.md", "one\ntwo\nthree\n"), 0);
-    let input =
-        json!({"file_path": r.path("docs/notes.md"), "old_string": "two", "new_string": "TWO"});
-    let code = r.call("Edit", &input, || {
-        std::fs::write(r.path("docs/notes.md"), "one\nTWO!\nthree\n").unwrap();
-    });
-    assert_eq!(code, 0, "the hook accepts the file tool's bytes");
-    assert_eq!(r.edit("docs/notes.md", "three", "THREE"), 0);
-    r.commit("first");
-    assert_eq!(r.push_check(), None);
+    for (task, whole) in [("c4", false), ("c5", true)] {
+        let r = run(task);
+        assert_eq!(r.write("docs/notes.md", "one\ntwo\nthree\n"), 0);
+        let input =
+            json!({"file_path": r.path("docs/notes.md"), "old_string": "two", "new_string": "TWO"});
+        let code = r.call("Edit", &input, || {
+            std::fs::write(r.path("docs/notes.md"), "one\nTWO!\nthree\n").unwrap();
+        });
+        assert_eq!(code, 2, "the hook says that the bytes are not certified");
+        if whole {
+            assert_eq!(r.write("docs/notes.md", "one\nTWO\nthree\n"), 0);
+        }
+        assert_eq!(r.edit("docs/notes.md", "three", "THREE"), 0);
+        r.commit("first");
+        let why = r.push_check();
+        assert_eq!(why.is_none(), whole, "{why:?}");
+        assert!(why.is_none_or(|w| w.contains("docs/notes.md")));
+    }
 }
 
 /// A file a Bash call wrote, committed between a file tool's commits, is still refused, and the

@@ -570,13 +570,21 @@ fn a_relaunch_ends_the_records_of_the_terminal_before_it() {
         for id in ["toolu_bash", "toolu_edit"] {
             assert!(!r.record(id).exists(), "{case}: {id}");
         }
-        // Mixed line ends: bytes the check does not compute, certified where nothing else may
-        // have written them.
+        // Mixed line ends: bytes the check does not compute, so an Edit of them is not certified.
         let mixed = "one\r\ntwo\nthree\n";
         let (code, err) = r.call("Write", &r.write(mixed), "toolu_mixed", mixed);
         assert_eq!(code, 0, "{case}: {err}");
         let left = "one\r\nthree\n";
         let (code, err) = r.call("Edit", &r.edit("two", ""), "toolu_new", left);
+        assert_eq!(code, 2, "{case}: {err}");
+        assert!(!r.pushable(left), "{case}");
+        let (code, err) = r.call("Write", &r.write(left), "toolu_whole", left);
+        assert_eq!(code, 0, "{case}: {err}");
+        // The ended records hold back no certificate of a patch either.
+        let patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n-three\n+THREE\n*** End Patch";
+        let patch = json!({ "command": patch });
+        let left = "one\r\nTHREE\n";
+        let (code, err) = r.call("apply_patch", &patch, "toolu_patch", left);
         assert_eq!(code, 0, "{case}: {err}");
         assert!(r.pushable(left), "{case}");
     }
