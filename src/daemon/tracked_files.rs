@@ -833,6 +833,28 @@ pub fn push_judged(
         })
         .collect::<Vec<_>>()
         .join(", ");
+    // Issue 2920: on a branch never pushed the way back goes to the newest commit that the branch
+    // and the base have in common. The base's newest commit may hold changes the index does not,
+    // and a commit made on it would take them back out. The push lets through all that the base
+    // reaches, so what is refused does not change. Where there is not exactly one such commit (the
+    // base and the branch each merged a third branch), or git fails, a reset to any one commit can
+    // lose a parent, and with it a change the base took back: none is named, and nothing rebuilt.
+    let common = if pushed {
+        None
+    } else {
+        git(repo, &["merge-base", "--all", head, base])
+            .ok()
+            .and_then(|out| {
+                let ids = String::from_utf8_lossy(&out).into_owned();
+                let mut ids = ids.lines().map(str::to_string);
+                ids.next().filter(|_| ids.next().is_none())
+            })
+    };
+    let leave_out = if pushed || common.is_some() {
+        "leave it out of the rebuilt commits, or "
+    } else {
+        ""
+    };
     let links_said = if bad_links.is_empty() {
         String::new()
     } else {
@@ -843,15 +865,29 @@ pub fn push_judged(
         };
         format!(
             ". Symbolic links among them: {}{rest}; no trusted commit held them as links, and \
-             writing the bytes with the Write tool does not clear a link: leave it out of the \
-             rebuilt commits, or report blocked for the person's yes",
+             writing the bytes with the Write tool does not clear a link: {leave_out}report blocked \
+             for the person's yes",
             shown.join(", ")
         )
     };
-    let back = if pushed {
-        format!("the last pushed commit (origin/{branch})")
-    } else {
-        format!("the base ({base})")
+    // The commit refused may be an earlier one than the worker's HEAD, whose index holds more: also
+    // what a later merge of the base brought, which the reset would keep and its merge lose. The
+    // reset keeps what was staged since the push began, too.
+    let back = match &common {
+        _ if pushed => Some(format!(
+            "for example `git reset --soft` to the last pushed commit (origin/{branch})"
+        )),
+        Some(c) => Some(format!(
+            "where HEAD is still {head} and `git status --short -uno` prints nothing (else report \
+             blocked), for example `git reset --soft` to the newest commit these commits and the \
+             base have in common ({c}){}",
+            if c == base {
+                ""
+            } else {
+                ", not to the base's newest"
+            }
+        )),
+        None => None,
     };
     // Issue 2874: the way back makes plain commits of these. That loses the merge that let its
     // combined files through (`with_merges`), and the base as a parent. These are words only: where
@@ -878,7 +914,8 @@ pub fn push_judged(
     };
     // The second merge takes the base's version, with no conflict, of a file that these commits
     // left as it was at the reset's commit: by a resolution, or by a change after the first merge.
-    let again = if base_merged {
+    // Issue 2920: a branch never pushed goes back to a commit of the base, which stays a parent.
+    let again = if pushed && base_merged {
         format!(
             ", merge the base again after that commit, then read `git diff {head} HEAD`: make each \
              file it shows as it was in {head}, with the Write tool (or remove it), and commit, \
@@ -892,6 +929,17 @@ pub fn push_judged(
     } else {
         ""
     };
+    let rebuild = match back {
+        Some(back) => format!(
+            "rebuild the unpushed commits so that none holds it: {back}, write each named file you \
+             keep with the Write tool (or remove it){combined}, commit again{again}, and push \
+             again{links_said}{all}"
+        ),
+        None => format!(
+            "report blocked and rebuild nothing: makibad could not find one newest commit that \
+             these commits and the base have in common, so it names none to go back to{links_said}"
+        ),
+    };
     let refused = Check::Content {
         why: format!(
             "the unpushed commits hold content no file tool wrote in this run and that was not in \
@@ -901,12 +949,10 @@ pub fn push_judged(
              binary or generated file the project keeps (an image, a build output) passes on \
              the person's yes to its bytes: report \
              blocked naming these files, and the secretary puts them to the person with admit. \
-             Anything else: rebuild the unpushed commits so that none holds it: for example `git \
-             reset --soft` to {back}, write each named file you keep with the Write tool (or \
-             remove it){combined}, commit again{again}, and push again{links_said}{all}. The next \
-             time, take the base in with `git merge --no-edit origin/<base>` alone in its call, not \
-             with a rebase or a cherry-pick, which the push refuses where it combined a file; and \
-             write a conflicted file whole with the Write tool, never with Edit"
+             Anything else: {rebuild}. The next time, take the base in with `git merge --no-edit \
+             origin/<base>` alone in its call, not with a rebase or a cherry-pick, which the push \
+             refuses where it combined a file; and write a conflicted file whole with the Write \
+             tool, never with Edit"
         ),
         files: bad,
     };
