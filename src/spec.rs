@@ -1070,11 +1070,11 @@ pub const EVENT_FIELDS: &[(&str, &str)] = &[
 /// Every path of one range of `ranges[]`; `places` and `stops_taken`, keyed by place and by kind,
 /// are one path each. `tests/belt.rs` compares it with the print.
 ///
-/// Not in it, since an empty list has no path there: two lists of a candidate that are empty unless
-/// its work came from a request (Issue 2884). `from_requests`: the requests it came from, as the
-/// read found them, each with its `request` and `source`. `origin_unread`: the Issues it came from
-/// that makibad could not read yet, each `owner/name#n`; while there is one, a request may be
-/// behind it.
+/// Not in it, since an empty list has no path there: two lists of a candidate (Issue 2884), both
+/// empty for most work. `from_requests`: the requests it came from, as the read found them, each
+/// with its `request` and `source`. `origin_unread`: the Issues it came from that makibad could not
+/// read yet, each `owner/name#n`. It can hold one with no request known: a request may be behind
+/// it.
 pub const RANGE_FIELDS: &[(&str, &str)] = &[
     ("ranges[].id", "the range's id"),
     ("ranges[].project", "the project's slug"),

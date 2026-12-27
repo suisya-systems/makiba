@@ -284,14 +284,27 @@ pub(crate) fn read(
     deadline: Option<Instant>,
 ) -> std::result::Result<Answer, String> {
     let mut out = Answer::default();
+    read_into(gh, repo, numbers, cancel, deadline, &mut out)?;
+    Ok(out)
+}
+
+/// `read` into `out`: after a failure `out` holds what was answered before it.
+pub(crate) fn read_into(
+    gh: &str,
+    repo: &str,
+    numbers: &[i64],
+    cancel: &AtomicBool,
+    deadline: Option<Instant>,
+    out: &mut Answer,
+) -> std::result::Result<(), String> {
     let said = |e: Failed| format!("{UNREAD}: {}", e.why);
     for some in numbers.chunks(ISSUES_A_QUERY) {
-        match read_issues(gh, repo, some, cancel, deadline, &mut out) {
+        match read_issues(gh, repo, some, cancel, deadline, out) {
             Ok(()) => {}
             // One that is not there fails them all: each is asked by itself.
             Err(e) if e.gone => {
                 for n in some {
-                    match read_issues(gh, repo, &[*n], cancel, deadline, &mut out) {
+                    match read_issues(gh, repo, &[*n], cancel, deadline, out) {
                         Err(e) if !e.gone => return Err(said(e)),
                         _ => {}
                     }
@@ -308,12 +321,12 @@ pub(crate) fn read(
         .filter_map(|c| c["id"].as_str().map(String::from))
         .collect();
     for some in edited.chunks(ENTRIES) {
-        match read_comments(gh, some, cancel, deadline, &mut out) {
+        match read_comments(gh, some, cancel, deadline, out) {
             Ok(()) => {}
             Err(e) if e.gone => {
                 for id in some {
                     let one = std::slice::from_ref(id);
-                    match read_comments(gh, one, cancel, deadline, &mut out) {
+                    match read_comments(gh, one, cancel, deadline, out) {
                         Err(e) if !e.gone => return Err(said(e)),
                         _ => {}
                     }
@@ -322,7 +335,7 @@ pub(crate) fn read(
             Err(e) => return Err(said(e)),
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn read_issues(

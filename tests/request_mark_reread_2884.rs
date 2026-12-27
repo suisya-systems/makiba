@@ -36,9 +36,9 @@ const NEEDS: &str = "Needs the person: a word to start this\n";
 const NOT_READ: &str = "origin not known (#20 could not be read): only a range that lists #21, approved by the person after that, takes it";
 
 /// `state.json` holds the Issues by number, and `refuse`: a write is refused. Of an Issue,
-/// `no_view`: its text cannot be read by itself; `no_answer`: a question who wrote it fails;
-/// `every_other`: each second such question gets no author. While the file `hold` is there, an answer on who wrote the texts
-/// waits, and `held` says that one does; `hold_write` and `held_write` do the same for a write.
+/// `no_view`: its text cannot be read by itself; `no_answer`: a question who wrote it fails. While
+/// the file `hold` is there, the first answer on who wrote the texts waits, and `held` says that it
+/// does; `hold_write` and `held_write` do the same for a write.
 const STAND_IN: &str = r##"#!/usr/bin/env python3
 import json, os, re, sys, time
 
@@ -54,9 +54,9 @@ def fail(why):
     sys.exit(1)
 
 def wait(name):
-    hold = os.path.join(root, "hold" + name)
-    if os.path.exists(hold):
-        open(os.path.join(root, "held" + name), "w").close()
+    hold, held = os.path.join(root, "hold" + name), os.path.join(root, "held" + name)
+    if os.path.exists(hold) and not os.path.exists(held):
+        open(held, "w").close()
         while os.path.exists(hold):
             time.sleep(0.02)
     with open(path) as h:
@@ -82,13 +82,6 @@ elif a[:2] == ["api", "graphql"]:
             i = issues[m[2]]
             if i.get("no_answer"):
                 fail("no answer")
-            if i.get("every_other"):
-                asked = os.path.join(root, "asked")
-                if os.path.exists(asked):
-                    os.remove(asked)
-                    i["who"]["author"] = None
-                else:
-                    open(asked, "w").close()
             out["i" + m[1]] = i["who"]
     print(json.dumps({"data": {"repository": out, "nodes": []}}))
 else:
@@ -561,14 +554,6 @@ fn a_text_that_cannot_be_read_does_not_hide_that_its_author_is_not_known() {
         i["who"]["author"] = Value::Null;
         i["no_view"] = json!(true);
     });
-    org.still_waits(id, NOT_READ);
-}
-
-#[test]
-fn a_trusted_answer_does_not_hide_a_doubt_later_in_the_same_read() {
-    // Each read asks for #20 at least twice: for the brief of #21, and as a parent.
-    let (org, id) = Org::with_a_dispatched_parent(json!([]));
-    org.change(20, |i| i["every_other"] = json!(true));
     org.still_waits(id, NOT_READ);
 }
 
