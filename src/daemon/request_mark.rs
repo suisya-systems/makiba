@@ -99,7 +99,8 @@ pub(crate) fn named(body: &str, repo: &str) -> Named {
 // ---- what is recorded --------------------------------------------------------------------------
 
 /// From what an Issue's origins are recorded: a read of GitHub that gave its text whole, a text
-/// that an edit takes them out of, or an edit about to write them.
+/// that had them (before an edit takes them out, or after one GitHub took put them in), or an edit
+/// about to write them.
 #[derive(Clone, Copy, PartialEq)]
 enum By {
     Whole,
@@ -426,6 +427,16 @@ pub(crate) fn before_edit(
         let mut known = Origins::all(w.conn())?;
         known.note(w, repo, n, taken, By::Text)?;
         known.note(w, repo, n, added, By::Edit)
+    })
+}
+
+/// GitHub took the edit of Issue `n` of `repo`: record the origins it added as ones its text has
+/// had, so that they no longer rest on the record made before it was sent.
+pub(crate) fn after_edit(w: &StateWriter, repo: &str, n: i64, added: &Named) -> Result<()> {
+    w.transaction(|w| {
+        Origins::all(w.conn())?
+            .note(w, repo, n, added, By::Text)
+            .map(drop)
     })
 }
 
