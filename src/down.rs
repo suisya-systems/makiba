@@ -148,7 +148,9 @@ pub fn run(dir: &Path, base: &dyn Base, opts: Options) -> std::result::Result<Su
     Ok(Summary { suspended, ended })
 }
 
-/// SIGTERM to the `makibad` holding the lock of `dir`, and wait until it has let the lock go.
+/// SIGTERM to the `makibad` holding the lock of `dir`, and wait until its process has ended and
+/// the lock is free. The lock alone is not enough (Issue 2928): `makibad` lets it go before it
+/// drops what else it holds, its door's port among it.
 pub(crate) fn stop_daemon(dir: &Path) -> std::result::Result<bool, String> {
     let running = |d: &Path| crate::up::daemon_running(d).map_err(|(_, e)| e);
     if !running(dir)? {
@@ -157,17 +159,143 @@ pub(crate) fn stop_daemon(dir: &Path) -> std::result::Result<bool, String> {
     let pid: i32 = std::fs::read_to_string(dir.join("makibad.lock"))
         .ok()
         .and_then(|p| p.trim().parse().ok())
+        .filter(|p| *p > 0)
         .ok_or("makibad holds its lock but its pid is not in the lock file")?;
-    // SAFETY: a plain kill(2) of the pid makibad wrote into its own lock file.
-    unsafe { libc::kill(pid, libc::SIGTERM) };
     let until = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < until {
-        if !running(dir)? {
-            return Ok(true);
+    let late = || format!("makibad (pid {pid}) is still running after 20 s");
+    // Opened before the signal, so that the wait is for the process that has the pid now and not
+    // for a later one that is given the same number.
+    let process = exit::Watch::open(pid)
+        .map_err(|e| format!("cannot watch makibad (pid {pid}) for its end: {e}"))?;
+    // No process of that pid, or the lock let go meanwhile: nothing to signal.
+    if let Some(process) = process {
+        if running(dir)? {
+            // SAFETY: a plain kill(2) of the pid makibad wrote into its own lock file.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+        if !process
+            .ended_by(until)
+            .map_err(|e| format!("cannot wait for makibad (pid {pid}) to end: {e}"))?
+        {
+            return Err(late());
+        }
+    }
+    while running(dir)? {
+        if Instant::now() >= until {
+            return Err(late());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Err(format!("makibad (pid {pid}) is still running after 20 s"))
+    Ok(true)
+}
+
+/// The end of a process that is not this one's child: a pidfd on Linux, a kqueue's `NOTE_EXIT`
+/// elsewhere. Either names the process itself, not its number, and counts one that has ended and
+/// that its parent has not yet reaped as ended.
+mod exit {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::time::Instant;
+
+    pub(super) struct Watch(OwnedFd);
+
+    /// `None` for a call that failed because there is no such process.
+    fn gone_or_error<T>() -> io::Result<Option<T>> {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(None);
+        }
+        Err(e)
+    }
+
+    /// `call` with the time left until `until`, again when a signal interrupted it; whether it
+    /// reported the event.
+    fn wait(until: Instant, mut call: impl FnMut(std::time::Duration) -> i32) -> io::Result<bool> {
+        loop {
+            let n = call(until.saturating_duration_since(Instant::now()));
+            if n >= 0 {
+                return Ok(n > 0);
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Watch {
+        pub(super) fn open(pid: i32) -> io::Result<Option<Watch>> {
+            // SAFETY: pidfd_open(2) takes a pid and flags and returns a new descriptor or -1.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+            if fd < 0 {
+                return gone_or_error();
+            }
+            // SAFETY: a new descriptor that nothing else owns.
+            Ok(Some(Watch(unsafe { OwnedFd::from_raw_fd(fd as i32) })))
+        }
+
+        pub(super) fn ended_by(&self, until: Instant) -> io::Result<bool> {
+            let mut fd = libc::pollfd {
+                fd: self.0.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            wait(until, |left| {
+                let ms = left.as_millis() as libc::c_int;
+                // SAFETY: one pollfd, owned by this frame.
+                unsafe { libc::poll(&mut fd, 1, ms) }
+            })
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    impl Watch {
+        pub(super) fn open(pid: i32) -> io::Result<Option<Watch>> {
+            // SAFETY: kqueue(2) takes nothing and returns a new descriptor or -1.
+            let fd = unsafe { libc::kqueue() };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: a new descriptor that nothing else owns.
+            let queue = unsafe { OwnedFd::from_raw_fd(fd) };
+            // SAFETY: a zeroed kevent is a valid value; the fields that matter are set below.
+            let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+            change.ident = pid as libc::uintptr_t;
+            change.filter = libc::EVFILT_PROC;
+            change.flags = libc::EV_ADD;
+            change.fflags = libc::NOTE_EXIT;
+            // SAFETY: one change, no events asked for and no timeout.
+            let n =
+                unsafe { libc::kevent(fd, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+            if n < 0 {
+                return gone_or_error();
+            }
+            Ok(Some(Watch(queue)))
+        }
+
+        pub(super) fn ended_by(&self, until: Instant) -> io::Result<bool> {
+            // SAFETY: a zeroed kevent is a valid value for the kernel to write over.
+            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+            wait(until, |left| {
+                let timeout = libc::timespec {
+                    tv_sec: left.as_secs() as libc::time_t,
+                    tv_nsec: left.subsec_nanos() as _,
+                };
+                // SAFETY: no changes, room for one event, and a timeout of this frame.
+                unsafe {
+                    libc::kevent(
+                        self.0.as_raw_fd(),
+                        std::ptr::null(),
+                        0,
+                        &mut event,
+                        1,
+                        &timeout,
+                    )
+                }
+            })
+        }
+    }
 }
 
 /// `makiba down [--secretary] [--stop-base]`.
