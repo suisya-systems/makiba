@@ -3401,8 +3401,7 @@ fn note_after(
                     keep_blob(&p.dir, &raw, bytes)?;
                     rec.v["after"] = json!(raw);
                     rec.v["after_kind"] = json!(kind.name());
-                    // A Write's, an Edit's and a MultiEdit's own bytes are those its input gives; a
-                    // patch follows the rule `judge` applies (Issue 2204, [r6-1]).
+                    // A Write's, an Edit's and a MultiEdit's own bytes are those its input gives.
                     let bash_near = rec.b("bash_seen") || rec.b("bash_open");
                     // Issue 2517: a patch that left a path as it was vouches for nothing there, nor
                     // for what stands where it removed a file, nor for anything once it gave a file
