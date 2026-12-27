@@ -6,12 +6,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
-use crate::daemon::belt::admission::issue_model;
+use crate::daemon::belt::admission::{issue_model, starts_design_first};
 use crate::daemon::belt::fill::{
     ahead_of, busy_in, counts_sql, current_pr_sql, design_first, fresh_read_in, is_current_pr_sql,
     landings_or_held, model, pr_ci, pr_head_sql, range_count_in,
 };
-use crate::daemon::belt::lane::{LANE_TRIAGE, is_lane, lane_count_in};
+use crate::daemon::belt::lane::{
+    LANE_DESIGNS_MAX, LANE_TRIAGE, designs_open, is_lane, lane_count_in,
+};
 use crate::daemon::belt::read::read_repo;
 use crate::daemon::belt::verb::closed_since;
 use crate::daemon::belt::{
@@ -28,15 +30,19 @@ pub(super) fn candidates(c: &Connection, id: i64) -> rusqlite::Result<Vec<Value>
         "SELECT issue, title, admitted, left_out_why, waits_json, body FROM range_candidates
          WHERE range_id = ?1 ORDER BY waits_json IS NOT NULL, position",
     )?;
+    // Issue 2932: an Issue a lane starts with its design (`starts_design_first`).
+    let lane = is_lane(c, id)?;
     let mut out: Vec<Value> = q
         .query_map([id], |r| {
             let waits: Option<String> = r.get(4)?;
             let body: String = r.get(5)?;
+            let admitted = r.get::<_, i64>(2)? == 1;
             Ok(
                 json!({"issue": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)?,
-                      "admitted": r.get::<_, i64>(2)? == 1,
+                      "admitted": admitted,
                       "left_out_why": r.get::<_, Option<String>>(3)?,
                       "model": issue_model(&body),
+                      "design_first": lane && admitted && starts_design_first(&body),
                       "design_only_waits": waits.and_then(|w| serde_json::from_str::<Value>(&w).ok())}),
             )
         })?
@@ -53,6 +59,7 @@ pub(super) fn candidates(c: &Connection, id: i64) -> rusqlite::Result<Vec<Value>
             k["admitted"] = json!(false);
             k["left_out_why"] = json!("closed");
             k["design_only_waits"] = Value::Null;
+            k["design_first"] = json!(false);
         }
         let waits: Vec<i64> = k["design_only_waits"]
             .as_array()
@@ -289,7 +296,7 @@ pub(in crate::daemon) fn one_range(c: &Connection, id: i64) -> rusqlite::Result<
 pub(super) fn item(issue: &Value, title: Value, place: &str) -> Value {
     json!({"issue": issue, "title": title, "place": place, "why": null, "stage": null,
            "since": null, "task_id": null, "pr": null, "pr_title": null, "current_repo": null,
-           "current_pr": null, "held": null, "ended": null})
+           "current_pr": null, "held": null, "ended": null, "design_first": false})
 }
 
 /// The item of the run of `task`, dispatched for `issue` (belt.md 7.1): its place, stage, why and
@@ -309,6 +316,15 @@ pub(super) fn run_item(c: &Connection, issue: i64, task: &str) -> rusqlite::Resu
     let mut it = item(&json!(issue), json!(title), "in_work");
     it["task_id"] = json!(task);
     it["since"] = json!(dispatched);
+    // Issue 2932: until the person's yes to its design, or its close.
+    it["design_first"] = json!(c.query_row(
+        &format!(
+            "SELECT {} FROM runs r WHERE r.id = ?1",
+            crate::daemon::design_approval::undecided_sql("r")
+        ),
+        [run],
+        |r| r.get::<_, bool>(0),
+    )?);
     // Issue 569: the current pull request of a run not closed, so that a reader finds the row of
     // a pull request another run is listed with. A closed run's landing is `pr`.
     if !matches!(status.as_str(), "completed" | "abandoned") {
@@ -712,6 +728,8 @@ pub(super) fn items(
             (admitted, why, waits)
         };
         let mut it = item(&json!(issue), json!(title), "not_in");
+        it["design_first"] =
+            json!(admitted && range["lane"].is_string() && starts_design_first(&body));
         it["why"] = json!(match (admitted, why) {
             (false, Some(w)) => w,
             (false, None) => "left out".into(),
@@ -737,7 +755,8 @@ pub(super) fn items(
 /// failed, Issue 756); an open run that names the Issue, opened since the read admitted
 /// it (`run <task>`, the words the read writes when it leaves such a candidate out; Issue 755); a
 /// ready candidate held for a dependency's landing (`waits_landing #<n>`); one admitted for its
-/// design whose waited task may not be waited for (`waits_for #<n>`); the range's count at its
+/// design whose waited task may not be waited for (`waits_for #<n>`); one a lane starts with its
+/// design while as many designs as it may have wait (`designs_open <n>`, Issue 2932); the range's count at its
 /// `at_once`; `makibad`'s count at `max_concurrent_workers` (`ranges[].slots`). `no_slot` when both
 /// counts have room by this read (the next fill takes it) or `makibad`'s capacity is not recorded.
 pub(super) fn kept_out(
@@ -804,6 +823,13 @@ pub(super) fn kept_out(
                     return Ok(format!("waits_for #{d}"));
                 }
             }
+        }
+    }
+    // Issue 2932: the lane's limit of designs without the person's yes (`pick_only`).
+    if range["lane"].is_string() && starts_design_first(body) {
+        let open = designs_open(c, id)?;
+        if open >= LANE_DESIGNS_MAX {
+            return Ok(format!("designs_open {open}"));
         }
     }
     let slots = &range["slots"];

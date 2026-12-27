@@ -240,16 +240,16 @@ mod read;
 mod surface;
 mod verb;
 
-pub(crate) use self::admission::{issue_model, local_refs_on_lines};
+pub(crate) use self::admission::{DECISION, issue_model, local_refs_on_lines};
 pub(super) use self::fill::{AWAITED, is_current_pr_sql, issue_text, named};
 use self::fill::{
     built_waits, count, dispatch, fresh_read, global_free, held_checks, next_candidate, open_runs,
-    pick, range_count,
+    open_runs_decided, pick, range_count,
 };
 pub(crate) use self::fill::{current_pr_sql, pr_ci, pr_closed_sql, pr_head_sql};
 pub use self::lane::{
-    LANE_TRIAGE, SETTING_LANE_BUDGET, end_setting_lanes, keep_setting_lanes, lanes_set,
-    setting_held, setting_lane_head, sync_lane_limits,
+    LANE_DESIGNS_MAX, LANE_TRIAGE, SETTING_LANE_BUDGET, end_setting_lanes, keep_setting_lanes,
+    lanes_set, setting_held, setting_lane_head, sync_lane_limits,
 };
 use self::lane::{lane_count_in, setting_of};
 pub(crate) use self::lane::{lane_run_sql, lane_sql};
@@ -1142,7 +1142,8 @@ fn acting(w: &StateWriter, range: i64) -> Result<Option<(i64, String)>> {
             .query_row(
                 // Issue 764: or the range whose approval ended it beside the one it named, or
                 // (Issue 794) whose resume ended it; not one whose approval ignored it (Issue
-                // 798) (CHAIN).
+                // 798), or (Issue 2932) the lane the setting started after its budget was spent
+                // (CHAIN).
                 "SELECT n FROM (
                    SELECT n.id AS n FROM ranges n JOIN ranges o ON o.id = n.replaces
                     WHERE n.replaces = ?1 AND o.ended_reason = 'replaced'
@@ -1151,6 +1152,11 @@ fn acting(w: &StateWriter, range: i64) -> Result<Option<(i64, String)>> {
                             WHERE x.kind = 'range_approved'
                               AND json_extract(x.payload_json, '$.range_id') = n.id
                               AND json_extract(x.payload_json, '$.replaces_ignored') = ?1))
+                   UNION SELECT n.id FROM ranges n JOIN ranges o ON o.id = n.replaces
+                    WHERE n.replaces = ?1 AND o.ended_reason IN ('budget_tasks', 'budget_hours')
+                      AND EXISTS (SELECT 1 FROM events sx WHERE sx.kind = 'range_proposed'
+                            AND json_extract(sx.payload_json, '$.range_id') = n.id
+                            AND json_extract(sx.payload_json, '$.setting') IS NOT NULL)
                    UNION SELECT json_extract(e.payload_json, '$.range_id') FROM events e
                      JOIN json_each(e.payload_json, '$.replaced') j
                     WHERE e.kind IN ('range_approved', 'range_resumed') AND j.value = ?1)
@@ -2125,7 +2131,14 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
             // budget no longer spent, withdraws the question.
             budget_waits(w, id, &slug, spent)?;
         }
-        if open_runs(w, id)? > 0 {
+        // Issue 2932: a spent lane of the setting does not wait for the person's yes to a design;
+        // the next lane follows below, and the task goes on in the ended one.
+        let open = if by_setting && taken(w)? >= budget {
+            open_runs_decided(w, id)?
+        } else {
+            open_runs(w, id)?
+        };
+        if open > 0 {
             continue;
         }
         if taken(w)? >= budget {

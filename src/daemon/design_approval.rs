@@ -895,6 +895,66 @@ pub(crate) fn hold_unreadable(
     })
 }
 
+/// SQL: whether a triage lane started the run `alias` from an Issue whose stop line is `decision`
+/// (Issue 2932), as its `delegate_sent` says. The mark is written once, at the dispatch.
+fn decision_sql(alias: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM events de WHERE de.run_id = {alias}.id AND de.kind = 'delegate_sent'
+           AND json_extract(de.payload_json, '$.stop_line') = '{}')",
+        super::belt::DECISION
+    )
+}
+
+/// SQL: whether the person themself, not the operator and nobody else, answered a design entry of
+/// the run `alias` yes. The one place that judges which yes opens a task of `decision_sql`.
+fn person_yes_sql(alias: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM pending dp WHERE dp.run_id = {alias}.id AND dp.kind = 'question'
+           AND dp.status = 'answered' AND dp.answer = 'yes' AND dp.answered_by = '{}'
+           AND json_extract(dp.context_json, '$.kind') = 'design')",
+        crate::spec::AGENT_PERSON
+    )
+}
+
+/// SQL: whether the run `alias` holds one of its project's places for designs (Issue 2932,
+/// `belt::LANE_DESIGNS_MAX`): a task of `decision_sql`, not closed, without the person's yes.
+pub(crate) fn undecided_sql(alias: &str) -> String {
+    format!(
+        "({alias}.status NOT IN ('completed', 'abandoned') AND {} AND NOT {})",
+        decision_sql(alias),
+        person_yes_sql(alias)
+    )
+}
+
+/// Issue 2932: for a task of `decision_sql`, whether the person themself said yes to its design,
+/// whatever the status of its run; `None` for any other task.
+pub(crate) fn decided(c: &Connection, task: &str) -> rusqlite::Result<Option<bool>> {
+    c.query_row(
+        &format!(
+            "SELECT {} FROM runs r WHERE r.task_id = ?1 AND {}",
+            person_yes_sql("r"),
+            decision_sql("r")
+        ),
+        [task],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Issue 2932: puts the owner mark on `context`, of a question for `task`, when it asks for the
+/// design of a task of `decision_sql`: the door then refuses the operator, whose yes does not
+/// count there.
+pub(crate) fn mark_decision(
+    c: &Connection,
+    task: &str,
+    context: &mut Value,
+) -> rusqlite::Result<()> {
+    if context["kind"] == "design" && decided(c, task)?.is_some() {
+        context["owner"] = json!(true);
+    }
+    Ok(())
+}
+
 /// Who answered a design entry of `task` yes.
 fn yes_by(c: &Connection, task: &str) -> rusqlite::Result<Vec<String>> {
     let mut st = c.prepare(

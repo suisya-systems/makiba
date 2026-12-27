@@ -88,6 +88,16 @@ pub(crate) fn issue_model(body: &str) -> Option<&'static str> {
     ["opus", "sonnet"].into_iter().find(|m| values == [*m])
 }
 
+/// Issue 2932: whether a triage lane starts the Issue with this body with its design first: the one
+/// value on its `Stop line:` lines is `decision`. Beside any other value the Issue stays out.
+pub(crate) fn starts_design_first(body: &str) -> bool {
+    let values = values_on_lines(body, "stop line:");
+    !values.is_empty() && values.iter().all(|v| v == DECISION)
+}
+
+/// The stop line a triage lane starts by itself (Issue 2932), as `delegate_sent` records it.
+pub(crate) const DECISION: &str = "decision";
+
 /// Whether a worker of the project may reach `host`: it is listed, or a listed `*.name` covers
 /// it (project.rs, Issue 244).
 pub(super) fn host_listed(listed: &[String], host: &str) -> bool {
@@ -206,7 +216,8 @@ pub(super) fn admit(
     // Issue 1430: a triage lane takes, unseen, only what serves a clause of the project's goal
     // ledger, read here once per read; the choosing is makibad's own, no model reads anything.
     // Each of its candidates also stays out when it waits for the owner (`Test only:`), is
-    // triaged backlog, names a stop line or a host the project does not list.
+    // triaged backlog, names a stop line or a host the project does not list. Issue 2932: but for
+    // the stop line `decision` alone, which starts with its design (`starts_design_first`).
     let lane = is_lane(w.conn(), s.id)?;
     let ledger: std::result::Result<Vec<u32>, String> = if lane {
         use crate::work_discovery::goals::{GoalStatus, load_goals};
@@ -236,8 +247,9 @@ pub(super) fn admit(
         {
             return Some("lane (backlog)".into());
         }
-        if let Some(line) = values_on_lines(body, "stop line:").first() {
-            return Some(format!("lane (ask: stop line {line})"));
+        let lines = values_on_lines(body, "stop line:");
+        if !lines.is_empty() && !starts_design_first(body) {
+            return Some(format!("lane (ask: stop line {})", lines.join(", ")));
         }
         if let Some(h) = values_on_lines(body, "needs host:")
             .into_iter()
@@ -435,11 +447,13 @@ pub(super) fn admit(
                 .map(|(r, _)| r.as_str())
                 .collect();
             // An open dependency a merged pull request built is met, as the triage scan takes it
-            // out (Issue 835): the range leaves it out as `built_by_merged_pr` above.
+            // out (Issue 835): the range leaves it out as `built_by_merged_pr` above. Issue 2932: not
+            // for an Issue a lane starts with its design, which waits until each one is closed.
+            let decision = lane && starts_design_first(&body);
             let waiting: Vec<i64> = deps
                 .into_iter()
                 .filter(|d| match open.get(d) {
-                    Some(i) => i[BUILT_KEY].as_i64().is_none(),
+                    Some(i) => decision || i[BUILT_KEY].as_i64().is_none(),
                     None => f
                         .views
                         .get(d)
@@ -452,7 +466,8 @@ pub(super) fn admit(
             // it may wait for goes in for its design only (belt.md 4.3).
             // An Issue of another repository is no task of the range: it is not waited for by
             // design only.
-            let mut ahead = design_ahead && !waiting.is_empty() && others_open.is_empty();
+            let mut ahead =
+                design_ahead && !decision && !waiting.is_empty() && others_open.is_empty();
             for d in &waiting {
                 if ahead && ahead_of(w.conn(), s.id, *d)?.is_none() {
                     ahead = false;

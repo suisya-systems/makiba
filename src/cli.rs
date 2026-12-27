@@ -1596,10 +1596,16 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
             _ => "-",
         }
     );
+    // Issue 2932: a triage lane starts an Issue with the stop line `decision` with its design.
+    let lane = range["lane"] == json!("triage");
     println!(
         "Design ahead: {}",
         if range["design_ahead"] == json!(true) {
-            "yes (a candidate waiting for range tasks with a pull request goes in for its design only)"
+            if lane {
+                "yes (a candidate waiting for range tasks with a pull request goes in for its design only; an Issue with the stop line decision waits until its dependencies are closed)"
+            } else {
+                "yes (a candidate waiting for range tasks with a pull request goes in for its design only)"
+            }
         } else {
             "no"
         }
@@ -1608,6 +1614,8 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
         "Design first: {}",
         if range["design_first"] == json!(true) {
             "yes (each task's test commit waits for your yes to its design)"
+        } else if lane {
+            "for each Issue with the stop line decision: yes (nothing of it is pushed before your own yes to its design); for the others: no"
         } else {
             "no"
         }
@@ -1616,7 +1624,7 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
     // Issue chooses its own says so below (Issue 1513).
     println!("Model: {}", range["model"].as_str().unwrap_or("default"));
     // Issue 1430: a triage lane says so, and names the goals it works toward.
-    if range["lane"] == json!("triage") {
+    if lane {
         // makibad's recorded capacity; else this shell's setting, read as the dispatcher reads it
         // (`MAKIBA_MAX_CONCURRENT_WORKERS`, default 4), without the dispatcher's database code.
         let cap = range["slots"]["max_concurrent_workers"]
@@ -1679,6 +1687,8 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
                 "admitted for its design only, waits for {}",
                 waits.join(", ")
             )
+        } else if c["design_first"] == json!(true) {
+            "admitted, starts with its design: built only after your yes".to_string()
         } else if c["admitted"] == json!(true) {
             "admitted".to_string()
         } else {
