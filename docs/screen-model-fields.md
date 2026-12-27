@@ -21,7 +21,7 @@ Interface: 3
 
 ## Left out on purpose
 
-The model's words (every `*_words` and `words` field, in the person's language), its controls and
+The model's words (every `*_words` and `words` field but `requests[].words`, in the person's language), its controls and
 typed-confirmation lines (`controls`, `lines`, `line`, `confirm`, `approve`), the rows' look
 beyond the state key (`row.bar`, `row.detail`, `age_words`), and the parts of the screen's own
 layout (`headings`, `views`, `conv`, `band.shown`, `others`, `settings`, `update`, `setups`,

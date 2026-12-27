@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::spec::AGENT_PERSON;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The longest text of a request, in bytes.
 pub const TEXT_MAX: usize = 16 * 1024;
@@ -408,8 +408,8 @@ pub(crate) fn requests_listed(c: &Connection, now: &str) -> rusqlite::Result<Vec
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let acts = acts_on_requests(c)?;
-    let mut issues = crate::daemon::request_mark::made_from(c)?;
+    let (acts, early) = acts_on_requests(c)?;
+    let mut issues = crate::daemon::request_mark::made_from(c, &early)?;
     Ok(rows
         .into_iter()
         .map(|(id, key, received_at, ended_at, why, delivered_at)| {
@@ -434,10 +434,13 @@ pub(crate) fn requests_listed(c: &Connection, now: &str) -> rusqlite::Result<Vec
         .collect())
 }
 
-/// When the secretary first filed an Issue under each request's name, or asked the person about it.
-/// A call counts once it is answered as done, and only when it was recorded after the request's own:
-/// a name can be used before there is a request.
-fn acts_on_requests(c: &Connection) -> rusqlite::Result<BTreeMap<i64, String>> {
+/// Filings `(request, owner/name, number)`.
+type Filings = BTreeSet<(i64, String, i64)>;
+
+/// When the secretary first filed an Issue under each request's name, or asked the person about it;
+/// and the filings that are not the request's. A call counts once it is answered as done, and only
+/// when it was recorded after the request's own: a name can be used before there is a request.
+fn acts_on_requests(c: &Connection) -> rusqlite::Result<(BTreeMap<i64, String>, Filings)> {
     let made: BTreeMap<i64, i64> = c
         .prepare(
             "SELECT q.id, min(k.id) FROM commands k
@@ -448,14 +451,26 @@ fn acts_on_requests(c: &Connection) -> rusqlite::Result<BTreeMap<i64, String>> {
         )?
         .query_map([AGENT_PERSON], |r| r.try_into())?
         .collect::<rusqlite::Result<_>>()?;
-    type Act = (i64, String, Option<String>, Option<i64>, String);
+    type Act = (
+        i64,
+        String,
+        Option<String>,
+        Option<i64>,
+        String,
+        Option<String>,
+        Option<i64>,
+    );
     let acts: Vec<Act> = c
         .prepare(
             "SELECT id, verb, idem,
                     CASE WHEN json_valid(args_json)
                           AND typeof(json_extract(args_json, '$.request')) = 'integer'
                          THEN json_extract(args_json, '$.request') END,
-                    finished_at
+                    finished_at,
+                    CASE WHEN json_valid(result_json)
+                         THEN json_extract(result_json, '$.result.repo') END,
+                    CASE WHEN json_valid(result_json)
+                         THEN json_extract(result_json, '$.result.number') END
              FROM commands
              WHERE actor = ?1 AND status = 'done' AND finished_at IS NOT NULL
                AND verb IN ('issue', 'pending')
@@ -466,23 +481,43 @@ fn acts_on_requests(c: &Connection) -> rusqlite::Result<BTreeMap<i64, String>> {
         .query_map([AGENT_SECRETARY], |r| r.try_into())?
         .collect::<rusqlite::Result<_>>()?;
     let mut first = BTreeMap::new();
-    for (command, verb, idem, asked, at) in acts {
+    let (mut early, mut own_filings) = (Filings::new(), Filings::new());
+    for (command, verb, idem, asked, at, repo, number) in acts {
         let of = match verb.as_str() {
             "issue" => idem
                 .as_deref()
                 .and_then(crate::daemon::request_mark::filing_of),
             _ => asked,
         };
-        if let Some(id) = of
-            && made.get(&id).is_some_and(|&own| command > own)
-        {
+        let Some((id, &own)) = of.and_then(|id| Some((id, made.get(&id)?))) else {
+            continue;
+        };
+        if let (Some(repo), Some(number)) = (repo, number) {
+            let filing = (id, repo.to_ascii_lowercase(), number);
+            if command > own {
+                own_filings.insert(filing);
+            } else {
+                early.insert(filing);
+            }
+        }
+        if command > own {
             let held = first.entry(id).or_insert_with(|| at.clone());
             if at < *held {
                 *held = at;
             }
         }
     }
-    Ok(first)
+    // What a later filing or the request's end names is the request's all the same.
+    let ended: Vec<(i64, String, i64)> = c
+        .prepare("SELECT request_id, repo, number FROM person_request_issues")?
+        .query_map([], |r| r.try_into())?
+        .collect::<rusqlite::Result<_>>()?;
+    own_filings.extend(
+        ended
+            .into_iter()
+            .map(|(id, repo, n)| (id, repo.to_ascii_lowercase(), n)),
+    );
+    Ok((first, &early - &own_filings))
 }
 
 /// Each request by its id with the program that handed it over, and each Issue known to be filed
@@ -681,5 +716,50 @@ mod tests {
         let listed = requests_listed(w.conn(), "2026-01-31T12:00:00.000Z").unwrap();
         let keys: Vec<&Value> = listed.iter().map(|r| &r["key"]).collect();
         assert_eq!(keys, [&json!(format!("{:032x}", 1))]);
+    }
+
+    /// Issue 2883: an Issue filed under a request's name before there was the request was not made
+    /// from it; one filed after it was, and so is an early one whose text names the request.
+    #[test]
+    fn an_issue_filed_before_the_request_is_not_one_of_its_issues() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&tmp.path().join("state.db")).unwrap();
+        let filed = |n: i64| {
+            w.conn()
+                .execute(
+                    "INSERT INTO commands (actor, verb, args_json, idem, status, result_json,
+                       finished_at)
+                     VALUES (?1, 'issue', '{\"action\":\"create\"}', ?2, 'done', ?3,
+                       '2026-01-01T00:00:00.000Z')",
+                    params![
+                        AGENT_SECRETARY,
+                        format!("makiba-request-1-{n}"),
+                        json!({"result": {"repo": "o/p", "number": n}}).to_string()
+                    ],
+                )
+                .unwrap();
+        };
+        filed(1);
+        filed(2);
+        w.conn()
+            .execute(
+                "INSERT INTO commands (actor, verb, args_json, status)
+                 VALUES (?1, 'request', json_object('key', ?2), 'done')",
+                params![AGENT_PERSON, format!("{:032x}", 1)],
+            )
+            .unwrap();
+        let message = message_row(&w, "makibad", AGENT_SECRETARY, "request", None, "b").unwrap();
+        w.conn()
+            .execute(
+                "INSERT INTO person_requests (id, request_key, source, words_by, text, message_id)
+                 VALUES (1, ?1, 'sample', 'ai', 't', ?2)",
+                params![format!("{:032x}", 1), message],
+            )
+            .unwrap();
+        filed(3);
+        let named = json!({"repo": "o/p", "number": 2, "requests": [1], "follows": []});
+        write_event(&w, "issue_origin_recorded", "makibad", None, &named).unwrap();
+        let listed = requests_listed(w.conn(), "2026-01-31T12:00:00.000Z").unwrap();
+        assert_eq!(listed[0]["issues"], json!(["o/p#2", "o/p#3"]));
     }
 }
