@@ -668,10 +668,10 @@ fn a_bash_change_of_a_tracked_file_is_still_put_back() {
     assert_eq!(r.certs().len(), 2);
 }
 
-/// A patch typed in a shell command is a call inside that Bash call.
+/// A patch typed in a shell command is a call inside that Bash call. The bytes the patch gives are
+/// certified and stay; what it removes is put back, as nothing vouches for a removal there.
 #[test]
-fn a_patch_with_a_bash_call_in_flight_certifies_nothing_and_is_put_back() {
-    let r = run("t3");
+fn a_patch_with_a_bash_call_in_flight_certifies_its_own_bytes_alone() {
     let outer = json!({"command": "apply_patch <<'EOF'\nx\nEOF"});
     let inner = patch(&[
         "*** Update File: a.txt",
@@ -680,31 +680,32 @@ fn a_patch_with_a_bash_call_in_flight_certifies_nothing_and_is_put_back() {
         "+ALPHA",
         "*** Delete File: b.txt",
     ]);
-    let act = || {
+    // A Bash call that starts while the patch runs counts too.
+    for (task, bash_first) in [("t3", true), ("t3-later", false)] {
+        let r = run(task);
+        let mut calls = [
+            ("Bash", &outer, "toolu_outer"),
+            (PATCH, &inner, "toolu_inner"),
+        ];
+        if !bash_first {
+            calls.reverse();
+        }
+        for (tool, input, id) in calls {
+            r.passes("PreToolUse", tool, input, id);
+        }
         r.put("a.txt", "ALPHA\n");
         std::fs::remove_file(r.tree.join("b.txt")).unwrap();
-    };
-    r.passes("PreToolUse", "Bash", &outer, "toolu_outer");
-    r.passes("PreToolUse", PATCH, &inner, "toolu_inner");
-    act();
-    r.passes("PostToolUse", PATCH, &inner, "toolu_inner");
-    let (code, err) = r.hook("PostToolUse", "Bash", &outer, "toolu_outer");
-    assert!(
-        code == 2 && err.contains("a.txt") && err.contains("b.txt"),
-        "{code} {err}"
-    );
-    assert_eq!(r.read("a.txt"), "alpha\n");
-    assert_eq!(r.read("b.txt"), "beta\n");
-    // A Bash call that starts while the patch runs counts too.
-    r.passes("PreToolUse", PATCH, &inner, "toolu_first");
-    r.passes("PreToolUse", "Bash", &outer, "toolu_second");
-    act();
-    r.passes("PostToolUse", PATCH, &inner, "toolu_first");
-    let (code, _) = r.hook("PostToolUse", "Bash", &outer, "toolu_second");
-    assert_eq!(code, 2);
-    assert_eq!(r.read("a.txt"), "alpha\n");
-    assert_eq!(r.read("b.txt"), "beta\n");
-    assert_eq!(r.certs(), []);
+        r.passes("PostToolUse", PATCH, &inner, "toolu_inner");
+        let (code, err) = r.hook("PostToolUse", "Bash", &outer, "toolu_outer");
+        assert!(code == 2 && err.contains("b.txt"), "{task}: {code} {err}");
+        assert_eq!(r.read("a.txt"), "ALPHA\n", "{task}");
+        assert_eq!(r.read("b.txt"), "beta\n", "{task}");
+        assert_eq!(
+            r.certs(),
+            [(id_of("ALPHA\n"), Some(id_of("alpha\n")))],
+            "{task}"
+        );
+    }
 }
 
 #[test]
@@ -836,7 +837,7 @@ fn a_call_id_registered_again_keeps_nothing_of_the_first_patch() {
         assert_eq!(r.records("inflight").len(), 1, "{id}");
         r.put("a.txt", "changed\n");
         r.put("b.txt", "changed\n");
-        let new = format!("{own}more {id}\n");
+        let new = format!("{own}more\n");
         r.put(name, &new);
         let (code, err) = r.hook("PostToolUse", PATCH, &second, id);
         assert!(code == 2 && err.contains("b.txt"), "{id}: {code} {err}");

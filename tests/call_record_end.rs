@@ -691,15 +691,15 @@ fn a_turns_end_with_nothing_to_say_is_silent() {
     assert!(r.stop("p1", &[]).is_some());
 }
 
-/// A patch, whose bytes no input gives, is not certified beside an open background command, and says
-/// so in its own words, for a day at most.
+/// A patch beside an open background command is certified for its own bytes alone, however long the
+/// command has been open; of a file that holds others the agent is told in a patch's own words.
 #[test]
-fn a_patch_beside_a_background_call_waits_a_day_at_most() {
-    let add = |r: &Run, rel: &str| {
+fn a_patch_beside_a_background_call_certifies_its_own_bytes_alone() {
+    let add = |r: &Run, rel: &str, left: &str| {
         let lines = format!("*** Begin Patch\n*** Add File: {rel}\n+{rel}\n*** End Patch");
         let input = json!({ "command": lines });
         r.pre(PATCH, &input, "toolu_patch");
-        r.put(rel, &format!("{rel}\n"));
+        r.put(rel, left);
         r.post(PATCH, &input, "toolu_patch")
     };
     for unreadable in [false, true] {
@@ -709,9 +709,12 @@ fn a_patch_beside_a_background_call_waits_a_day_at_most() {
         if unreadable {
             std::fs::write(&record, "").unwrap();
         }
-        let (code, err) = add(&r, "new.txt");
+        let (code, err) = add(&r, "own.txt", "own.txt\n");
+        assert_eq!(code, 0, "{unreadable}: {err}");
+        assert!(r.vouched("own.txt\n"), "{unreadable}");
+        let (code, err) = add(&r, "new.txt", "other\n");
         assert_eq!(code, 2, "{unreadable}: {err}");
-        assert!(!r.vouched("new.txt\n"), "{unreadable}: {err}");
+        assert!(!r.vouched("other\n"), "{unreadable}: {err}");
         assert!(err.contains("Delete File"), "{unreadable}: {err}");
         let to_write = "write the whole file with the Write tool";
         assert!(!err.contains(to_write), "{unreadable}: {err}");
@@ -724,7 +727,7 @@ fn a_patch_beside_a_background_call_waits_a_day_at_most() {
             v["at_ms"] = json!(v["at_ms"].as_u64().unwrap() - TWO_DAYS);
             std::fs::write(&record, v.to_string()).unwrap();
         }
-        let (code, err) = add(&r, "later.txt");
+        let (code, err) = add(&r, "later.txt", "later.txt\n");
         assert_eq!(code, 0, "{unreadable}: {err}");
         assert!(r.vouched("later.txt\n"), "{unreadable}");
     }

@@ -509,8 +509,8 @@ fn a_late_edit_that_cannot_be_told_is_said_and_not_undone() {
     assert_eq!(r.push(), None);
 }
 
-/// An `apply_patch` gone stale: the bytes it leaves are not computed, so late it certifies nothing,
-/// here what the check put back over bytes that a program left before the patch began.
+/// An `apply_patch` gone stale certifies only the bytes it gives: not, as here, what the check put
+/// back over bytes that a program left before the patch began.
 #[test]
 fn a_late_patch_certifies_nothing() {
     let r = Run::new();
@@ -526,24 +526,28 @@ fn a_late_patch_certifies_nothing() {
     assert!(code == 2 && err.contains(AGAIN), "{code} {err}");
 }
 
-/// A late patch whose change stands is told the way a patch can give the file a certificate: the
-/// file removed with one patch and added whole with the next, which the push then lets through.
+/// A late patch whose change stands certifies the bytes it gives. Where the file holds others, the
+/// agent is told the way a patch can give it a certificate: the file added whole with one patch,
+/// which the push then lets through.
 #[test]
 fn a_late_patch_that_stands_can_be_certified_by_patches_alone() {
-    let r = Run::new();
     let add = patch(&["*** Add File: a.txt", "+mine"]);
-    r.pre("apply_patch", &add, "toolu_patch");
-    r.age(MINUTES);
-    assert_eq!(r.next().0, 0);
-    r.put("mine\n");
-    let (code, err) = r.post("apply_patch", &add, "toolu_patch");
-    assert_eq!((r.read().as_str(), r.certs()), ("mine\n", vec![]));
+    let late = |left: &str| {
+        let r = Run::new();
+        r.pre("apply_patch", &add, "toolu_patch");
+        r.age(MINUTES);
+        assert_eq!(r.next().0, 0);
+        r.put(left);
+        let (code, err) = r.post("apply_patch", &add, "toolu_patch");
+        assert_eq!(r.read(), left);
+        (r, code, err)
+    };
+    let (r, code, err) = late("mine\n");
+    assert_eq!((code, r.certs().len()), (0, 1), "{err}");
+    assert_eq!(r.push(), None);
+    let (r, code, err) = late("other\n");
+    assert_eq!(r.certs(), []);
     assert!(code == 2 && err.contains("with one patch"), "{code} {err}");
-    let remove = patch(&["*** Delete File: a.txt"]);
-    r.pre("apply_patch", &remove, "toolu_remove");
-    std::fs::remove_file(r.tree.join("a.txt")).unwrap();
-    let (code, err) = r.post("apply_patch", &remove, "toolu_remove");
-    assert_eq!(code, 0, "{err}");
     r.pre("apply_patch", &add, "toolu_whole");
     r.put("mine\n");
     let (code, err) = r.post("apply_patch", &add, "toolu_whole");

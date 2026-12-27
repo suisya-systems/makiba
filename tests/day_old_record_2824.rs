@@ -580,10 +580,9 @@ fn a_relaunch_ends_the_records_of_the_terminal_before_it() {
         assert!(!r.pushable(left), "{case}");
         let (code, err) = r.call("Write", &r.write(left), "toolu_whole", left);
         assert_eq!(code, 0, "{case}: {err}");
-        // The ended records hold back no certificate of a patch either.
         let patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n-three\n+THREE\n*** End Patch";
         let patch = json!({ "command": patch });
-        let left = "one\r\nTHREE\n";
+        let left = "one\r\nTHREE\r\n";
         let (code, err) = r.call("apply_patch", &patch, "toolu_patch", left);
         assert_eq!(code, 0, "{case}: {err}");
         assert!(r.pushable(left), "{case}");

@@ -417,22 +417,26 @@ fn a_record_that_cannot_be_read_holds_place_and_a_no_back_for_a_day() {
     }
 }
 
-/// For a day it keeps a patch from being certified as well, as every record of a call whose end was
-/// not seen does; no longer.
+/// A patch beside it vouches only for its own bytes, as a Write does, however old the record is.
 #[test]
-fn a_record_that_cannot_be_read_holds_a_patch_back_for_a_day() {
+fn a_patch_beside_a_record_that_cannot_be_read_vouches_for_its_own_bytes_alone() {
     for instead in UNREADABLE {
-        for (age, vouched) in [(0, false), (TWO_DAYS, true)] {
-            let case = format!("{instead:?} {age}");
+        for (age, left, vouched) in [
+            (0, "patched\n", true),
+            (0, "two\n", false),
+            (TWO_DAYS, "patched\n", true),
+            (TWO_DAYS, "two\n", false),
+        ] {
+            let case = format!("{instead:?} {age} {left:?}");
             let r = with_an_unreadable_record(instead);
             date_back(&r, age);
             let patch = json!({"command":
                 "*** Begin Patch\n*** Update File: a.txt\n@@\n-one\n+patched\n*** End Patch"});
             r.pre("apply_patch", &patch, "toolu_patch");
-            std::fs::write(r.tree.join("a.txt"), "patched\n").unwrap();
+            std::fs::write(r.tree.join("a.txt"), left).unwrap();
             let (code, err) = r.post("apply_patch", &patch, "toolu_patch");
-            assert_eq!(code, 0, "{case}: {err}");
-            let raw = blob_id(b"patched\n");
+            assert_eq!(code, if vouched { 0 } else { 2 }, "{case}: {err}");
+            let raw = blob_id(left.as_bytes());
             let has = certified(&r.dir).iter().any(|c| c.raw == raw);
             assert_eq!(has, vouched, "{case}");
         }
