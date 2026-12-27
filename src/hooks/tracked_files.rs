@@ -30,7 +30,9 @@
 //!   call but a blocked report is refused, and makibad asks the person (`daemon::tracked_files`);
 //! - `undone/<undo id>.json`: Issue 2453, one file per call whose new files, made by Bash and only
 //!   staged (no commit), the hook took out of the index as well as the worktree instead of
-//!   stopping the run; makibad records it and tells the secretary, then removes it.
+//!   stopping the run; makibad records it and tells the secretary, then removes it;
+//! - `patched/<call>.json`: what the pre-hook of each patch call saw, by the patch (`keep_patched`),
+//!   kept until the run's close, also through a relaunch, a rebuild and a no to a stop.
 //!
 //! Issue 2461: makibad's `place` (`daemon::place`) is the one writer here besides the hook: holding
 //! the lock, it writes a posted Write record in `done/` of bytes the person approved with transfer
@@ -342,7 +344,8 @@ pub fn lock(dir: &Path, wait: Duration) -> Result<Lock, String> {
 }
 
 /// Issue 2312: the saved state of `dir` removed (`STATE`, `BLOBS`, `INFLIGHT`, `DONE`), so the
-/// next call takes the worktree's state fresh, in a new generation; `CERTIFIED` and `STOPS` stay.
+/// next call takes the worktree's state fresh, in a new generation; `CERTIFIED`, `STOPS` and
+/// `PATCHED` stay.
 /// The records of the background commands go too: the run's terminals are ended. The caller holds
 /// the lock.
 pub fn reset_state(dir: &Path) -> Result<(), String> {
@@ -2253,7 +2256,8 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
     let (inflight, unread) = scan(&p.dir, INFLIGHT);
     let all = unread.is_empty();
     if tool == apply_patch::TOOL {
-        let recs = patch_recs(p, payload, call, &name, &v, &inflight)?;
+        let mut recs = patch_recs(p, payload, call, &name, &v, &inflight)?;
+        keep_patched(p, call, &name, &mut recs)?;
         return register(p, &name, recs);
     }
     if tool == "Bash" {
@@ -2427,49 +2431,62 @@ fn first_line(input: &Value) -> String {
 
 /// Writes the records of the call `call` to `inflight/`, all with the next place in the order.
 /// Issue 2517: they replace every record there of an earlier call of that id, so that none of an
-/// earlier patch's paths is left for the call's post-hook to find. What each patch of that id knew
-/// is kept in `earlier`, whatever call replaced it: the post-hook cannot tell one registration of
-/// the same patch from another, so where they differ, the bytes it leaves are not known.
+/// earlier patch's paths is left for the call's post-hook to find.
 fn register(p: &Places, call: &str, recs: Vec<Rec>) -> Result<(), Fail> {
     let seq = next_seq(&p.dir);
-    let knew = |r: &Rec| {
-        let v = &r.v;
-        json!([r.name, v["input"], v["before"], v["source"], v["leaves"]])
-    };
-    let mut earlier: Vec<Value> = Vec::new();
     for old in read_recs(&p.dir, INFLIGHT) {
-        if old.call() != call {
-            continue;
-        }
-        let mut known = old.v["earlier"].as_array().cloned().unwrap_or_default();
-        if old.tool() == apply_patch::TOOL {
-            known.push(knew(&old));
-        }
-        for k in known {
-            if !earlier.contains(&k) {
-                earlier.push(k);
-            }
-        }
-        if !recs.iter().any(|r| r.name == old.name) {
+        if old.call() == call && !recs.iter().any(|r| r.name == old.name) {
             remove_rec(&p.dir, INFLIGHT, &old.name);
         }
     }
     for mut r in recs {
-        let own = knew(&r);
-        if r.tool() == apply_patch::TOOL
-            && earlier
-                .iter()
-                .any(|k| k[0] == own[0] && k[1] == own[1] && *k != own)
-        {
-            r.v["leaves"] = Value::Null;
-        }
-        if !earlier.is_empty() {
-            r.v["earlier"] = json!(earlier);
-        }
         r.v["at_seq"] = json!(seq);
         write_rec(&p.dir, INFLIGHT, &r)?;
     }
     Ok(())
+}
+
+/// Writes to `patched/` what the pre-hook of the patch call `name` saw: the bytes at each path, the
+/// source and the bytes it leaves. A post-hook cannot tell two registrations of one patch under one
+/// id apart, so a patch registered again on anything else is known no more, for the rest of the
+/// run: `leaves` of its records `recs` is taken away. So it is where the file cannot be read. Where
+/// it cannot be written, the patch is refused, and nothing of it runs. The file is written before
+/// the call's records, so a hook cut off between them leaves no record that says more than it.
+fn keep_patched(p: &Places, call: &str, name: &str, recs: &mut [Rec]) -> Result<(), Fail> {
+    let seen: Vec<Value> = recs
+        .iter()
+        .map(|r| json!([r.v["file"], r.v["before"], r.v["source"], r.v["leaves"]]))
+        .collect();
+    let seen = json!(seen);
+    let input = recs.first().map(|r| r.s("input")).unwrap_or_default();
+    let input = input.to_string();
+    let known = match read_object(&p.dir.join(PATCHED).join(format!("{name}.json"))) {
+        Ok(v) => Some(v),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(json!({})),
+        Err(_) => None,
+    };
+    let same = known.as_ref().is_some_and(|v| match v.get(&input) {
+        Some(before) => *before == seen,
+        None => true,
+    });
+    if !same {
+        for r in recs {
+            r.v["leaves"] = Value::Null;
+        }
+    }
+    let Some(mut v) = known else {
+        return Ok(());
+    };
+    v[input] = if same { seen } else { Value::Null };
+    let name = name.to_string();
+    write_rec(&p.dir, PATCHED, &Rec { name, v }).map_err(|e| {
+        Fail::Refuse(refusal(
+            call,
+            format!(
+                "the check cannot keep what the patch starts from, and nothing of the patch ran: {e}; send it again, and refused so again, report blocked"
+            ),
+        ))
+    })
 }
 
 /// Issue 2517: the records of the `apply_patch` call `name`, one per path its patch changes, from
@@ -2652,6 +2669,10 @@ fn generator(p: &Places, payload: &Value) -> bool {
 fn busy(dir: &Path) -> bool {
     read_recs(dir, INFLIGHT).iter().any(|r| !r.b("stale"))
 }
+
+/// What each patch call's pre-hook saw, one file per call id. Nothing removes one before the run's
+/// folder goes with its close.
+const PATCHED: &str = "patched";
 
 /// Issue 2200: the folder of the marks of calls a hook or auto mode refused before they ran.
 pub const REFUSED: &str = "refused";
@@ -3283,6 +3304,21 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
         told.map(Rec::shown).collect()
     };
     let (late, beside) = (shown(unsaid), shown(beside_open));
+    // A patch's file that was not put back in this answer is told of beside one that was.
+    let is_patch = tool == apply_patch::TOOL;
+    let stands = |r: &&Rec| {
+        let now = regular_bytes(p, r.s("file")).ok().flatten();
+        now.is_some_and(|(_, bytes)| r.s("after") == blob_id(&bytes))
+    };
+    let other: Vec<String> = match &verdict {
+        Ok(()) => shown(unlike),
+        Err(_) if is_patch && succeeded => {
+            let told = recs.iter().filter(|r| unlike(r)).filter(stands);
+            told.map(Rec::shown).collect()
+        }
+        Err(_) => Vec::new(),
+    };
+    let named = is_patch && late.is_empty();
     let (names, words) = if !late.is_empty() {
         let words = late_words(&late, tool == apply_patch::TOOL);
         (late, words)
@@ -3299,15 +3335,22 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
             open_words(&open)
         };
         (beside, words)
-    } else if verdict.is_ok() && !shown(unlike).is_empty() {
-        let words = if tool == apply_patch::TOOL {
+    } else if !other.is_empty() {
+        let words = if is_patch {
             format!("{UNLIKE_PATCH_WORDS}{PATCH_WAYS}")
         } else {
             UNLIKE_WORDS.to_string()
         };
-        (shown(unlike), words)
+        (other, words)
     } else {
         return verdict;
+    };
+    // The refusal of what was put back names no file of the patch.
+    let words = if named && verdict.is_err() {
+        let names = names.join("; ");
+        format!(". Nothing is certified as this call's at {names}{words}")
+    } else {
+        words
     };
     Err(match verdict {
         Ok(()) => Fail::Refuse(refusal(

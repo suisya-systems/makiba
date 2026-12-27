@@ -3,7 +3,7 @@
 
 use makiba::daemon::run_repo;
 use makiba::hooks::apply_patch::{WORK, targets};
-use makiba::hooks::tracked_files::{blob_id, certified};
+use makiba::hooks::tracked_files::{blob_id, calls_ended, certified, open_calls, reset_state};
 use serde_json::{Value, json};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -138,27 +138,190 @@ fn one_patch_registered_twice_from_different_bytes_is_not_certified() {
     }
 }
 
-/// Nor does another call registered under the id in between, of a patch or of another tool, make the
-/// first one forgotten.
+/// Nor does anything that happens between the two make the first one forgotten.
 #[test]
-fn a_call_between_two_registrations_of_one_patch_does_not_hide_the_first() {
-    for between in [
-        (PATCH, patch("*** Add File: n.txt\n+n")),
-        ("Bash", json!({"command": "true"})),
-    ] {
+fn nothing_between_two_registrations_of_one_patch_hides_the_first() {
+    let input = &update("@@\n-two\n+TWO");
+    let other = &patch("*** Add File: n.txt\n+n");
+    let look = &json!({"command": "true"});
+    let (posted, failed) = ("PostToolUse", "PostToolUseFailure");
+    let passes = |r: &Run, event: &str, tool: &str, input: &Value| {
+        let (code, err) = r.hook(event, tool, input, "toolu_same");
+        assert_eq!(code, 0, "{event} of {tool}: {err}");
+    };
+    let started = |r: &Run, tool: &str, input: &Value| passes(r, "PreToolUse", tool, input);
+    let relaunched = |r: &Run| {
+        calls_ended(&r.dir, &open_calls(&r.dir)).unwrap();
+        r.pre("Bash", look, "toolu_next");
+    };
+    type Between<'a> = (&'a str, &'a (dyn Fn(&Run) + Sync));
+    let orders: [Between; 12] = [
+        ("nothing", &|_| {}),
+        ("a patch", &|r| started(r, PATCH, other)),
+        ("a patch that ended", &|r| {
+            started(r, PATCH, other);
+            r.put_at("n.txt", "n\n");
+            passes(r, posted, PATCH, other);
+        }),
+        ("a patch that failed", &|r| {
+            started(r, PATCH, other);
+            passes(r, failed, PATCH, other);
+        }),
+        ("a command", &|r| started(r, "Bash", look)),
+        ("a command that ended", &|r| {
+            started(r, "Bash", look);
+            passes(r, posted, "Bash", look);
+        }),
+        ("the patch failed", &|r| passes(r, failed, PATCH, input)),
+        ("the patch ended", &|r| {
+            r.put("one\nTWO\n");
+            passes(r, posted, PATCH, input);
+        }),
+        ("a relaunch", &relaunched),
+        ("a patch that ended and a relaunch", &|r| {
+            started(r, PATCH, other);
+            r.put_at("n.txt", "n\n");
+            passes(r, posted, PATCH, other);
+            relaunched(r);
+        }),
+        ("a rebuild", &|r| {
+            reset_state(&r.dir).unwrap();
+            r.pre("Bash", look, "toolu_next");
+        }),
+        ("the patch on other bytes and back", &|r| {
+            r.put("one\ntwo\nmore\n");
+            started(r, PATCH, input);
+            r.put("one\ntwo\n");
+            started(r, PATCH, input);
+        }),
+    ];
+    let holds = |(case, between): Between| {
         let r = Run::new("one\ntwo\n");
-        let input = update("@@\n-two\n+TWO");
-        r.pre("Bash", &json!({"command": "true"}), "toolu_bash");
-        r.pre(PATCH, &input, "toolu_same");
-        r.pre(between.0, &between.1, "toolu_same");
+        r.pre("Bash", look, "toolu_bash");
+        started(&r, PATCH, input);
+        between(&r);
         r.put("one\ntwo\nmore\n");
-        r.pre(PATCH, &input, "toolu_same");
+        started(&r, PATCH, input);
         let left = "one\nTWO\nmore\n";
         r.put(left);
-        let (code, err) = r.hook("PostToolUse", PATCH, &input, "toolu_same");
-        assert_eq!(code, 2, "{}: {err}", between.0);
-        assert!(!r.holds(left), "{}", between.0);
+        let (code, err) = r.hook(posted, PATCH, input, "toolu_same");
+        assert_eq!(code, 2, "{case}: {err}");
+        assert!(!r.holds(left), "{case}");
+        // Nor is it known again once it starts from the first bytes.
+        r.put("one\ntwo\n");
+        started(&r, PATCH, input);
+        r.put("one\nTWO\n");
+        let had = r.holds("one\nTWO\n");
+        r.hook(posted, PATCH, input, "toolu_same");
+        assert_eq!(r.holds("one\nTWO\n"), had, "{case}");
+    };
+    // Each order in a run of its own, a few at a time.
+    for some in orders.chunks(4) {
+        std::thread::scope(|s| {
+            for order in some {
+                s.spawn(|| holds(*order));
+            }
+        });
     }
+}
+
+/// What the pre-hook saw is kept whole or the patch counts for nothing: a file there that cannot be
+/// read takes the certificate, and where none can be written the patch does not start.
+#[test]
+fn what_a_patch_started_from_that_cannot_be_kept_or_read_certifies_nothing() {
+    let input = update("@@\n-two\n+TWO");
+    let left = "one\nTWO\n";
+    for (case, held) in [
+        ("empty", Some("")),
+        ("cut", Some("{\"a\": [")),
+        ("no object", Some("[]")),
+        ("a folder", None),
+    ] {
+        let r = Run::new("one\ntwo\n");
+        let file = r.dir.join("patched/toolu_patch.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        match held {
+            Some(text) => std::fs::write(&file, text).unwrap(),
+            None => std::fs::create_dir(&file).unwrap(),
+        }
+        r.pre(PATCH, &input, "toolu_patch");
+        r.put(left);
+        let (code, err) = r.hook("PostToolUse", PATCH, &input, "toolu_patch");
+        assert_eq!(code, 2, "{case}: {err}");
+        assert!(!r.holds(left), "{case}");
+    }
+    let r = Run::new("one\ntwo\n");
+    // A folder where the file is written before it gets its name.
+    std::fs::create_dir_all(r.dir.join("patched/.toolu_patch.part")).unwrap();
+    let (code, err) = r.hook("PreToolUse", PATCH, &input, "toolu_patch");
+    let told = code == 2 && err.contains("nothing of the patch ran");
+    assert!(told, "{code} {err}");
+    let inflight = std::fs::read_dir(r.dir.join("inflight"));
+    assert_eq!(inflight.map_or(0, Iterator::count), 0);
+    assert!(!err.contains("the run is stopped"), "{err}");
+}
+
+/// A hook that ended between that file and the call's record leaves a call with no record, which
+/// certifies nothing; its pre-hook run again on the same bytes makes it whole.
+#[test]
+fn a_patch_whose_record_was_not_written_certifies_nothing() {
+    let input = update("@@\n-two\n+TWO");
+    let left = "one\nTWO\n";
+    for again in [false, true] {
+        let r = Run::new("one\ntwo\n");
+        r.pre("Bash", &json!({"command": "true"}), "toolu_bash");
+        r.pre(PATCH, &input, "toolu_patch");
+        std::fs::remove_file(r.dir.join("inflight/toolu_patch.0.json")).unwrap();
+        if again {
+            r.pre(PATCH, &input, "toolu_patch");
+        }
+        r.put(left);
+        let (_, err) = r.hook("PostToolUse", PATCH, &input, "toolu_patch");
+        assert_eq!(r.holds(left), again, "{err}");
+    }
+}
+
+/// Two pre-hooks at once run one after the other, and neither's patch is lost from the file.
+#[test]
+fn two_patches_registered_at_once_under_one_id_are_both_kept() {
+    let r = Run::new("one\ntwo\n");
+    r.pre("Bash", &json!({"command": "true"}), "toolu_bash");
+    let (one, two) = (update("@@\n-two\n+TWO"), update("@@\n-one\n+ONE"));
+    std::thread::scope(|s| {
+        for input in [&one, &two] {
+            s.spawn(|| r.pre(PATCH, input, "toolu_same"));
+        }
+    });
+    r.put("one\ntwo\nmore\n");
+    for (input, left) in [(&one, "one\nTWO\nmore\n"), (&two, "ONE\ntwo\nmore\n")] {
+        r.put("one\ntwo\nmore\n");
+        r.pre(PATCH, input, "toolu_same");
+        r.put(left);
+        let (code, err) = r.hook("PostToolUse", PATCH, input, "toolu_same");
+        assert_eq!(code, 2, "{err}");
+        assert!(!r.holds(left), "{left:?}");
+    }
+}
+
+/// The agent is told of a patch's file that holds other bytes also where the same answer puts
+/// another file back, and not of the one put back.
+#[test]
+fn other_bytes_are_told_beside_a_file_put_back() {
+    let r = Run::new("one\ntwo\n");
+    let look = json!({"command": "true"});
+    r.pre("Bash", &look, "toolu_first");
+    assert_eq!(r.hook("PostToolUse", "Bash", &look, "toolu_first").0, 0);
+    let input = patch("*** Add File: n.txt\n+n");
+    r.pre(PATCH, &input, "toolu_patch");
+    r.put_at("n.txt", "other\n");
+    r.put("changed\n");
+    let (code, err) = r.hook("PostToolUse", PATCH, &input, "toolu_patch");
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("changed or made a.txt"), "{err}");
+    let told = "Nothing is certified as this call's at apply_patch of n.txt. ";
+    assert!(err.contains(told), "{err}");
+    assert!(err.contains("Add File"), "{err}");
+    assert!(!err.contains("apply_patch of a.txt"), "{err}");
 }
 
 /// The bytes that stood where the patch writes count as well: a patch that leaves a file as it was
