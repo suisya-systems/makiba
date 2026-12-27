@@ -2256,14 +2256,6 @@ impl Door {
             let why = format!("task {task} has no run repository of its own");
             return fail(&w, ErrorKind::Conflict, why, "");
         }
-        if let Some(folder) = paths
-            .iter()
-            .find(|p| super::test_first::is_folder(&worktree, p))
-        {
-            return Err(usage(format!(
-                "the path {folder:?} is a folder: name the files under it"
-            )));
-        }
         let (Some((slug, default_branch)), Some(branch)) = (
             design_approval::project_branch(w.conn(), task).map_err(internal)?,
             run_branch(w.conn(), task).map_err(internal)?,
@@ -2293,7 +2285,12 @@ impl Door {
             return first;
         }
         let r = match read {
-            Ok(v) => Ok(v),
+            Ok(super::test_first::Found::Answer(v)) => Ok(v),
+            Ok(super::test_first::Found::Folder(folder)) => {
+                return Err(usage(format!(
+                    "the path {folder:?} is a folder: name the files under it"
+                )));
+            }
             Err(why) => return fail(&w, ErrorKind::Unavailable, why, ""),
         };
         if !record(&w, actor, verb, args, idem, &r) {

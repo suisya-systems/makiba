@@ -14,8 +14,9 @@
 //!   the gate stands behind it; nothing stands behind this answer.
 //!
 //! The base is the default branch in the project's own clone, which no worker writes, and is not
-//! fetched here. The door's lock is held during no read. `push::branch_at_origin` has no bound of
-//! its own, so a caller waits `WAIT` and a task has at most one read under way (`within`).
+//! fetched here. The door's lock is held during no read. The one read that connects ends after
+//! `ORIGIN` (`push::branch_at_origin_within`), a caller waits `WAIT` for all of them, and a task has
+//! at most one read under way (`within`).
 
 use super::design_approval;
 use super::gate::{self, Tree};
@@ -32,6 +33,9 @@ pub const MAX_PATHS: usize = 1000;
 
 /// How long a call waits for its reads: under the 30 s a client waits for the door.
 pub const WAIT: Duration = Duration::from_secs(25);
+
+/// How long origin may take to answer: within `WAIT`, so that the caller hears of it.
+const ORIGIN: Duration = Duration::from_secs(15);
 
 /// The most bytes of one git answer from the run's repository.
 const OUT_MAX: usize = 1 << 20;
@@ -124,8 +128,15 @@ pub fn within<T: Send + 'static>(
     }
 }
 
+/// What a change of `paths` is answered.
+pub enum Found {
+    Answer(Value),
+    /// A path that names a folder: only files are judged.
+    Folder(String),
+}
+
 /// The answer for a change of `paths`, or why it cannot be given.
-pub fn answer(at: &At, paths: &BTreeSet<String>) -> Result<Value, String> {
+pub fn answer(at: &At, paths: &BTreeSet<String>) -> Result<Found, String> {
     let base = design_approval::clone_base(&at.clone, &at.default_branch).ok_or_else(|| {
         format!(
             "the default branch {} of the project's clone cannot be read",
@@ -133,8 +144,20 @@ pub fn answer(at: &At, paths: &BTreeSet<String>) -> Result<Value, String> {
         )
     })?;
     let tree = gate::tree(&at.clone, &base).map_err(|e| e.0)?;
+    // A folder may stand where the change deletes a file of that name: the file is what is judged.
+    let folders: Vec<&String> = paths
+        .iter()
+        .filter(|p| is_folder(&at.worktree, p) && !tree.contains_key(*p))
+        .collect();
+    if !folders.is_empty() {
+        let began = began(at, &base)?;
+        if let Some(folder) = folders.into_iter().find(|p| !began.contains_key(*p)) {
+            return Ok(Found::Folder(folder.clone()));
+        }
+    }
     let ci = ci(at, &base, &tree)?;
-    let at_origin = push::branch_at_origin(&at.clone, &at.branch).map_err(|e| {
+    let origin = push::branch_at_origin_within(&at.clone, &at.branch, ORIGIN);
+    let at_origin = origin.map_err(|e| {
         // The push's words for what it then does say nothing here.
         let read = e.split(", so the outgoing").next().unwrap_or(&e);
         read.to_string()
@@ -145,8 +168,7 @@ pub fn answer(at: &At, paths: &BTreeSet<String>) -> Result<Value, String> {
         && at.acceptance
         && paths.iter().any(|p| push::needs_test_first(p))
     {
-        let start = start(at, &base)?;
-        let began = gate::tree(&at.clone, &start).map_err(|e| e.0)?;
+        let began = began(at, &base)?;
         let edited: Vec<&str> = paths
             .iter()
             .copied()
@@ -164,19 +186,20 @@ pub fn answer(at: &At, paths: &BTreeSet<String>) -> Result<Value, String> {
     if let Some(m) = a.mix {
         v["mix"] = m;
     }
-    Ok(v)
+    Ok(Found::Answer(v))
 }
 
-/// `path` is a folder of `worktree` that holds something, and no submodule: only files are judged.
-pub fn is_folder(worktree: &Path, path: &str) -> bool {
+/// `path` is a folder of `worktree` that holds something, and no submodule.
+fn is_folder(worktree: &Path, path: &str) -> bool {
     let here = worktree.join(path);
     here.symlink_metadata().is_ok_and(|m| m.is_dir())
         && here.join(".git").symlink_metadata().is_err()
         && std::fs::read_dir(&here).is_ok_and(|mut d| d.next().is_some())
 }
 
-/// The commit the task's branch began at: the merge base of `base` and the worktree's head.
-fn start(at: &At, base: &str) -> Result<String, String> {
+/// The tree of the commit the task's branch began at: the merge base of `base` and the worktree's
+/// head.
+fn began(at: &At, base: &str) -> Result<Tree, String> {
     let mut c = run_repo::git(&at.gitdir, &at.worktree);
     c.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -190,7 +213,8 @@ fn start(at: &At, base: &str) -> Result<String, String> {
             ran.err.trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&ran.out).trim().to_string())
+    let start = String::from_utf8_lossy(&ran.out).trim().to_string();
+    gate::tree(&at.clone, &start).map_err(|e| e.0)
 }
 
 fn ci(at: &At, base: &str, tree: &Tree) -> Result<Ci, String> {
@@ -238,6 +262,22 @@ fn judged<'a>(at_origin: bool, ci: Ci, paths: &[&'a str]) -> Judged<'a> {
             "The rules' Refactor-Only line is closed to this change: it touches {p}, and nothing \
              under .github/ or .makiba/ may go by it."
         ),
+    };
+    // What a change that needs a test commit does: with a file under .github/ it cannot be built in
+    // that order.
+    let covered = first(&push::needs_test_first);
+    let github = first(&|p| p.starts_with(".github/"));
+    let order = match github {
+        None => "follow Test first from step 1".to_string(),
+        Some(github) => {
+            let both: Vec<&str> = covered.into_iter().chain([github]).collect();
+            format!(
+                "report blocked before your first commit, naming {}: a branch may change .github/ \
+                 neither in its test commit nor after it, so the change of .github/ goes first, \
+                 as a change of its own",
+                both.join(" and ")
+            )
+        }
     };
     let mut path = None;
     let (reason, why, mut next) = if at_origin {
@@ -296,11 +336,12 @@ fn judged<'a>(at_origin: bool, ci: Ci, paths: &[&'a str]) -> Judged<'a> {
         (
             "no_ci",
             "The repository's default branch has no CI that checks a change.".to_string(),
-            "The test, where one fits, goes with the change, and no commit carries \
-             Acceptance-Test; but where your brief says the repository has CI, follow Test first \
-             from step 1. makibad's own push may hand the branch to the secretary for having no \
-             declared test: that asks nothing of you."
-                .to_string(),
+            format!(
+                "The test, where one fits, goes with the change, and no commit carries \
+                 Acceptance-Test; but where your brief says the repository has CI, {order}. \
+                 makibad's own push may hand the branch to the secretary for having no declared \
+                 test: that asks nothing of you."
+            ),
         )
     } else if ci == Ci::NoPullRequest {
         (
@@ -309,22 +350,19 @@ fn judged<'a>(at_origin: bool, ci: Ci, paths: &[&'a str]) -> Judged<'a> {
              requests; it reads only the plain spellings of on:, and no other CI service's file."
                 .to_string(),
             format!(
-                "Read the CI files yourself. Where CI does run on pull requests, follow Test \
-                 first from step 1; where it does not, no CI would judge a test commit: report \
-                 blocked before your first commit. {refactor}"
+                "Read the CI files yourself. Where CI does run on pull requests, {order}; where it \
+                 does not, no CI would judge a test commit: report blocked before your first \
+                 commit. {refactor}"
             ),
         )
-    } else if let Some(p) = first(&push::needs_test_first) {
+    } else if let Some(p) = covered {
         path = Some(p);
-        let next = match first(&|p| p.starts_with(".github/")) {
-            None => format!("Follow Test first from step 1. {refactor}"),
-            Some(github) => format!(
-                "Report blocked before your first commit, naming {p} and {github}: a branch may \
-                 change .github/ neither in its test commit nor after it, so the change of \
-                 .github/ goes first, as a change of its own. {refactor}"
-            ),
-        };
-        ("path", format!("A test could cover {p}."), next)
+        let order = order[..1].to_uppercase() + &order[1..];
+        (
+            "path",
+            format!("A test could cover {p}."),
+            format!("{order}. {refactor}"),
+        )
     } else {
         path = first(&|p| !gate::is_doc(p) && (!gate::is_test(p) || gate::is_infra(p)));
         let p = path.unwrap_or_default();
@@ -437,6 +475,121 @@ fn mix(reason: &str, edited: &[&str], paths: &[&str]) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false", "-c", run_repo::HOOKS_OFF])
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "git {args:?}: {err}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A repository that holds the files `foo` and `docs/a.md`, both as the clone and as the run's
+    /// own, and its bare origin.
+    fn at(root: &Path) -> At {
+        let (clone, origin) = (root.join("p"), root.join("o.git"));
+        std::fs::create_dir_all(clone.join("docs")).unwrap();
+        git(root, &["init", "-q", "--bare", "-b", "main", "o.git"]);
+        git(&clone, &["init", "-q", "-b", "main"]);
+        std::fs::write(clone.join("foo"), "code\n").unwrap();
+        std::fs::write(clone.join("docs/a.md"), "a\n").unwrap();
+        git(&clone, &["add", "foo", "docs/a.md"]);
+        git(&clone, &["commit", "-q", "-m", "first"]);
+        let url = origin.to_string_lossy();
+        git(&clone, &["remote", "add", "origin", &url]);
+        git(&clone, &["push", "-q", "origin", "main"]);
+        git(&clone, &["fetch", "-q", "origin"]);
+        At {
+            gitdir: clone.join(".git"),
+            worktree: clone.clone(),
+            clone,
+            default_branch: "main".into(),
+            branch: "makiba/t".into(),
+            acceptance: true,
+        }
+    }
+
+    fn asked(at: &At, paths: &[&str]) -> Found {
+        answer(at, &paths.iter().map(|p| p.to_string()).collect()).unwrap()
+    }
+
+    /// An origin that never answers is given up and its read ended, so the next read goes.
+    #[test]
+    fn an_origin_that_never_answers_is_ended_at_the_bound() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = at(tmp.path());
+        let bare = git(&at.clone, &["remote", "get-url", "origin"]);
+        git(&at.clone, &["config", "protocol.ext.allow", "always"]);
+        let stalls = "ext::sleep 600";
+        git(&at.clone, &["remote", "set-url", "origin", stalls]);
+        let read = |bound| {
+            let (clone, branch) = (at.clone.clone(), at.branch.clone());
+            within(&at.gitdir, Duration::from_secs(60), move || {
+                push::branch_at_origin_within(&clone, &branch, bound)
+            })
+        };
+        let began = Instant::now();
+        let why = read(Duration::from_millis(500)).unwrap_err();
+        assert!(why.contains("no answer within"), "{why}");
+        assert!(began.elapsed() < Duration::from_secs(60), "{why}");
+        git(&at.clone, &["remote", "set-url", "origin", &bare]);
+        assert_eq!(read(Duration::from_secs(60)), Ok(false));
+    }
+
+    /// A folder where the change deletes a file is that file; any other folder is none.
+    #[test]
+    fn a_file_replaced_by_a_folder_is_judged_as_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = at(tmp.path());
+        assert!(matches!(asked(&at, &["docs"]), Found::Folder(p) if p == "docs"));
+        std::fs::remove_file(at.worktree.join("foo")).unwrap();
+        std::fs::create_dir(at.worktree.join("foo")).unwrap();
+        std::fs::write(at.worktree.join("foo/bar.md"), "b\n").unwrap();
+        let Found::Answer(a) = asked(&at, &["foo", "foo/bar.md"]) else {
+            panic!("the deleted file is taken for a folder");
+        };
+        assert_eq!(a["reason"], json!("no_ci"), "{a}");
+        // Also when the base has lost the file since the branch began.
+        git(&at.clone, &["checkout", "-q", "-f", "-b", "later"]);
+        git(&at.clone, &["rm", "-q", "-r", "--cached", "foo"]);
+        git(&at.clone, &["commit", "-q", "-m", "foo goes"]);
+        git(&at.clone, &["push", "-q", "origin", "later:main"]);
+        git(&at.clone, &["fetch", "-q", "origin"]);
+        git(&at.clone, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        std::fs::remove_file(at.worktree.join("foo")).unwrap_or_default();
+        std::fs::create_dir_all(at.worktree.join("foo")).unwrap();
+        std::fs::write(at.worktree.join("foo/bar.md"), "b\n").unwrap();
+        assert!(matches!(
+            asked(&at, &["foo", "foo/bar.md"]),
+            Found::Answer(_)
+        ));
+    }
+
+    /// Where the worker is to find out by itself that there is CI, code beside .github/ is sent to
+    /// no order it cannot be built in.
+    #[test]
+    fn code_beside_github_is_never_sent_to_test_first() {
+        for ci in [
+            Ci::None,
+            Ci::PublishOnly,
+            Ci::NoPullRequest,
+            Ci::PullRequest,
+        ] {
+            let next = judged(false, ci, &[".github/x", "src/lib.rs"]).next;
+            let named = "naming src/lib.rs and .github/x: a branch may change .github/ neither";
+            assert!(next.contains(named), "{}: {next}", ci.as_str());
+            assert!(!next.contains("Test first from"), "{}: {next}", ci.as_str());
+            let next = judged(false, ci, &["src/lib.rs"]).next;
+            assert!(next.contains("Test first from"), "{}: {next}", ci.as_str());
+        }
+    }
 
     /// A read past its wait is given up, and holds its task's place until it ends.
     #[test]
