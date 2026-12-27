@@ -389,14 +389,15 @@ impl Origins {
 }
 
 /// The Issues made from each request: filed for it, named at its end, or with its line `Request:`.
-/// A follow-up of one of them is not one, and neither is what a filing of `not_filed` alone says.
+/// A follow-up of one of them is not one, and neither is what a filing of `not_filed` alone says,
+/// or the record of an edit alone: GitHub may not have taken it.
 pub(crate) fn made_from(
     c: &Connection,
     not_filed: &BTreeSet<(i64, String, i64)>,
 ) -> rusqlite::Result<BTreeMap<i64, BTreeSet<Issue>>> {
     let mut out: BTreeMap<i64, BTreeSet<Issue>> = BTreeMap::new();
-    for (issue, requests) in Origins::all_but(c, not_filed)?.requests {
-        for id in requests {
+    for (issue, named) in Origins::all_but(c, not_filed)?.settled {
+        for id in named.requests {
             out.entry(id).or_default().insert(issue.clone());
         }
     }
