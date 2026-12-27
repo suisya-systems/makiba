@@ -2049,6 +2049,11 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/file_tool_own_bytes.rs",
                 func: None,
             },
+            // So is a patch's, for the bytes its lines give.
+            Holder::Test {
+                file: "tests/patch_own_bytes.rs",
+                func: None,
+            },
         ],
     },
     Entry {

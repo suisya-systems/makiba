@@ -37,11 +37,11 @@
 //! before it puts them at a tracked path (`placed`), so the next batch takes them as a Write's.
 //!
 //! Issue 2517: a call of Codex's `apply_patch` has one record per path its patch changes
-//! (`<call>.<n>`, with the field `call`), registered, posted and replaced together. The bytes it
-//! leaves are not computed: they are certified only when the call succeeded with no Bash call in
-//! its span, it wrote the path, and they differ from the bytes before it; an Update's or a Move's
+//! (`<call>.<n>`, with the field `call`), registered, posted and replaced together. Its pre-hook
+//! works out the bytes it leaves (`leaves`): they are certified when the call succeeded, it wrote
+//! the path, the file holds them, and they differ from the bytes before it; an Update's or a Move's
 //! with the file it started from as the source, as an Edit's. A patch is refused while another call
-//! that changes one of its paths is in flight, so neither certifies the other's bytes.
+//! that changes one of its paths is in flight.
 //!
 //! Issues 2794 and 2536: an Edit's own bytes are the plain replacement or what Claude Code's Edit
 //! was measured to leave (`edit_by_forms`), so such an Edit stays beside a Bash call. A file-tool
@@ -131,7 +131,7 @@ const REPORT: &str = "mcp__makiba__report";
 /// A record older than this no longer holds judging back.
 const STALE_MS: u64 = 60_000;
 /// Issue 2824: past this the record of a call that a mark says never ran is removed, and one whose
-/// end was not seen no longer holds back makibad's `place`, nor a patch's certificate.
+/// end was not seen no longer holds back makibad's `place`.
 const DAY_MS: u64 = 86_400_000;
 /// How long an invocation waits for the lock before it stops the run.
 pub const LOCK_WAIT: Duration = Duration::from_secs(10);
@@ -140,8 +140,7 @@ const WATCHDOG: Duration = Duration::from_secs(19);
 /// How long one git may take.
 const GIT_DEADLINE: Duration = Duration::from_secs(8);
 
-/// The file tools, whose own input determines the bytes they write. Issue 2517: Codex's too, whose
-/// bytes are not computed.
+/// The file tools, whose own input determines the bytes they write. Issue 2517: Codex's too.
 const FILE_TOOLS: &[&str] = &[
     "Write",
     "Edit",
@@ -2251,18 +2250,10 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
     if is_file {
         v["input"] = json!(input_id(p, payload));
     }
-    let (mut inflight, unread) = scan(&p.dir, INFLIGHT);
+    let (inflight, unread) = scan(&p.dir, INFLIGHT);
     let all = unread.is_empty();
     if tool == apply_patch::TOOL {
-        // Issue 2824: no input gives a patch's bytes, so an open call would keep every patch
-        // without a certificate until the run's next terminal. A day bounds that (Issue 2823), for
-        // a record that cannot be read too.
-        inflight.retain(|r| !r.older(now, DAY_MS));
-        let held = lately_unread(&unread, now).is_some();
-        let mut recs = patch_recs(p, payload, call, &name, &v, &inflight)?;
-        for r in recs.iter_mut().filter(|_| held) {
-            r.v["beside"] = json!(true);
-        }
+        let recs = patch_recs(p, payload, call, &name, &v, &inflight)?;
         return register(p, &name, recs);
     }
     if tool == "Bash" {
@@ -2453,8 +2444,8 @@ fn register(p: &Places, call: &str, recs: Vec<Rec>) -> Result<(), Fail> {
 
 /// Issue 2517: the records of the `apply_patch` call `name`, one per path its patch changes, from
 /// the fields `base` every record has. A patch that is not in the accepted form, or that names a
-/// path outside the worktree or one that another call in flight changes, is refused. A command open
-/// in the background counts as an open Bash call does, for the same day.
+/// path outside the worktree or one that another call in flight changes, is refused. The commands
+/// open in the background are noted, so that the agent can be told of them.
 fn patch_recs(
     p: &Places,
     payload: &Value,
@@ -2485,6 +2476,7 @@ fn patch_recs(
     let bash_open = !background.is_empty() || inflight.iter().any(|r| r.tool() == "Bash");
     let mut out = Vec::new();
     let mut given_up = Vec::new();
+    let mut work = apply_patch::WORK;
     for (n, t) in targets.iter().enumerate() {
         let (Some(stands), Some(lands), Some(file)) =
             (rel(&t.stands), rel(&t.lands), rel(t.file()))
@@ -2505,13 +2497,13 @@ fn patch_recs(
         }
         // Two calls on one file at once: neither could tell its bytes, or what it started from,
         // from the other's. A stale one, whose end was never seen, gives its claims up instead.
-        for r in inflight.iter().filter(|r| {
-            r.is_file_tool()
-                && r.call() != name
-                && r.on_file_now(p, &touches)
-                && !refused(&p.dir, r)
-        }) {
-            if !r.b("stale") {
+        for r in inflight
+            .iter()
+            .filter(|r| r.is_file_tool() && r.call() != name && r.on_file_now(p, &touches))
+        {
+            // One marked refused holds no patch back, but its mark may be of an earlier call of its
+            // id, so it gives the file up too.
+            if !r.b("stale") && !refused(&p.dir, r) {
                 return Err(Fail::Refuse(refusal(
                     call,
                     format!(
@@ -2533,20 +2525,25 @@ fn patch_recs(
         if let Some((_, bytes)) = regular_bytes(p, &file)? {
             v["before"] = json!(blob_id(&bytes));
         }
+        let mut source = None;
         if let Some(from) = t.from.as_deref().and_then(rel)
             && let Some((_, bytes)) = regular_bytes(p, &from)?
         {
             let clean = clean_id(p, &from, &bytes)?;
             v["source"] = json!({"raw": blob_id(&bytes), "clean": clean});
+            source = Some(bytes);
         }
+        let leaves = t.leaves(source.as_deref(), &mut work);
+        v["leaves"] = json!(leaves.map(|bytes| blob_id(&bytes)));
         v["file"] = json!(file);
         out.push(Rec {
             name: format!("{name}.{n}"),
             v,
         });
     }
-    // Issue 2536: beside another tool's call on any of its files, one gone stale or marked refused
-    // too, the whole patch certifies nothing. An earlier patch gives its files up instead (2517).
+    // Issue 2536: another tool's call on any of its files, one gone stale or marked refused too, is
+    // marked as beside the patch, and the whole patch as beside it. An earlier patch gives its files
+    // up instead (2517).
     let touched: Vec<String> = out
         .iter()
         .flat_map(|r| strings(&r.v["touches"]).unwrap_or_default())
@@ -3273,7 +3270,12 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
         };
         (beside, words)
     } else if verdict.is_ok() && !shown(unlike).is_empty() {
-        (shown(unlike), UNLIKE_WORDS.to_string())
+        let words = if tool == apply_patch::TOOL {
+            format!("{UNLIKE_PATCH_WORDS}{PATCH_WAYS}")
+        } else {
+            UNLIKE_WORDS.to_string()
+        };
+        (shown(unlike), words)
     } else {
         return verdict;
     };
@@ -3326,19 +3328,25 @@ fn beside_open(r: &Rec) -> bool {
         && strings(&r.v["open"]).is_some_and(|open| !open.is_empty())
 }
 
-/// Whether the posted record `r` is of a Write or an Edit with no other call near, whose file does
-/// not hold the bytes its input gives, so that the agent is told.
+/// Whether the posted record `r` is of a Write or an Edit with no other call near, or of a patch,
+/// whose file does not hold the bytes its input gives, so that the agent is told.
 fn unlike(r: &Rec) -> bool {
-    matches!(r.tool(), "Write" | "Edit" | "MultiEdit")
-        && r.v["after"].is_string()
-        && !r.b("matches")
-        && !r.b("beside")
-        && !r.b("bash_seen")
-        && !r.b("placed_over")
+    let counts = match r.tool() {
+        "Write" | "Edit" | "MultiEdit" => !r.b("beside") && !r.b("bash_seen"),
+        apply_patch::TOOL => r.b("writes") && !r.b("given_up"),
+        _ => false,
+    };
+    counts && r.v["after"].is_string() && !r.b("matches") && !r.b("placed_over")
 }
 
 /// What the agent is told of such a call.
 const UNLIKE_WORDS: &str = ". Its file does not hold the bytes the check can tell to be its own. Look at the file, then write the whole file, as it is meant to be, with the Write tool, before you commit it: an Edit of it would start from these bytes, and the push refuses them. Told so again for the same file, report blocked naming it";
+
+/// What the agent is told of such a patch, before `PATCH_WAYS`.
+const UNLIKE_PATCH_WORDS: &str = ". Its file does not hold the bytes the check can tell to be the patch's own. Look at the file before you commit it. ";
+
+/// The ways to a certificate that need no tool but a patch and git.
+const PATCH_WAYS: &str = "Write it whole, as it is meant to be, with one patch (Add File, which replaces the file that is there). An Add that leaves the file as it was does not count: a file that is already as it is meant to be is first removed with a patch of its own (Delete File), and added once it is gone. Not so for a file that is executable or a link, that has a line that must not end in a plain LF, or that is too long for one patch (64 KiB): where HEAD holds it, undo with patches all that `git diff HEAD -- <file>` shows, until it shows nothing, and then make the change again with a patch. Where neither can be done (HEAD does not hold it, or its line ends do not come back), report blocked naming it. Any other patch of the file as it is now would start from these bytes, and the push refuses them. Told so again for the same file, report blocked naming it";
 
 /// Issue 2824: what the agent is told of a call beside the calls `open`. A Write's own bytes are
 /// certified whatever is open, so the way out does not wait for them.
@@ -3349,11 +3357,11 @@ fn open_words(open: &[String]) -> String {
     )
 }
 
-/// What the agent is told of a patch beside the background commands `open`. No input gives a patch's
-/// bytes, so the way out waits for their end.
+/// What the agent is told of a patch beside the background commands `open`. A patch's own bytes are
+/// certified whatever is open, so the way out does not wait for their end.
 fn patch_open_words(open: &[String]) -> String {
     format!(
-        ": a command is still open in the background: {}. Once that command has ended, remove the file with one patch (Delete File) and add it whole with the next (Add File), or the push refuses it",
+        ". Its file does not hold the bytes the check can tell to be the patch's own, and a command still open in the background may have written them: {}. Look at the file before you commit it. {PATCH_WAYS}",
         open.join("; ")
     )
 }
@@ -3362,12 +3370,12 @@ fn patch_open_words(open: &[String]) -> String {
 /// was vouches for nothing, so with `by_patch` the file is removed before it is added whole.
 fn late_words(names: &[String], by_patch: bool) -> String {
     let whole = if by_patch {
-        "remove the file with one patch (Delete File) and add it whole with the next (Add File)"
+        format!("it needs a certificate before you commit it. {PATCH_WAYS}")
     } else {
-        "write the whole file with the Write tool"
+        "write the whole file with the Write tool, or the push refuses it".to_string()
     };
     format!(
-        ". This call ended more than a minute after it began, or not with the input it began with, and its file does not hold the bytes the check can tell to be its own: {}. An earlier check may have undone it. Look at the file: if the change is missing, make it again; if it is there, {whole}, or the push refuses it",
+        ". This call ended more than a minute after it began, or not with the input it began with, and its file does not hold the bytes the check can tell to be its own: {}. An earlier check may have undone it. Look at the file: if the change is missing, make it again; if it is there, {whole}",
         names.join("; ")
     )
 }
@@ -3392,34 +3400,27 @@ fn note_after(
             // Issue 2824: nothing is the call's own where `place` put approved bytes since it began.
             let matches = !rec.b("placed_over")
                 && !rec.b("other")
-                && now
-                    .as_ref()
-                    .is_some_and(|(_, b)| expected_bytes(p, rec, payload).as_ref() == Some(b));
+                && now.as_ref().is_some_and(|(_, b)| {
+                    if rec.tool() == apply_patch::TOOL {
+                        rec.v["leaves"].as_str() == Some(blob_id(b).as_str())
+                    } else {
+                        expected_bytes(p, rec, payload).as_ref() == Some(b)
+                    }
+                });
             match &now {
                 Some((kind, bytes)) => {
                     let raw = blob_id(bytes);
                     keep_blob(&p.dir, &raw, bytes)?;
                     rec.v["after"] = json!(raw);
                     rec.v["after_kind"] = json!(kind.name());
-                    // A Write's, an Edit's and a MultiEdit's own bytes are those its input gives.
-                    let bash_near = rec.b("bash_seen") || rec.b("bash_open");
+                    // A file tool's own bytes are those its input gives.
                     // Issue 2517: a patch that left a path as it was vouches for nothing there, nor
                     // for what stands where it removed a file, nor for anything once it gave a file
                     // up to a later patch.
                     let by_patch = rec.tool() == apply_patch::TOOL;
                     let untouched = by_patch
                         && (!rec.b("writes") || rec.s("before") == raw || rec.b("given_up"));
-                    // Issue 2536: nor are they the call's when another file-tool call was in flight
-                    // on the file: they may be that call's, and start from what it read.
-                    // Issue 2806: nor once the call is stale. Judging runs only when every call in
-                    // flight is, so any batch judged during this call may have put these bytes here.
-                    // Nor when this post-hook is of another call, whose id the record's call took.
-                    let alone = !rec.b("stale")
-                        && !rec.b("other")
-                        && !rec.b("beside")
-                        && !rec.b("placed_over");
-                    let own = matches || (by_patch && alone && !bash_near);
-                    if succeeded && own && tool != "NotebookEdit" && !untouched {
+                    if succeeded && matches && tool != "NotebookEdit" && !untouched {
                         let clean = clean_id(p, &rel, bytes)?;
                         let is_edit = tool == "Edit" || tool == "MultiEdit" || rec.b("derived");
                         let source = is_edit
