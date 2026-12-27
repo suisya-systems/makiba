@@ -60,8 +60,8 @@ mod tools;
 use super::{
     admit, ahead, approved_steps, auto_merge, auto_refused, belt, call, curator, delivery,
     design_approval, dispatch, exe, gate, gh, issue_authors, language, main_checks, park,
-    person_key, prepare, project, prompts, prwatch, push, push_gate, read_extend, required_checks,
-    review, run_repo, secretary, settings, setup, suite, transfer, triage,
+    person_key, prepare, project, prompts, prwatch, push, push_gate, read_extend, request_start,
+    required_checks, review, run_repo, secretary, settings, setup, suite, transfer, triage,
 };
 use config_verb::*;
 pub(crate) use dispatch_verb::*;
@@ -262,6 +262,7 @@ fn read_path_refusal(
 /// not refused: it copies nothing. Issue 2185: an admit's entry (`admit`), whose yes lets refused
 /// files leave the run, alike. Issue 2402: a push gate's entry (`push_gate`), whose yes lets a head
 /// leave under the person's name, alike. Issue 2479: a local proof's entry (`local_proof`), alike.
+/// Issue 2908: a direct start's entry (`request_start`), whose yes lets the work start, alike.
 fn transfer_refusal(
     w: &StateWriter,
     v: Verb,
@@ -283,6 +284,8 @@ fn transfer_refusal(
     } else if super::push_gate::is_proof_entry(w.conn(), id)? {
         // Issue 2479: whose yes lets the rest of a branch go after an unproven test commit.
         "whether a task goes on without the test-first proof"
+    } else if super::request_start::is_entry(w.conn(), id)? {
+        "whether work that came from a request, or may have, starts"
     } else {
         return Ok(None);
     };
@@ -1683,8 +1686,13 @@ impl Door {
             (Verb::Dispatch, Some(n)) => {
                 let origin = dispatch_origin(&w, &args).map_err(internal)?;
                 let authors = dispatch_authors(&w, &args).map_err(internal)?;
+                // Issue 2908: the person's own dispatch is their word, so it looks for no origin.
+                let before = match actor.as_str() {
+                    crate::spec::AGENT_PERSON => None,
+                    _ => super::request_start::Before::of(w.conn()).map_err(internal)?,
+                };
                 drop(w);
-                let (account, read) = read_issue(&args, origin.as_deref(), n, authors);
+                let (account, read) = read_issue(&args, origin.as_deref(), n, authors, before);
                 let w = self.writer();
                 // Issue 2884: recorded in a transaction of its own, so that it stands when the
                 // dispatch is refused. When another was recorded meanwhile, that one stands and
@@ -1851,11 +1859,12 @@ impl Door {
             Verb::Range if role == Role::Person => approves_older_list(&w, &args),
             _ => Ok(Value::Null),
         };
-        let r = match v {
+        let mut held = None;
+        let mut r = match v {
             Verb::Range if read_first.is_err() => read_first,
             Verb::Candidate => candidate(&w, &actor, &args, &mut undo),
             Verb::Goal => goal(&w, &actor, &args, &mut undo),
-            Verb::Dispatch => dispatch(&w, &self.agent, &actor, &args, issue.as_ref()),
+            Verb::Dispatch => dispatch(&w, &self.agent, &actor, &args, issue.as_ref(), &mut held),
             Verb::Range if closed.is_some() => {
                 super::belt::range_checked(&w, &actor, role, &args, closed.as_ref())
             }
@@ -1878,6 +1887,19 @@ impl Door {
         };
         if r.is_err() && w.rollback().is_ok() {
             let _ = begin_as(&w, &label);
+        }
+        // Issue 2908: the entry a held start waits for stands with the record of its refusal, or
+        // neither does. With no transaction open, the record below fails the call.
+        if let Some(held) = held
+            && !w.conn().is_autocommit()
+        {
+            match held.settle(&w) {
+                Ok((message, hint)) => r = Err(refuse(ErrorKind::Conflict, message, hint)),
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            }
         }
         // A report refused after its notes were saved leaves none of them (Issue 1557).
         if r.is_err() && v == Verb::Report {

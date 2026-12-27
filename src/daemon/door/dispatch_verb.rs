@@ -37,6 +37,9 @@ pub(super) struct ReadIssue {
     /// text from when it was read. When not, the fields above are empty.
     trusted: bool,
     authors: super::issue_authors::Ids,
+    repo: String,
+    /// Issue 2908: what was read of where it came from; `None` when nothing looked for it.
+    walk: Option<super::request_start::Walk>,
 }
 
 /// The accounts the dispatch's project takes text from (`issue_authors::in_force`).
@@ -48,7 +51,13 @@ pub(super) fn dispatch_authors(
 }
 
 /// The Issue a dispatch names, or why it could not be read (Issue 317).
-type IssueRead = Result<ReadIssue, String>;
+type IssueRead = Result<ReadIssue, NotRead>;
+
+pub(super) struct NotRead {
+    why: String,
+    /// The project's repository, when it has one (Issue 2908).
+    repo: Option<String>,
+}
 
 /// The Issue a dispatch names, when it names a valid one.
 /// Only for a dispatch whose kind and project are valid: the project becomes a path in the read
@@ -92,53 +101,53 @@ fn dispatch_project(args: &Value) -> &str {
 /// Read Issue `n` of the dispatch's project with `gh issue view`, outside the door's lock: its
 /// title, body and comments, in the form a range's brief has (`belt::issue_text`). `authors`: the
 /// accounts whose text is taken; with `None`, the account `gh` is signed in with, which is asked
-/// for and answered too, to be recorded.
+/// for and answered too, to be recorded. With `before`, the Issues above it are read too, for where
+/// it came from (Issue 2908).
 pub(super) fn read_issue(
     args: &Value,
     origin: Option<&str>,
     n: i64,
     authors: Option<super::issue_authors::Ids>,
+    before: Option<super::request_start::Before>,
 ) -> (Option<i64>, IssueRead) {
-    // One deadline for the whole read: the account, finding the repository, then `gh`.
+    // One deadline for the whole read: finding the repository, the account, then `gh`.
     let started = Instant::now();
-    if let Some(ids) = authors {
-        return (None, read_issue_by(args, origin, n, ids, started));
-    }
-    let never = std::sync::atomic::AtomicBool::new(false);
-    let deadline = Some(started + ISSUE_READ_TIMEOUT);
-    match super::issue_authors::account(&super::gh::program(), &never, deadline) {
-        Ok(id) => {
-            let ids = super::issue_authors::Ids::from([id]);
-            (Some(id), read_issue_by(args, origin, n, ids, started))
+    let slug = dispatch_project(args);
+    let repos = super::prepare::Places::from_env(Path::new("")).repos;
+    let repo = super::triage::repo_of_within(slug, origin, &repos, ISSUE_READ_TIMEOUT);
+    let (account, ids) = match authors {
+        Some(ids) => (None, ids),
+        None => {
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let deadline = Some(started + ISSUE_READ_TIMEOUT);
+            match super::issue_authors::account(&super::gh::program(), &never, deadline) {
+                Ok(id) => (Some(id), super::issue_authors::Ids::from([id])),
+                Err(why) => return (None, Err(NotRead { why, repo })),
+            }
         }
-        Err(why) => (None, Err(why)),
-    }
+    };
+    let read = match &repo {
+        Some(repo) => read_issue_by(repo, n, ids, account, before, started),
+        None => Err(format!(
+            "project {slug} has no GitHub repository, or its clone did not say in time"
+        )),
+    };
+    (account, read.map_err(|why| NotRead { why, repo }))
 }
 
 fn read_issue_by(
-    args: &Value,
-    origin: Option<&str>,
+    repo: &str,
     n: i64,
     trusted: super::issue_authors::Ids,
+    account: Option<i64>,
+    before: Option<super::request_start::Before>,
     started: Instant,
-) -> IssueRead {
-    let slug = dispatch_project(args);
-    let repos = super::prepare::Places::from_env(Path::new("")).repos;
-    let left = ISSUE_READ_TIMEOUT.saturating_sub(started.elapsed());
-    let repo = super::triage::repo_of_within(slug, origin, &repos, left).ok_or_else(|| {
-        format!("project {slug} has no GitHub repository, or its clone did not say in time")
-    })?;
-    let left = ISSUE_READ_TIMEOUT.saturating_sub(started.elapsed());
-    if left.is_zero() {
-        return Err("gh timed out".into());
-    }
+) -> Result<ReadIssue, String> {
+    use super::issue_authors::{self, Text};
+    use super::request_start::Walk;
     let program = super::gh::program();
     let never = std::sync::atomic::AtomicBool::new(false);
-    // Issue 2884: who wrote a text is asked after the text is read, in what is left of the time.
-    let authors_of = |numbers: &[i64]| {
-        let deadline = Some(started + ISSUE_READ_TIMEOUT);
-        super::issue_authors::read(&program, &repo, numbers, &never, deadline)
-    };
+    let deadline = Some(started + ISSUE_READ_TIMEOUT);
     let view = |n: i64, left: Duration| -> Result<Value, String> {
         let text = super::gh::run_gh_for(
             &program,
@@ -159,11 +168,70 @@ fn read_issue_by(
             super::gh::GhError::Cancelled => "cancelled".into(),
             super::gh::GhError::Failed(f) => f.message,
         })?;
-        serde_json::from_str(&text).map_err(|_| "gh issue view wrote no JSON".to_string())
+        serde_json::from_str(&text)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or_else(|| "gh issue view wrote no JSON object".to_string())
     };
-    let mut v = view(n, left)?;
-    super::issue_authors::judge(&mut v, n, &authors_of(&[n])?, &trusted);
-    if !super::issue_authors::is_trusted(&v) {
+    // As a range's read: a project whose list was set before any account was recorded still needs
+    // makibad's own. Asked once, only for a text that is not trusted, and not when `account` is it.
+    let recorded = account.or_else(|| before.as_ref().and_then(|b| b.account()));
+    let own_account = std::cell::OnceCell::new();
+    let own = || {
+        *own_account.get_or_init(|| {
+            recorded.or_else(|| issue_authors::account(&program, &never, deadline).ok())
+        })
+    };
+    // The one place that asks for an Issue: each text first, and who wrote them after (Issue 2884),
+    // in what is left of the time. `walk` learns of each what came, also when a later answer fails;
+    // the brief takes none of them then.
+    let take = |numbers: &[i64], walk: &mut Option<Walk>| -> Vec<(i64, Result<Value, String>)> {
+        let mut got = Vec::new();
+        for n in numbers {
+            let left = ISSUE_READ_TIMEOUT.saturating_sub(started.elapsed());
+            let v = if left.is_zero() {
+                if let Some(walk) = walk {
+                    walk.late(*n);
+                }
+                Err("gh timed out".to_string())
+            } else {
+                if let Some(walk) = walk {
+                    walk.asked(*n, None);
+                }
+                view(*n, left)
+            };
+            got.push((*n, v));
+        }
+        let came: Vec<i64> = got
+            .iter()
+            .filter(|(_, v)| v.is_ok())
+            .map(|(n, _)| *n)
+            .collect();
+        let mut answer = issue_authors::Answer::default();
+        let all = issue_authors::read_into(&program, repo, &came, &never, deadline, &mut answer);
+        for (n, v) in &mut got {
+            let Ok(i) = v else { continue };
+            // A text GitHub left out is no empty text: its Issue stays not read.
+            if let Some(walk) = walk
+                && let Some(body) = i["body"].as_str()
+            {
+                let of = match answer.issue(*n, &trusted) {
+                    true => Text::Trusted,
+                    false => answer.text(*n, &trusted, own()),
+                };
+                walk.asked(*n, Some((of, body)));
+            }
+            match &all {
+                Ok(()) => issue_authors::judge(i, *n, &answer, &trusted),
+                Err(why) => *v = Err(why.clone()),
+            }
+        }
+        got
+    };
+    let mut walk = before.map(|b| Walk::new(b, repo, n));
+    let (_, v) = take(&[n], &mut walk).remove(0);
+    let v = v?;
+    if !issue_authors::is_trusted(&v) {
         return Ok(ReadIssue {
             title: String::new(),
             text: String::new(),
@@ -171,7 +239,12 @@ fn read_issue_by(
             clause: None,
             trusted: false,
             authors: trusted,
+            repo: repo.to_string(),
+            walk: None,
         });
+    }
+    if walk.as_ref().is_some_and(|walk| !walk.is_settled(n)) {
+        return Err("GitHub's answer has no text of it".into());
     }
     let comments = super::belt::named::gh_comments(&v);
     let title = v["title"].as_str().unwrap_or("");
@@ -183,37 +256,22 @@ fn read_issue_by(
     if !refs.is_empty() || asks {
         let mut read = Vec::new();
         let (refs, mut unread) = super::belt::named::limit(refs);
-        let mut views = Vec::new();
-        for m in refs {
-            let left = ISSUE_READ_TIMEOUT.saturating_sub(started.elapsed());
-            let got = if left.is_zero() {
-                Err("gh timed out".to_string())
-            } else {
-                view(m, left)
-            };
-            match got {
-                Ok(v) => views.push((m, v)),
+        for (m, v) in take(&refs, &mut walk) {
+            match v {
+                Ok(v) if issue_authors::is_trusted(&v) => {
+                    read.push(super::belt::named::issue_of(m, &v));
+                }
+                Ok(_) => unread.push((m, super::belt::named::NOT_TAKEN_FROM.into())),
                 Err(why) => unread.push((m, why)),
             }
         }
-        let numbers: Vec<i64> = views.iter().map(|(m, _)| *m).collect();
-        let answer = authors_of(&numbers);
-        for (m, mut v) in views {
-            match &answer {
-                Ok(answer) => super::issue_authors::judge(&mut v, m, answer, &trusted),
-                Err(why) => {
-                    unread.push((m, why.clone()));
-                    continue;
-                }
-            }
-            if super::issue_authors::is_trusted(&v) {
-                read.push(super::belt::named::issue_of(m, &v));
-            } else {
-                unread.push((m, super::belt::named::NOT_TAKEN_FROM.into()));
-            }
-        }
-        let ledger = asks.then(|| (repo.as_str(), super::belt::named::ledger_text(&repo)));
+        let ledger = asks.then(|| (repo, super::belt::named::ledger_text(repo)));
         text.push_str(&super::belt::named::section(&read, &unread, ledger));
+    }
+    // Issue 2908: every Issue above that the brief did not need, level by level. `take` gives each a
+    // state, so this ends.
+    while let Some(next) = walk.as_ref().map(Walk::next).filter(|n| !n.is_empty()) {
+        take(&next, &mut walk);
     }
     Ok(ReadIssue {
         title: title.to_string(),
@@ -222,6 +280,8 @@ fn read_issue_by(
         clause: crate::work_discovery::goals::named_clause(body),
         trusted: true,
         authors: trusted,
+        repo: repo.to_string(),
+        walk,
     })
 }
 
@@ -417,17 +477,80 @@ fn strings(v: &Value, out: &mut String) {
     }
 }
 
+/// Whether the start of Issue `n` goes, by where it came from (Issue 2908, `request_start`): work
+/// that came from a request, or may have, waits for the person's yes, and the person's own start is
+/// one. Everything goes while no request was ever held.
+fn origin_checked(
+    w: &StateWriter,
+    actor: &str,
+    project: &str,
+    n: i64,
+    issue_read: Option<&IssueRead>,
+    held: &mut Option<super::request_start::Held>,
+) -> Result<(), DoorError> {
+    use super::request_start::{self, Start};
+    let c = w.conn();
+    if actor == crate::spec::AGENT_PERSON {
+        let repo = match issue_read {
+            Some(Ok(read)) => Some(&read.repo),
+            Some(Err(e)) => e.repo.as_ref(),
+            None => None,
+        };
+        return match repo {
+            Some(repo) => request_start::person_starts(c, repo, n).map_err(internal),
+            None => Ok(()),
+        };
+    }
+    let Some(Ok(read)) = issue_read else {
+        if !any_request(c).map_err(internal)? {
+            return Ok(());
+        }
+        let why = match issue_read {
+            Some(Err(e)) => e.why.as_str(),
+            _ => "it was not read",
+        };
+        return Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "Issue #{n}: makibad could not read its text now ({why}), so it does not know whether it came from a request"
+            ),
+            "dispatch again",
+        ));
+    };
+    let start = request_start::decide(c, project, &read.repo, n, &read.title, read.walk.as_ref())
+        .map_err(internal)?;
+    match start {
+        Start::Goes => Ok(()),
+        Start::Again => Err(refuse(
+            ErrorKind::Conflict,
+            format!("Issue #{n}: what is recorded of where it came from changed meanwhile"),
+            "dispatch again",
+        )),
+        Start::Held(h) => {
+            *held = Some(h);
+            // The caller says it whole, with the entry's number.
+            Err(refuse(
+                ErrorKind::Conflict,
+                format!("Issue #{n} waits for the person's yes"),
+                "",
+            ))
+        }
+    }
+}
+
 /// `dispatch` (spec section 12): a `queued` run, its first `run_launch` row and `delegate_sent`.
 /// The caller's transaction holds them together with the command's record. `issue` is the read of
 /// the Issue it names, made before the transaction (Issue 317): its text follows the brief, and the
 /// line naming the curated index follows that (`belt::index_line`); a dispatch without an Issue
-/// keeps its brief as given.
+/// keeps its brief as given. Issue 2908: a start that waits for the person's word is refused with
+/// `held` set, whose entry the caller writes once this call's writes are rolled back.
 pub(super) fn dispatch(
     w: &StateWriter,
     agent: &str,
     actor: &str,
     args: &Value,
     issue_read: Option<&IssueRead>,
+    held: &mut Option<super::request_start::Held>,
 ) -> Response {
     let kind = str_arg(args, "kind")?;
     if !["code", "document"].contains(&kind) {
@@ -515,7 +638,7 @@ pub(super) fn dispatch(
         ),
         (Some(n), read) => {
             let why = match read {
-                Some(Err(why)) => why.as_str(),
+                Some(Err(e)) => e.why.as_str(),
                 _ => "it was not read",
             };
             (
@@ -558,6 +681,10 @@ pub(super) fn dispatch(
         (Some(_), Some(Ok(read))) => read.model,
         _ => None,
     });
+    // Issue 2908: after every other check, so that nothing is asked for a start refused anyway.
+    if let Some(n) = issue {
+        origin_checked(w, actor, project, n, issue_read, held)?;
+    }
     let refs = issue.map(|n| super::belt::issue_ref(project, n));
     let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
     let spawn = random_key().map_err(internal)?[..32].to_string();

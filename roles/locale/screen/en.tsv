@@ -440,6 +440,16 @@ own.deps_unscanned.if_yes	New tasks of the project wait until makiba has read th
 own.deps_unscanned.if_no	To let new tasks start without the check, use the command makiba config set deps_fetch off --project {project} yourself.
 own.deps_unscanned.recommend	Fix the repository's download.
 own.deps_unscanned.why	A task started now may not be able to build the project.
+own.request_start.question	The work on Issue #{n} of project {project} came from a request (shown below). Should it start?
+own.request_start.if_yes	Nothing starts by itself: the secretary is told, and may then start this work, also a second time, for example when a start fails. You are asked again if makiba finds another request behind it, or other work behind it that it cannot read. Work that follows from it is asked about separately.
+own.request_start.if_no	It does not start this way. It can still start as part of work you approve that lists it by its number.
+own.request_start.recommend	No recommendation.
+own.request_start.why	Anyone who can use your account in the chat can send a request, so only you can say whether you want this work.
+own.request_start_unknown.question	Issue #{n} of project {project} follows from other work that makiba could not read (shown below), so it may have come from a request. Should it start?
+own.request_start_unknown.if_yes	Nothing starts by itself: the secretary is told, and may then start this work, also a second time, for example when a start fails. You are asked again if makiba finds another request behind it, or other work behind it that it cannot read. Work that follows from it is asked about separately.
+own.request_start_unknown.if_no	It does not start this way. It can still start as part of work you approve that lists it by its number.
+own.request_start_unknown.recommend	No recommendation.
+own.request_start_unknown.why	makiba asks before it starts work that may have come from a request, since anyone who can use your account in the chat can send one.
 own.permission.question	A worker asks your permission for one step of its work (task {task}). The step is not shown here: read the whole request in that worker's terminal first. Do you allow it?
 own.permission.if_yes	That one step is allowed, this time only. If the request has changed by then, nothing is pressed.
 own.permission.if_no	makiba presses the key that cancels the request, and does not check what the worker does next. If the request has changed by then, nothing is pressed.
