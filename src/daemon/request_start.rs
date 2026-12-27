@@ -19,7 +19,7 @@ use crate::pending::PendingContext;
 use crate::spec::AGENT_PERSON;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 /// The line of the entry (`context_json` `stop_line`).
 pub(crate) const LINE: &str = "request_start";
@@ -186,22 +186,32 @@ impl Before {
             entry: newest("SELECT coalesce(max(id), 0) FROM pending")?,
         }))
     }
+
+    /// The account recorded as makibad's own.
+    pub(crate) fn account(&self) -> Option<i64> {
+        self.origins.own
+    }
 }
 
-/// What one dispatch reads of its Issue and those above it. It takes each text as a range's read
-/// does (`belt::read`): a trusted one names origins, a stranger's names none, any other is not
-/// read.
+/// What one dispatch knows of one Issue of its repository.
+enum Read {
+    /// Not asked for: the time was over first.
+    Late,
+    /// Asked for, but its text or who wrote it did not come, or whose it is is in doubt.
+    Asked,
+    /// Its text came, and whose it is is clear: the origins it names, none of a stranger's.
+    Settled(Named),
+}
+
+/// What one dispatch reads of its Issue and those above it: one state for each, from which every
+/// rule is read. What is not `Settled` is an origin not known, what is not in it is still to be
+/// asked for, and what was not `Late` rests on the ledger as it was.
 pub(crate) struct Walk {
     before: Before,
     own: Issue,
     /// Found by earlier direct starts in this repository.
     found: Texts,
-    /// What the texts read now name.
-    named: Texts,
-    /// Read now, and whose text it is is clear.
-    settled: BTreeSet<Issue>,
-    /// Asked for now, whatever came.
-    tried: BTreeSet<i64>,
+    read: BTreeMap<i64, Read>,
 }
 
 impl Walk {
@@ -209,54 +219,64 @@ impl Walk {
         Walk {
             own: issue(repo, n),
             found: found_in(&before.entries, repo),
-            named: Texts::new(),
-            settled: BTreeSet::new(),
-            tried: BTreeSet::new(),
+            read: BTreeMap::new(),
             before,
         }
     }
 
-    /// The account recorded as makibad's own.
-    pub(crate) fn account(&self) -> Option<i64> {
-        self.before.origins.own
+    /// The time was over before Issue `n` was asked for.
+    pub(crate) fn late(&mut self, n: i64) {
+        self.read.insert(n, Read::Late);
     }
 
-    /// Issue `n` is asked for: until `saw` says more, it counts as not read.
-    pub(crate) fn tries(&mut self, n: i64) {
-        self.tried.insert(n);
+    /// Issue `n` was asked for. `came`: its body, and whose it is as far as GitHub said, taken as a
+    /// range's read takes it (`belt::read`).
+    pub(crate) fn asked(&mut self, n: i64, came: Option<(Text, &str)>) {
+        let read = match came {
+            Some((Text::Trusted, body)) => Read::Settled(named(body, &self.own.0)),
+            Some((Text::Stranger, _)) => Read::Settled(Named::default()),
+            Some((Text::Touched | Text::Unknown, _)) | None => Read::Asked,
+        };
+        self.read.insert(n, read);
     }
 
-    /// Issue `n` came, its text `of` whom, with the body `body`.
-    pub(crate) fn saw(&mut self, n: i64, of: Text, body: &str) {
-        let i = issue(&self.own.0, n);
-        match of {
-            Text::Trusted => {
-                let named = named(body, &self.own.0);
-                if !named.is_empty() {
-                    self.named.insert(i.clone(), named);
-                }
-            }
-            Text::Stranger => {}
-            Text::Touched | Text::Unknown => return,
-        }
-        self.settled.insert(i);
+    pub(crate) fn is_settled(&self, n: i64) -> bool {
+        matches!(self.read.get(&n), Some(Read::Settled(_)))
     }
 
-    /// The Issues above that this repository has and that were not asked for yet.
+    /// What each settled Issue names.
+    fn settled(&self) -> Texts {
+        self.read
+            .iter()
+            .filter_map(|(n, read)| match read {
+                Read::Settled(named) => Some((issue(&self.own.0, *n), named.clone())),
+                Read::Late | Read::Asked => None,
+            })
+            .collect()
+    }
+
+    /// The Issues of this repository, the own one and those above, that have no state yet.
     pub(crate) fn next(&self) -> Vec<i64> {
         let above = self
             .before
             .origins
-            .above(&self.own, &[&self.found, &self.named]);
+            .above(&self.own, &[&self.found, &self.settled()]);
         above
             .into_iter()
-            .filter(|(repo, n)| *repo == self.own.0 && !self.tried.contains(n))
+            .filter(|(repo, n)| *repo == self.own.0 && !self.read.contains_key(n))
             .map(|(_, n)| n)
             .collect()
     }
 
+    /// Where the Issue came from, by the ledger `now` and this read together.
+    fn mark(&self, now: &Origins) -> Mark {
+        let settled = self.settled();
+        let known = settled.keys().cloned().collect();
+        now.mark_now(&self.own, &[&self.found, &settled], &known)
+    }
+
     /// Whether what is recorded above the Issue changed since the read began: a record about an
-    /// Issue it had read, or an entry another dispatch wrote in this repository.
+    /// Issue it asked for, or an entry another dispatch wrote in this repository.
     fn is_old(&self, c: &Connection, now: &[Entry]) -> rusqlite::Result<bool> {
         if now
             .iter()
@@ -273,14 +293,18 @@ impl Walk {
         Ok(records.iter().any(|p| {
             let p: Value = serde_json::from_str(p).unwrap_or_default();
             let of = p["repo"].as_str().zip(p["number"].as_i64());
-            of.is_some_and(|(repo, n)| self.settled.contains(&issue(repo, n)))
+            of.is_some_and(|(repo, n)| {
+                repo.eq_ignore_ascii_case(&self.own.0)
+                    && matches!(self.read.get(&n), Some(Read::Asked | Read::Settled(_)))
+            })
         }))
     }
 
-    /// `named` as an entry keeps it.
+    /// What this read found, as an entry keeps it.
     fn kept(&self) -> Vec<Value> {
-        self.named
+        self.settled()
             .iter()
+            .filter(|(_, named)| !named.is_empty())
             .map(|(i, named)| {
                 let follows: Vec<String> = named.follows.iter().map(written).collect();
                 json!({"issue": written(i), "requests": named.requests, "follows": follows})
@@ -339,7 +363,7 @@ pub(crate) fn decide(
     if walk.is_old(c, &all)? {
         return Ok(Start::Again);
     }
-    let mark = origins.mark_now(&walk.own, &[&walk.found, &walk.named], &walk.settled);
+    let mark = walk.mark(&origins);
     let of: Vec<&Entry> = all.iter().filter(|e| e.is_of(repo, n)).collect();
     let covering = |e: &Entry| mark.is_empty() || covers(&e.start, &mark);
     let held = |why| {
