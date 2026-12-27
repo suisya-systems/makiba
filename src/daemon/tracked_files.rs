@@ -876,10 +876,15 @@ pub fn push_judged(
     } else {
         ""
     };
+    // The second merge takes the base's version, with no conflict, of a file the first one left as
+    // it was at the reset's commit.
     let again = if base_merged {
-        ", merge the base again after that commit"
+        format!(
+            ", merge the base again after that commit, then read `git diff {head}` and write again \
+             with the Write tool each file whose earlier resolution it lost"
+        )
     } else {
-        ""
+        String::new()
     };
     let all = if bad.len() > 20 {
         ". `git diff --cached --name-only` after the reset lists every file to look at"
