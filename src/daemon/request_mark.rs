@@ -359,17 +359,16 @@ impl Origins {
         Ok(())
     }
 
-    /// Whether everything `named` holds is recorded of Issue `n` of `repo`, but for requests that
-    /// do not exist.
+    /// Whether everything `named` holds is recorded of Issue `n` of `repo`. A request that does not
+    /// exist is not: it may be handed over before the edit that names it is sent.
     pub(crate) fn knows(&self, repo: &str, n: i64, named: &Named) -> bool {
         let own = issue(repo, n);
-        let none = BTreeSet::new();
-        let requests = self.requests.get(&own).unwrap_or(&none);
+        let requests = self.requests.get(&own);
         let follows = self.follows.get(&own);
         named
             .requests
             .iter()
-            .all(|id| !self.sources.contains_key(id) || requests.contains(id))
+            .all(|id| requests.is_some_and(|a| a.contains(id)))
             && named
                 .follows
                 .iter()
