@@ -1501,7 +1501,7 @@ fn landing(p: &Value) -> Option<((String, i64), u8)> {
     // Only a stop makibad wrote has a case (`pending::PendingContext::own`).
     let fixed = &p["plain"]["fixed"];
     let rank = match str_of(&fixed["case"])? {
-        "gate" | "gate_pass" | "gate_pass_asks" | "language" => 1,
+        "gate" | "gate_unread" | "gate_pass" | "gate_pass_asks" | "language" => 1,
         "tests" | "test_files" => 3,
         "gate_read" => 4,
         _ => return None,

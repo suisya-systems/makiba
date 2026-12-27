@@ -18,6 +18,11 @@ pub(crate) const PAUSED_BY_REFUSALS: &str =
     "the merge gate refused two pull requests of the range in a row";
 pub(crate) const PAUSED_BY_LAUNCHES: &str = "two launches of the range failed in a row";
 
+/// What the merge gate says of a refusal made before it read the pull request (Issue 2906): the
+/// writer (`daemon::door`) and the reader of the card's words share it.
+pub(crate) const GATE_UNREAD: &str =
+    "the gate stopped before it checked what the pull request changes";
+
 /// The `by` of a shell step's entry (`daemon::shell_step::BY`).
 const BY_SHELL: &str = crate::daemon::shell_step::BY;
 
@@ -303,8 +308,8 @@ impl PendingContext {
             _ => None,
         };
         let pr = match case {
-            "fixes" | "gate_read" | "gate" | "gate_pass" | "gate_pass_asks" | "language"
-            | "tests" | "test_files" => Some(self.str("pr")?),
+            "fixes" | "gate_read" | "gate" | "gate_unread" | "gate_pass" | "gate_pass_asks"
+            | "language" | "tests" | "test_files" => Some(self.str("pr")?),
             _ => None,
         };
         let tests = match case {
@@ -317,6 +322,7 @@ impl PendingContext {
             // The approval is of the question word for word, and a refused step is in it.
             // Issue 1665: the gate's reason is in the question, and the card says it in place.
             "gate"
+            | "gate_unread"
             | "gate_pass"
             | "gate_pass_asks"
             | "language"
@@ -478,6 +484,8 @@ impl PendingContext {
             "gate" if key.starts_with("language:") => "language",
             "gate" if self.pass_asks() => "gate_pass_asks",
             "gate" if self.pass().is_some() => "gate_pass",
+            // Issue 2906: refused before the gate read the pull request, which the question says.
+            "gate" if key.starts_with("gate:") && question.contains(GATE_UNREAD) => "gate_unread",
             "gate" if key.starts_with("gate:") => "gate",
             "tests" if self.list("helpers").is_some_and(|h| !h.is_empty()) => "test_files",
             "tests" => "tests",

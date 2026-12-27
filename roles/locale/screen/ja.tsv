@@ -356,6 +356,11 @@ own.gate.if_yes	回答だけではマージされません。ご自身で GitHub
 own.gate.if_no	窓口が修正に差し戻し、直ったものを改めて確認します。
 own.gate.recommend	いいえ。
 own.gate.why	原因がなくなるまで、不合格のままです。
+own.gate_unread.question	マージ前の確認で {pr} は、変更の中身を見る前に不合格になりました（理由は下に示します）。このまま取り込みますか?
+own.gate_unread.if_yes	回答だけではマージされません。GitHub で変更を読んだうえで、ご自身でマージしてください。
+own.gate_unread.if_no	窓口が原因を取り除き、改めて確認します。
+own.gate_unread.recommend	いいえ。
+own.gate_unread.why	今回の確認は変更の中身まで進んでいないため、安全に関わる一覧や既存のテストが変わるかどうかを示せません。
 own.gate_pass.question	マージ前の確認で {pr} は不合格でした（理由は下に示します）。このまま取り込みますか?
 own.gate_pass.if_yes	回答だけでは通りません。ご自身で makiba pass {id} を実行してください。窓口がもう一度マージを依頼し、その一回だけ通ります。
 own.gate_pass.if_no	窓口が修正に差し戻し、直ったものを改めて確認します。
