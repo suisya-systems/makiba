@@ -2242,7 +2242,7 @@ impl Door {
         let read = super::keep::read(&gitdir, &workplace, &paths).and_then(|kept| {
             let held = hold
                 .as_ref()
-                .map(|at| super::keep::held(&gitdir, &workplace, at, &kept.files))
+                .map(|at| super::keep::held(&gitdir, &workplace, at, &kept.changed))
                 .transpose()?;
             Ok((kept, held))
         });

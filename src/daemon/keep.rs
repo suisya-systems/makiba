@@ -101,11 +101,13 @@ pub fn open_run(
     Ok(Ok(std::path::PathBuf::from(worktree)))
 }
 
-/// What `read` found: the patch's bytes, its sha256 and the paths its headers name.
+/// What `read` found: the patch's bytes, its sha256 and the paths its headers name; and `changed`,
+/// the changed paths as git lists them, which no text inside a file can look like.
 pub struct Kept {
     pub bytes: Vec<u8>,
     pub sha256: String,
     pub files: Vec<String>,
+    pub changed: Vec<String>,
 }
 
 /// One bounded git run on the run's repository with `args`, then `paths` after `--`: its output,
@@ -245,6 +247,7 @@ pub fn read(gitdir: &Path, worktree: &Path, paths: &[String]) -> Result<Kept, St
         bytes,
         sha256,
         files,
+        changed,
     })
 }
 
@@ -279,8 +282,9 @@ pub fn hold_at(
 /// Issue 2812: what the whole worktree changes against its merge base with the default branch,
 /// tracked or new and whatever paths the worker named, and the hold list covers
 /// (`design_approval::held_paths`); with the place of the list that cannot be read, if one cannot.
-/// `files`, the paths of the patch `read` made, are judged too: the patch is against the index, so
-/// it can hold a file that the worktree has back as the merge base has it.
+/// `kept`, the changed paths `read` found for its patch (`Kept::changed`), are judged too: the
+/// patch is against the index, so it can hold a file that the worktree has back as the merge base
+/// has it.
 /// New files are read with git's ignore rules, which leave out the empty files the sandbox keeps
 /// at places of its own (`run_repo::SANDBOX_MASKS`); one committed all the same is seen at the
 /// push. The worktree has no checked-out submodule (`read`).
@@ -288,7 +292,7 @@ pub fn held(
     gitdir: &Path,
     worktree: &Path,
     at: &HoldAt,
-    files: &[String],
+    kept: &[String],
 ) -> Result<(Vec<String>, Option<&'static str>), String> {
     let base = design_approval::clone_base(&at.clone, &at.branch).ok_or_else(|| {
         format!(
@@ -318,7 +322,7 @@ pub fn held(
         "--others",
         "--exclude-standard",
     ])?));
-    let judged = changed.iter().chain(files).cloned().collect();
+    let judged = changed.iter().chain(kept).cloned().collect();
     let held = design_approval::held_paths(&judged, &changed, &list);
     Ok((held, list.err()))
 }
@@ -534,6 +538,8 @@ mod tests {
         std::fs::write(clone.join(".github/design-hold"), "held.rs\n").unwrap();
         std::fs::write(clone.join("held.rs"), "first\n").unwrap();
         std::fs::write(clone.join("plain.rs"), "first\n").unwrap();
+        // Diff review round 2: taken out, this line is `--- a/held.rs` in the patch, as a header.
+        std::fs::write(clone.join("note.md"), "a note\n-- a/held.rs\n").unwrap();
         git_in(&clone, &["add", "-A"]);
         git_in(&clone, &["commit", "-q", "-m", "first"]);
         git_in(&clone, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
@@ -547,10 +553,11 @@ mod tests {
         let held = |paths: &[&str]| {
             let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
             let kept = read(&tree.join(".git"), &tree, &paths).unwrap();
-            held(&tree.join(".git"), &tree, &at, &kept.files).unwrap()
+            held(&tree.join(".git"), &tree, &at, &kept.changed).unwrap()
         };
         std::fs::write(tree.join("plain.rs"), "second\n").unwrap();
-        assert_eq!(held(&["plain.rs"]), (vec![], None));
+        std::fs::write(tree.join("note.md"), "a note\n").unwrap();
+        assert_eq!(held(&["plain.rs", "note.md"]), (vec![], None));
         std::fs::write(tree.join("held.rs"), "second\n").unwrap();
         git_in(&tree, &["add", "held.rs"]);
         std::fs::write(tree.join("held.rs"), "first\n").unwrap();
