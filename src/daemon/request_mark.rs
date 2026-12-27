@@ -30,11 +30,17 @@ pub(crate) const FILING: &str = "makiba-request-";
 /// An Issue: its repository (`owner/name`) in lower case, and its number.
 pub(crate) type Issue = (String, i64);
 
-fn issue(repo: &str, n: i64) -> Issue {
+pub(crate) fn issue(repo: &str, n: i64) -> Issue {
     (repo.to_ascii_lowercase(), n)
 }
 
-fn shown((repo, n): &Issue) -> String {
+/// The Issue `owner/name#n`, as `shown` writes it.
+pub(crate) fn issue_in(text: &str) -> Option<Issue> {
+    let (repo, n) = text.rsplit_once('#')?;
+    Some(issue(repo, n.parse().ok()?))
+}
+
+pub(crate) fn shown((repo, n): &Issue) -> String {
     format!("{repo}#{n}")
 }
 
@@ -133,10 +139,38 @@ impl Mark {
         self.requests.is_empty() && self.unread.is_empty()
     }
 
+    pub(crate) fn has_request(&self) -> bool {
+        !self.requests.is_empty()
+    }
+
     fn within(&self, seen: &Mark) -> bool {
         self.requests.is_subset(&seen.requests) && self.unread.is_subset(&seen.unread)
     }
+
+    /// The mark `Origins::evidence` wrote as `e`.
+    fn of(e: &Value) -> Mark {
+        let of = |k: &str| e[k].as_array().cloned().unwrap_or_default();
+        Mark {
+            requests: of("requests")
+                .iter()
+                .filter_map(|r| r["request"].as_i64())
+                .collect(),
+            unread: of("unread")
+                .iter()
+                .filter_map(|u| u.as_str().map(String::from))
+                .collect(),
+        }
+    }
 }
+
+/// Whether `shown`, as `Origins::evidence` wrote it, holds every origin of `m` (Issue 2908).
+pub(crate) fn covers(shown: &Value, m: &Mark) -> bool {
+    m.within(&Mark::of(shown))
+}
+
+/// What the trusted texts of Issues named, by the Issue (Issue 2908): beside the ledger, for a
+/// reader that records nothing.
+pub(crate) type Texts = BTreeMap<Issue, Named>;
 
 impl Origins {
     /// All of it, whether or not a request was ever held.
@@ -188,8 +222,7 @@ impl Origins {
                 requests: texts("requests").iter().filter_map(Value::as_i64).collect(),
                 follows: texts("follows")
                     .iter()
-                    .filter_map(|f| f.as_str()?.rsplit_once('#'))
-                    .filter_map(|(r, n)| Some(issue(r, n.parse().ok()?)))
+                    .filter_map(|f| issue_in(f.as_str()?))
                     .collect(),
             };
             out.add(own.clone(), named, !edit);
@@ -246,6 +279,45 @@ impl Origins {
                 .extend(self.requests.get(&i).into_iter().flatten());
             up.extend(self.follows.get(&i).into_iter().flatten().cloned());
             if i != own && !self.whole.contains(&i) {
+                out.unread.insert(shown(&i));
+            }
+        }
+        out
+    }
+
+    /// `own` and every Issue above it, by the ledger and by `texts` together (Issue 2908).
+    pub(crate) fn above(&self, own: &Issue, texts: &[&Texts]) -> BTreeSet<Issue> {
+        let (mut up, mut seen) = (vec![own.clone()], BTreeSet::new());
+        while let Some(i) = up.pop() {
+            if !seen.insert(i.clone()) {
+                continue;
+            }
+            up.extend(self.follows.get(&i).into_iter().flatten().cloned());
+            let named = texts.iter().filter_map(|t| t.get(&i));
+            up.extend(named.flat_map(|n| n.follows.iter().cloned()));
+        }
+        seen
+    }
+
+    /// Where `own` came from, by the ledger and by `texts` together, for a reader that settled
+    /// just now what the texts of `settled` name (Issue 2908): any other Issue above is unread,
+    /// also when a read had given it before. A number of no request held counts for nothing.
+    pub(crate) fn mark_now(
+        &self,
+        own: &Issue,
+        texts: &[&Texts],
+        settled: &BTreeSet<Issue>,
+    ) -> Mark {
+        let mut out = Mark::default();
+        for i in self.above(own, texts) {
+            let named = texts.iter().filter_map(|t| t.get(&i));
+            let requests = named.flat_map(|n| &n.requests);
+            out.requests.extend(
+                requests
+                    .chain(self.requests.get(&i).into_iter().flatten())
+                    .filter(|id| self.sources.contains_key(id)),
+            );
+            if i != *own && !settled.contains(&i) {
                 out.unread.insert(shown(&i));
             }
         }
@@ -518,20 +590,7 @@ fn seen_by(c: &Connection, id: i64) -> rusqlite::Result<Option<BTreeMap<i64, Mar
     };
     Ok(Some(
         all.iter()
-            .filter_map(|e| {
-                let of = |k: &str| e[k].as_array().cloned().unwrap_or_default();
-                let mark = Mark {
-                    requests: of("requests")
-                        .iter()
-                        .filter_map(|r| r["request"].as_i64())
-                        .collect(),
-                    unread: of("unread")
-                        .iter()
-                        .filter_map(|u| u.as_str().map(String::from))
-                        .collect(),
-                };
-                Some((e["issue"].as_i64()?, mark))
-            })
+            .filter_map(|e| Some((e["issue"].as_i64()?, Mark::of(e))))
             .collect(),
     ))
 }

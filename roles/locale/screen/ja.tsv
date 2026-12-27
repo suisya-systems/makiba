@@ -438,6 +438,16 @@ own.deps_unscanned.if_yes	makiba が変更を読み、必要なものをダウ�
 own.deps_unscanned.if_no	確認なしで新しいタスクを始めるには、ご自身で makiba config set deps_fetch off --project {project} を実行してください。
 own.deps_unscanned.recommend	リポジトリのダウンロードを直してください。
 own.deps_unscanned.why	いま始めたタスクは、このプロジェクトをビルドできないかもしれません。
+own.request_start.question	プロジェクト {project} の Issue #{n} の作業は、届いた依頼がもとになっています（依頼は下にあります）。この作業を始めますか?
+own.request_start.if_yes	あなたの返事だけで自動的に始まることはありません。返事は秘書に伝わり、秘書がこの作業を始められるようになります。開始に失敗したときなどに、もう一度始めることもあります。もとになった別の依頼や、読めない作業が新しく見つかったときは、もう一度お聞きします。ここから派生した作業は別にお聞きします。
+own.request_start.if_no	この方法では始めません。この Issue の番号を挙げた「まとめて任せる仕事」をあなたが承認すれば、その中で始まります。
+own.request_start.recommend	おすすめはありません。
+own.request_start.why	依頼は、チャットであなたのアカウントを使える人なら誰でも送れます。この作業を望んでいるかどうかは、あなたにしか分かりません。
+own.request_start_unknown.question	プロジェクト {project} の Issue #{n} は別の作業から派生していますが、makiba はそのもとの作業を読めませんでした（下にあります）。届いた依頼がもとになっている可能性があります。この作業を始めますか?
+own.request_start_unknown.if_yes	あなたの返事だけで自動的に始まることはありません。返事は秘書に伝わり、秘書がこの作業を始められるようになります。開始に失敗したときなどに、もう一度始めることもあります。もとになった別の依頼や、読めない作業が新しく見つかったときは、もう一度お聞きします。ここから派生した作業は別にお聞きします。
+own.request_start_unknown.if_no	この方法では始めません。この Issue の番号を挙げた「まとめて任せる仕事」をあなたが承認すれば、その中で始まります。
+own.request_start_unknown.recommend	おすすめはありません。
+own.request_start_unknown.why	依頼は、チャットであなたのアカウントを使える人なら誰でも送れます。そのため、依頼から来た可能性のある作業は、始める前にお聞きします。
 own.permission.question	作業者が、作業中の一つの操作について許可を求めています（タスク {task}）。操作の内容はここには出ません。先に、その作業者の端末で要求の全文を確認してください。許可しますか?
 own.permission.if_yes	その操作を今回だけ許可します。それまでに要求が変わっていれば、何も押されません。
 own.permission.if_no	要求を取り消すキーを押します。その後の作業者の動きは、makiba は確認しません。それまでに要求が変わっていれば、何も押されません。

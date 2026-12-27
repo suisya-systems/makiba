@@ -297,6 +297,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "recommend_answer",
     "repo",
     "request",
+    "request_start",
     "requested_by",
     "review_kind",
     "review_rounds",
