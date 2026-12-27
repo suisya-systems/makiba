@@ -785,10 +785,10 @@ fn a_parallel_edit_and_bash_are_judged_as_one_batch() {
     assert_eq!(r.read("a.txt"), "alpha p\n");
 }
 
-/// An Edit whose bytes are not its input's result, with no Bash call in its span, is accepted
-/// and certified with its source; a failed Edit certifies nothing.
+/// An Edit whose bytes are not its input's result stays in the file, and is told that it is not
+/// certified; a failed Edit certifies nothing.
 #[test]
-fn edits_whose_bytes_are_not_their_inputs_are_certified_with_no_bash_call() {
+fn edits_whose_bytes_are_not_their_inputs_are_not_certified() {
     let r = run("t14");
     // Issue 2364: a file no file tool wrote, there (untracked) before the run's first call; a
     // Bash call that made it would be refused.
@@ -796,21 +796,24 @@ fn edits_whose_bytes_are_not_their_inputs_are_certified_with_no_bash_call() {
     let edit = r.edit_input("a.txt", "alpha", "alpha x");
     let (e, _) = r.pre("Edit", &edit);
     std::fs::write(r.path("a.txt"), "alpha y\n").unwrap();
-    assert!(r.post(&e, "Edit", &edit).passed());
+    let out = r.post(&e, "Edit", &edit);
+    assert!(out.refused(), "{out:?}");
     assert_eq!(r.read("a.txt"), "alpha y\n");
-    assert_eq!(r.certified_raw(), vec![blob_id(b"alpha y\n")]);
+    assert_eq!(r.certified_raw(), Vec::<String>::new());
 
     // The file no file tool wrote (untracked), then an Edit that fails.
     let edit = r.edit_input("made.txt", "made", "made e");
     let (e, _) = r.pre("Edit", &edit);
     r.apply_edit("made.txt", "made", "made e");
     assert!(r.failed(&e, "Edit", &edit).passed());
-    assert_eq!(r.certified_raw(), vec![blob_id(b"alpha y\n")]);
+    assert_eq!(r.certified_raw(), Vec::<String>::new());
     // The same Edit's success certifies only with its source, which no trusted tree holds.
     assert!(r.edit("made.txt", "made e", "made f").passed());
     let certs = certified(&r.dir);
-    assert_eq!(certs.len(), 2);
-    assert!(certs[0].source.is_some() && certs[1].source.is_some());
+    assert_eq!(certs.len(), 1);
+    assert_eq!(certs[0].raw, blob_id(b"made f\n"));
+    let source = certs[0].source.as_ref().map(|(raw, _)| raw.clone());
+    assert_eq!(source, Some(blob_id(b"made e\n")));
 }
 
 /// An expired ghost registration does not get a newer Edit's bytes restored while it is in flight.
