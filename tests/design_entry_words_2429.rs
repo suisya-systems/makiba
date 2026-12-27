@@ -7,14 +7,13 @@
 //! itself, unless its `Files:` also name that test and both screen word files, or its note says
 //! `Pending writers: none` on a line of its own; the refusal names what is missing. A design that
 //! lists no such place is not affected. The design reader is asked the same question, and the
-//! worker rules say it.
+//! refusal that states a design note's form says it (Issue 2875).
 //!
 //! The door runs in this process on a `state.db` of each test, as in
 //! `tests/design_auto_approval.rs`; a design round is the `commands` row the review verb writes,
 //! written by SQL (no reader runs here). Project `p`'s base holds the entry-words test listing
 //! `daemon/w.rs`; project `q`'s base holds `src/daemon/w.rs` but no such test.
 
-use makiba::agents::{Role as AgentRole, rules_path, write_rules};
 use makiba::base::stub::Stub;
 use makiba::daemon::door::{Door, Response, issue_key};
 use makiba::db::writer::StateWriter;
@@ -413,26 +412,27 @@ fn the_design_reader_is_asked_about_pending_writers() {
     }
 }
 
-/// 8. The worker rules, as the agent reads them, say the same in the section "The review".
+/// 8. The refusal of a one-word design note, with which a worker asks for the form (Issue 2875),
+///    says the same.
 #[test]
-fn the_worker_rules_say_it() {
-    // `root` sets MAKIBA_SHARE_DIR to a folder of this process, once.
-    root();
-    write_rules(AgentRole::Worker).unwrap();
-    let text = std::fs::read_to_string(rules_path(AgentRole::Worker)).unwrap();
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let (_, rest) = text
-        .split_once("## The review ")
-        .expect("the installed worker rules have no section \"The review\"");
-    let review = rest.split(" ## ").next().unwrap();
+fn the_refusal_that_states_the_form_says_it() {
+    let o = org("form");
+    let worker = issue_key(&o.writer(), Role::Worker, "w-f1", None, None).unwrap();
+    let r = o.door.handle(
+        Some(&worker),
+        "review",
+        json!({"kind": "design", "note": "form"}),
+        None,
+        true,
+    );
+    let message = refused("a one-word note", &r);
     for phrase in [
-        "In a repository with `tests/entry_words_2138.rs`, a design that adds a place that writes a pending entry, or a new case of one, names in `Files:` that test, `roles/locale/screen/en.tsv` and `roles/locale/screen/ja.tsv`",
+        "in a repository with `tests/entry_words_2138.rs`: a design that adds a place that writes a pending entry, or a new case of one, names in `Files:` that test, `roles/locale/screen/en.tsv` and `roles/locale/screen/ja.tsv`",
         "says `Pending writers: none` on a line of its own",
-        "Otherwise makibad neither puts it to the person nor approves it itself",
     ] {
         assert!(
-            review.contains(phrase),
-            "the section \"The review\" of the installed worker rules lacks {phrase:?}"
+            message.contains(phrase),
+            "the refusal of a one-word design note lacks {phrase:?}: {message}"
         );
     }
 }

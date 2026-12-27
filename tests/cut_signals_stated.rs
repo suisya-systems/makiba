@@ -1,14 +1,14 @@
-//! Issue 1133: the design reader's prompt, the worker rules and the issue skill state the signals
-//! of a split themselves and name no document for them. One list of strings is asked of all three,
-//! so the three copies cannot drift apart unseen.
+//! Issue 1133: the design reader's prompt, the refusal of a design note without its form (Issue
+//! 2875; before it, the worker rules) and the issue skill state the signals of a split themselves
+//! and name no document for them. One list of strings is asked of all three, so that they cannot
+//! drift apart unseen.
 //!
 //! The prompt is read as a stand-in reader receives it from the door, which runs in this process on
-//! the stand-in base; the worker rules as the agent reads them (`write_rules` into a temporary share
-//! folder); the skill from the repository.
+//! the stand-in base; the refusal as a worker gets it from such a door; the skill from the
+//! repository.
 
 mod common;
 
-use makiba::agents::{Role as AgentRole, rules_path, write_rules};
 use makiba::base::stub::Stub;
 use makiba::daemon::door::{Door, issue_key};
 use makiba::db::writer::{RunUpsert, StateWriter};
@@ -193,15 +193,29 @@ fn the_design_prompt_states_the_signals_and_names_no_document() {
 }
 
 #[test]
-fn the_worker_rules_state_the_signals_and_name_no_document() {
-    let root = root();
-    write_rules(AgentRole::Worker).expect("write the worker rules");
-    let path = rules_path(AgentRole::Worker);
-    assert!(path.starts_with(root), "{}", path.display());
-    let text = collapse(&std::fs::read_to_string(&path).unwrap());
+fn the_refusal_of_a_note_without_its_form_states_the_signals_and_names_no_document() {
+    let state = root().join("state-form");
+    std::fs::create_dir_all(&state).unwrap();
+    let w = StateWriter::open(&state.join("state.db")).unwrap();
+    let worker = issue_key(&w, Role::Worker, "w-cs2", None, None).unwrap();
+    let door = Door::new(
+        StateWriter::open(&state.join("state.db")).unwrap(),
+        Arc::new(Stub::new()),
+        "fake".into(),
+    );
+    // The one-word note with which the worker rules have a worker ask for the form.
+    let refusal = door
+        .handle(
+            Some(&worker),
+            "review",
+            json!({"kind": "design", "note": "form"}),
+            None,
+            true,
+        )
+        .unwrap_err();
     assert_states(
-        "the section \"The review\" of the worker rules",
-        section("the worker rules", &text, "## The review"),
+        "the refusal of a design note without its form",
+        &refusal.message,
         &["task-cut", "section 5"],
     );
 }
