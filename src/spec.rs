@@ -626,6 +626,13 @@ pub mod close_command {
 /// unknown, newest_at}`; a sum adds what calls reported and `unknown` names the kinds some call
 /// did not. A task with review rounds (Issue 2788) also has `rounds` (`{mode, round, verdict,
 /// running, worker, reviewer}`, the last two rows by model) and `since_rounds` (rows by model).
+///
+/// Not in it either, since an empty list has no path: `pending[].from_requests` (Issue 2907), the
+/// requests the Issue of the entry's task came from, each `{request, source, words}`, `words` the
+/// sentence that says so in the conversation language. Empty for any other entry. An empty list
+/// does not prove that there was no request: an origin not read yet is not named here, nor is one
+/// of a project whose repository this read does not know (only the person's own read asks the
+/// project's clone for it).
 pub const STATUS_FIELDS: &[(&str, &str)] = &[
     (
         "anomalies[].notice",

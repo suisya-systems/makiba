@@ -1923,6 +1923,12 @@ fn merge_preview(id: i64, yes: bool) -> Result<(String, String), Refusal> {
             println!("Merge approval mode: {mode} (makibad's)");
         }
     }
+    // Issue 2907: that the work came from a request, which is no part of the text either.
+    if let Some(p) = row("pending", "id", &json!(id)) {
+        for line in crate::status_local::request_lines(p) {
+            println!("{line}");
+        }
+    }
     if !warnings.is_empty() {
         println!(
             "{}",
