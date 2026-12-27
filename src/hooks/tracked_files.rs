@@ -2353,6 +2353,15 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
             v["open"] = json!(open);
             v["touches"] = json!(touches);
         }
+        // What a Write keeps of the file it replaces: the mark of its encoding.
+        if let (Some(rel), "Write") = (&rel, tool.as_str()) {
+            let before = regular_bytes(p, rel)?.map(|(_, bytes)| bytes);
+            v["mark"] = json!(match before.as_deref().unwrap_or_default() {
+                [0xef, 0xbb, 0xbf, ..] => "utf-8",
+                [0xff, 0xfe, ..] => "utf-16le",
+                _ => "",
+            });
+        }
         if let (Some(rel), true) = (&rel, tool == "Edit" || tool == "MultiEdit")
             && let Some((_, bytes)) = regular_bytes(p, rel)?
         {
@@ -3263,6 +3272,8 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
             open_words(&open)
         };
         (beside, words)
+    } else if verdict.is_ok() && !shown(unlike).is_empty() {
+        (shown(unlike), UNLIKE_WORDS.to_string())
     } else {
         return verdict;
     };
@@ -3315,6 +3326,20 @@ fn beside_open(r: &Rec) -> bool {
         && strings(&r.v["open"]).is_some_and(|open| !open.is_empty())
 }
 
+/// Whether the posted record `r` is of a Write or an Edit with no other call near, whose file does
+/// not hold the bytes its input gives, so that the agent is told.
+fn unlike(r: &Rec) -> bool {
+    matches!(r.tool(), "Write" | "Edit" | "MultiEdit")
+        && r.v["after"].is_string()
+        && !r.b("matches")
+        && !r.b("beside")
+        && !r.b("bash_seen")
+        && !r.b("placed_over")
+}
+
+/// What the agent is told of such a call.
+const UNLIKE_WORDS: &str = ". Its file does not hold the bytes the check can tell to be its own. Look at the file, then write the whole file, as it is meant to be, with the Write tool, before you commit it: an Edit of it would start from these bytes, and the push refuses them. Told so again for the same file, report blocked naming it";
+
 /// Issue 2824: what the agent is told of a call beside the calls `open`. A Write's own bytes are
 /// certified whatever is open, so the way out does not wait for them.
 fn open_words(open: &[String]) -> String {
@@ -3366,20 +3391,18 @@ fn note_after(
             let now = regular_bytes(p, &rel)?;
             // Issue 2824: nothing is the call's own where `place` put approved bytes since it began.
             let matches = !rec.b("placed_over")
-                && now.as_ref().is_some_and(|(_, b)| {
-                    expected_bytes(p, rec, payload).as_ref() == Some(b)
-                        || expected_by_forms(p, rec, payload).as_ref() == Some(b)
-                });
+                && !rec.b("other")
+                && now
+                    .as_ref()
+                    .is_some_and(|(_, b)| expected_bytes(p, rec, payload).as_ref() == Some(b));
             match &now {
                 Some((kind, bytes)) => {
                     let raw = blob_id(bytes);
                     keep_blob(&p.dir, &raw, bytes)?;
                     rec.v["after"] = json!(raw);
                     rec.v["after_kind"] = json!(kind.name());
-                    // Issue 2204: bytes other than the input determines are a file tool's all the
-                    // same when no Bash call was in flight in the call's span (the rule `judge`
-                    // applies, [r6-1]); certified, or every later Edit of the path would start
-                    // from content the push does not let through.
+                    // A Write's, an Edit's and a MultiEdit's own bytes are those its input gives; a
+                    // patch follows the rule `judge` applies (Issue 2204, [r6-1]).
                     let bash_near = rec.b("bash_seen") || rec.b("bash_open");
                     // Issue 2517: a patch that left a path as it was vouches for nothing there, nor
                     // for what stands where it removed a file, nor for anything once it gave a file
@@ -3396,7 +3419,7 @@ fn note_after(
                         && !rec.b("other")
                         && !rec.b("beside")
                         && !rec.b("placed_over");
-                    let own = matches || (alone && !bash_near);
+                    let own = matches || (by_patch && alone && !bash_near);
                     if succeeded && own && tool != "NotebookEdit" && !untouched {
                         let clean = clean_id(p, &rel, bytes)?;
                         let is_edit = tool == "Edit" || tool == "MultiEdit" || rec.b("derived");
@@ -3535,7 +3558,44 @@ fn overlapped(g: &Rec, bash: &[&Rec]) -> bool {
 fn expected_bytes(p: &Places, rec: &Rec, payload: &Value) -> Option<Vec<u8>> {
     let input = &payload["tool_input"];
     match rec.tool() {
-        "Write" => input["content"].as_str().map(|s| s.as_bytes().to_vec()),
+        "Write" => {
+            let content = input["content"].as_str()?;
+            match rec.v["mark"].as_str()? {
+                "" => Some(content.as_bytes().to_vec()),
+                _ if content.starts_with('\u{feff}') => None,
+                "utf-8" => Some([&[0xef, 0xbb, 0xbf], content.as_bytes()].concat()),
+                "utf-16le" => Some(
+                    std::iter::once(0xfeff)
+                        .chain(content.encode_utf16())
+                        .flat_map(u16::to_le_bytes)
+                        .collect(),
+                ),
+                _ => None,
+            }
+        }
+        "Edit" if rec.v["source"].is_object() => {
+            let source = bytes_of(p, rec.v["source"]["raw"].as_str()?).ok()?;
+            let source = String::from_utf8(source).ok()?;
+            let (old, new) = (input["old_string"].as_str()?, input["new_string"].as_str()?);
+            let all = input["replace_all"].as_bool().unwrap_or(false);
+            // Where no form tells the bytes, only a replacement that stays inside its line, or in a
+            // file with no CR, is the plain one.
+            edit_by_forms(&source, old, new, all)
+                .or_else(|| {
+                    let plain = !old.is_empty()
+                        && !new.is_empty()
+                        && !format!("{old}{new}").contains(['\r', '\n'])
+                        && source.contains(old);
+                    plain.then(|| {
+                        if all {
+                            source.replace(old, new)
+                        } else {
+                            source.replacen(old, new, 1)
+                        }
+                    })
+                })
+                .map(String::into_bytes)
+        }
         "Edit" | "MultiEdit" => {
             let edits: Vec<&Value> = if rec.tool() == "Edit" {
                 vec![input]
@@ -3571,23 +3631,6 @@ fn expected_bytes(p: &Places, rec: &Rec, payload: &Value) -> Option<Vec<u8>> {
         }
         _ => None,
     }
-}
-
-/// Issue 2794: the bytes Claude Code's Edit leaves where they are not the plain replacement, by the
-/// forms measured (`edit_by_forms`), from the source its pre-hook read and its input alone.
-fn expected_by_forms(p: &Places, rec: &Rec, payload: &Value) -> Option<Vec<u8>> {
-    if rec.tool() != "Edit" {
-        return None;
-    }
-    let input = &payload["tool_input"];
-    let source = String::from_utf8(bytes_of(p, rec.v["source"]["raw"].as_str()?).ok()?).ok()?;
-    edit_by_forms(
-        &source,
-        input["old_string"].as_str()?,
-        input["new_string"].as_str()?,
-        input["replace_all"].as_bool().unwrap_or(false),
-    )
-    .map(String::into_bytes)
 }
 
 /// `source` edited as Claude Code's Edit does it in the three forms measured for Issue 2794, which
