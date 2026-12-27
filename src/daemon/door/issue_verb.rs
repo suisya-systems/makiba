@@ -10,8 +10,11 @@
 //!   that the outcome is not known, before it is sent; it is sent once, and never again by
 //!   `makibad`.
 //! - The door's lock is held during no call of gh.
+//! - Where an Issue came from outlives an edit (`request_mark`): the origins an edit takes out of a
+//!   trusted text are recorded before it is sent, and those it adds once GitHub may have them.
 
 use super::*;
+use crate::daemon::request_mark::{self, Named};
 use crate::hooks::gh_body;
 use crate::work_discovery::refs;
 use gh::GhError;
@@ -77,6 +80,7 @@ struct Change {
 
 /// The project a call is for: its repository (`owner/name`) and its artifact language.
 pub(super) struct Target {
+    slug: String,
     pub repo: String,
     pub language: String,
 }
@@ -93,7 +97,13 @@ struct Write {
     path: String,
     payload: Value,
     shows: Shows,
+    /// The origins an edit takes out of the Issue's text, to be recorded first, and those it adds.
+    taken: Named,
+    added: Named,
 }
+
+/// Says which of the origins an edit takes out of Issue `n` are to be recorded.
+type Taken<'a> = &'a dyn Fn(i64, Named) -> Result<Named, DoorError>;
 
 enum Shows {
     Created,
@@ -114,7 +124,9 @@ impl Door {
     ) -> Response {
         let verb = Verb::Issue.as_str();
         let act = act(args)?;
-        let target = match target(&w, str_arg(args, "repo")?) {
+        let found = target(&w, str_arg(args, "repo")?)
+            .and_then(|t| filed_for(&w, &act, &t.repo, idem).map(|()| t));
+        let target = match found {
             Ok(t) => t,
             Err(e) => {
                 let r = Err(e);
@@ -127,12 +139,13 @@ impl Door {
         // One edit at a time, from its last read to GitHub's answer: two edits made from one body
         // do not overwrite each other.
         let mut turn = None;
+        let taken = |n: i64, out: Named| self.taken_out(&target, &reads, n, out);
         let next = match act {
             Act::Edit(..) => self.edit_turn(&reads).and_then(|t| {
                 turn = Some(t);
-                next(act, &target, &reads)
+                next(act, &target, &reads, &taken)
             }),
-            _ => next(act, &target, &reads),
+            _ => next(act, &target, &reads, &taken),
         };
         let w = self.writer();
         // The same request may have been recorded while the lock was released.
@@ -158,6 +171,17 @@ impl Door {
                 return r;
             }
         };
+        let mut added = None;
+        if let Shows::Edited(n) = write.shows {
+            match request_mark::before_edit(&w, &target.repo, n, &write.taken, &write.added) {
+                Ok(id) => added = id.map(|id| (n, id)),
+                Err(e) => {
+                    return Err(internal(format!(
+                        "where the Issue came from could not be recorded ({e}); nothing was sent"
+                    )));
+                }
+            }
+        }
         let unknown: Response = Err(refuse(ErrorKind::Unavailable, UNKNOWN, LOOK));
         let Some(id) = insert_command(&w, actor, verb, args, idem, "accepted", &unknown) else {
             return Err(internal("cannot record the request; nothing was sent"));
@@ -165,9 +189,57 @@ impl Door {
         drop(w);
         let r = write.send(&self.state, id, &target.repo);
         let w = self.writer();
+        // Only a refusal of GitHub's has one of these kinds (`send_once`). Lost here, or after any
+        // other failure, the Issue stays marked.
+        if let Some((n, id)) = added
+            && let Err(e) = &r
+            && matches!(e.kind, ErrorKind::Conflict | ErrorKind::NotFound)
+            && let Err(e) = request_mark::withdraw(&w, &target.repo, n, id)
+        {
+            eprintln!("makibad: the origins a refused edit named stay recorded: {e}");
+        }
         finish_command(&w, id, &self.kept(&w, &r, &target.repo));
         drop(turn);
         r
+    }
+
+    /// Of the origins `out` an edit takes out of Issue `n`, those to be recorded: none when all are
+    /// recorded, or when the text is not one the project takes Issues from. Refused while GitHub
+    /// does not say whose the text is.
+    fn taken_out(&self, t: &Target, reads: &Reads, n: i64, out: Named) -> Result<Named, DoorError> {
+        if out.is_empty() {
+            return Ok(out);
+        }
+        let (known, trusted) = {
+            let w = self.writer();
+            let c = w.conn();
+            (
+                request_mark::recorded(c).map_err(internal)?,
+                issue_authors::in_force(c, &t.slug).map_err(internal)?,
+            )
+        };
+        if known.knows(&t.repo, n, &out) {
+            return Ok(Named::default());
+        }
+        let deadline = Some(Instant::now() + reads.left());
+        let whose = || -> Result<issue_authors::Text, String> {
+            let own = match known.own {
+                Some(id) => id,
+                None => issue_authors::account(&reads.program, &reads.never, deadline)?,
+            };
+            let trusted = trusted.unwrap_or_else(|| issue_authors::Ids::from([own]));
+            let answer =
+                issue_authors::read(&reads.program, &t.repo, &[n], &reads.never, deadline)?;
+            Ok(answer.text(n, &trusted, Some(own)))
+        };
+        match whose().map_err(|e| unread(&e))? {
+            issue_authors::Text::Trusted => Ok(out),
+            issue_authors::Text::Stranger | issue_authors::Text::Touched => Ok(Named::default()),
+            issue_authors::Text::Unknown => Err(unread(&format!(
+                "it does not say who wrote {}#{n}, whose origin this edit takes out",
+                t.repo
+            ))),
+        }
     }
 
     /// The answer as its record keeps it: what GitHub or gh said is left out of one that holds a
@@ -372,6 +444,29 @@ fn act(args: &Value) -> Result<Act, DoorError> {
     })
 }
 
+/// Refuses a `create` under the name of a filing for a request whose body does not name that
+/// request: should GitHub's answer be lost, the body alone says where the Issue came from.
+fn filed_for(w: &StateWriter, act: &Act, repo: &str, idem: Option<&str>) -> Result<(), DoorError> {
+    let (Act::Create { body, .. }, Some(id)) = (act, idem.and_then(request_mark::filing_of)) else {
+        return Ok(());
+    };
+    let (requests, _) = requests_known(w.conn()).map_err(internal)?;
+    let why = if !requests.contains_key(&id) {
+        format!("there is no request {id}")
+    } else if !request_mark::named(body, repo).requests.contains(&id) {
+        format!("the body has no line `Request: (makiba-request-{id})`")
+    } else {
+        return Ok(());
+    };
+    Err(refuse(
+        ErrorKind::Conflict,
+        format!(
+            "the idem says that this Issue is filed for request {id}, but {why}; nothing was sent"
+        ),
+        "an Issue filed for a request names it on a line Request:, and any other Issue takes another idem",
+    ))
+}
+
 /// The place a `next` names: the page reached, and the seal of the numbers it held.
 fn place(next: &str) -> Option<(usize, String)> {
     let (page, seal) = next.split_once('.')?;
@@ -399,7 +494,11 @@ pub(super) fn target(w: &StateWriter, repo: &str) -> Result<Target, DoorError> {
     let language = language::get(w.conn(), &slug, "artifact_language")
         .map_err(internal)?
         .unwrap_or_else(|| "en".into());
-    Ok(Target { repo, language })
+    Ok(Target {
+        slug,
+        repo,
+        language,
+    })
 }
 
 // ---- the calls of gh ----------------------------------------------------------------------------
@@ -531,7 +630,7 @@ fn labels(v: &Value) -> Vec<String> {
 
 // ---- the reads ----------------------------------------------------------------------------------
 
-fn next(act: Act, t: &Target, reads: &Reads) -> Result<Next, DoorError> {
+fn next(act: Act, t: &Target, reads: &Reads, taken: Taken) -> Result<Next, DoorError> {
     let repo = t.repo.as_str();
     let send = |method, path, payload, shows| {
         Ok(Next::Send(Write {
@@ -539,6 +638,8 @@ fn next(act: Act, t: &Target, reads: &Reads) -> Result<Next, DoorError> {
             path,
             payload,
             shows,
+            taken: Named::default(),
+            added: Named::default(),
         }))
     };
     match act {
@@ -574,16 +675,23 @@ fn next(act: Act, t: &Target, reads: &Reads) -> Result<Next, DoorError> {
         }
         Act::Edit(n, change) => {
             english(t, change.title.as_deref(), change.body.as_deref())?;
-            let (_, body) = change.judge(&reads.own(repo, n)?, repo)?;
+            let found = reads.own(repo, n)?;
+            let (_, body) = change.judge(&found, repo)?;
             depends(reads, repo, &body)?;
+            let had = request_mark::named(text(&found["body"]), repo);
+            let has = request_mark::named(&body, repo);
+            // Whose the text is, asked after it was read.
+            let taken = taken(n, had.without(&has))?;
             // The last call before the write: the Issue is still the one the edit was made from.
             let (payload, _) = change.judge(&reads.own(repo, n)?, repo)?;
-            send(
-                "PATCH",
-                format!("repos/{repo}/issues/{n}"),
+            Ok(Next::Send(Write {
+                method: "PATCH",
+                path: format!("repos/{repo}/issues/{n}"),
                 payload,
-                Shows::Edited(n),
-            )
+                shows: Shows::Edited(n),
+                taken,
+                added: has.without(&had),
+            }))
         }
         Act::Close(n, reason) => {
             if reads.own(repo, n)?["state"] == json!("closed") {

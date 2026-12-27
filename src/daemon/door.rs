@@ -73,6 +73,7 @@ pub use prompt_answer::*;
 pub(super) use pull_request::*;
 pub use questions::*;
 use reports::*;
+pub(super) use request_verb::{any_request, requests_known};
 pub use review_rounds::Rounds;
 use review_rounds::*;
 pub(crate) use review_rounds::{lost_ended_round, newest_round_lost};
