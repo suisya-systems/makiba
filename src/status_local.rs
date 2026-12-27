@@ -1348,38 +1348,57 @@ type Clones = BTreeMap<String, String>;
 /// repository; none while no request is held.
 fn unnamed_projects(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     let mut q = conn.prepare(
-        "SELECT DISTINCT j.slug, j.origin_url
+        "SELECT DISTINCT j.slug, j.origin_url, r.issue_refs
          FROM pending p JOIN runs r ON r.id = p.run_id JOIN projects j ON j.id = r.project_id
-         WHERE p.status IN ('open', 'escalated') AND r.issue_refs IS NOT NULL
-         ORDER BY j.slug",
+         WHERE p.status IN ('open', 'escalated') AND r.issue_refs IS NOT NULL",
     )?;
-    let mut out = Vec::new();
-    for row in q.query_map([], |r| <(String, Option<String>)>::try_from(r))? {
-        let (slug, origin) = row?;
-        if origin.as_deref().and_then(owner_name).is_none() {
-            out.push(slug);
+    let mut out = std::collections::BTreeSet::new();
+    for row in q.query_map([], |r| <(String, Option<String>, String)>::try_from(r))? {
+        let (slug, origin, refs) = row?;
+        if origin.as_deref().and_then(owner_name).is_none()
+            && own_issue(&slug, &json!(refs)).is_some()
+        {
+            out.insert(slug);
         }
     }
     if out.is_empty() || !crate::daemon::request_mark::Origins::load(conn)?.asks() {
         return Ok(Vec::new());
     }
-    Ok(out)
+    Ok(out.into_iter().collect())
 }
 
 /// The repositories the clones of `projects` in the folder `repos` name, as a dispatch finds them.
 /// Only for the person's own read, and never while it holds a transaction: `makibad` reads the
 /// status under the door's lock and in a write transaction, where no program is started.
+///
+/// The clones are asked on a thread of their own, and what has not come when `CLONES_TIME` is over
+/// is not waited for, however long git takes to start or to end. None is asked while the caller's
+/// environment names a repository, which git would read in place of the clone.
 fn ask_clones(projects: Vec<String>, repos: &Path) -> Clones {
-    let since = Instant::now();
+    let named = |v: &str| std::env::var_os(v).is_some();
+    if projects.is_empty() || named("GIT_DIR") || named("GIT_COMMON_DIR") {
+        return Clones::new();
+    }
+    let until = Instant::now() + CLONES_TIME;
+    let left = move || until.saturating_duration_since(Instant::now());
+    let repos = repos.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for slug in projects {
+            let time = left().saturating_sub(CLONES_END);
+            if time.is_zero() {
+                break;
+            }
+            if let Some(repo) = crate::daemon::triage::repo_of_within(&slug, None, &repos, time)
+                && tx.send((slug, repo)).is_err()
+            {
+                break;
+            }
+        }
+    });
     let mut out = Clones::new();
-    for slug in projects {
-        let left = CLONES_TIME.saturating_sub(CLONES_END + since.elapsed());
-        if left.is_zero() {
-            break;
-        }
-        if let Some(repo) = crate::daemon::triage::repo_of_within(&slug, None, repos, left) {
-            out.insert(slug, repo);
-        }
+    while let Ok((slug, repo)) = rx.recv_timeout(left()) {
+        out.insert(slug, repo);
     }
     out
 }
