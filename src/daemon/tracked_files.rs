@@ -854,19 +854,23 @@ pub fn push_judged(
         format!("the base ({base})")
     };
     // Issue 2874: the way back makes plain commits of these. That loses the merge that let its
-    // combined files through (`with_merges`), and the base as a parent.
-    let mut merged = false;
-    let mut base_merged = false;
-    for l in walk(&["--merges", "--parents"])?.lines() {
-        merged = true;
-        for parent in l.split_whitespace().skip(2) {
-            let ahead = git(
-                repo,
-                &["rev-list", "--max-count=1", parent, "--not", base, "--"],
-            )?;
-            base_merged |= ahead.is_empty();
+    // combined files through (`with_merges`), and the base as a parent. These are words only: where
+    // git fails here, both are said, and the refusal keeps its files.
+    let merges = || -> std::result::Result<(bool, bool), String> {
+        let mut found = (false, false);
+        for l in walk(&["--merges", "--parents"])?.lines() {
+            found.0 = true;
+            for parent in l.split_whitespace().skip(2) {
+                let ahead = git(
+                    repo,
+                    &["rev-list", "--max-count=1", parent, "--not", base, "--"],
+                )?;
+                found.1 |= ahead.is_empty();
+            }
         }
-    }
+        Ok(found)
+    };
+    let (merged, base_merged) = merges().unwrap_or((true, true));
     let combined = if merged {
         ", and so each file git combined in a merge among these commits"
     } else {
