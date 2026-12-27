@@ -127,7 +127,7 @@ pub(super) fn read_issue(
         }
     };
     let read = match &repo {
-        Some(repo) => read_issue_by(repo, n, ids, before, started),
+        Some(repo) => read_issue_by(repo, n, ids, account, before, started),
         None => Err(format!(
             "project {slug} has no GitHub repository, or its clone did not say in time"
         )),
@@ -139,6 +139,7 @@ fn read_issue_by(
     repo: &str,
     n: i64,
     trusted: super::issue_authors::Ids,
+    account: Option<i64>,
     before: Option<super::request_start::Before>,
     started: Instant,
 ) -> Result<ReadIssue, String> {
@@ -167,11 +168,14 @@ fn read_issue_by(
             super::gh::GhError::Cancelled => "cancelled".into(),
             super::gh::GhError::Failed(f) => f.message,
         })?;
-        serde_json::from_str(&text).map_err(|_| "gh issue view wrote no JSON".to_string())
+        serde_json::from_str(&text)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or_else(|| "gh issue view wrote no JSON object".to_string())
     };
     // As a range's read: a project whose list was set before any account was recorded still needs
-    // makibad's own. Asked once, and only for a text that is not trusted.
-    let recorded = before.as_ref().and_then(|b| b.account());
+    // makibad's own. Asked once, only for a text that is not trusted, and not when `account` is it.
+    let recorded = account.or_else(|| before.as_ref().and_then(|b| b.account()));
     let own_account = std::cell::OnceCell::new();
     let own = || {
         *own_account.get_or_init(|| {

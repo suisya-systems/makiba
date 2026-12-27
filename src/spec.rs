@@ -268,6 +268,7 @@ pub const PENDING_CONTEXT_FIELDS: &[&str] = &[
     "done",
     "done_at",
     "edits_tests",
+    "found_later",
     "gate_event",
     "hand",
     "head",

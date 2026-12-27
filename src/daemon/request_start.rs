@@ -4,8 +4,10 @@
 //! While a request is held, a `dispatch` that names an Issue also reads the Issues above it. A
 //! request above it, or an origin that could not be read now, holds the start: makibad writes one
 //! question about this Issue for the person, and refuses. What a dispatch found stays in its entry
-//! (`found`), where every later direct start in the repository takes it in; nothing is written
-//! into the records of `request_mark`, so no dispatch changes what a range may start.
+//! (`found`), where every later direct start in the repository takes it in. When an entry already
+//! there decides a start, that entry takes in what the start newly found (`found_later`), beside
+//! the question the person was shown. Nothing is written into the records of `request_mark`, so no
+//! dispatch changes what a range may start.
 //!
 //! The entry's life: written here alone, by a `dispatch`, at most one waiting for an Issue;
 //! answered by the person's own key; withdrawn by a later `dispatch` that asks something else or
@@ -60,6 +62,8 @@ struct Entry {
     answer: Option<String>,
     by: Option<String>,
     start: Value,
+    /// What later starts found that this entry decided.
+    later: Vec<Value>,
 }
 
 impl Entry {
@@ -88,6 +92,7 @@ impl Entry {
         let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
         list(&self.start["found"])
             .iter()
+            .chain(&self.later)
             .filter_map(|f| {
                 let named = Named {
                     requests: list(&f["requests"])
@@ -102,6 +107,31 @@ impl Entry {
                 Some((issue_in(f["issue"].as_str()?)?, named))
             })
             .collect()
+    }
+
+    /// This entry with `new`, what a start that it decides found, beside what it keeps.
+    fn learns(&self, new: Vec<Value>) -> Learned {
+        let later = (!new.is_empty()).then(|| [self.later.clone(), new].concat());
+        Learned { id: self.id, later }
+    }
+}
+
+/// What entry `id` keeps beside its question from now on; `None` when nothing is new.
+struct Learned {
+    id: i64,
+    later: Option<Vec<Value>>,
+}
+
+impl Learned {
+    fn write(&self, c: &Connection) -> rusqlite::Result<()> {
+        if let Some(later) = &self.later {
+            c.execute(
+                "UPDATE pending SET context_json = json_set(context_json, '$.found_later', json(?2))
+                 WHERE id = ?1",
+                params![self.id, json!(later).to_string()],
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -121,6 +151,11 @@ fn entries(c: &Connection) -> rusqlite::Result<Vec<Entry>> {
             answer: r.get(2)?,
             by: r.get(3)?,
             start: context.request_start().cloned().unwrap_or_default(),
+            later: context
+                .found_later()
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
         })
     })?;
     rows.collect()
@@ -276,11 +311,13 @@ impl Walk {
     }
 
     /// Whether what is recorded above the Issue changed since the read began: a record about an
-    /// Issue it asked for, or an entry another dispatch wrote in this repository.
+    /// Issue it asked for, or an entry another dispatch wrote or added to in this repository.
     fn is_old(&self, c: &Connection, now: &[Entry]) -> rusqlite::Result<bool> {
+        let repo = &self.own.0;
         if now
             .iter()
-            .any(|e| e.id > self.before.entry && e.is_in(&self.own.0))
+            .any(|e| e.id > self.before.entry && e.is_in(repo))
+            || found_in(now, repo) != self.found
         {
             return Ok(true);
         }
@@ -300,9 +337,24 @@ impl Walk {
         }))
     }
 
-    /// What this read found, as an entry keeps it.
+    /// What this read found, as a new entry keeps it.
     fn kept(&self) -> Vec<Value> {
-        self.settled()
+        Walk::written(&self.settled())
+    }
+
+    /// What of it no entry of this repository keeps yet, as one already there takes it in.
+    fn new_found(&self) -> Vec<Value> {
+        let mut new = self.settled();
+        for (i, named) in &mut new {
+            if let Some(known) = self.found.get(i) {
+                *named = named.without(known);
+            }
+        }
+        Walk::written(&new)
+    }
+
+    fn written(texts: &Texts) -> Vec<Value> {
+        texts
             .iter()
             .filter(|(_, named)| !named.is_empty())
             .map(|(i, named)| {
@@ -323,8 +375,8 @@ pub(crate) enum Start {
     Held(Held),
 }
 
-/// A start that waits, or that the person said no to. Its entry is written, and what else waits
-/// withdrawn, by `settle`, after the start's own writes were rolled back.
+/// A start that waits, or that the person said no to. Its entry is written or added to, and what
+/// else waits withdrawn, by `settle`, after the start's own writes were rolled back.
 pub(crate) struct Held {
     repo: String,
     n: i64,
@@ -332,8 +384,8 @@ pub(crate) struct Held {
 }
 
 enum Why {
-    No(i64),
-    Waits(i64, String),
+    No(Learned),
+    Waits(Learned, String),
     Asks {
         question: String,
         context: Value,
@@ -378,16 +430,20 @@ pub(crate) fn decide(
     if let Some((e, "no")) = word
         && covering(e)
     {
-        return held(Why::No(e.id));
+        return held(Why::No(e.learns(walk.new_found())));
     }
-    if mark.is_empty() || word.is_some_and(|(e, answer)| answer == "yes" && covering(e)) {
+    let yes = word.filter(|(e, answer)| *answer == "yes" && covering(e));
+    if mark.is_empty() || yes.is_some() {
+        if let Some((e, _)) = yes {
+            e.learns(walk.new_found()).write(c)?;
+        }
         withdraw(c, repo, n, None)?;
         return Ok(Start::Goes);
     }
     let mut start = origins.evidence(&mark, n);
     let from = from(&start);
     if let Some(e) = of.iter().rev().find(|e| e.waits() && covering(e)) {
-        return held(Why::Waits(e.id, from));
+        return held(Why::Waits(e.learns(walk.new_found()), from));
     }
     start["repo"] = json!(repo);
     start["title"] = json!(title);
@@ -460,18 +516,27 @@ fn asked(
 }
 
 impl Held {
-    /// Write the entry when there is none, withdraw what else waits about the Issue, and answer
-    /// why the start is refused and what to do.
+    /// Write the entry when there is none, else what the one there learned; withdraw what else
+    /// waits about the Issue, and answer why the start is refused and what to do.
     pub(crate) fn settle(self, w: &crate::db::writer::StateWriter) -> crate::db::Result<Refusal> {
         let (c, n) = (w.conn(), self.n);
         let (keep, message, hint) = match self.why {
-            Why::No(id) => (
-                None,
-                format!("the person said no to a direct start of Issue #{n} (pending entry {id})"),
-                "it starts in a range that lists it by its number, approved by the person, or by \
-                 the person's own makiba dispatch",
-            ),
-            Why::Waits(id, from) => (Some(id), waits(n, &from, id), NEXT),
+            Why::No(e) => {
+                e.write(c)?;
+                let id = e.id;
+                (
+                    None,
+                    format!(
+                        "the person said no to a direct start of Issue #{n} (pending entry {id})"
+                    ),
+                    "it starts in a range that lists it by its number, approved by the person, or \
+                     by the person's own makiba dispatch",
+                )
+            }
+            Why::Waits(e, from) => {
+                e.write(c)?;
+                (Some(e.id), waits(n, &from, e.id), NEXT)
+            }
             Why::Asks {
                 question,
                 context,

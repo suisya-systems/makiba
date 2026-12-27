@@ -48,6 +48,7 @@ impl PendingContext {
         "command",
         "done_at",
         "edits_tests",
+        "found_later",
         "hand",
         "head",
         "helpers",
@@ -161,6 +162,13 @@ impl PendingContext {
         Some(&self.0["request_start"]).filter(|s| own && s.is_object())
     }
 
+    /// What later direct starts found that this entry decided (Issue 2908), in the form of
+    /// `request_start`'s `found`. It stands beside the question, which stays as the person was
+    /// shown it.
+    pub fn found_later(&self) -> Option<&Value> {
+        Some(&self.0["found_later"]).filter(|f| f.is_array())
+    }
+
     /// When makibad saw a shell step done (Issue 2176): the time of what showed it.
     pub fn done_at(&self) -> Option<&str> {
         self.str("done_at")
@@ -193,9 +201,9 @@ impl PendingContext {
 
     /// The fields that [`PendingContext::version`] leaves out: what makiba notes on an entry
     /// beside its question (who may answer it, its answers, when it was written, how it left the
-    /// list), none of which the person decides from; and `after_prs`, what a hand merge waited
-    /// for, of which the person is shown what is still open now. `gate_event` is not here: a
-    /// merge entry shows the reading of the event it names.
+    /// list, what later starts found), none of which the person decides from; and `after_prs`, what
+    /// a hand merge waited for, of which the person is shown what is still open now. `gate_event` is
+    /// not here: a merge entry shows the reading of the event it names.
     pub const NOT_IN_VERSION: &'static [&'static str] = &[
         "after_prs",
         "answer_message",
@@ -204,6 +212,7 @@ impl PendingContext {
         "decided_by",
         "done",
         "done_at",
+        "found_later",
         "kept",
         "lines_at",
         "owner",
