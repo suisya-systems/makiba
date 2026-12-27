@@ -31,6 +31,9 @@ pub(crate) const TRUSTED_KEY: &str = "makibaAuthorTrusted";
 /// The key `judge` moves the body of an Issue not trusted to: read only to tell which Issues a
 /// range names, never shown, stored or followed.
 const HELD_KEY: &str = "makibaHeldBody";
+/// The key a read adds to an Issue that an account neither trusted nor makibad's own opened
+/// (`Text::Stranger`): it is no filing of makibad's.
+pub(crate) const NO_FILING_KEY: &str = "makibaNoFiling";
 /// The key of the stub that stands for a comment left out.
 pub(crate) const LEFT_OUT_KEY: &str = "left_out";
 
@@ -450,7 +453,45 @@ fn edits_trusted(v: &Value, trusted: &Ids) -> bool {
     }
 }
 
+/// Whose the title and the body of an Issue are, as far as GitHub answered.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Text {
+    Trusted,
+    /// Opened by an account neither trusted nor makibad's own.
+    Stranger,
+    /// Opened by one of these, and not trusted: another account edited or renamed it, or its
+    /// history does not come whole.
+    Touched,
+    /// GitHub did not say who opened it, or gave no history.
+    Unknown,
+}
+
 impl Answer {
+    /// Whose the text of Issue `n` is; `own`: makibad's own account.
+    pub(crate) fn text(&self, n: i64, trusted: &Ids, own: Option<i64>) -> Text {
+        if self.issue(n, trusted) {
+            return Text::Trusted;
+        }
+        let Some(i) = self.issues.get(&n) else {
+            return Text::Unknown;
+        };
+        let author = &i["author"];
+        match (author["__typename"].as_str(), author["databaseId"].as_i64()) {
+            // makibad signs in as a user only (`account`).
+            (Some("Bot"), _) => return Text::Stranger,
+            (Some("User"), Some(id)) if trusted.contains(&id) || own == Some(id) => {}
+            // With no account recorded, it may be makibad's own.
+            (Some("User"), Some(_)) if own.is_some() => return Text::Stranger,
+            _ => return Text::Unknown,
+        }
+        let histories = [&i["userContentEdits"], &i["timelineItems"]];
+        if histories.iter().all(|h| h["nodes"].is_array()) && i.get("lastEditedAt").is_some() {
+            Text::Touched
+        } else {
+            Text::Unknown
+        }
+    }
+
     /// Whether the title and the body of Issue `n` are trusted.
     pub(crate) fn issue(&self, n: i64, trusted: &Ids) -> bool {
         self.issues.get(&n).is_some_and(|i| {
