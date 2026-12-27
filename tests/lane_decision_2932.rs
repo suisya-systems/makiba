@@ -17,8 +17,8 @@
 //!
 //! The belt's pass and the door run in this process, `gh` is a stand-in that answers from files,
 //! and `origin` is a local bare repository, so no test reaches the network. Only 2 runs makibad
-//! itself, whose push job is the subject; it opens a local port. Each test has a project of its
-//! own.
+//! itself, whose push job is the subject, with no door of its own, so it opens no port. Each test
+//! has a project of its own.
 
 mod common;
 
@@ -26,7 +26,7 @@ use common::makibad;
 use makiba::base::stub::Stub;
 use makiba::daemon::belt::{self, Belt, SETTING_LANE_BUDGET};
 use makiba::daemon::door::{Door, issue_key};
-use makiba::daemon::prepare::{Places, Prepare};
+use makiba::daemon::prepare::{DESIGN_WAIT, Places, Prepare};
 use makiba::daemon::run_repo;
 use makiba::db::writer::{NewEvent, StateWriter};
 use makiba::screen::{self, Words};
@@ -305,6 +305,25 @@ impl Org {
             .unwrap()
     }
 
+    /// What `makiba range approve <id>` prints before it asks.
+    fn approval_list(&self, id: i64) -> String {
+        let root = self.tmp.path();
+        let out = Command::new(env!("CARGO_BIN_EXE_makiba"))
+            .env("HOME", root.join("home"))
+            .env("MAKIBA_STATE_DIR", root)
+            .env("XDG_STATE_HOME", root.join("xdg-state"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_RUNTIME_DIR", root.join("run"))
+            .env_remove("MAKIBA_DOOR")
+            .env_remove("MAKIBA_PERSON_KEY")
+            .args(["range", "approve", &id.to_string()])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
     fn state(&self, id: i64) -> (String, Option<String>) {
         self.conn()
             .query_row(
@@ -381,16 +400,23 @@ impl Org {
         assert_eq!(n, 1, "{task}");
     }
 
-    /// The question of `task`'s design, as the secretary's tool gives it.
-    fn question(&self, task: &str) -> Value {
-        json!({"action": "add", "task": task, "question": format!("Approve the design of {task}?"),
-               "background": "b", "if_yes": "it is built", "if_no": "it is changed",
-               "recommend": "yes", "why": "w", "stop_kind": "design", "recommend_answer": "yes"})
-    }
-
     /// The design of `task` put to the person by the secretary. The entry's id.
     fn asked(&self, task: &str) -> i64 {
-        let r = self.ok(&self.secretary, "pending", self.question(task));
+        self.asked_of(task, "design")
+    }
+
+    /// `asked`, of `what` of the task: the door refuses the words of a question the person has
+    /// answered no (Issue 1775), so a changed design is asked about in other words.
+    fn asked_of(&self, task: &str, what: &str) -> i64 {
+        let r = self.ok(
+            &self.secretary,
+            "pending",
+            json!({"action": "add", "task": task,
+                   "question": format!("Approve the {what} of {task}?"),
+                   "background": "b", "if_yes": "it is built", "if_no": "it is changed",
+                   "recommend": "yes", "why": "w", "stop_kind": "design",
+                   "recommend_answer": "yes"}),
+        );
         let id = r["id"].as_i64().unwrap();
         let r = self.ok(
             &self.secretary,
@@ -608,9 +634,15 @@ impl Org {
         daemon
     }
 
-    /// `verb` (`push` or `update`) of `task`, as makibad finished it: its status, and the newest
-    /// notice to the secretary about the task.
-    fn send(&self, verb: &str, task: &str, head: Option<&str>) -> (String, String) {
+    /// `verb` (`push` or `update`) of `task`, as makibad finished it: its status, and the notices
+    /// to the secretary about the task since the call. `step` names the call in a failure.
+    fn send(&self, step: &str, verb: &str, task: &str, head: Option<&str>) -> (String, String) {
+        let before: i64 = self
+            .conn()
+            .query_row("SELECT coalesce(max(id), 0) FROM messages", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         let mut args = json!({"task": task});
         if let Some(h) = head {
             args["head"] = json!(h);
@@ -618,7 +650,9 @@ impl Org {
         if verb == "update" {
             args["base"] = json!("main");
         }
-        self.ok(&self.secretary, verb, args);
+        if let Err(e) = self.call(&self.secretary, verb, args) {
+            panic!("{step}: the door refused the {verb} of {task}: {e:?}");
+        }
         let until = Instant::now() + WAIT;
         let status = loop {
             let s: Option<String> = self
@@ -634,22 +668,26 @@ impl Org {
             if let Some(s) = s.filter(|s| s != "accepted") {
                 break s;
             }
-            assert!(Instant::now() < until, "watchdog: the {verb} of {task}");
+            assert!(
+                Instant::now() < until,
+                "{step}: watchdog: makibad did not finish the {verb} of {task}"
+            );
             std::thread::sleep(Duration::from_millis(25));
         };
-        let notice = self
-            .conn()
-            .query_row(
+        let c = self.conn();
+        let mut q = c
+            .prepare(
                 "SELECT m.body FROM messages m JOIN runs r ON r.id = m.run_id
                  WHERE m.kind = 'notice' AND m.recipient = 'secretary' AND r.task_id = ?1
-                 ORDER BY m.id DESC LIMIT 1",
-                [task],
-                |r| r.get(0),
+                   AND m.id > ?2 ORDER BY m.id",
             )
-            .optional()
+            .unwrap();
+        let notices: Vec<String> = q
+            .query_map(params![task, before], |r| r.get(0))
             .unwrap()
-            .unwrap_or_default();
-        (status, notice)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        (status, notices.join("\n"))
     }
 }
 
@@ -682,57 +720,102 @@ fn nothing_of_it_is_pushed_before_the_persons_yes() {
     let note = commit(&noted_in, "docs/note.md", "the design note");
     let _d = org.start();
 
-    let refused = |org: &Org, verb: &str, task: &str, head: &str, named: bool, branch: &str| {
-        let (status, notice) = org.send(verb, task, named.then_some(head));
-        assert_eq!(status, "failed", "{verb} of {task}: {notice}");
-        assert!(
-            notice.contains("the person themself answers yes")
-                && notice.contains("nothing was pushed"),
-            "{verb} of {task}: {notice}"
+    // The test commit goes by its id, the branch of documents with none, as the secretary pushes
+    // each.
+    let test_commit = |org: &Org, step: &str| {
+        still_here(
+            step,
+            org.send(step, "push", &tested, Some(&test)),
+            &test,
+            [&origin, &repo],
         );
-        for (dir, what) in [(&origin, "origin"), (&repo, "the project's clone")] {
-            assert!(
-                !git_out(dir, &["cat-file", "-e", head]).status.success(),
-                "{head} of {branch} reached {what} by {verb}"
-            );
+    };
+    let documents = |org: &Org, step: &str, verb: &str| {
+        still_here(
+            step,
+            org.send(step, verb, &noted, None),
+            &note,
+            [&origin, &repo],
+        );
+    };
+    let says = |org: &Org, step: &str, entry: i64, answer: &str| {
+        if let Err(e) = org.say(&org.person, entry, answer) {
+            panic!("{step}: the door refused the person's {answer}: {e:?}");
         }
     };
-    refused(&org, "push", &tested, &test, true, &tested_branch);
-    refused(&org, "push", &noted, &note, false, &noted_branch);
-    refused(&org, "update", &noted, &note, false, &noted_branch);
+    test_commit(&org, "step 1, the test commit before any answer");
+    documents(&org, "step 2, the documents before any answer", "push");
+    documents(&org, "step 3, their update before any answer", "update");
 
     // A no opens nothing, and neither does the close of the run.
-    org.say(&org.person, test_question, "no").unwrap();
-    refused(&org, "push", &tested, &test, true, &tested_branch);
+    says(&org, "step 4, the no to the design", test_question, "no");
+    test_commit(&org, "step 5, the test commit after the no");
     org.set_run(&noted, "completed");
-    refused(&org, "push", &noted, &note, false, &noted_branch);
-    refused(&org, "update", &noted, &note, false, &noted_branch);
+    documents(&org, "step 6, the documents of a closed run", "push");
+    documents(&org, "step 7, the update of a closed run", "update");
     org.set_run(&noted, "in_use");
 
     // The person's yes opens each.
-    let again = org.asked(&tested);
-    org.say(&org.person, again, "yes").unwrap();
-    org.say(&org.person, note_question, "yes").unwrap();
-    for (task, head, named, branch) in [
-        (&tested, &test, true, &tested_branch),
-        (&noted, &note, false, &noted_branch),
+    let changed = org.asked_of(&tested, "changed design");
+    says(&org, "step 8, the yes to the new one", changed, "yes");
+    says(&org, "step 9, the yes to the note", note_question, "yes");
+    for (step, task, head, sent, branch) in [
+        (
+            "step 10, the test commit after the yes",
+            &tested,
+            &test,
+            Some(test.as_str()),
+            &tested_branch,
+        ),
+        (
+            "step 11, the documents after the yes",
+            &noted,
+            &note,
+            None,
+            &noted_branch,
+        ),
     ] {
-        let (status, notice) = org.send("push", task, named.then_some(head));
-        assert_eq!(status, "done", "{task}: {notice}");
-        assert_eq!(
-            &git(&origin, &["rev-parse", &format!("refs/heads/{branch}")]),
-            head
+        let (status, notices) = org.send(step, "push", task, sent);
+        assert_eq!(status, "done", "{step}: {notices}");
+        let out = git_out(&origin, &["rev-parse", &format!("refs/heads/{branch}")]);
+        let there = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert_eq!(&there, head, "{step}: {branch} at origin");
+    }
+}
+
+/// The call `step` was refused for the missing yes, as `(status, notices)` say, and `head` is in
+/// neither `origin` nor the project's clone.
+fn still_here(step: &str, (status, notices): (String, String), head: &str, dirs: [&PathBuf; 2]) {
+    assert_eq!(status, "failed", "{step}: {notices}");
+    for words in ["the person themself answers yes", "nothing was pushed"] {
+        assert!(notices.contains(words), "{step}: no {words:?} in {notices}");
+    }
+    for (dir, what) in dirs.into_iter().zip(["origin", "the project's clone"]) {
+        assert!(
+            !git_out(dir, &["cat-file", "-e", head]).status.success(),
+            "{step}: {head} reached {what}"
         );
     }
 }
 
-/// 3. Whose yes counts. `items[].design_first` is true while the design waits for it.
+/// 3. Whose yes counts. While the design waits for it, `items[].design_first` is true and the
+///    marker stands that the worker's commit hook reads.
 #[test]
 fn only_the_persons_own_yes_opens_it() {
     let mut org = Org::new("whose", &[issue(1, 1, DECISION)]);
     let l = org.active_lane(5);
     let task = org.task(l, 1);
-    let waits = |org: &Org| org.item(l, 1)["design_first"] == json!(true);
+    let waits = |org: &Org| {
+        let state = org.tmp.path();
+        Prepare::new(Places::from_env(state), Default::default())
+            .design_markers(&org.w)
+            .unwrap();
+        let marker = state.join("git-hooks").join(DESIGN_WAIT).join(&task);
+        let shown = org.item(l, 1)["design_first"] == json!(true);
+        assert_eq!(marker.exists(), shown, "the commit hook's marker");
+        shown
+    };
+    assert!(waits(&org), "before any question");
     let denied = |r: Result<Value, DoorError>| {
         let e = r.expect_err("the operator was not refused");
         assert_eq!(e.kind, ErrorKind::Denied, "{e:?}");
@@ -924,6 +1007,25 @@ fn refusals_of_the_old_lanes_tasks_pause_the_next_one() {
     assert_eq!(org.state(next).0, "paused");
 }
 
+/// 6. The approval list of a lane that starts every Issue with its design names both rules.
+#[test]
+fn the_list_of_a_design_first_lane_names_the_stricter_rule_too() {
+    let mut org = Org::new("both", &[issue(1, 1, DECISION), issue(2, 1, "")]);
+    let l = org.ok(
+        &org.person,
+        "range",
+        json!({"action": "propose", "project": org.slug, "issues": [], "at_once": 1,
+               "budget_tasks": 5, "brief_head": "The brief head.", "lane": "triage",
+               "design_first": true}),
+    )["id"]
+        .as_i64()
+        .unwrap();
+    org.read(l);
+    let list = org.approval_list(l);
+    let words = "Design first: yes (each task's test commit waits for your yes to its design; of an Issue with the stop line decision nothing at all is pushed before your own yes)";
+    assert!(list.contains(words), "{words:?} in:\n{list}");
+}
+
 /// The Japanese as escapes: tools/check_language.py allows no Japanese under tests/.
 const JA_FIRST: &str = "\u{8a2d}\u{8a08}\u{304b}\u{3089}\u{59cb}\u{307e}\u{308a}\u{3001}\u{3042}\u{306a}\u{305f}\u{306e}\u{627f}\u{8a8d}\u{5f8c}\u{306b}\u{5b9f}\u{88c5}\u{3057}\u{307e}\u{3059}";
 const JA_OPEN: &str = "3 \u{4ef6}\u{306e}\u{8a2d}\u{8a08}\u{304c}\u{4f5c}\u{6210}\u{4e2d}\u{307e}\u{305f}\u{306f}\u{3042}\u{306a}\u{305f}\u{306e}\u{627f}\u{8a8d}\u{5f85}\u{3061}\u{306e}\u{305f}\u{3081}\u{3001}\u{5f85}\u{6a5f}\u{3057}\u{3066}\u{3044}\u{307e}\u{3059}";
@@ -952,21 +1054,7 @@ fn the_read_surface_the_screen_and_the_approval_list_say_so() {
         assert_eq!(c["design_first"], json!(first), "{c}");
     }
 
-    let root = org.tmp.path();
-    let out = Command::new(env!("CARGO_BIN_EXE_makiba"))
-        .env("HOME", root.join("home"))
-        .env("MAKIBA_STATE_DIR", root)
-        .env("XDG_STATE_HOME", root.join("xdg-state"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_RUNTIME_DIR", root.join("run"))
-        .env_remove("MAKIBA_DOOR")
-        .env_remove("MAKIBA_PERSON_KEY")
-        .args(["range", "approve", &l.to_string()])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    let list = String::from_utf8_lossy(&out.stdout).into_owned();
+    let list = org.approval_list(l);
     for words in [
         "admitted, starts with its design: built only after your yes",
         "Design first: for each Issue with the stop line decision: yes (nothing of it is pushed before your own yes to its design); for the others: no",

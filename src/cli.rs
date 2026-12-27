@@ -1613,7 +1613,11 @@ fn approve_preview(id: i64, yes: bool) -> Result<(i64, Result<String, &'static s
     println!(
         "Design first: {}",
         if range["design_first"] == json!(true) {
-            "yes (each task's test commit waits for your yes to its design)"
+            if lane {
+                "yes (each task's test commit waits for your yes to its design; of an Issue with the stop line decision nothing at all is pushed before your own yes)"
+            } else {
+                "yes (each task's test commit waits for your yes to its design)"
+            }
         } else if lane {
             "for each Issue with the stop line decision: yes (nothing of it is pushed before your own yes to its design); for the others: no"
         } else {
