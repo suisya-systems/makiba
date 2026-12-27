@@ -153,6 +153,34 @@ fn within_held<T: Send + 'static>(
     }
 }
 
+/// The worktree of `task` where the push serves the run, else why not: a code worktree and no open
+/// rebuild, whatever the run's status (`push` in door/run_verbs.rs). So a run that makibad failed,
+/// for a terminal it does not see, is answered; `keep`, which writes, refuses one.
+pub fn workplace(
+    c: &rusqlite::Connection,
+    task: &str,
+) -> rusqlite::Result<Result<PathBuf, String>> {
+    use rusqlite::OptionalExtension;
+    let worktree: Option<Option<String>> = c
+        .query_row(
+            "SELECT (SELECT worktree FROM run_launch WHERE run_id = r.id AND kind = 'code'
+                     ORDER BY id DESC LIMIT 1)
+             FROM runs r WHERE r.task_id = ?1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(worktree) = worktree.flatten() else {
+        return Ok(Err(format!("task {task} has no code worktree")));
+    };
+    if super::rebuild::open(c, task)? {
+        return Ok(Err(format!(
+            "a rebuild of task {task} is open: its workplace is being made again"
+        )));
+    }
+    Ok(Ok(PathBuf::from(worktree)))
+}
+
 /// What a change of `paths` is answered.
 pub enum Found {
     Answer(Value),
@@ -227,7 +255,7 @@ pub fn answer(at: &At, paths: &BTreeSet<String>) -> Result<Found, String> {
 /// The setting by which git takes `clone` for a partial clone (git-config(1)): then a read of an
 /// object it lacks fetches it from the promisor remote. Reading the settings reads no object.
 fn partial(clone: &Path) -> Result<Option<String>, String> {
-    let set = |more: &[&str]| -> Result<Option<String>, String> {
+    let set = |more: &[&str]| -> Result<Vec<(String, String)>, String> {
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(clone)
@@ -248,17 +276,17 @@ fn partial(clone: &Path) -> Result<Option<String>, String> {
         Ok(text
             .split('\0')
             .filter_map(|entry| entry.split_once('\n'))
-            .find(|(_, value)| *value != "false")
-            .map(|(key, _)| key.to_string()))
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect())
     };
     let promisor = set(&["--type=bool", "--get-regexp", r"^remote\..*\.promisor$"])?;
-    if promisor.is_some() {
-        return Ok(promisor);
-    }
-    set(&[
+    // The other two hold a remote's name and a filter, never a yes or no.
+    let named = set(&[
         "--get-regexp",
         r"^(extensions\.partialclone|remote\..*\.partialclonefilter)$",
-    ])
+    ])?;
+    let mut on = promisor.into_iter().filter(|(_, value)| value != "false");
+    Ok(on.next().or(named.into_iter().next()).map(|(key, _)| key))
 }
 
 /// `tree` holds something under the folder `path`.
@@ -693,6 +721,43 @@ mod tests {
         ));
     }
 
+    /// The runs the push serves are the ones answered: a `failed` one too, none without a code
+    /// worktree or while its branch is rebuilt.
+    #[test]
+    fn a_run_is_read_where_the_push_serves_it() {
+        use crate::db::writer::{RunUpsert, StateWriter};
+        let tmp = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&tmp.path().join("state.db")).unwrap();
+        let run = |status| {
+            w.upsert_run(&RunUpsert {
+                task_id: "t",
+                project_slug: "p",
+                status: Some(status),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let id = run("in_use");
+        assert!(workplace(w.conn(), "t").unwrap().is_err(), "no launch");
+        w.conn()
+            .execute(
+                "INSERT INTO run_launch (run_id, spawn_id, kind, agent, brief, worktree, stage)
+                 VALUES (?1, 's', 'code', 'fake', 'b', '/w', 'verified')",
+                [id],
+            )
+            .unwrap();
+        for status in ["in_use", "review", "failed"] {
+            run(status);
+            let found = workplace(w.conn(), "t").unwrap();
+            assert_eq!(found, Ok(PathBuf::from("/w")), "{status}");
+        }
+        assert!(workplace(w.conn(), "other").unwrap().is_err());
+        let asked = json!({"task": "t"});
+        crate::db::writer::write_event(&w, "rebuild_asked", "makibad", Some("t"), &asked).unwrap();
+        let why = workplace(w.conn(), "t").unwrap().unwrap_err();
+        assert!(why.contains("a rebuild"), "{why}");
+    }
+
     /// A folder the change deletes, which the worktree no longer shows, is no file either, whatever
     /// its name says.
     #[test]
@@ -743,6 +808,8 @@ mod tests {
             ("remote.origin.promisor", "true"),
             ("remote.origin.partialclonefilter", "blob:none"),
             ("extensions.partialclone", "origin"),
+            // A remote may have this name.
+            ("extensions.partialclone", "false"),
         ] {
             git(&at.clone, &["config", key, value]);
             assert_eq!(partial(&at.clone), Ok(Some(key.to_string())));

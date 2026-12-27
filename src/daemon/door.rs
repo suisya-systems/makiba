@@ -2243,13 +2243,9 @@ impl Door {
                 paths.len()
             )));
         }
-        // keep's reading of the run, in this verb's words.
-        let worktree = match super::keep::open_run(w.conn(), task).map_err(internal)? {
+        let worktree = match super::test_first::workplace(w.conn(), task).map_err(internal)? {
             Ok(p) => p,
-            Err(why) => {
-                let why = why.replace("keep writes nothing", "test_first reads nothing");
-                return fail(&w, ErrorKind::Conflict, why.replace("keep", verb), "");
-            }
+            Err(why) => return fail(&w, ErrorKind::Conflict, why, ""),
         };
         let gitdir = run_repo::dir(&self.state.join("settings"), task);
         if !run_repo::is_run(&gitdir, &worktree) {
