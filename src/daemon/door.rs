@@ -5365,7 +5365,11 @@ impl Door {
         // whatever its verdict, is no case to pass, and its stop carries none.
         // Issue 2848: nor is one that is only to be asked again: the next judgment has another
         // reason, which no pass of this one would match.
+        // Issue 2906: nor is one made before the gate read the pull request (no `event`): nothing
+        // it would warn of was looked for, so the person would pass what they were not told of.
+        let change_unread = event.is_none() && verdict != "unavailable";
         let passable = !allow
+            && !change_unread
             && !asked_again
             && range.is_some()
             && verdict != "unavailable"
@@ -5917,6 +5921,14 @@ impl Door {
         if let Some(t) = now.task.as_deref().filter(|_| range.is_some() && !unasked)
             && (!allow || !stop_edited.is_empty() || !stop_lists.is_empty())
         {
+            // Issue 2906: the person is told that the gate read nothing of the change; on one line,
+            // since the question takes the first line of the reason.
+            let told = if change_unread {
+                let why = reason.lines().collect::<Vec<_>>().join(" ");
+                format!("{why}; {}", crate::pending::GATE_UNREAD)
+            } else {
+                reason.clone()
+            };
             let stop = super::belt::GateStop {
                 task: t,
                 repo: &repo,
@@ -5925,7 +5937,7 @@ impl Door {
                 allow,
                 refused: !allow && verdict != "tests_edited",
                 unavailable: verdict == "unavailable",
-                reason: &reason,
+                reason: &told,
                 edited_tests: stop_edited,
                 edited_lines: &edited_lines,
                 helpers: stop_lists,

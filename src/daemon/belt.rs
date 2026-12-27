@@ -1668,7 +1668,11 @@ fn gate_stop_with(
     // one still escalated for the same pull request and head under another `gate:` key asks about
     // a reason the gate no longer gives, and is withdrawn. Issue 1447: a hand-merge request stands
     // in the place of every question of its head (its own entry is none: its `pr` is a number).
-    if hand.is_some() || (made.line == "gate" && made.key.starts_with("gate:")) {
+    // Issue 2906: a `tests` stop is written only when the gate refuses for nothing else.
+    if hand.is_some()
+        || made.line == "tests"
+        || (made.line == "gate" && made.key.starts_with("gate:"))
+    {
         let keep = if hand.is_some() { "" } else { &made.key };
         w.conn().execute(
             "UPDATE pending SET status = 'withdrawn',
