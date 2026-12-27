@@ -285,12 +285,14 @@ fn a_line_taken_out_with_its_newline_takes_no_other() {
 }
 
 /// A long text that almost repeats is looked for in time that grows with its length alone: the
-/// hook answers within its own budget, past which it refuses.
+/// hook answers within its own budget, past which it refuses, that the bytes are not the Edit's.
 #[test]
 fn a_long_repeating_text_is_answered_within_the_budget() {
     let r = Run::new(&format!("{}\n", "a".repeat(400_000)));
     let input = r.edit(&format!("{}b", "a".repeat(200_000)), "new");
     r.pre("Edit", &input, "toolu_edit");
     r.put("new\n");
-    r.post("Edit", &input, "toolu_edit");
+    let (code, err) = r.hook("PostToolUse", "Edit", &input, "toolu_edit");
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("write the whole file"), "{err}");
 }
