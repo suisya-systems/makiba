@@ -34,6 +34,13 @@
 //! judges the branch's real changes by the same rule (`push_refusal`), and refuses a change that
 //! touches a trust boundary, so the person is asked.
 //!
+//! Issue 2812 (line L-K13): a design is also what opens the hold of a task whose real changes touch
+//! the project's hold list (`HOLD_FILES`, `hold_list`), whoever started it: `keep` records the
+//! held paths of the worktree, `hold_wait` keeps the test commit from being made and pushed, and
+//! the push judges every commit that would go (`hold_refusal`). The person's, the operator's or
+//! makibad's yes opens it, makibad's only for the files it approved and only while the list can be
+//! read. A change of the lists alone is not held: the merge gate puts it to the person.
+//!
 //! A trust boundary is a path under `.github/`, `.claude/` or `.makiba/`, `.mcp.json`, an existing
 //! test, or an entry of the project's trust list at the base: `.github/trust-paths` and, Issue
 //! 2330, `.makiba/trust-paths`, the union of those there. A base without a readable trust list (no
@@ -45,6 +52,7 @@ use super::gate;
 use super::run_repo;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -626,6 +634,363 @@ fn everyday_test(repo: &Path, base: &str, path: &str, list: &[String]) -> bool {
         && regular_at(repo, base, path)
 }
 
+/// Issue 2812: whether the `delegate_sent` of `task` carries `trust_hold`: makibad holds it while
+/// its changes touch the hold list and no design of it is approved. A task dispatched before that
+/// mark is not judged.
+pub(crate) fn trust_hold(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events e JOIN runs r ON r.id = e.run_id
+                        WHERE r.task_id = ?1 AND e.kind = 'delegate_sent'
+                          AND json_extract(e.payload_json, '$.trust_hold') = 1)",
+        [task],
+        |r| r.get(0),
+    )
+}
+
+/// Issue 2812: what a held task does next, the end of every refusal that names the hold, and by
+/// which a caller tells the hold's reason from a `design_first` task's (whose approval is the
+/// person's alone).
+pub const HOLD_NEXT: &str = "write the design, have it reviewed and report it blocked; the \
+     secretary adds the design question with pending add, stop_kind design, and escalates it: \
+     makibad approves it where it may, or the person answers yes. The change stays in the \
+     worktree meanwhile. Where the branch must be rebuilt for it, first take the change out: keep, \
+     git apply -R .makiba-keep/change.patch, git reset -q -- <path> for each new file of the \
+     change, and git status shows nothing";
+
+/// Issue 2812: whether `path` is one of makiba's two lists that decide what is held and who
+/// approves it. Every change of one that the merge gate sees is put to the person.
+fn list_file(path: &str) -> bool {
+    TRUST_FILES.contains(&path) || HOLD_FILES.contains(&path)
+}
+
+/// Issue 2812: the hold list of the project at `base`: the entries of `HOLD_FILES` (their union);
+/// where no place holds one, the trust list (`trust_list_sourced`); where there is none either,
+/// nothing beside `BUILT_IN`. `Err` names the place that cannot be read.
+pub(crate) fn hold_list(repo: &Path, base: &str, door: &Door) -> Result<Vec<String>, &'static str> {
+    let sourced = match places(repo, base, &HOLD_FILES)? {
+        Some(lines) => lines,
+        None => match trust_list_sourced(repo, base, door) {
+            Err(NO_LIST) => Vec::new(),
+            other => other?,
+        },
+    };
+    Ok(sourced.into_iter().map(|(e, _)| e).collect())
+}
+
+/// Issue 2812: the paths of `judged` that are held under `list` (`hold_list`): those a built-in
+/// place or the list covers, every one when the list cannot be read; a test outside the built-in
+/// places never is. None when the change is of the lists alone: at least one is a list file, each
+/// of them is still changed in `net`, the net change the merge gate judges, and any other path is
+/// a test or a document that is neither in a built-in place nor on the list.
+pub(crate) fn held_paths(
+    judged: &BTreeSet<String>,
+    net: &BTreeSet<String>,
+    list: &Result<Vec<String>, &'static str>,
+) -> Vec<String> {
+    let built_in = |p: &str| BUILT_IN.iter().any(|b| overlaps(b, p));
+    let listed = |p: &str| {
+        list.as_ref()
+            .is_ok_and(|l| l.iter().any(|e| overlaps(e, p)))
+    };
+    let lists_alone = judged.iter().any(|p| list_file(p))
+        && judged.iter().all(|p| {
+            if list_file(p) {
+                return net.contains(p);
+            }
+            let beside = gate::is_test(p) || p.ends_with(".md") || p.starts_with("docs/");
+            beside && !built_in(p) && !listed(p)
+        });
+    if lists_alone {
+        return Vec::new();
+    }
+    judged
+        .iter()
+        .filter(|p| built_in(p) || (!gate::is_test(p) && (list.is_err() || listed(p))))
+        .cloned()
+        .collect()
+}
+
+/// Issue 2812: `paths` in one line, the first 20 of them.
+fn named(paths: &[String]) -> String {
+    let more = paths.len().saturating_sub(20);
+    let mut out = paths[..paths.len() - more].join(", ");
+    if more > 0 {
+        out.push_str(&format!(" and {more} more"));
+    }
+    out
+}
+
+/// Issue 2812: the paths in which `commit` differs from the merge git itself makes of its parents
+/// `one` and `two`, with each path that merge left in conflict: what the merge commit changes by
+/// itself, and not what either side brought in cleanly.
+fn merge_changes(
+    repo: &Path,
+    commit: &str,
+    one: &str,
+    two: &str,
+) -> Result<BTreeSet<String>, gate::Reject> {
+    let (made, mut changed) = gate::merge_tree(repo, one, two)?;
+    let held = gate::tree(repo, commit)?;
+    changed.extend(
+        made.keys()
+            .chain(held.keys())
+            .filter(|p| made.get(*p) != held.get(*p))
+            .cloned(),
+    );
+    Ok(changed)
+}
+
+/// Issue 2812: the paths the commits `base..sent` change, each commit's own whatever a later one
+/// puts back, with the net change's (`gate::own_paths`, what the merge gate judges); and those of
+/// the net change alone. A commit of one parent is compared with it, one of two by
+/// `merge_changes`, one of more with its first. `Err` when git fails.
+fn sent_paths(
+    repo: &Path,
+    base: &str,
+    sent: &str,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+    let failed = |what: &str| format!("the paths the branch changes cannot be read ({what})");
+    let net: BTreeSet<String> = gate::own_paths(repo, base, sent)
+        .map_err(|e| failed(&e.0))?
+        .into_iter()
+        .collect();
+    let mut judged = net.clone();
+    let range = format!("{base}..{sent}");
+    let commits = git(repo, &["rev-list", "--parents", &range, "--"])
+        .ok_or_else(|| failed("git rev-list"))?;
+    for line in String::from_utf8_lossy(&commits).lines() {
+        let ids: Vec<&str> = line.split(' ').collect();
+        let names = match ids[..] {
+            [commit, one, two] => {
+                judged.extend(merge_changes(repo, commit, one, two).map_err(|e| failed(&e.0))?);
+                continue;
+            }
+            [commit, first, ..] => git(
+                repo,
+                &[
+                    "diff-tree",
+                    "-r",
+                    "-z",
+                    "--name-only",
+                    "--no-renames",
+                    "--ignore-submodules=none",
+                    first,
+                    commit,
+                ],
+            ),
+            _ => git(repo, &["ls-tree", "-r", "-z", "--name-only", ids[0]]),
+        }
+        .ok_or_else(|| failed("git diff-tree"))?;
+        judged.extend(
+            names
+                .split(|b| *b == 0)
+                .filter(|p| !p.is_empty())
+                .map(|p| String::from_utf8_lossy(p).into_owned()),
+        );
+    }
+    Ok((judged, net))
+}
+
+/// Issue 2812: the push's check of a held task with no yes by the person or the operator: why the
+/// branch at `sent` may not go to origin, or `None`. Every path its commits change (`sent_paths`)
+/// is judged against the hold list at `base` (`held_paths`). `approved`: the files of the design
+/// makibad approved, if it approved one; they are let go, but not one the trust list at `base`
+/// covers now, and none while the hold list cannot be read.
+pub(crate) fn hold_refusal(
+    repo: &Path,
+    base: &str,
+    sent: &str,
+    approved: &[String],
+    door: &Door,
+) -> Option<String> {
+    let (judged, net) = match sent_paths(repo, base, sent) {
+        Ok(p) => p,
+        Err(e) => return Some(format!("{e}; nothing was pushed")),
+    };
+    let list = hold_list(repo, base, door);
+    let mut held = held_paths(&judged, &net, &list);
+    if list.is_ok()
+        && !approved.is_empty()
+        && let Some(trust) = trust_list_with(repo, base, door)
+    {
+        held.retain(|p| touches(p, &trust, &|_| false) || !approved.iter().any(|f| overlaps(f, p)));
+    }
+    if held.is_empty() {
+        return None;
+    }
+    let (why, only) = match list {
+        Ok(_) => (
+            "which the project's hold list covers and no approved design of this task lets go"
+                .to_string(),
+            "",
+        ),
+        Err(place) => (
+            format!("and the project's hold list cannot be read ({place})"),
+            "only the person's yes opens the hold until it can: ",
+        ),
+    };
+    Some(format!(
+        "commits of the branch change {}, {why} (a change that a later commit puts back counts \
+         too): {only}{HOLD_NEXT}. Line L-K13, Issue 2812; nothing was pushed",
+        named(&held)
+    ))
+}
+
+/// Issue 2812: the project of `task`: its slug and its default branch.
+pub(crate) fn project_branch(
+    c: &Connection,
+    task: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    c.query_row(
+        "SELECT p.slug, COALESCE(p.default_branch, 'main')
+         FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.task_id = ?1",
+        [task],
+        |r| r.try_into(),
+    )
+    .optional()
+}
+
+/// Issue 2812: the commit of the default branch `branch` in the project's own clone, which no
+/// worker writes. The ref of exactly that name: `rev-parse` would also take a tag called so.
+pub(crate) fn clone_base(clone: &Path, branch: &str) -> Option<String> {
+    let text = |out: Vec<u8>| String::from_utf8_lossy(&out).trim().to_string();
+    let name = format!("refs/remotes/origin/{branch}");
+    let id = text(git(clone, &["show-ref", "--verify", "--hash", &name])?);
+    let commit = format!("{id}^{{commit}}");
+    git(clone, &["rev-parse", "--verify", "-q", &commit]).map(text)
+}
+
+/// Issue 2812: whether the project's own clone has no ref of origin's `branch` at all: git's own
+/// answer to that question (`show-ref --exists`, exit code 2). A ref that is there and cannot be
+/// read, a git too old for the question and one that does not run are all `false`.
+fn no_clone_ref(clone: &Path, branch: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(clone)
+        .args(["-c", run_repo::HOOKS_OFF, "show-ref", "--exists"])
+        .arg(format!("refs/remotes/origin/{branch}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.code() == Some(2))
+}
+
+/// Issue 2812: the place that keeps the hold list of `task`'s project from being read now, at the
+/// default branch of its clone under `repos`; `None` when it can be read.
+pub(crate) fn hold_unreadable(
+    c: &Connection,
+    repos: &Path,
+    task: &str,
+) -> rusqlite::Result<Option<&'static str>> {
+    let nowhere = Some("the project's default branch");
+    let Some((slug, branch)) = project_branch(c, task)? else {
+        return Ok(nowhere);
+    };
+    let door = Door::load(c, &slug)?;
+    let clone = repos.join(slug);
+    Ok(match clone_base(&clone, &branch) {
+        None => nowhere,
+        Some(base) => hold_list(&clone, &base, &door).err(),
+    })
+}
+
+/// Who answered a design entry of `task` yes.
+fn yes_by(c: &Connection, task: &str) -> rusqlite::Result<Vec<String>> {
+    let mut st = c.prepare(
+        "SELECT p.answered_by FROM pending p JOIN runs r ON r.id = p.run_id
+         WHERE r.task_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
+           AND p.answer = 'yes' AND json_extract(p.context_json, '$.kind') = 'design'",
+    )?;
+    let by: Vec<Option<String>> = st
+        .query_map([task], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(by.into_iter().flatten().collect())
+}
+
+/// Issue 2812: whether a design entry of `task` was answered yes by the person or the operator.
+pub(crate) fn person_approved(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+    let by = yes_by(c, task)?;
+    Ok(by.iter().any(|b| crate::spec::approved_for_the_person(b)))
+}
+
+/// Issue 2812: why `task` waits for a design although it was not dispatched `design_first`, or
+/// `None`: it is a `trust_hold` task, a `keep` of it found a path of the hold list changed
+/// (`change_kept`, `held`), and no design entry of it was answered yes by the person, the operator
+/// or makibad. makibad's yes does not count while `unreadable` names a place of the hold list that
+/// cannot be read.
+pub(crate) fn hold_wait(
+    c: &Connection,
+    task: &str,
+    unreadable: &dyn Fn() -> rusqlite::Result<Option<&'static str>>,
+) -> rusqlite::Result<Option<String>> {
+    let held = kept_held(c, task)?;
+    if held.is_empty() || person_approved(c, task)? {
+        return Ok(None);
+    }
+    if !makibad_only(c, task)? {
+        return Ok(Some(hold_words(task, &held, None)));
+    }
+    Ok(unreadable()?.map(|place| hold_words(task, &held, Some(place))))
+}
+
+/// Issue 2812: the paths of the hold list the `keep`s of `task` found changed (`change_kept`,
+/// `held`); none for a task that is no `trust_hold` task.
+fn kept_held(c: &Connection, task: &str) -> rusqlite::Result<Vec<String>> {
+    if !trust_hold(c, task)? {
+        return Ok(Vec::new());
+    }
+    c.prepare(
+        "SELECT DISTINCT h.value FROM events e JOIN runs r ON r.id = e.run_id
+         JOIN json_each(e.payload_json, '$.held') h
+         WHERE r.task_id = ?1 AND e.kind = 'change_kept' ORDER BY h.value",
+    )?
+    .query_map([task], |r| r.get(0))?
+    .collect()
+}
+
+/// Issue 2812: `kept_held` of a task whose hold makibad's yes alone opens, which holds only while
+/// the hold list can be read; else none. The push asks that at the base it fetches
+/// (`unreadable_wait`).
+pub(crate) fn opened_by_makibad(c: &Connection, task: &str) -> rusqlite::Result<Vec<String>> {
+    if !makibad_only(c, task)? {
+        return Ok(Vec::new());
+    }
+    kept_held(c, task)
+}
+
+/// Issue 2812: why `task` waits although makibad approved its design: `opened`
+/// (`opened_by_makibad`) is not empty and the hold list at `base` cannot be read. `None` when it
+/// does not wait.
+pub(crate) fn unreadable_wait(
+    repo: &Path,
+    base: &str,
+    door: &Door,
+    task: &str,
+    opened: &[String],
+) -> Option<String> {
+    if opened.is_empty() {
+        return None;
+    }
+    let place = hold_list(repo, base, door).err()?;
+    Some(hold_words(task, opened, Some(place)))
+}
+
+/// Issue 2812: why `task`, whose kept change touches `held`, waits. `unreadable`: the place of the
+/// hold list that cannot be read, while makibad's yes does not count.
+fn hold_words(task: &str, held: &[String], unreadable: Option<&str>) -> String {
+    let only = unreadable.map_or(String::new(), |place| {
+        format!(
+            " by the person, whose yes alone counts while the hold list cannot be read ({place})"
+        )
+    });
+    format!(
+        "the change task {task} kept touches the project's hold list ({}) and no design of it is \
+         approved{only}: {HOLD_NEXT}",
+        named(held)
+    )
+}
+
 /// Whether `task` was dispatched `design_first` (Issue 337).
 fn design_first(c: &Connection, task: &str) -> rusqlite::Result<bool> {
     c.query_row(
@@ -736,6 +1101,23 @@ pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<
     let Some(list) = trust_list_with(&repo, base, &door) else {
         return Ok(None);
     };
+    // Issue 2812: while the hold list cannot be read, only the person's yes opens a hold. It is
+    // read at the default branch as the clone has it from origin; only where the clone has no such
+    // ref (a registered project's has: `project`), at the round's base, as the trust list is. The
+    // wait, `keep` and the push ask again, and none of them goes on without that ref.
+    if trust_hold(c, &task)? {
+        let Some((_, branch)) = project_branch(c, &task)? else {
+            return Ok(None);
+        };
+        let at = match clone_base(&repo, &branch) {
+            Some(id) => id,
+            None if no_clone_ref(&repo, &branch) => base.to_string(),
+            None => return Ok(None),
+        };
+        if hold_list(&repo, &at, &door).is_err() {
+            return Ok(None);
+        }
+    }
     // Issue 2429: a design that lists a place writing a pending entry without the entry-words
     // test and both screen word files (or the line saying it adds none) is not approved.
     if entry_words_missing(note, &repo, base).is_some() {
@@ -791,15 +1173,27 @@ pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<
 /// Issue 1758: the everyday tests of `task` that makibad's design approval covers
 /// (`approved_on.everyday_tests` of the design entry it answered yes); empty when none.
 pub fn everyday_tests(c: &Connection, task: &str) -> rusqlite::Result<Vec<String>> {
+    approved_on(c, task, "$.approved_on.everyday_tests")
+}
+
+/// Issue 2812: the files of the design of `task` that makibad approved (`approved_on.files`);
+/// empty when none.
+pub(crate) fn approved_files(c: &Connection, task: &str) -> rusqlite::Result<Vec<String>> {
+    approved_on(c, task, "$.approved_on.files")
+}
+
+/// The list of paths at `path` of the design entry of `task` that makibad answered yes; empty when
+/// there is none.
+fn approved_on(c: &Connection, task: &str, path: &str) -> rusqlite::Result<Vec<String>> {
     let on: Option<String> = c
         .query_row(
-            "SELECT json_extract(p.context_json, '$.approved_on.everyday_tests') FROM pending p
+            "SELECT json_extract(p.context_json, ?3) FROM pending p
              JOIN runs r ON r.id = p.run_id
              WHERE r.task_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
                AND p.answer = 'yes' AND p.answered_by = ?2
                AND json_extract(p.context_json, '$.kind') = 'design'
              ORDER BY p.id DESC LIMIT 1",
-            rusqlite::params![task, BY],
+            rusqlite::params![task, BY, path],
             |r| r.get(0),
         )
         .optional()?
@@ -993,16 +1387,7 @@ pub fn extra_round(
 /// Whether the one design approval of `task` is makibad's: an entry it answered yes, and none the
 /// person or the operator answered yes.
 pub fn makibad_only(c: &Connection, task: &str) -> rusqlite::Result<bool> {
-    let mut st = c.prepare(
-        "SELECT p.answered_by FROM pending p JOIN runs r ON r.id = p.run_id
-         WHERE r.task_id = ?1 AND p.kind = 'question' AND p.status = 'answered'
-           AND p.answer = 'yes' AND json_extract(p.context_json, '$.kind') = 'design'",
-    )?;
-    let by: Vec<Option<String>> = st
-        .query_map([task], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let by: Vec<&str> = by.iter().flatten().map(String::as_str).collect();
-    Ok(by.contains(&BY) && !by.iter().any(|b| crate::spec::approved_for_the_person(b)))
+    Ok(yes_by(c, task)?.iter().any(|b| b == BY) && !person_approved(c, task)?)
 }
 
 /// Issue 2269: the behaviour changes the person accepted at `task`'s design, as (entry id, the
@@ -1214,5 +1599,165 @@ mod tests {
         assert_eq!(single, dropped, "the case needs the dropping side picked");
         assert!(drops_lines_name(repo, &base, &head));
         assert!(!drops_lines_name(repo, &base, &base));
+    }
+
+    /// A repository on `main` with one commit of `files`, and a git run in it that must pass.
+    fn repo_of(files: &[(&str, &str)]) -> (tempfile::TempDir, impl Fn(&[&str]) -> String + use<>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().to_path_buf();
+        let run = move |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", run_repo::HOOKS_OFF, "-c", "commit.gpgsign=false"])
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        put(tmp.path(), files);
+        run(&["add", "--all"]);
+        run(&["commit", "-q", "-m", "first"]);
+        (tmp, run)
+    }
+
+    fn put(repo: &Path, files: &[(&str, &str)]) {
+        for (path, text) in files {
+            let path = repo.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    }
+
+    /// Issue 2812, diff review round 1: a merge commit whose tree is exactly the one git writes
+    /// for a merge in conflict still changes the paths left in conflict.
+    #[test]
+    fn a_merge_that_keeps_gits_conflict_changes_the_conflicted_path() {
+        let (tmp, run) = repo_of(&[("held.rs", "first\n"), ("plain.rs", "first\n")]);
+        let side = |branch: &str, held: &str| {
+            run(&["checkout", "-q", "-b", branch, "main"]);
+            put(tmp.path(), &[("held.rs", held), (branch, "new\n")]);
+            run(&["add", "--all"]);
+            run(&["commit", "-q", "-m", branch]);
+            run(&["rev-parse", "HEAD"])
+        };
+        let (one, two) = (side("one", "ours\n"), side("two", "theirs\n"));
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(tmp.path())
+            .args(["merge-tree", "--write-tree", "--name-only", &one, &two])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "the merge is in conflict");
+        let out = String::from_utf8(out.stdout).unwrap();
+        let tree = out.lines().next().unwrap();
+        let merge = run(&["commit-tree", tree, "-p", &one, "-p", &two, "-m", "merge"]);
+        let changed = merge_changes(tmp.path(), &merge, &one, &two)
+            .map_err(|e| e.0)
+            .unwrap();
+        assert_eq!(changed, BTreeSet::from(["held.rs".to_string()]));
+    }
+
+    /// Issue 2812, diff review round 1: of two lists changed, one put back by a later commit is
+    /// enough to hold both; until then a change of the lists alone goes.
+    #[test]
+    fn one_of_two_changed_lists_put_back_ends_the_exemption() {
+        let [hold, trust] = [HOLD_FILES[0], TRUST_FILES[0]];
+        let (tmp, run) = repo_of(&[(hold, "src/a.rs\n"), (trust, "src/a.rs\n")]);
+        let base = run(&["rev-parse", "HEAD"]);
+        let commit = |files: &[(&str, &str)]| {
+            put(tmp.path(), files);
+            run(&["add", "--all"]);
+            run(&["commit", "-q", "-m", "lists"]);
+            run(&["rev-parse", "HEAD"])
+        };
+        let refusal = |sent: &str| hold_refusal(tmp.path(), &base, sent, &[], &Door::default());
+        let both = commit(&[(hold, "src/b.rs\n"), (trust, "src/b.rs\n")]);
+        assert_eq!(refusal(&both), None);
+        for (back, other) in [(hold, trust), (trust, hold)] {
+            run(&["reset", "-q", "--hard", &both]);
+            let sent = commit(&[(back, "src/a.rs\n")]);
+            let why = refusal(&sent).expect(back);
+            assert!(why.contains(back) && why.contains(other), "{why}");
+        }
+    }
+
+    /// Issue 2812: makibad approves a held task's design by the hold list at origin's default
+    /// branch as the clone has it. Only a clone with no such ref is read at the round's base; a
+    /// ref that is there and cannot be read, or a list that cannot, leaves it to the person.
+    #[test]
+    fn only_a_clone_without_origins_ref_is_read_at_the_rounds_base() {
+        use crate::db::writer::{RunUpsert, StateWriter, write_event};
+        let files = [(TRUST_FILES[0], "src/a.rs\n"), ("src/b.rs", "// b\n")];
+        let (tmp, run) = repo_of(&files);
+        let repos = tmp.path().parent().unwrap();
+        let slug = tmp.path().file_name().unwrap().to_str().unwrap();
+        let base = run(&["rev-parse", "HEAD"]);
+        put(tmp.path(), &[(HOLD_FILES[0], "src/b.rs and more\n")]);
+        run(&["add", "--all"]);
+        run(&["commit", "-q", "-m", "a list that cannot be read"]);
+        let broken = run(&["rev-parse", "HEAD"]);
+
+        let state = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&state.path().join("state.db")).unwrap();
+        w.upsert_run(&RunUpsert {
+            task_id: "t",
+            project_slug: slug,
+            status: Some("in_use"),
+            ..Default::default()
+        })
+        .unwrap();
+        let sent = json!({"kind": "code", "trust_hold": true});
+        write_event(&w, "delegate_sent", "makibad", Some("t"), &sent).unwrap();
+        let round = json!({"ok": true, "result": {
+            "verdict": "passed", "kind": "design", "round": 1, "base": base, "head": base,
+            "findings": {"blocker": 0, "major": 0, "minor": 0},
+        }});
+        let c = w.conn();
+        c.execute(
+            "INSERT INTO commands (actor, verb, args_json, status, result_json)
+             VALUES (?1, 'review', ?2, 'done', ?3)",
+            rusqlite::params![
+                crate::spec::worker_agent_id("t"),
+                json!({"kind": "design", "note": "Files:\n- src/b.rs\n"}).to_string(),
+                round.to_string()
+            ],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO pending (run_id, kind, question, context_json)
+             VALUES ((SELECT id FROM runs WHERE task_id = 't'), 'question', 'q',
+                     '{\"kind\": \"design\"}')",
+            [],
+        )
+        .unwrap();
+        let id = c.last_insert_rowid();
+        let approves = || decide(c, repos, id).unwrap().is_some();
+
+        assert!(approves(), "no ref of origin's");
+        let origin = "refs/remotes/origin/main";
+        run(&["update-ref", origin, &base]);
+        assert!(approves(), "a ref whose list can be read");
+        run(&["update-ref", origin, &broken]);
+        assert!(!approves(), "a ref whose list cannot be read");
+        let file = tmp.path().join(".git").join(origin);
+        for (what, text) in [
+            ("a ref that is no id", "garbage\n".to_string()),
+            ("a ref to no object", format!("{}\n", "1".repeat(40))),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert!(!approves(), "{what}");
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert!(approves(), "the ref gone again");
+        // Diff review round 4: a tag of the ref's whole name is not the ref.
+        run(&["tag", origin, &broken]);
+        assert_eq!(clone_base(tmp.path(), "main"), None);
+        assert!(approves(), "a tag in the ref's place");
+        // Such an approval opens nothing: the wait still has no list it can read.
+        assert!(hold_unreadable(c, repos, "t").unwrap().is_some());
     }
 }
