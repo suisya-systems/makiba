@@ -15,18 +15,18 @@
 //!
 //! The base is the default branch in the project's own clone, which no worker writes, and is not
 //! fetched here. The door's lock is held during no read. The one read that connects ends after
-//! `ORIGIN` (`push::branch_at_origin_within`), a caller waits `WAIT` for all of them, and a task has
-//! at most one read under way (`within`).
+//! `ORIGIN` (`push::branch_at_origin_within`), a caller waits `WAIT` for all of them, and a task
+//! starts no second read while one is under way, for up to `HELD` (`within`).
 
 use super::design_approval;
 use super::gate::{self, Tree};
 use super::{push, run_repo, setup};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, PoisonError, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The most paths one call names.
 pub const MAX_PATHS: usize = 1000;
@@ -84,32 +84,57 @@ impl Ci {
     }
 }
 
-/// The task reads now under way, by their run's repository.
-static UNDER_WAY: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+/// The task reads now under way, by their run's repository: when each began.
+static UNDER_WAY: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+
+/// How long a read that does not end keeps its task's place. Only the call to origin has a bound of
+/// its own; any other may stall too, as git fetches an object that a partial clone lacks.
+const HELD: Duration = Duration::from_secs(5 * 60);
 
 /// `read` on a thread of its own, waited on for `wait`. The end of the wait does not stop the
-/// thread, so while it runs no other is started for `key`: calls against a stalled origin do not
-/// pile up.
+/// thread, so while it runs, for up to `HELD`, no other is started for `key`: calls against a
+/// stalled origin do not pile up, and none shuts its task out for good.
 pub fn within<T: Send + 'static>(
     key: &Path,
     wait: Duration,
     read: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    struct Slot(PathBuf);
+    within_held(key, wait, HELD, read)
+}
+
+fn within_held<T: Send + 'static>(
+    key: &Path,
+    wait: Duration,
+    held: Duration,
+    read: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    struct Slot(PathBuf, Instant);
     impl Drop for Slot {
         fn drop(&mut self) {
-            under_way().remove(&self.0);
+            let mut reads = under_way();
+            // A read given up after `HELD` leaves the place of the one that followed it.
+            if reads.get(&self.0) == Some(&self.1) {
+                reads.remove(&self.0);
+            }
         }
     }
-    fn under_way() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
+    fn under_way() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Instant>> {
         UNDER_WAY.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    if !under_way().insert(key.to_path_buf()) {
-        return Err(format!(
-            "an earlier call of this task still reads origin; {ASK_AGAIN}"
-        ));
-    }
-    let slot = Slot(key.to_path_buf());
+    let now = Instant::now();
+    let slot = {
+        let mut reads = under_way();
+        if reads
+            .get(key)
+            .is_some_and(|began| now.saturating_duration_since(*began) < held)
+        {
+            return Err(format!(
+                "an earlier call of this task still reads origin; {ASK_AGAIN}"
+            ));
+        }
+        reads.insert(key.to_path_buf(), now);
+        Slot(key.to_path_buf(), now)
+    };
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let found = read();
@@ -475,7 +500,6 @@ fn mix(reason: &str, edited: &[&str], paths: &[&str]) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
@@ -543,6 +567,43 @@ mod tests {
         assert_eq!(read(Duration::from_secs(60)), Ok(false));
     }
 
+    /// A read of any kind that never ends gives up its task's place after a while, and takes no
+    /// later read's place with it when it ends after all.
+    #[test]
+    fn a_read_that_never_ends_does_not_shut_its_task_out() {
+        let key = Path::new("/never");
+        let holds = || UNDER_WAY.lock().unwrap().get(key).copied();
+        let stall = |held| {
+            let (go, wait) = mpsc::channel::<()>();
+            let (done, ended) = mpsc::channel::<()>();
+            let r = within_held(key, Duration::ZERO, held, move || {
+                // Dropped as this read ends, just before it gives its place back.
+                let _done = done;
+                let _ = wait.recv();
+                Ok(())
+            });
+            (go, ended, r.unwrap_err())
+        };
+        let (first, first_ended, _) = stall(HELD);
+        let (_, _, why) = stall(HELD);
+        assert!(why.contains("an earlier call"), "{why}");
+        let (second, _, why) = stall(Duration::ZERO);
+        assert!(why.contains("did not answer"), "{why}");
+        let place = holds().unwrap();
+        drop(first);
+        let _ = first_ended.recv();
+        // Whatever the first thread still does, the second one's place stays its own.
+        for _ in 0..50 {
+            assert_eq!(holds(), Some(place));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(second);
+        while holds().is_some() {
+            std::thread::yield_now();
+        }
+        within(key, WAIT, || Ok(())).unwrap();
+    }
+
     /// A folder where the change deletes a file is that file; any other folder is none.
     #[test]
     fn a_file_replaced_by_a_folder_is_judged_as_the_file() {
@@ -607,7 +668,7 @@ mod tests {
         within(other, WAIT, || Ok(())).unwrap();
         drop(go);
         // The place is given back once the read ends.
-        while UNDER_WAY.lock().unwrap().contains(key) {
+        while UNDER_WAY.lock().unwrap().contains_key(key) {
             std::thread::yield_now();
         }
         within(key, WAIT, || Ok(())).unwrap();
