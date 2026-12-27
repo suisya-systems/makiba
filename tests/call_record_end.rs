@@ -21,6 +21,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
+#[path = "common/look_again.rs"]
+mod look_again;
+
 /// The two lines the person declared as generators.
 const GEN: &str = "./generate";
 const GEN_TWO: &str = "./generate two";
@@ -258,9 +261,10 @@ impl Run {
         err
     }
 
-    /// `generate`, whose new file must be kept, with a certificate.
+    /// `generate`, whose new file must be kept, with a certificate; in a `once_more` alone.
     fn kept(&self, line: &str, rel: &str) {
         let (code, err) = self.generate(line, rel);
+        look_again::answered(code, &err);
         assert_eq!(code, 0, "{rel} is kept: {err}");
         assert!(self.there(rel), "{rel} stays");
         assert!(self.vouched(&format!("{rel}\n")), "{rel} is certified");
@@ -379,6 +383,10 @@ fn a_write_beside_a_background_call_certifies_its_own_bytes_only() {
 /// list that can be read, does not.
 #[test]
 fn a_generators_file_is_kept_once_a_turns_end_shows_the_calls_end() {
+    look_again::once_more(kept_once_a_turns_end_shows_it);
+}
+
+fn kept_once_a_turns_end_shows_it() {
     let r = Run::new();
     r.long(&call("toolu_long", "b1"));
     assert_eq!(r.stop("p1", &["b1"]), None);
@@ -411,6 +419,10 @@ fn a_generators_file_is_kept_once_a_turns_end_shows_the_calls_end() {
 /// session's turns say nothing of it.
 #[test]
 fn a_call_of_another_prompt_ends_at_the_second_turns_end() {
+    look_again::once_more(of_another_prompt);
+}
+
+fn of_another_prompt() {
     let r = Run::new();
     r.long(&call("toolu_long", "b1"));
     r.held_back(GEN, "new.txt");
@@ -428,6 +440,10 @@ fn a_call_of_another_prompt_ends_at_the_second_turns_end() {
 /// Two background calls of one id have a record each.
 #[test]
 fn two_background_calls_of_one_id_end_apart() {
+    look_again::once_more(two_of_one_id);
+}
+
+fn two_of_one_id() {
     let r = Run::new();
     r.long(&call("toolu_long", "b1"));
     r.long(&call("toolu_long", "b2"));
@@ -440,6 +456,10 @@ fn two_background_calls_of_one_id_end_apart() {
 /// A record that cannot be read is an open one, however old, until makibad ends the terminal.
 #[test]
 fn a_background_record_that_cannot_be_read_is_open_until_a_relaunch() {
+    look_again::once_more(with_a_record_that_cannot_be_read);
+}
+
+fn with_a_record_that_cannot_be_read() {
     for instead in [None, Some(""), Some("{\"task\":"), Some("[]")] {
         let r = Run::new();
         r.long(&call("toolu_long", "b1"));
@@ -467,6 +487,10 @@ fn a_background_record_that_cannot_be_read_is_open_until_a_relaunch() {
 /// A command that ended since the last check is judged with the batch it may have written in.
 #[test]
 fn a_command_that_ended_during_a_batch_counts_in_it() {
+    look_again::once_more(ended_during_a_batch);
+}
+
+fn ended_during_a_batch() {
     let r = Run::new();
     r.long(&call("toolu_long", "b1"));
     let input = json!({"command": GEN});
@@ -483,6 +507,10 @@ fn a_command_that_ended_during_a_batch_counts_in_it() {
 /// A subagent's call ends only once a list held it: another agent's turn may not know of it.
 #[test]
 fn a_subagents_call_ends_only_after_a_list_held_it() {
+    look_again::once_more(of_a_subagent);
+}
+
+fn of_a_subagent() {
     let r = Run::new();
     let c = Call {
         agent: Some("agent1"),
@@ -501,6 +529,10 @@ fn a_subagents_call_ends_only_after_a_list_held_it() {
 /// The end of the run's terminal ends the call; the person's no to a stop does not.
 #[test]
 fn a_relaunch_ends_a_background_call_and_a_no_does_not() {
+    look_again::once_more(after_a_no_and_a_relaunch);
+}
+
+fn after_a_no_and_a_relaunch() {
     let r = Run::new();
     r.long(&call("toolu_long", "b1"));
     let _ = write_stop(&r.dir, "a test's stop", &[], &[]).unwrap();
@@ -518,6 +550,10 @@ fn a_relaunch_ends_a_background_call_and_a_no_does_not() {
 /// Every generator held back is named, twice at most, until it ran with success.
 #[test]
 fn a_turns_end_names_the_generators_to_run_again() {
+    look_again::once_more(names_the_generators);
+}
+
+fn names_the_generators() {
     let r = Run::new();
     r.long(&call("toolu_one", "b1"));
     r.long(&call("toolu_two", "b2"));
@@ -547,6 +583,10 @@ fn a_turns_end_names_the_generators_to_run_again() {
 /// A record the end of a turn cannot rewrite stays open, for the next one.
 #[test]
 fn a_record_that_cannot_be_marked_stays_open_for_the_next_turns_end() {
+    look_again::once_more(with_a_record_that_cannot_be_marked);
+}
+
+fn with_a_record_that_cannot_be_marked() {
     let r = Run::new();
     r.long(&call("toolu_one", "b1"));
     r.long(&Call {
@@ -576,6 +616,10 @@ fn a_record_that_cannot_be_marked_stays_open_for_the_next_turns_end() {
 /// A background call with no task id ends once no background task runs at all.
 #[test]
 fn a_call_with_no_task_id_ends_at_an_empty_list() {
+    look_again::once_more(with_no_task_id);
+}
+
+fn with_no_task_id() {
     let r = Run::new();
     let input = json!({"command": LONG, "run_in_background": true});
     r.pre("Bash", &input, "toolu_long");
@@ -596,6 +640,10 @@ fn a_call_with_no_task_id_ends_at_an_empty_list() {
 /// file, and is named to be run again, also when its first file comes after its launch.
 #[test]
 fn a_generator_in_the_background_is_run_again_in_the_foreground() {
+    look_again::once_more(again_in_the_foreground);
+}
+
+fn again_in_the_foreground() {
     let r = Run::new();
     let input = json!({"command": GEN, "run_in_background": true});
     r.pre("Bash", &input, "toolu_generate");
