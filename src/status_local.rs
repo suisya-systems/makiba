@@ -180,6 +180,19 @@ pub fn setups(path: &Path) -> Result<Vec<Value>, String> {
     crate::daemon::door::setups(&conn).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
+/// The requests the screen lists (Issue 2883, `daemon::door::requests_listed`), masked. `status`
+/// does not print them.
+pub fn requests(path: &Path) -> Result<Vec<Value>, String> {
+    let conn = open(path)?;
+    let sql = |e: rusqlite::Error| format!("cannot read {}: {e}", path.display());
+    let now = read_time(&conn).map_err(sql)?;
+    let mut v = crate::daemon::door::requests_listed(&conn, &now)
+        .map_err(sql)?
+        .into();
+    Mask::new(&conn).value(&mut v);
+    Ok(v.as_array().cloned().unwrap_or_default())
+}
+
 /// Why a read of a pending merge entry gave no answer (Issue 1020): `state.db` could not be opened
 /// or read (`Unreadable`, which `makiba merge approve` answers `unavailable`), or it was read and the
 /// entry is not one to approve (`Refused`, answered `conflict`).
@@ -353,6 +366,10 @@ pub fn read_first(path: &Path, with_usage: bool) -> Result<Value, String> {
     let (conn, mut v) = read_open(path, Reader::Person, Landings::Counted)?;
     v["read_at"] = json!(read_time(&conn).map_err(sql)?);
     v["setups"] = crate::daemon::door::setups(&conn).map_err(sql)?.into();
+    let now = v["read_at"].as_str().unwrap_or_default();
+    v["requests"] = crate::daemon::door::requests_listed(&conn, now)
+        .map_err(sql)?
+        .into();
     if with_usage {
         fn list(v: &Value) -> &[Value] {
             v.as_array().map_or(&[], Vec::as_slice)

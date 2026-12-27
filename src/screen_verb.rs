@@ -165,6 +165,7 @@ pub fn answer(path: &Path, a: Ask) -> Result<Value, String> {
         } => {
             let mut status = crate::status_local::read(path)?;
             status["setups"] = crate::status_local::setups(path)?.into();
+            status["requests"] = crate::status_local::requests(path)?.into();
             let w = match lang {
                 Some(l) => Words::new(&l),
                 None => Words::new(status["conversation_language"].as_str().unwrap_or("en")),

@@ -1046,7 +1046,8 @@ pub const ENTRIES: &[Entry] = &[
     },
     Entry {
         id: L_K13,
-        statement: "No commit is made, and no declared test is pushed, before the design of a design-first task is approved.",
+        // Issue 2812: the commit hook is an early stop for the second sentence, not its holder.
+        statement: "No commit is made, and no declared test is pushed, before the design of a design-first task is approved. No declared test is pushed before that of a task whose kept change touches the hold list. No commit that touches the hold list is pushed before that of its task, unless it changes makiba's lists alone, which the merge gate puts to the person.",
         holders: &[
             Holder::Test {
                 file: "tests/design_first_push.rs",
@@ -1080,6 +1081,22 @@ pub const ENTRIES: &[Entry] = &[
                 func: Some(
                     "a_commit_while_the_design_waits_is_refused_and_the_test_commit_comes_first",
                 ),
+            },
+            Holder::Test {
+                file: "tests/trust_design_hold_2812.rs",
+                func: Some("a_kept_change_of_the_hold_list_waits_for_the_persons_yes"),
+            },
+            Holder::Test {
+                file: "tests/trust_design_hold_2812.rs",
+                func: Some("a_change_never_kept_is_refused_at_the_push_and_the_update"),
+            },
+            Holder::Test {
+                file: "tests/trust_design_hold_2812.rs",
+                func: Some("a_held_file_changed_and_put_back_is_refused"),
+            },
+            Holder::Test {
+                file: "tests/trust_design_hold_2812.rs",
+                func: Some("a_list_changed_and_put_back_is_refused"),
             },
         ],
     },

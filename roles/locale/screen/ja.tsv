@@ -31,6 +31,8 @@ range.change	変更を頼む
 range.would_start	この順に着手する予定
 range.would_start_count	着手予定の Issue {n} 件
 range.not_now	今回は外す
+range.from_request	この作業は、{source} から届いた依頼がもとになっています。
+range.origin_unread	この作業のもとになった依頼があるかどうかは、確かめられていません。
 range.may_let_in	取り込める範囲
 range.fixes	修正 {n} 回ごとに確認を求める
 range.follow_ups	途中で見つかった Issue

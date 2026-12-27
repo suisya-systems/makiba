@@ -2,10 +2,12 @@
 
 use crate::daemon::gh::{GhError, run_gh};
 use crate::daemon::issue_authors;
+use crate::daemon::request_mark::{self, Origins};
 use crate::db::Result;
 use crate::db::writer::StateWriter;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -264,7 +266,8 @@ pub(super) struct Spec {
 
 /// What a read brings back from GitHub. `views`: an Issue read by itself (a listed one not open,
 /// a dependency not open), `None` when it could not be read. Each Issue of `open` and `views` is
-/// judged (`issue_authors::judge`).
+/// judged (`issue_authors::judge`), but for one of which the read has nothing but a doubt who wrote
+/// it (`request_mark::DOUBT_KEY`): it has its number alone.
 pub(super) struct Fetched {
     pub(super) repo: String,
     pub(super) open: Vec<Value>,
@@ -606,7 +609,8 @@ pub(super) type DueRead = (Spec, i64, Option<i64>, bool);
 /// The ranges whose read is due, each with the newest trigger event id, the range's activation
 /// and whether it is fresh. Due: no read since its proposal, approval, resume or the close of one
 /// of its tasks, or since the older reads were held back (`issue_authors::HOLDS`); a newest read
-/// that failed, after `RETRY_MS`; an active range's newest read older than the interval. Fresh: no
+/// that failed, after `RETRY_MS`; an active range's newest read older than the interval; a draft's
+/// read that does not show where an Issue of it came from (`request_mark::outdated`). Fresh: no
 /// complete read since its proposal, approval or resume. First the fresh ones, oldest first, then
 /// the others, oldest first: an active range due again at every turn does not keep a fresh one
 /// unread (Issue 1139), and each is read in a job of its own (Issue 1157).
@@ -633,6 +637,11 @@ pub(super) fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
         .collect::<std::result::Result<_, _>>()?
     };
     let (mut fresh_ones, mut others) = (Vec::new(), Vec::new());
+    let origins = if ranges.iter().any(|r| r.1 == "proposed") {
+        Origins::load(w.conn())?
+    } else {
+        Origins::default()
+    };
     for (id, status, slug, origin, issues, takes, follow_ups) in ranges {
         let trigger: i64 = count(
             w,
@@ -681,6 +690,7 @@ pub(super) fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
                 trigger > through
                     || (!complete && age >= RETRY_MS as f64)
                     || (status == "active" && age >= interval_ms as f64)
+                    || (status == "proposed" && complete && outdated(w, &origins, id)?.is_some())
             }
         };
         if !is_due {
@@ -733,6 +743,17 @@ pub(super) fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
     Ok(fresh_ones)
 }
 
+/// An Issue of draft `id` whose origin the draft's newest complete read does not show.
+pub(super) fn outdated(w: &StateWriter, origins: &Origins, id: i64) -> Result<Option<i64>> {
+    let c = w.conn();
+    Ok(match (newest_complete_read(w, id)?, read_repo(c, id)?) {
+        (Some(read), Some(repo)) if origins.asks() => {
+            request_mark::outdated(c, origins, id, read, &repo)?
+        }
+        _ => None,
+    })
+}
+
 /// Whether the run of `task` has a `pr_merged` of its current pull request (`current_pr_sql`).
 pub(super) fn merge_recorded(w: &StateWriter, task: &str) -> Result<bool> {
     Ok(w.conn().query_row(
@@ -775,11 +796,14 @@ pub(super) fn repository(
 
 /// One read of `repo`, on the job's thread. `naming`: the searches' answers kept between reads.
 /// `trusted`: the accounts whose text is taken; every text is read first and its authors after.
+/// `known`: what is recorded of where Issues came from; empty while no request was ever held.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn read(
     gh: &str,
     s: &Spec,
     repo: String,
     trusted: &issue_authors::Ids,
+    known: &Origins,
     waiting: &[i64],
     naming: &Mutex<NamingCache>,
     cancel: &AtomicBool,
@@ -816,14 +840,37 @@ pub(super) fn read(
         ISSUE_LIMIT,
         "number,title,body,labels,milestone,comments,createdAt",
     )?;
+    // A project whose list was set before any account was recorded still needs makibad's own.
+    let own = match known.own {
+        None if known.asks() => issue_authors::account(gh, cancel, None).ok(),
+        own => own,
+    };
+    // The one place of a read that asks who wrote the texts. So it notes every Issue in doubt, for
+    // where its follow-ups came from (Issue 2884), whatever the asker does with the answer: no
+    // answer came, or it is neither trusted nor a stranger's.
+    let doubts = RefCell::new(BTreeSet::new());
     let authors_of = |numbers: &[i64]| -> std::result::Result<_, (String, bool)> {
-        issue_authors::read(gh, &repo, numbers, cancel, None).map_err(|e| (e, false))
+        use issue_authors::Text::{Stranger, Trusted};
+        let answer = issue_authors::read(gh, &repo, numbers, cancel, None);
+        let clear = |n: &i64| {
+            let of = answer.as_ref().map(|a| a.text(*n, trusted, own));
+            matches!(of, Ok(Trusted | Stranger))
+        };
+        let in_doubt = numbers.iter().copied().filter(|n| !clear(n));
+        doubts.borrow_mut().extend(in_doubt);
+        answer.map_err(|e| (e, false))
+    };
+    let judge = |i: &mut Value, n: i64, answer: &issue_authors::Answer| {
+        issue_authors::judge(i, n, answer, trusted);
+        if answer.text(n, trusted, own) == issue_authors::Text::Stranger {
+            i[issue_authors::NO_FILING_KEY] = json!(true);
+        }
     };
     let numbers: Vec<i64> = open.iter().filter_map(|i| i["number"].as_i64()).collect();
     let answer = authors_of(&numbers)?;
     for i in &mut open {
         let n = i["number"].as_i64().unwrap_or(0);
-        issue_authors::judge(i, n, &answer, trusted);
+        judge(i, n, &answer);
     }
     let prs = list("pr", PR_LIMIT, "number,closingIssuesReferences")?;
     // Merged pull requests, most recently updated first, with the search `search` (Issue 782),
@@ -1071,7 +1118,7 @@ pub(super) fn read(
         .collect();
     for (n, v) in &mut views {
         if let Some(i) = v {
-            issue_authors::judge(i, *n, &answer, trusted);
+            judge(i, *n, &answer);
         }
     }
     // The Issues of the range's open design-only waits and the `Follow-up of` chains above what
@@ -1086,7 +1133,7 @@ pub(super) fn read(
             let mut v = view(n);
             if let Some(i) = &mut v {
                 match authors_of(&[n]) {
-                    Ok(answer) => issue_authors::judge(i, n, &answer, trusted),
+                    Ok(answer) => judge(i, n, &answer),
                     Err(e) => failed = Some(e),
                 }
             }
@@ -1099,6 +1146,56 @@ pub(super) fn read(
     }
     if let Some(e) = failed {
         return Err(e);
+    }
+    // While a request is held, every Issue of this repository named as an origin that no read has
+    // given yet, until none is left. One that cannot be read stays so, and holds its follow-ups.
+    if known.asks() {
+        let named = |i: &Value| {
+            let body = issue_authors::body(i).unwrap_or_default();
+            known.unread_of(&repo, &request_mark::named(&body, &repo).follows)
+        };
+        let mut next = known.unread_in(&repo);
+        next.extend(open.iter().chain(views.values().flatten()).flat_map(named));
+        loop {
+            next.retain(|n| !open_numbers.contains(n) && !views.contains_key(n));
+            if next.is_empty() {
+                break;
+            }
+            let mut found = BTreeMap::new();
+            for n in std::mem::take(&mut next) {
+                found.insert(n, view(n));
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(("cancelled".into(), false));
+                }
+            }
+            let there = found.iter().filter(|(_, v)| v.is_some());
+            let numbers: Vec<i64> = there.map(|(n, _)| *n).collect();
+            let answer = authors_of(&numbers).ok();
+            if cancel.load(Ordering::SeqCst) {
+                return Err(("cancelled".into(), false));
+            }
+            for (n, mut v) in found {
+                match (&answer, v.as_mut()) {
+                    (Some(answer), Some(i)) => {
+                        judge(i, n, answer);
+                        next.extend(named(i));
+                    }
+                    _ => v = None,
+                }
+                views.insert(n, v);
+            }
+        }
+    }
+    // Every doubt goes with the read, also of an Issue whose text it does not have.
+    for n in doubts.take() {
+        let i = match open.iter_mut().find(|i| i["number"].as_i64() == Some(n)) {
+            Some(i) => i,
+            None => {
+                let view = views.entry(n).or_default();
+                view.get_or_insert_with(|| json!({"number": n}))
+            }
+        };
+        i[request_mark::DOUBT_KEY] = json!(true);
     }
     Ok(Fetched {
         repo,

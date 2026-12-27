@@ -32,6 +32,8 @@ range.change_input	About approved work #{n}:
 range.would_start	It would start, in this order
 range.would_start_count	Issues it would start: {n}
 range.not_now	not now
+range.from_request	This work came from a request sent through {source}.
+range.origin_unread	Where this work came from is not known.
 range.may_let_in	It may let in
 range.fixes	asks you after every {n} fixes of a task
 range.follow_ups	New Issues found on the way

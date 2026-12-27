@@ -73,6 +73,8 @@ pub use prompt_answer::*;
 pub(super) use pull_request::*;
 pub use questions::*;
 use reports::*;
+pub(crate) use request_verb::requests_listed;
+pub(super) use request_verb::{any_request, requests_known};
 pub use review_rounds::Rounds;
 use review_rounds::*;
 pub(crate) use review_rounds::{lost_ended_round, newest_round_lost};
@@ -2234,8 +2236,17 @@ impl Door {
                 )),
             );
         }
+        // Issue 2812: a task held for its project's hold list also has its whole worktree judged.
+        let repos = super::prepare::repos_from_env();
+        let hold = super::keep::hold_at(w.conn(), &repos, task).map_err(internal)?;
         drop(w);
-        let read = super::keep::read(&gitdir, &workplace, &paths);
+        let read = super::keep::read(&gitdir, &workplace, &paths).and_then(|kept| {
+            let held = hold
+                .as_ref()
+                .map(|at| super::keep::held(&gitdir, &workplace, at, &kept.changed))
+                .transpose()?;
+            Ok((kept, held))
+        });
         let w = self.writer();
         // The same request may have been recorded while the lock was released.
         if let Some(idem) = idem
@@ -2243,8 +2254,8 @@ impl Door {
         {
             return first;
         }
-        let kept = match read {
-            Ok(k) => k,
+        let (kept, held) = match read {
+            Ok((k, h)) => (k, h),
             Err(why) => return fail(&w, Err(refuse(ErrorKind::Conflict, why, ""))),
         };
         let label = "door keep";
@@ -2271,6 +2282,18 @@ impl Door {
             let _ = w.rollback();
             return fail(&w, Err(refuse(ErrorKind::Conflict, why, "")));
         }
+        // Issue 2812: a push judges what the ledger held when its job started, so no held change
+        // is recorded while one is under way.
+        if held.is_some() {
+            let under_way = super::keep::push_under_way(w.conn(), task);
+            if !matches!(under_way, Ok(false)) {
+                let _ = w.rollback();
+                under_way.map_err(internal)?;
+                let why = "a push or update of the task is under way: call keep again once it has \
+                           ended; keep wrote nothing";
+                return fail(&w, Err(refuse(ErrorKind::Conflict, why, "")));
+            }
+        }
         let placed = match super::keep::place(&workplace, &kept.bytes) {
             Ok(p) => p,
             Err(why) => {
@@ -2279,25 +2302,40 @@ impl Door {
             }
         };
         let path = format!("{}/{}", run_repo::KEEP, super::keep::PATCH);
-        let event = write_event(
-            &w,
-            "change_kept",
-            actor,
-            Some(task),
-            &json!({
-                "task_id": task,
-                "paths": paths,
-                "bytes": kept.bytes.len(),
-                "sha256": kept.sha256,
-                "files": kept.files,
-            }),
-        );
-        let r: Response = Ok(json!({
+        let mut payload = json!({
+            "task_id": task,
+            "paths": paths,
+            "bytes": kept.bytes.len(),
+            "sha256": kept.sha256,
+            "files": kept.files,
+        });
+        let mut answer = json!({
             "path": path,
             "bytes": kept.bytes.len(),
             "sha256": kept.sha256,
             "files": kept.files,
-        }));
+        });
+        let (held, unreadable) = held.unwrap_or_default();
+        if !held.is_empty() {
+            payload["held"] = json!(held);
+            answer["held"] = json!(held);
+        }
+        let event = write_event(&w, "change_kept", actor, Some(task), &payload);
+        // Issue 2812: what the worker does next, unless a design of the task is approved.
+        if !held.is_empty()
+            && let Some(why) = super::push::design_wait(w.conn(), task)
+                .unwrap_or_else(|_| Some(super::design_approval::HOLD_NEXT.into()))
+        {
+            let list = unreadable.map_or(String::new(), |place| {
+                format!(
+                    " The project's hold list cannot be read ({place}), so every change is held."
+                )
+            });
+            answer["next"] = json!(format!(
+                "No commit of the task is made and nothing is pushed yet: {why}.{list}"
+            ));
+        }
+        let r: Response = Ok(answer);
         // The patch stands only with its record: without it a retry would find a patch nobody
         // recorded.
         if event.is_err() || !record(&w, actor, "keep", args, idem, &r) || w.conn().is_autocommit()

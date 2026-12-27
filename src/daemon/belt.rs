@@ -2273,6 +2273,7 @@ impl Belt {
                 continue;
             }
             let waiting = design_waiting(w.conn(), spec.id)?;
+            let known = super::request_mark::Origins::load(w.conn())?;
             let (gh, repos_dir, id) = (self.gh.clone(), self.repos_dir.clone(), spec.id);
             let naming = Arc::clone(&self.naming);
             let job = Job::start(through, activation, move |cancel| {
@@ -2283,7 +2284,7 @@ impl Belt {
                 let mut account = None;
                 let f = read::repository(&spec, &repos_dir).and_then(|repo| match &spec.authors {
                     Some(trusted) => {
-                        read(&gh, &spec, repo, trusted, &waiting, &naming, cancel).map(Some)
+                        read(&gh, &spec, repo, trusted, &known, &waiting, &naming, cancel).map(Some)
                     }
                     None => {
                         let id = super::issue_authors::account(&gh, cancel, None)

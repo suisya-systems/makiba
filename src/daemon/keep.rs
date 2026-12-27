@@ -6,6 +6,10 @@
 //! released, reads the run's repository (`read`); then, in its transaction, places the patch
 //! (`place`) and records `change_kept`; the patch stands only with its record (`Placed`).
 //!
+//! Issue 2812 (line L-K13): the call is also where a change of the project's hold list is first
+//! seen, before the test commit: `held` reads the whole worktree, not only the paths named, and
+//! `change_kept` records what it found, on which `push::design_wait` waits for a design.
+//!
 //! The git runs are makibad's, unsandboxed, on a worker's folder, and read only: the run's own
 //! repository (`run_repo::git`: optional locks, hooks, fsmonitor and submodule recursion off), no
 //! system or global configuration, literal pathspecs, submodules ignored, each run bounded in time
@@ -20,14 +24,16 @@
 //! placed by `transfer::place_in` (a temporary name, then a rename that replaces nothing), and
 //! the aside entry is removed after the commit, or put back when the record does not stand.
 
+use super::design_approval::{self, Door};
 use super::run_repo;
 use super::transfer;
 use rustix::fs::{self, AtFlags, FileType, RenameFlags};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -95,11 +101,13 @@ pub fn open_run(
     Ok(Ok(std::path::PathBuf::from(worktree)))
 }
 
-/// What `read` found: the patch's bytes, its sha256 and the paths its headers name.
+/// What `read` found: the patch's bytes, its sha256 and the paths its headers name; and `changed`,
+/// the changed paths as git lists them, which no text inside a file can look like.
 pub struct Kept {
     pub bytes: Vec<u8>,
     pub sha256: String,
     pub files: Vec<String>,
+    pub changed: Vec<String>,
 }
 
 /// One bounded git run on the run's repository with `args`, then `paths` after `--`: its output,
@@ -239,7 +247,95 @@ pub fn read(gitdir: &Path, worktree: &Path, paths: &[String]) -> Result<Kept, St
         bytes,
         sha256,
         files,
+        changed,
     })
+}
+
+/// Issue 2812: where the hold list of a `trust_hold` task's project is read: the project's own
+/// clone, its default branch and the lists set at the door. The run's own refs are the worker's to
+/// write, so the base is never read from them.
+pub struct HoldAt {
+    clone: PathBuf,
+    branch: String,
+    door: Door,
+}
+
+/// `HoldAt` of `task`, or `None` for a task that is not held (`design_approval::trust_hold`).
+pub fn hold_at(
+    c: &rusqlite::Connection,
+    repos: &Path,
+    task: &str,
+) -> rusqlite::Result<Option<HoldAt>> {
+    if !design_approval::trust_hold(c, task)? {
+        return Ok(None);
+    }
+    let Some((slug, branch)) = design_approval::project_branch(c, task)? else {
+        return Ok(None);
+    };
+    Ok(Some(HoldAt {
+        door: Door::load(c, &slug)?,
+        clone: repos.join(slug),
+        branch,
+    }))
+}
+
+/// Issue 2812: what the whole worktree changes against its merge base with the default branch,
+/// tracked or new and whatever paths the worker named, and the hold list covers
+/// (`design_approval::held_paths`); with the place of the list that cannot be read, if one cannot.
+/// `kept`, the changed paths `read` found for its patch (`Kept::changed`), are judged too: the
+/// patch is against the index, so it can hold a file that the worktree has back as the merge base
+/// has it.
+/// New files are read with git's ignore rules, which leave out the empty files the sandbox keeps
+/// at places of its own (`run_repo::SANDBOX_MASKS`); one committed all the same is seen at the
+/// push. The worktree has no checked-out submodule (`read`).
+pub fn held(
+    gitdir: &Path,
+    worktree: &Path,
+    at: &HoldAt,
+    kept: &[String],
+) -> Result<(Vec<String>, Option<&'static str>), String> {
+    let base = design_approval::clone_base(&at.clone, &at.branch).ok_or_else(|| {
+        format!(
+            "the default branch {} of the project's clone cannot be read, so whether the change \
+             touches the project's hold list is not known; keep wrote nothing",
+            at.branch
+        )
+    })?;
+    let list = design_approval::hold_list(&at.clone, &base, &at.door);
+    let run = |args: &[&str]| git(gitdir, worktree, args, &[], LIST_MAX);
+    let merge_base = run(&["merge-base", &base, "HEAD"])?;
+    let merge_base = String::from_utf8_lossy(&merge_base).trim().to_string();
+    let mut changed: BTreeSet<String> = names(&run(&[
+        "diff",
+        "-z",
+        "--name-only",
+        "--no-renames",
+        "--no-ext-diff",
+        "--ignore-submodules=dirty",
+        &merge_base,
+    ])?)
+    .into_iter()
+    .collect();
+    changed.extend(names(&run(&[
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard",
+    ])?));
+    let judged = changed.iter().chain(kept).cloned().collect();
+    let held = design_approval::held_paths(&judged, &changed, &list);
+    Ok((held, list.err()))
+}
+
+/// Issue 2812: whether a push or update of `task` is accepted and not ended. It judges what the
+/// ledger held when its job started, so no held change is recorded beside it.
+pub fn push_under_way(c: &rusqlite::Connection, task: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM commands WHERE verb IN ('push', 'update')
+                        AND status = 'accepted' AND json_extract(args_json, '$.task') = ?1)",
+        [task],
+        |r| r.get(0),
+    )
 }
 
 /// A patch placed in the kept folder, standing until `done` (its record was committed) or `undo`.
@@ -428,5 +524,50 @@ mod tests {
         git_in(&t, &["add", "-N", "-f", "src/b.gen"]);
         let kept = read(&t.join(".git"), &t, &["src".to_string()]).unwrap();
         assert_eq!(kept.files, vec!["src/a.rs", "src/b.gen"]);
+    }
+
+    /// Issue 2812, diff review round 1: a held file changed in the index and put back in the
+    /// worktree is no net change, but the patch holds it, so the task is held for it.
+    #[test]
+    fn a_held_file_the_patch_alone_holds_is_held() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let (clone, tree) = (root.join("clone"), root.join("tree"));
+        std::fs::create_dir_all(clone.join(".github")).unwrap();
+        git_in(&clone, &["init", "-q", "-b", "main"]);
+        std::fs::write(clone.join(".github/design-hold"), "held.rs\n").unwrap();
+        std::fs::write(clone.join("held.rs"), "first\n").unwrap();
+        std::fs::write(clone.join("plain.rs"), "first\n").unwrap();
+        // Diff review round 2: taken out, this line is `--- a/held.rs` in the patch, as a header.
+        std::fs::write(clone.join("note.md"), "a note\n-- a/held.rs\n").unwrap();
+        git_in(&clone, &["add", "-A"]);
+        git_in(&clone, &["commit", "-q", "-m", "first"]);
+        git_in(&clone, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let (from, to) = (clone.to_str().unwrap(), tree.to_str().unwrap());
+        git_in(&root, &["clone", "-q", from, to]);
+        let at = HoldAt {
+            clone,
+            branch: "main".into(),
+            door: Door::default(),
+        };
+        let held = |paths: &[&str]| {
+            let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+            let kept = read(&tree.join(".git"), &tree, &paths).unwrap();
+            held(&tree.join(".git"), &tree, &at, &kept.changed).unwrap()
+        };
+        std::fs::write(tree.join("plain.rs"), "second\n").unwrap();
+        std::fs::write(tree.join("note.md"), "a note\n").unwrap();
+        assert_eq!(held(&["plain.rs", "note.md"]), (vec![], None));
+        std::fs::write(tree.join("held.rs"), "second\n").unwrap();
+        git_in(&tree, &["add", "held.rs"]);
+        std::fs::write(tree.join("held.rs"), "first\n").unwrap();
+        assert_eq!(held(&["held.rs"]), (vec!["held.rs".to_string()], None));
+        // Diff review round 4: with no ref of origin's in the clone nothing is judged, so nothing
+        // is kept, also where a tag has the ref's whole name.
+        let origin = "refs/remotes/origin/main";
+        git_in(&at.clone, &["tag", origin, "HEAD"]);
+        git_in(&at.clone, &["update-ref", "-d", origin]);
+        let why = super::held(&tree.join(".git"), &tree, &at, &[]).unwrap_err();
+        assert!(why.contains("keep wrote nothing"), "{why}");
     }
 }
