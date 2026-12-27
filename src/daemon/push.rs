@@ -51,6 +51,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 
@@ -807,8 +808,9 @@ fn refactor_outside(dir: &Path, base: &str, sent: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Whether a workflow at `base` runs on pull requests (`on_pull_request`).
-fn ci_on_pull_requests(dir: &Path, base: &str) -> std::result::Result<bool, String> {
+/// Whether a workflow at `base` runs on pull requests (`on_pull_request`). Issue 2876: `test_first`
+/// asks it too.
+pub(super) fn ci_on_pull_requests(dir: &Path, base: &str) -> std::result::Result<bool, String> {
     let files = git(
         dir,
         &["ls-tree", "-z", "--name-only", base, ".github/workflows/"],
@@ -880,6 +882,16 @@ fn at_origin(dir: &Path, branch: &str) -> std::result::Result<bool, String> {
 /// Issue 2312: whether the clone `repo`'s push would find `branch` at origin already.
 pub(super) fn branch_at_origin(repo: &Path, branch: &str) -> std::result::Result<bool, String> {
     at_origin(repo, branch)
+}
+
+/// `branch_at_origin` for a caller that waits (Issue 2876): the call that connects is ended, with
+/// all it started, once `bound` is over, and the answer is then an error.
+pub(super) fn branch_at_origin_within(
+    repo: &Path,
+    branch: &str,
+    bound: Duration,
+) -> std::result::Result<bool, String> {
+    Ok(destination::head_within(repo, branch, bound)?.is_some())
 }
 
 /// Issue 2312: the base `branch` fetched from origin into the clone `repo`, as the check before
@@ -1319,16 +1331,38 @@ fn git(dir: &Path, args: &[&str]) -> std::result::Result<String, String> {
     git_in(dir, args, String::new())
 }
 
-/// `git` with `input` on its standard input.
-fn git_in(dir: &Path, args: &[&str], input: String) -> std::result::Result<String, String> {
-    use std::io::Write;
-    let mut child = Command::new("git")
-        .arg("-C")
+/// The command `git` and `git_in` run.
+fn git_command(dir: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new("git");
+    c.arg("-C")
         .arg(dir)
         .args(["-c", run_repo::HOOKS_OFF])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1");
+    c
+}
+
+/// `git`, ended with all it started once `bound` is over.
+fn git_within(dir: &Path, args: &[&str], bound: Duration) -> std::result::Result<String, String> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let ran = super::review::bounded_bytes(git_command(dir, args), None, bound, &never, None)
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if ran.ok {
+        return Ok(String::from_utf8_lossy(&ran.out).trim().to_string());
+    }
+    let why = if ran.timed_out {
+        format!("no answer within {bound:?}")
+    } else {
+        ran.err.trim().to_string()
+    };
+    Err(format!("git {}: {why}", args.join(" ")))
+}
+
+/// `git` with `input` on its standard input.
+fn git_in(dir: &Path, args: &[&str], input: String) -> std::result::Result<String, String> {
+    use std::io::Write;
+    let mut child = git_command(dir, args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2666,13 +2700,32 @@ fn not_ready(
 /// pushed branch is asked there, and only a base is read from the fetch URL. Nothing outside this
 /// module names either (tests/push_destination_2028.rs).
 mod destination {
-    use super::git;
+    use super::{git, git_within};
     use std::path::Path;
+    use std::time::Duration;
 
     /// The head of `branch` where `push` sends it, if the branch is there.
     pub(super) fn head(dir: &Path, branch: &str) -> Result<Option<String>, String> {
+        head_by(dir, branch, git)
+    }
+
+    /// `head`, whose one call that connects is ended after `bound`.
+    pub(super) fn head_within(
+        dir: &Path,
+        branch: &str,
+        bound: Duration,
+    ) -> Result<Option<String>, String> {
+        head_by(dir, branch, |dir, args| git_within(dir, args, bound))
+    }
+
+    fn head_by(
+        dir: &Path,
+        branch: &str,
+        connect: impl Fn(&Path, &[&str]) -> Result<String, String>,
+    ) -> Result<Option<String>, String> {
         let full = format!("refs/heads/{branch}");
-        let refs = remote(dir, &["ls-remote", "--heads", &push_url(dir)?, &full])?;
+        let args = ["ls-remote", "--heads", &push_url(dir)?, &full];
+        let refs = connect(dir, &args).map_err(|e| unread(&message(&args, &e)))?;
         Ok(refs.lines().find_map(|l| {
             let mut words = l.split_whitespace();
             let sha = words.next()?;
@@ -2730,21 +2783,26 @@ mod destination {
     /// `git` for a command whose arguments hold origin's URL: git's message without the
     /// arguments, which could carry a credential.
     fn without_args(dir: &Path, args: &[&str]) -> Result<String, String> {
-        git(dir, args).map_err(|e| {
-            e.strip_prefix(&format!("git {}: ", args.join(" ")))
-                .unwrap_or("")
-                .to_string()
-        })
+        git(dir, args).map_err(|e| message(args, &e))
+    }
+
+    /// The error `e` of `git <args>` without the arguments.
+    fn message(args: &[&str], e: &str) -> String {
+        e.strip_prefix(&format!("git {}: ", args.join(" ")))
+            .unwrap_or("")
+            .to_string()
     }
 
     /// `without_args`, saying what then cannot be done.
     fn remote(dir: &Path, args: &[&str]) -> Result<String, String> {
-        without_args(dir, args).map_err(|why| {
-            format!(
-                "origin cannot be read ({why}), so the outgoing commits cannot be scanned; \
-                 nothing was pushed"
-            )
-        })
+        without_args(dir, args).map_err(|why| unread(&why))
+    }
+
+    fn unread(why: &str) -> String {
+        format!(
+            "origin cannot be read ({why}), so the outgoing commits cannot be scanned; \
+             nothing was pushed"
+        )
     }
 
     /// The one URL `push origin` sends to, as it is; what cannot be told refuses.

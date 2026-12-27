@@ -2044,6 +2044,11 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/generator_state_beside.rs",
                 func: None,
             },
+            // A Write's or an Edit's certificate is for the bytes its input gives.
+            Holder::Test {
+                file: "tests/file_tool_own_bytes.rs",
+                func: None,
+            },
         ],
     },
     Entry {

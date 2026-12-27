@@ -55,7 +55,7 @@ Before you change an existing test, a file under `.github/`, a script, a hook, t
 
 ## Checks
 
-- Run the repository's lint where its default branch has no CI (**Test first**), or where its CI does not run that lint. Run only the test targets your task touches: its declared tests, any test you add, and those near the change. CI at your final head runs the whole suite and stands in for it; do not run the full suite locally. With a reason of your own to run it, call `suite` with state `ask` first.
+- Run the repository's lint where its default branch has no CI (`test_first` says so), or where its CI does not run that lint. Run only the test targets your task touches: its declared tests, any test you add, and those near the change. CI at your final head runs the whole suite and stands in for it; do not run the full suite locally. With a reason of your own to run it, call `suite` with state `ask` first.
 - Rust: `cargo nextest run --locked --no-fail-fast --test <t>` (`--lib` for the library's own tests) when `cargo nextest --version` works, else the same with `cargo test`; doctests run only with `cargo test --locked --doc`.
 - Run a formatter only in its check form (`cargo fmt --all -- --check`, or the like for another language), whatever the repository's own instructions ask.
 - Give each test run a Bash call of its own: join no other check, count or search to it (only what sets up its shell, such as `cd` or `unset`, goes with it).
@@ -72,16 +72,11 @@ A code task is test-first, whether or not its brief says so, and whatever commit
 3. `report` `done` with "test commit", its full id and what the two runs showed, and end the turn. No diff review yet.
 4. Commit the change only once the secretary tells you that CI failed at the test commit, or a notice of makibad's says so. From there on, never amend or rebase, and never change the declared tests, a file the test commit changed, the test setup (`package.json`, `pyproject.toml`, `conftest.py` and the like), a data or helper file under `tests/` outside `tests/common/` and `tests/fixtures/`, or `.github/`.
 
-No test commit is made for:
+Before your first commit, call `test_first` with every path your change adds, edits or removes, and again when they change. It answers whether the change needs a test commit, why, and what you do then; your done report gives its `reason` and `ci`. It is an answer, not a permission.
 
-- a change of only Markdown or files under `docs/`, or of only tests under `tests/` or other test files (what the merge gate takes for a test: a file under a folder `tests` or `__tests__` anywhere, a `.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs`, `.mts`, `.cts`, `.py`, `.go` or `.rb` file under the top-level folder `test`, one named `*_spec.rb` under a folder `spec`, or one named `*_test.go`, `test_*.py`, `*_test.py`, or `<name>.test.<ext>` or `<name>.spec.<ext>` in JavaScript or TypeScript), with or without such documents, that leaves the test setup alone;
-- a change that alters no behaviour and nothing under `.github/`: before the diff review, which checks the claim, a commit carries the trailer `Refactor-Only: <what is restructured and why behaviour is unchanged>` in its message's last paragraph, with the other trailers and no blank line between them (`git log -1 --format='%(trailers)'` lists it);
-- a task that goes on with a branch already at origin;
-- a repository whose default branch has no CI (no file under `.github/workflows/`, or only workflows that each start on nothing but a push to the default branch and by hand (`workflow_dispatch`), with no other filter or trigger; and no other CI service's file such as `.circleci/` or `.gitlab-ci.yml`), unless the brief says it has CI: the test, where one fits, goes with the change, no commit carries `Acceptance-Test`, and your done report says how you tried it.
+No test commit is made either for a change that alters no behaviour and nothing under `.github/` or `.makiba/`: before the diff review, which checks the claim, a commit carries the trailer `Refactor-Only: <what is restructured and why behaviour is unchanged>` in its message's last paragraph, with the other trailers and no blank line between them (`git log -1 --format='%(trailers)'` lists it).
 
-Tests removed or edited (under `tests/` or other test files, as above) beside comment-only edits of a source file cannot be pushed as one under merge_approval_mode `acceptance`. Cut it: this task builds the tests, with any documents and no test commit; the comments leave as a later `Refactor-Only` change. Before the first commit, `report` `blocked` with the design, that slice's Issue text and every existing test file this task changes or deletes (edits_tests).
-
-When any other change cannot go in this order (no test of it can fail first on a system where CI judges the test commit, the repository has no CI that runs on pull requests, the change needs a file that step 4 keeps as it is, or removes test setup or a test inside a source file), `report` `blocked` before your first commit and say which. A test and change committed together are taken back with `git reset --soft HEAD~1`; once pushed, such a branch cannot be mended: say so in your report.
+When any other change cannot go in this order (no test of it can fail first on a system where CI judges the test commit, the change needs a file that step 4 keeps as it is, or removes test setup or a test inside a source file), `report` `blocked` before your first commit and say which. A test and change committed together are taken back with `git reset --soft HEAD~1`; once pushed, such a branch cannot be mended: say so in your report.
 
 ## The review
 

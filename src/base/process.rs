@@ -87,21 +87,19 @@ pub fn in_boundary(tree: &Path, git: &Path, closed: &Path) -> io::Result<Vec<(u3
 
 /// A process: its pid, and when it began in seconds and microseconds, which tells a pid given again
 /// from the process that had it.
-#[cfg(any(target_os = "macos", test))]
-type Process = (u32, (i64, i32));
+pub type Process = (u32, (i64, i32));
 
 /// How far a process is.
-#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stage {
+pub enum Stage {
     Runs,
     Ending,
     /// It has ended and was not waited for.
     Ended,
 }
 
-#[cfg(any(target_os = "macos", test))]
-type Processes = std::collections::BTreeMap<Process, Stage>;
+/// The processes of one list.
+pub type Processes = std::collections::BTreeMap<Process, Stage>;
 
 /// The bytes of one process in the list of `kern.proc.all`: a `kinfo_proc` of a 64-bit macOS, which
 /// libc does not declare.
@@ -143,45 +141,79 @@ fn listed(bytes: &[u8], own: u32) -> io::Result<Processes> {
 }
 
 /// The most times `settled` asks.
-#[cfg(any(target_os = "macos", test))]
 const MOST_LISTS: usize = 20;
+
+/// The rounds of `settled` that follow each other at once.
+const AT_ONCE: usize = 4;
+
+/// `settled_resting`, resting in this thread.
+#[cfg(any(target_os = "macos", test))]
+fn settled(
+    list: impl FnMut() -> io::Result<Processes>,
+    pids: impl FnMut() -> io::Result<std::collections::BTreeSet<u32>>,
+    ask: impl FnMut(u32) -> io::Result<bool>,
+) -> io::Result<Vec<u32>> {
+    settled_resting(list, pids, ask, std::thread::sleep)
+}
 
 /// The processes `ask` says yes to. `pids` gives the pids of one moment, and `list` tells the
 /// processes, of which it may lack some. A process that ends before it is asked may have started
 /// another, so this goes on until each pid of a moment is that of a process listed both before and
 /// after it, which had ended before or ran before and after it was asked. Each is asked until then.
-#[cfg(any(target_os = "macos", test))]
-fn settled(
+///
+/// An answer about a process that ended while it was asked says nothing. A yes is told only of a
+/// process that ran before and after it was asked and that may still have been there at the last
+/// moment: one that has ended since may have started another after it.
+///
+/// Any process that starts or ends beside a round spoils it, so after `AT_ONCE` rounds this rests
+/// (`rest`) before each one, longer each time, to outlast a burst of them. That changes nothing of
+/// what a round must show: when none does, the answer is an error, never an empty list.
+pub fn settled_resting(
     mut list: impl FnMut() -> io::Result<Processes>,
     mut pids: impl FnMut() -> io::Result<std::collections::BTreeSet<u32>>,
     mut ask: impl FnMut(u32) -> io::Result<bool>,
+    mut rest: impl FnMut(std::time::Duration),
 ) -> io::Result<Vec<u32>> {
     let mut judged = std::collections::BTreeSet::new();
     let mut found = std::collections::BTreeSet::new();
     let mut before = list()?;
-    for _ in 0..MOST_LISTS {
+    for round in 0..MOST_LISTS {
+        if let Some(rested) = round.checked_sub(AT_ONCE) {
+            // 1, 2, 4, 8, 16, then 32 ms.
+            rest(std::time::Duration::from_millis(1 << rested.min(5)));
+            before = list()?;
+        }
         let moment = pids()?;
+        let mut yes = std::collections::BTreeSet::new();
         for (process, stage) in &before {
             if *stage != Stage::Ended && !judged.contains(process) && ask(process.0)? {
-                found.insert(process.0);
+                yes.insert(*process);
             }
         }
         let after = list()?;
         let mut stayed = std::collections::BTreeSet::new();
+        let mut told = Vec::new();
         let mut all_judged = true;
         for (process, stage) in &before {
             let then = after.get(process);
-            if *stage == Stage::Ended || (*stage, then) == (Stage::Runs, Some(&Stage::Runs)) {
+            let ran = (*stage, then) == (Stage::Runs, Some(&Stage::Runs));
+            if ran && yes.contains(process) {
+                found.insert(*process);
+            }
+            if ran || *stage == Stage::Ended {
                 judged.insert(*process);
             }
             if then.is_some() {
                 stayed.insert(process.0);
                 all_judged &= judged.contains(process);
+                if *stage != Stage::Ended && found.contains(process) {
+                    told.push(process.0);
+                }
             }
         }
         // A process that stayed and is not among the pids shows that they are not all there.
         if all_judged && stayed == moment {
-            return Ok(found.into_iter().collect());
+            return Ok(told);
         }
         before = after;
     }

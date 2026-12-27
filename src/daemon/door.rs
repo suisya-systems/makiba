@@ -60,8 +60,8 @@ mod tools;
 use super::{
     admit, ahead, approved_steps, auto_merge, auto_refused, belt, call, curator, delivery,
     design_approval, dispatch, exe, gate, gh, issue_authors, language, main_checks, park,
-    person_key, prepare, project, prompts, prwatch, push, push_gate, read_extend, required_checks,
-    review, run_repo, secretary, settings, setup, suite, transfer, triage,
+    person_key, prepare, project, prompts, prwatch, push, push_gate, read_extend, request_start,
+    required_checks, review, run_repo, secretary, settings, setup, suite, transfer, triage,
 };
 use config_verb::*;
 pub(crate) use dispatch_verb::*;
@@ -262,6 +262,7 @@ fn read_path_refusal(
 /// not refused: it copies nothing. Issue 2185: an admit's entry (`admit`), whose yes lets refused
 /// files leave the run, alike. Issue 2402: a push gate's entry (`push_gate`), whose yes lets a head
 /// leave under the person's name, alike. Issue 2479: a local proof's entry (`local_proof`), alike.
+/// Issue 2908: a direct start's entry (`request_start`), whose yes lets the work start, alike.
 fn transfer_refusal(
     w: &StateWriter,
     v: Verb,
@@ -283,6 +284,8 @@ fn transfer_refusal(
     } else if super::push_gate::is_proof_entry(w.conn(), id)? {
         // Issue 2479: whose yes lets the rest of a branch go after an unproven test commit.
         "whether a task goes on without the test-first proof"
+    } else if super::request_start::is_entry(w.conn(), id)? {
+        "whether work that came from a request, or may have, starts"
     } else {
         return Ok(None);
     };
@@ -1534,6 +1537,9 @@ impl Door {
         if v == Verb::Place {
             return self.place(w, &actor, &args, idem);
         }
+        if v == Verb::TestFirst {
+            return self.test_first(w, &actor, &args, idem);
+        }
         if v == Verb::Issue {
             return self.issue(w, &actor, &args, idem);
         }
@@ -1683,8 +1689,13 @@ impl Door {
             (Verb::Dispatch, Some(n)) => {
                 let origin = dispatch_origin(&w, &args).map_err(internal)?;
                 let authors = dispatch_authors(&w, &args).map_err(internal)?;
+                // Issue 2908: the person's own dispatch is their word, so it looks for no origin.
+                let before = match actor.as_str() {
+                    crate::spec::AGENT_PERSON => None,
+                    _ => super::request_start::Before::of(w.conn()).map_err(internal)?,
+                };
                 drop(w);
-                let (account, read) = read_issue(&args, origin.as_deref(), n, authors);
+                let (account, read) = read_issue(&args, origin.as_deref(), n, authors, before);
                 let w = self.writer();
                 // Issue 2884: recorded in a transaction of its own, so that it stands when the
                 // dispatch is refused. When another was recorded meanwhile, that one stands and
@@ -1851,11 +1862,12 @@ impl Door {
             Verb::Range if role == Role::Person => approves_older_list(&w, &args),
             _ => Ok(Value::Null),
         };
-        let r = match v {
+        let mut held = None;
+        let mut r = match v {
             Verb::Range if read_first.is_err() => read_first,
             Verb::Candidate => candidate(&w, &actor, &args, &mut undo),
             Verb::Goal => goal(&w, &actor, &args, &mut undo),
-            Verb::Dispatch => dispatch(&w, &self.agent, &actor, &args, issue.as_ref()),
+            Verb::Dispatch => dispatch(&w, &self.agent, &actor, &args, issue.as_ref(), &mut held),
             Verb::Range if closed.is_some() => {
                 super::belt::range_checked(&w, &actor, role, &args, closed.as_ref())
             }
@@ -1878,6 +1890,19 @@ impl Door {
         };
         if r.is_err() && w.rollback().is_ok() {
             let _ = begin_as(&w, &label);
+        }
+        // Issue 2908: the entry a held start waits for stands with the record of its refusal, or
+        // neither does. With no transaction open, the record below fails the call.
+        if let Some(held) = held
+            && !w.conn().is_autocommit()
+        {
+            match held.settle(&w) {
+                Ok((message, hint)) => r = Err(refuse(ErrorKind::Conflict, message, hint)),
+                Err(e) => {
+                    let _ = w.rollback();
+                    return Err(internal(e));
+                }
+            }
         }
         // A report refused after its notes were saved leaves none of them (Issue 1557).
         if r.is_err() && v == Verb::Report {
@@ -2174,6 +2199,102 @@ pub(super) fn finish_dispatch(
 }
 
 impl Door {
+    /// `test_first` (Issue 2876), a worker's on its own task: whether a change of `paths` needs a
+    /// test commit (`test_first::answer`). It changes nothing but its own record; the run is read
+    /// under the door's lock, and the git reads hold none.
+    fn test_first(
+        &self,
+        w: MutexGuard<'_, StateWriter>,
+        actor: &str,
+        args: &Value,
+        idem: Option<&str>,
+    ) -> Response {
+        let verb = Verb::TestFirst.as_str();
+        let fail = |w: &StateWriter, kind: ErrorKind, why: String, hint: &str| {
+            let r = Err(refuse(kind, why, hint));
+            let _ = record(w, actor, verb, args, idem, &r);
+            r
+        };
+        let task = str_arg(args, "task")?;
+        if actor != worker_agent_id(task) {
+            let why = format!("{actor} asks of the change of its own task only, not of {task}");
+            return fail(&w, ErrorKind::Denied, why, "give your own task");
+        }
+        let form = || usage("paths is a list of the change's file paths");
+        let listed = args["paths"].as_array().ok_or_else(form)?;
+        let mut paths = std::collections::BTreeSet::new();
+        for p in listed {
+            let p = p.as_str().ok_or_else(form)?;
+            if let Some(why) = super::keep::refused_path(p) {
+                return Err(usage(format!("the path {p:?} {why}")));
+            }
+            paths.insert(p.to_string());
+        }
+        let most = super::test_first::MAX_PATHS;
+        if paths.is_empty() {
+            return Err(usage(format!(
+                "paths names 1 to {most} files of the change"
+            )));
+        }
+        if paths.len() > most {
+            return Err(usage(format!(
+                "paths names {} files, more than {most}: do not ask in parts, which would hide \
+                 what stands beside what; report blocked with the number of paths",
+                paths.len()
+            )));
+        }
+        let worktree = match super::test_first::workplace(w.conn(), task).map_err(internal)? {
+            Ok(p) => p,
+            Err(why) => return fail(&w, ErrorKind::Conflict, why, ""),
+        };
+        let gitdir = run_repo::dir(&self.state.join("settings"), task);
+        if !run_repo::is_run(&gitdir, &worktree) {
+            let why = format!("task {task} has no run repository of its own");
+            return fail(&w, ErrorKind::Conflict, why, "");
+        }
+        let (Some((slug, default_branch)), Some(branch)) = (
+            design_approval::project_branch(w.conn(), task).map_err(internal)?,
+            run_branch(w.conn(), task).map_err(internal)?,
+        ) else {
+            let why = format!("task {task} has no project");
+            return fail(&w, ErrorKind::Conflict, why, "");
+        };
+        let acceptance =
+            gate::project_mode(w.conn(), Some(&slug)).map_err(internal)? == "acceptance";
+        let at = super::test_first::At {
+            clone: super::prepare::repos_from_env().join(&slug),
+            default_branch,
+            branch,
+            gitdir: gitdir.clone(),
+            worktree,
+            acceptance,
+        };
+        drop(w);
+        let read = super::test_first::within(&gitdir, super::test_first::WAIT, move || {
+            super::test_first::answer(&at, &paths)
+        });
+        let w = self.writer();
+        // The same request may have been recorded while the lock was released.
+        if let Some(idem) = idem
+            && let Some(first) = replay(&w, actor, idem).map_err(internal)?
+        {
+            return first;
+        }
+        let r = match read {
+            Ok(super::test_first::Found::Answer(v)) => Ok(v),
+            Ok(super::test_first::Found::Folder(folder)) => {
+                return Err(usage(format!(
+                    "the path {folder:?} is a folder: name the files under it"
+                )));
+            }
+            Err(why) => return fail(&w, ErrorKind::Unavailable, why, ""),
+        };
+        if !record(&w, actor, verb, args, idem, &r) {
+            return Err(internal("the request could not be recorded"));
+        }
+        r
+    }
+
     /// `keep` (Issue 2368), a worker's on its own task: makibad writes the patch of `paths` to the
     /// run's kept folder (`keep::read`, `keep::place`). The run is read under the door's lock; the
     /// git runs hold none; the patch is placed and `change_kept` recorded in one transaction, and
@@ -2624,6 +2745,8 @@ fn run(
         // Issue 2461: it takes the tracked-files check's lock before the door's: `handle` calls
         // `place`.
         Verb::Place => Err(internal("place is handled by the door's handle")),
+        // Its git reads hold no lock (Issue 2876): `handle` calls `test_first`.
+        Verb::TestFirst => Err(internal("test_first is handled by the door's handle")),
         // Its calls of gh hold no lock (Issue 2723): `handle` calls `issue`.
         Verb::Issue => Err(internal("issue is handled by the door's handle")),
         // So do those of `pull` (Issue 2733).

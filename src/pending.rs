@@ -48,6 +48,7 @@ impl PendingContext {
         "command",
         "done_at",
         "edits_tests",
+        "found_later",
         "hand",
         "head",
         "helpers",
@@ -69,6 +70,7 @@ impl PendingContext {
         "recommend_answer",
         "repo",
         "request",
+        "request_start",
         "requested_by",
         "set_aside",
         "shell",
@@ -151,6 +153,22 @@ impl PendingContext {
         self.0["request"].as_i64()
     }
 
+    /// The direct start the entry asks about (Issue 2908): `repo`, `issue`, `title`, `requests`
+    /// (each `request` and `source`), `unread` (the origins not read) and `found`, as
+    /// `daemon::request_start` wrote them; `None` for any other entry.
+    pub fn request_start(&self) -> Option<&Value> {
+        let own = self.str("by") == Some("makibad")
+            && self.str("stop_line") == Some(crate::daemon::request_start::LINE);
+        Some(&self.0["request_start"]).filter(|s| own && s.is_object())
+    }
+
+    /// What later direct starts found that this entry decided (Issue 2908), in the form of
+    /// `request_start`'s `found`. It stands beside the question, which stays as the person was
+    /// shown it.
+    pub fn found_later(&self) -> Option<&Value> {
+        Some(&self.0["found_later"]).filter(|f| f.is_array())
+    }
+
     /// When makibad saw a shell step done (Issue 2176): the time of what showed it.
     pub fn done_at(&self) -> Option<&str> {
         self.str("done_at")
@@ -183,9 +201,9 @@ impl PendingContext {
 
     /// The fields that [`PendingContext::version`] leaves out: what makiba notes on an entry
     /// beside its question (who may answer it, its answers, when it was written, how it left the
-    /// list), none of which the person decides from; and `after_prs`, what a hand merge waited
-    /// for, of which the person is shown what is still open now. `gate_event` is not here: a
-    /// merge entry shows the reading of the event it names.
+    /// list, what later starts found), none of which the person decides from; and `after_prs`, what
+    /// a hand merge waited for, of which the person is shown what is still open now. `gate_event` is
+    /// not here: a merge entry shows the reading of the event it names.
     pub const NOT_IN_VERSION: &'static [&'static str] = &[
         "after_prs",
         "answer_message",
@@ -194,6 +212,7 @@ impl PendingContext {
         "decided_by",
         "done",
         "done_at",
+        "found_later",
         "kept",
         "lines_at",
         "owner",
@@ -305,6 +324,9 @@ impl PendingContext {
             }
             "ahead" => Some(self.0["ahead_issue"].as_i64()?),
             "spent_waits" => Some(self.0["waits_issue"].as_i64()?),
+            "request_start" | "request_start_unknown" => {
+                Some(self.request_start()?["issue"].as_i64()?)
+            }
             _ => None,
         };
         let pr = match case {
@@ -374,6 +396,10 @@ impl PendingContext {
                     crate::daemon::push_gate::evidence_words(&p["evidence"]),
                 ]
             }
+            // Issue 2908: the Issue, and everything the yes covers.
+            "request_start" | "request_start_unknown" => {
+                crate::daemon::request_start::shown(self.request_start()?)
+            }
             _ => Vec::new(),
         };
         let mut fixed = serde_json::json!({"case": case, "n": n, "pr": pr, "id": id});
@@ -381,7 +407,10 @@ impl PendingContext {
             fixed["path"] = self.str("read_path")?.into();
             fixed["project"] = self.str("project")?.into();
         }
-        if matches!(case, "starved" | "deps_fetch" | "deps_unscanned") {
+        if matches!(
+            case,
+            "starved" | "deps_fetch" | "deps_unscanned" | "request_start" | "request_start_unknown"
+        ) {
             fixed["project"] = self.str("project")?.into();
         }
         // Issue 2139: what a transfer copies, and to which task.
@@ -526,6 +555,13 @@ impl PendingContext {
                 "deps_unscanned"
             }
             crate::daemon::deps_fetch::LINE => "deps_fetch",
+            // Issue 2908: a direct start of work that came from a request, or may have.
+            crate::daemon::request_start::LINE => {
+                match self.request_start()?["requests"].as_array()?.is_empty() {
+                    true => "request_start_unknown",
+                    false => "request_start",
+                }
+            }
             _ => return None,
         })
     }

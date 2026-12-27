@@ -1646,7 +1646,8 @@ pub(super) fn question(
                     OR (p.run_id IS NULL
                         AND coalesce(json_extract(p.context_json, '$.by') = ?2
                                      OR json_extract(p.context_json, '$.stop_line') IN
-                                        ('auto_mode', 'starved_project', 'deps_fetch'),
+                                        ('auto_mode', 'starved_project', 'deps_fetch',
+                                         'request_start'),
                                      0)),
                     p.prompt_text IS NOT NULL,
                     CASE WHEN p.run_id IS NULL AND json_valid(p.context_json)

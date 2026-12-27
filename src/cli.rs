@@ -971,10 +971,10 @@ pub enum Command {
     /// number. Since makiba#2919 one read of a range takes one answer from GitHub for each Issue,
     /// so no second answer hides what the first one said. Not seen for sure: a line written on
     /// GitHub itself into a closed Issue that was read before, and one taken out there again before
-    /// a read has recorded it. The secretary's rules alone hold that it files the Issue under the
-    /// request's name, and a follow-up with its origin, and that it starts no such task with
-    /// `dispatch`. So do not use a program that hands over requests on one press while makiba#2908
-    /// is open.
+    /// a read has recorded it. Since makiba#2908 the secretary's own start of such an Issue waits
+    /// for the person's yes to an entry about it. The secretary's rules alone hold that it files the
+    /// Issue under the request's name, and a follow-up with its origin, and that it starts no such
+    /// task with `dispatch` under no Issue number or another Issue's.
     Request {
         /// The caller's own name of the request, 32 characters 0-9a-f: the same request again
         /// takes the same key.

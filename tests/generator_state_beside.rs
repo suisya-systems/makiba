@@ -16,6 +16,9 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+#[path = "common/look_again.rs"]
+mod look_again;
+
 /// The line the person declared as a generator.
 const GEN: &str = "./generate";
 
@@ -148,9 +151,10 @@ impl Run {
         err
     }
 
-    /// `generate`, whose new file must be kept, with a certificate.
+    /// `generate`, whose new file must be kept, with a certificate; in a `once_more` alone.
     fn kept(&self, rel: &str) {
         let (code, err) = self.generate(Some(rel), None);
+        look_again::answered(code, &err);
         assert_eq!(code, 0, "{rel} is kept: {err}");
         assert!(self.tree.join(rel).exists(), "{rel} stays");
         assert!(self.vouched(rel), "{rel} is certified");
@@ -200,6 +204,10 @@ impl Drop for Running {
 /// it. The next run, against a state that names none, keeps it.
 #[test]
 fn a_state_with_a_name_beside_it_keeps_no_new_file() {
+    look_again::once_more(with_a_name_beside_it);
+}
+
+fn with_a_name_beside_it() {
     let r = Run::new();
     let err = r.held_back("new.txt", Some(&Beside::Is(json!(["some-server"]))));
     assert!(err.contains("some-server"), "the process is named: {err}");
@@ -210,6 +218,10 @@ fn a_state_with_a_name_beside_it_keeps_no_new_file() {
 /// The same against a state that does not know, and one an older binary saved.
 #[test]
 fn a_state_that_does_not_say_keeps_no_new_file() {
+    look_again::once_more(with_a_state_that_does_not_say);
+}
+
+fn with_a_state_that_does_not_say() {
     let r = Run::new();
     for beside in [Beside::Is(Value::Null), Beside::Missing] {
         let err = r.held_back("new.txt", Some(&beside));
@@ -222,6 +234,10 @@ fn a_state_that_does_not_say_keeps_no_new_file() {
 /// A process that is none of the run's does not count.
 #[test]
 fn a_complete_state_keeps_the_new_file() {
+    look_again::once_more(with_a_complete_state);
+}
+
+fn with_a_complete_state() {
     let r = Run::new();
     let _other = Running::start(Command::new("/bin/cat").current_dir(&r.tree));
     r.kept("new.txt");
@@ -266,12 +282,17 @@ mod macos {
     /// A process of the run counts until it ends.
     #[test]
     fn a_process_of_the_run_counts_until_it_ends() {
+        look_again::once_more(until_it_ends);
+    }
+
+    fn until_it_ends() {
         let r = Run::new();
         r.pre("Bash", LINE, "toolu_line");
         let running = of_the_run(&r);
         let (code, err) = r.event("PostToolUse", "Bash", LINE, "toolu_line");
         assert_eq!(code, 0, "{err}");
         let err = r.held_back("new.txt", None);
+        look_again::answered(2, &err);
         assert!(err.contains("still there: cat."), "{err}");
         drop(running);
         r.kept("new.txt");
@@ -280,11 +301,16 @@ mod macos {
     /// The same where the call that began before it was ended with its terminal.
     #[test]
     fn a_process_of_the_run_counts_after_a_relaunch() {
+        look_again::once_more(after_a_relaunch);
+    }
+
+    fn after_a_relaunch() {
         let r = Run::new();
         r.pre("Bash", LINE, "toolu_line");
         let running = of_the_run(&r);
         calls_ended(&r.dir, &open_calls(&r.dir)).unwrap();
         let err = r.held_back("new.txt", None);
+        look_again::answered(2, &err);
         assert!(err.contains("still there: cat."), "{err}");
         drop(running);
         r.kept("new.txt");
