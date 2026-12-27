@@ -31,13 +31,14 @@ const NOW_MS: i64 = 1_797_206_400_000;
 /// refuse to escalate without them, and `pending add` about a request for new work, Issue 2882,
 /// which refuses to be made without them), two of `makibad`'s own (`makiba up`, a merge), and the
 /// step for the person's own shell (Issue 2176), whose words are built from its parts.
-const INSERTS: [(&str, usize); 8] = [
+const INSERTS: [(&str, usize); 9] = [
     ("daemon/admit.rs", 1),
     ("daemon/auto_refused.rs", 1),
     ("daemon/belt.rs", 2),
     ("daemon/deps_fetch.rs", 1),
     ("daemon/door.rs", 6),
     ("daemon/prompts.rs", 1),
+    ("daemon/request_start.rs", 1),
     ("daemon/tracked_files.rs", 1),
     ("daemon/triage.rs", 1),
 ];
@@ -234,6 +235,25 @@ fn samples() -> Vec<(&'static str, &'static str, &'static str, Value)> {
             q,
             json!({"by": "makibad", "stop_line": "deps_fetch", "project": "p",
                    "reason": "unscanned", "key": "unscanned:0123456"}),
+        ),
+        // Issue 2908: a direct start of work that came from a request, and one of work that
+        // follows from work makibad could not read.
+        (
+            "request_start",
+            "question",
+            q,
+            json!({"by": "makibad", "stop_line": "request_start", "project": "p",
+                   "request_start": {"repo": "o/p", "issue": 7, "title": "T",
+                                     "requests": [{"request": 1, "source": "sample-dm"}],
+                                     "unread": [], "found": []}}),
+        ),
+        (
+            "request_start_unknown",
+            "question",
+            q,
+            json!({"by": "makibad", "stop_line": "request_start", "project": "p",
+                   "request_start": {"repo": "o/p", "issue": 7, "title": "T", "requests": [],
+                                     "unread": ["o/p#5"], "found": []}}),
         ),
         (
             "transfer",
