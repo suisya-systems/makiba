@@ -292,7 +292,7 @@ Paths are from `model`; `[]` stands for each entry of a list.
 | `requests[].state` | `waiting`, `taken` (the secretary had it) or `ended` |
 | `requests[].taken_at` | the first record that shows the secretary had it: its message confirmed, an Issue filed for it, a question about it, or its end; null while `waiting` |
 | `requests[].ended_at` | when the secretary ended it, or null |
-| `requests[].issues` | the Issues made from it, each `owner/name#n`: filed for it, named at its end, or with its line `Request:`; not their follow-ups. Empty until there is one |
+| `requests[].issues` | the Issues makibad holds as come from it, each `owner/name#n`: filed for it, named at its end, or with its line `Request:`, also a line an edit set out to write before GitHub took it; not their follow-ups. Empty until there is one |
 | `requests[].words` | the secretary's sentences on why there is no Issue, as written, or null. Promised, unlike the model's other `words` fields |
 | `band.rows` | the tasks that need attention now |
 | `failures.rows` | the failed tasks |

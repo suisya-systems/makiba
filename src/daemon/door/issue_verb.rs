@@ -174,7 +174,7 @@ impl Door {
         let mut added = None;
         if let Shows::Edited(n) = write.shows {
             match request_mark::before_edit(&w, &target.repo, n, &write.taken, &write.added) {
-                Ok(id) => added = id.map(|id| (n, id, write.added.clone())),
+                Ok(id) => added = id.map(|id| (n, id)),
                 Err(e) => {
                     return Err(internal(format!(
                         "where the Issue came from could not be recorded ({e}); nothing was sent"
@@ -191,20 +191,12 @@ impl Door {
         let w = self.writer();
         // Only a refusal of GitHub's has one of these kinds (`send_once`). Lost here, or after any
         // other failure, the Issue stays marked.
-        if let Some((n, id, added)) = added {
-            match &r {
-                Ok(_) => {
-                    if let Err(e) = request_mark::after_edit(&w, &target.repo, n, &added) {
-                        eprintln!("makibad: the origins an edit added wait for a read: {e}");
-                    }
-                }
-                Err(e) if matches!(e.kind, ErrorKind::Conflict | ErrorKind::NotFound) => {
-                    if let Err(e) = request_mark::withdraw(&w, &target.repo, n, id) {
-                        eprintln!("makibad: the origins a refused edit named stay recorded: {e}");
-                    }
-                }
-                Err(_) => {}
-            }
+        if let Some((n, id)) = added
+            && let Err(e) = &r
+            && matches!(e.kind, ErrorKind::Conflict | ErrorKind::NotFound)
+            && let Err(e) = request_mark::withdraw(&w, &target.repo, n, id)
+        {
+            eprintln!("makibad: the origins a refused edit named stay recorded: {e}");
         }
         finish_command(&w, id, &self.kept(&w, &r, &target.repo));
         drop(turn);

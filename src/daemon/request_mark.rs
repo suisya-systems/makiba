@@ -99,8 +99,7 @@ pub(crate) fn named(body: &str, repo: &str) -> Named {
 // ---- what is recorded --------------------------------------------------------------------------
 
 /// From what an Issue's origins are recorded: a read of GitHub that gave its text whole, a text
-/// that had them (before an edit takes them out, or after one GitHub took put them in), or an edit
-/// about to write them.
+/// that an edit takes them out of, or an edit about to write them.
 #[derive(Clone, Copy, PartialEq)]
 enum By {
     Whole,
@@ -390,15 +389,14 @@ impl Origins {
 }
 
 /// The Issues made from each request: filed for it, named at its end, or with its line `Request:`.
-/// A follow-up of one of them is not one, and neither is what a filing of `not_filed` alone says,
-/// or the record of an edit alone: GitHub may not have taken it.
+/// A follow-up of one of them is not one, and neither is what a filing of `not_filed` alone says.
 pub(crate) fn made_from(
     c: &Connection,
     not_filed: &BTreeSet<(i64, String, i64)>,
 ) -> rusqlite::Result<BTreeMap<i64, BTreeSet<Issue>>> {
     let mut out: BTreeMap<i64, BTreeSet<Issue>> = BTreeMap::new();
-    for (issue, named) in Origins::all_but(c, not_filed)?.settled {
-        for id in named.requests {
+    for (issue, requests) in Origins::all_but(c, not_filed)?.requests {
+        for id in requests {
             out.entry(id).or_default().insert(issue.clone());
         }
     }
@@ -427,16 +425,6 @@ pub(crate) fn before_edit(
         let mut known = Origins::all(w.conn())?;
         known.note(w, repo, n, taken, By::Text)?;
         known.note(w, repo, n, added, By::Edit)
-    })
-}
-
-/// GitHub took the edit of Issue `n` of `repo`: record the origins it added as ones its text has
-/// had, so that they no longer rest on the record made before it was sent.
-pub(crate) fn after_edit(w: &StateWriter, repo: &str, n: i64, added: &Named) -> Result<()> {
-    w.transaction(|w| {
-        Origins::all(w.conn())?
-            .note(w, repo, n, added, By::Text)
-            .map(drop)
     })
 }
 

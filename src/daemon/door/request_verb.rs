@@ -759,19 +759,7 @@ mod tests {
         filed(3);
         let named = json!({"repo": "o/p", "number": 2, "requests": [1], "follows": []});
         write_event(&w, "issue_origin_recorded", "makibad", None, &named).unwrap();
-        let issues =
-            || requests_listed(w.conn(), "2026-01-31T12:00:00.000Z").unwrap()[0]["issues"].clone();
-        assert_eq!(issues(), json!(["o/p#2", "o/p#3"]));
-
-        // The record made before an edit is sent, whether GitHub then refused it and the record
-        // stayed or no answer came yet, lists nothing; a read that finds the line does.
-        let mut edit = json!({"repo": "o/p", "number": 4, "requests": [1], "follows": [],
-                              "whole": false, "edit": true});
-        write_event(&w, "issue_origin_recorded", "makibad", None, &edit).unwrap();
-        assert_eq!(issues(), json!(["o/p#2", "o/p#3"]));
-        edit["edit"] = json!(false);
-        edit["whole"] = json!(true);
-        write_event(&w, "issue_origin_recorded", "makibad", None, &edit).unwrap();
-        assert_eq!(issues(), json!(["o/p#2", "o/p#3", "o/p#4"]));
+        let listed = requests_listed(w.conn(), "2026-01-31T12:00:00.000Z").unwrap();
+        assert_eq!(listed[0]["issues"], json!(["o/p#2", "o/p#3"]));
     }
 }
