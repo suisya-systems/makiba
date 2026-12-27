@@ -858,6 +858,22 @@ pub(crate) fn clone_base(clone: &Path, branch: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&id).trim().to_string())
 }
 
+/// Issue 2812: whether the project's own clone has no ref of origin's `branch` at all: git's own
+/// answer to that question (`show-ref --exists`, exit code 2). A ref that is there and cannot be
+/// read, a git too old for the question and one that does not run are all `false`.
+fn no_clone_ref(clone: &Path, branch: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(clone)
+        .args(["-c", run_repo::HOOKS_OFF, "show-ref", "--exists"])
+        .arg(format!("refs/remotes/origin/{branch}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.code() == Some(2))
+}
+
 /// Issue 2812: the place that keeps the hold list of `task`'s project from being read now, at the
 /// default branch of its clone under `repos`; `None` when it can be read.
 pub(crate) fn hold_unreadable(
@@ -1027,10 +1043,6 @@ pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<
     if design_first(c, &task)? || approved_before(c, &task)? {
         return Ok(None);
     }
-    // Issue 2812: while the hold list cannot be read, only the person's yes opens a hold.
-    if trust_hold(c, &task)? && hold_unreadable(c, repos, &task)?.is_some() {
-        return Ok(None);
-    }
     let round: Option<(i64, String, String)> = c
         .query_row(
             "SELECT id, args_json, result_json FROM commands
@@ -1087,6 +1099,23 @@ pub fn decide(c: &Connection, repos: &Path, id: i64) -> rusqlite::Result<Option<
     let Some(list) = trust_list_with(&repo, base, &door) else {
         return Ok(None);
     };
+    // Issue 2812: while the hold list cannot be read, only the person's yes opens a hold. It is
+    // read at the default branch as the clone has it from origin; only where the clone has no such
+    // ref (a registered project's has: `project`), at the round's base, as the trust list is. The
+    // wait, `keep` and the push ask again, and none of them goes on without that ref.
+    if trust_hold(c, &task)? {
+        let Some((_, branch)) = project_branch(c, &task)? else {
+            return Ok(None);
+        };
+        let at = match clone_base(&repo, &branch) {
+            Some(id) => id,
+            None if no_clone_ref(&repo, &branch) => base.to_string(),
+            None => return Ok(None),
+        };
+        if hold_list(&repo, &at, &door).is_err() {
+            return Ok(None);
+        }
+    }
     // Issue 2429: a design that lists a place writing a pending entry without the entry-words
     // test and both screen word files (or the line saying it adds none) is not approved.
     if entry_words_missing(note, &repo, base).is_some() {
@@ -1652,5 +1681,75 @@ mod tests {
             let why = refusal(&sent).expect(back);
             assert!(why.contains(back) && why.contains(other), "{why}");
         }
+    }
+
+    /// Issue 2812: makibad approves a held task's design by the hold list at origin's default
+    /// branch as the clone has it. Only a clone with no such ref is read at the round's base; a
+    /// ref that is there and cannot be read, or a list that cannot, leaves it to the person.
+    #[test]
+    fn only_a_clone_without_origins_ref_is_read_at_the_rounds_base() {
+        use crate::db::writer::{RunUpsert, StateWriter, write_event};
+        let files = [(TRUST_FILES[0], "src/a.rs\n"), ("src/b.rs", "// b\n")];
+        let (tmp, run) = repo_of(&files);
+        let repos = tmp.path().parent().unwrap();
+        let slug = tmp.path().file_name().unwrap().to_str().unwrap();
+        let base = run(&["rev-parse", "HEAD"]);
+        put(tmp.path(), &[(HOLD_FILES[0], "src/b.rs and more\n")]);
+        run(&["add", "--all"]);
+        run(&["commit", "-q", "-m", "a list that cannot be read"]);
+        let broken = run(&["rev-parse", "HEAD"]);
+
+        let state = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&state.path().join("state.db")).unwrap();
+        w.upsert_run(&RunUpsert {
+            task_id: "t",
+            project_slug: slug,
+            status: Some("in_use"),
+            ..Default::default()
+        })
+        .unwrap();
+        let sent = json!({"kind": "code", "trust_hold": true});
+        write_event(&w, "delegate_sent", "makibad", Some("t"), &sent).unwrap();
+        let round = json!({"ok": true, "result": {
+            "verdict": "passed", "kind": "design", "round": 1, "base": base, "head": base,
+            "findings": {"blocker": 0, "major": 0, "minor": 0},
+        }});
+        let c = w.conn();
+        c.execute(
+            "INSERT INTO commands (actor, verb, args_json, status, result_json)
+             VALUES (?1, 'review', ?2, 'done', ?3)",
+            rusqlite::params![
+                crate::spec::worker_agent_id("t"),
+                json!({"kind": "design", "note": "Files:\n- src/b.rs\n"}).to_string(),
+                round.to_string()
+            ],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO pending (run_id, kind, question, context_json)
+             VALUES ((SELECT id FROM runs WHERE task_id = 't'), 'question', 'q',
+                     '{\"kind\": \"design\"}')",
+            [],
+        )
+        .unwrap();
+        let id = c.last_insert_rowid();
+        let approves = || decide(c, repos, id).unwrap().is_some();
+
+        assert!(approves(), "no ref of origin's");
+        let origin = "refs/remotes/origin/main";
+        run(&["update-ref", origin, &base]);
+        assert!(approves(), "a ref whose list can be read");
+        run(&["update-ref", origin, &broken]);
+        assert!(!approves(), "a ref whose list cannot be read");
+        let file = tmp.path().join(".git").join(origin);
+        for (what, text) in [
+            ("a ref that is no id", "garbage\n".to_string()),
+            ("a ref to no object", format!("{}\n", "1".repeat(40))),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert!(!approves(), "{what}");
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert!(approves(), "the ref gone again");
     }
 }
