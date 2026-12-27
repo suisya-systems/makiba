@@ -562,5 +562,12 @@ mod tests {
         git_in(&tree, &["add", "held.rs"]);
         std::fs::write(tree.join("held.rs"), "first\n").unwrap();
         assert_eq!(held(&["held.rs"]), (vec!["held.rs".to_string()], None));
+        // Diff review round 4: with no ref of origin's in the clone nothing is judged, so nothing
+        // is kept, also where a tag has the ref's whole name.
+        let origin = "refs/remotes/origin/main";
+        git_in(&at.clone, &["tag", origin, "HEAD"]);
+        git_in(&at.clone, &["update-ref", "-d", origin]);
+        let why = super::held(&tree.join(".git"), &tree, &at, &[]).unwrap_err();
+        assert!(why.contains("keep wrote nothing"), "{why}");
     }
 }

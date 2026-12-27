@@ -851,11 +851,13 @@ pub(crate) fn project_branch(
 }
 
 /// Issue 2812: the commit of the default branch `branch` in the project's own clone, which no
-/// worker writes.
+/// worker writes. The ref of exactly that name: `rev-parse` would also take a tag called so.
 pub(crate) fn clone_base(clone: &Path, branch: &str) -> Option<String> {
-    let rev = format!("refs/remotes/origin/{branch}^{{commit}}");
-    let id = git(clone, &["rev-parse", "--verify", "-q", &rev])?;
-    Some(String::from_utf8_lossy(&id).trim().to_string())
+    let text = |out: Vec<u8>| String::from_utf8_lossy(&out).trim().to_string();
+    let name = format!("refs/remotes/origin/{branch}");
+    let id = text(git(clone, &["show-ref", "--verify", "--hash", &name])?);
+    let commit = format!("{id}^{{commit}}");
+    git(clone, &["rev-parse", "--verify", "-q", &commit]).map(text)
 }
 
 /// Issue 2812: whether the project's own clone has no ref of origin's `branch` at all: git's own
@@ -1751,5 +1753,11 @@ mod tests {
         }
         std::fs::remove_file(&file).unwrap();
         assert!(approves(), "the ref gone again");
+        // Diff review round 4: a tag of the ref's whole name is not the ref.
+        run(&["tag", origin, &broken]);
+        assert_eq!(clone_base(tmp.path(), "main"), None);
+        assert!(approves(), "a tag in the ref's place");
+        // Such an approval opens nothing: the wait still has no list it can read.
+        assert!(hold_unreadable(c, repos, "t").unwrap().is_some());
     }
 }
