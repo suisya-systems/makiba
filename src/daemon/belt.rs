@@ -2278,13 +2278,14 @@ impl Belt {
                 // still due, is read next by what is then recorded. A project with no repository
                 // is not asked about: its range ends.
                 let mut account = None;
-                let f = read::repository(&spec, &repos_dir).and_then(|repo| match &spec.authors {
+                let repo = read::repository(&spec, &repos_dir).map_err(read::Unread::of);
+                let f = repo.and_then(|repo| match &spec.authors {
                     Some(trusted) => {
                         read(&gh, &spec, repo, trusted, &known, &waiting, &naming, cancel).map(Some)
                     }
                     None => {
                         let id = super::issue_authors::account(&gh, cancel, None)
-                            .map_err(|e| (e, false))?;
+                            .map_err(|e| read::Unread::of((e, false)))?;
                         account = Some(id);
                         Ok(None)
                     }
@@ -2423,7 +2424,8 @@ fn newest_event_at(c: &Connection, run: i64, kind: &str) -> rusqlite::Result<Opt
 #[cfg(test)]
 pub(in crate::daemon) mod tests {
     use super::*;
-    use crate::daemon::issue_authors::TRUSTED_KEY;
+    use crate::daemon::issue_authors::{self, TRUSTED_KEY};
+    use crate::daemon::request_mark;
 
     #[test]
     fn the_condition_parses_its_four_words_and_refuses_others() {
@@ -4154,6 +4156,85 @@ pub(in crate::daemon) mod tests {
         )
         .unwrap();
         assert_eq!(settled, 1, "the wait settles");
+    }
+
+    /// A read that failed after it had seen Issue 1, a follow-up of 7, and 7 itself, both trusted
+    /// by account 5, while account `in_force` is the recorded one: what is known of origins then.
+    fn failed_read(in_force: i64) -> request_mark::Origins {
+        let (_dir, w) = org();
+        issue_authors::record_account(&w, in_force).unwrap();
+        let id = range(
+            &w,
+            "secretary",
+            Role::Secretary,
+            &json!({"action": "propose", "project": "p", "issues": [1], "at_once": 1,
+                    "budget_tasks": 1, "brief_head": "h"}),
+        )
+        .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let spec = Spec {
+            id,
+            slug: "p".into(),
+            origin: None,
+            listed: vec![1],
+            takes: Takes::default(),
+            follow_inside: false,
+            dispatched: BTreeSet::new(),
+            authors: None,
+        };
+        let issue = |n: i64, body: &str| {
+            json!({"number": n, "title": "t", "body": body, "labels": [], "comments": [],
+                   "createdAt": "2026-11-01T00:00:00Z", (TRUSTED_KEY): true})
+        };
+        let seen = Fetched {
+            repo: "o/p".into(),
+            open: vec![issue(1, "Follow-up of #7\n"), issue(7, "")],
+            prs: Vec::new(),
+            views: BTreeMap::new(),
+            parents: BTreeSet::new(),
+            authors: BTreeSet::from([5]),
+        };
+        let failed = read::Unread {
+            why: "no answer".into(),
+            fatal: false,
+            seen: Some(Box::new(seen)),
+        };
+        let o = Outcome {
+            range: Some((spec, Err(failed))),
+            account: None,
+            clones: Vec::new(),
+        };
+        w.transaction(|w| record(w, 0, None, &o, "fake")).unwrap();
+        request_mark::recorded(w.conn()).unwrap()
+    }
+
+    /// Issue 2919: a read that failed keeps the origin a trusted text names, but no Issue it had
+    /// seen counts as read by it, so the origin still holds its follow-up.
+    #[test]
+    fn a_failed_read_keeps_what_it_saw_named_and_counts_nothing_as_read() {
+        let known = failed_read(5);
+        assert_eq!(known.unread_in("o/p"), BTreeSet::from([7]));
+    }
+
+    /// Issue 2919: a failed read judged by accounts no longer in force records nothing.
+    #[test]
+    fn a_failed_read_judged_by_accounts_no_longer_in_force_records_nothing() {
+        let known = failed_read(6);
+        assert_eq!(known.unread_in("o/p"), BTreeSet::new());
+        let named = request_mark::named("Follow-up of #7\n", "o/p");
+        assert!(!known.knows("o/p", 1, &named));
+    }
+
+    /// Issue 2919: a request that does not exist yet is not taken for recorded, so an edit that
+    /// names it asks who opened the Issue: it may be handed over before the edit is sent.
+    #[test]
+    fn a_request_that_does_not_exist_is_not_known() {
+        let (_dir, w) = org();
+        let known = request_mark::recorded(w.conn()).unwrap();
+        let named = request_mark::named("Request: (makiba-request-1)\n", "o/p");
+        assert!(!named.is_empty());
+        assert!(!known.knows("o/p", 1, &named));
     }
 
     /// A run `task` of the project naming Issue 1, at work, with its pull request 7 registered.
