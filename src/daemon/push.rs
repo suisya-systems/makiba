@@ -100,8 +100,13 @@ struct Before {
     /// after them as after a failed run. The merge gate never takes them as one. Issue 2479: under
     /// limits, with the task's test commits of `push_gate::task_proofs`.
     unproven: BTreeSet<String>,
-    /// Issue 337: why the task's test commit may not go yet (`design_wait`), read at job start.
+    /// Issue 337: why the task's test commit may not go yet (`design_wait`), read at job start,
+    /// whether or not the hold list can be read: that is asked at the fetched base, for
+    /// `makibad_opened`.
     design: Option<String>,
+    /// Issue 2812: the held paths of the task's kept change that makibad's yes alone lets go
+    /// (`design_approval::opened_by_makibad`).
+    makibad_opened: Vec<String>,
     /// Issue 1422: the task's one design approval is makibad's (`design_approval::makibad_only`):
     /// its branch's changes are judged before they go (`design_approval::push_refusal`).
     makibad_approved: bool,
@@ -336,7 +341,8 @@ impl Before {
             default_branch,
             failed,
             unproven,
-            design: design_wait(c, task)?,
+            design: design_wait_with(c, task, &|| Ok(None))?,
+            makibad_opened: super::design_approval::opened_by_makibad(c, task)?,
             makibad_approved: super::design_approval::makibad_only(c, task)?,
             hold: super::design_approval::trust_hold(c, task)?
                 && !super::design_approval::person_approved(c, task)?,
@@ -449,8 +455,9 @@ pub(crate) fn first_refusal(
 /// pending entry of the task of stop kind `design` answered `yes` by the person's key. A later
 /// design entry does not take an approval back. Issue 2812: any other task whose kept change
 /// touches the project's hold list needs a yes too, makibad's included
-/// (`design_approval::hold_wait`); its reason holds `design_approval::HOLD_NEXT`. Read by the
-/// push's check before CI, and by `prepare` for the marker the worker's commit hook reads.
+/// (`design_approval::hold_wait`); its reason holds `design_approval::HOLD_NEXT`. Read by `prepare`
+/// for the marker the worker's commit hook reads, and by the push's check before CI, which asks
+/// whether the hold list can be read at the base it fetched (`before_ci`).
 pub fn design_wait(c: &rusqlite::Connection, task: &str) -> Result<Option<String>> {
     design_wait_with(c, task, &|| {
         let repos = Places::from_env(Path::new("")).repos;
@@ -556,8 +563,13 @@ fn before_ci(dir: &Path, j: &Job, base: &str, sent: &str) -> std::result::Result
     )
     .map_err(|e| format!("{}; nothing was pushed", e.0))?;
     // Issue 337: a declared test cannot change after its test commit, so it does not go before
-    // the design it tests is approved.
-    if let Some(why) = &j.before.design
+    // the design it tests is approved. Issue 2812: whether makibad's yes counts is asked of the
+    // hold list at `base`, which was fetched for this push; the clone was older at job start.
+    let b = &j.before;
+    let wait = b.design.clone().or_else(|| {
+        super::design_approval::unreadable_wait(dir, base, &b.door, &j.task, &b.makibad_opened)
+    });
+    if let Some(why) = &wait
         && let Some((m, paths)) = gate::find_manifest(dir, base, sent)
             .map_err(|e| format!("{}; nothing was pushed", e.0))?
     {
@@ -4983,5 +4995,82 @@ mod tests {
         let checker: std::collections::BTreeSet<&str> = line.split(' ').collect();
         let push: std::collections::BTreeSet<&str> = MANIFESTS.iter().copied().collect();
         assert_eq!(checker, push);
+    }
+
+    /// Issue 2812, diff review round 1: whether makibad's yes opens a hold is asked of the hold
+    /// list at the base fetched for the push. The project's clone still holds a readable list when
+    /// the job starts; origin's cannot be read, so a test commit alone waits for the person.
+    #[test]
+    fn makibads_yes_is_judged_by_the_list_the_push_fetches() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let (origin, clone) = (root.join("origin"), root.join("clone"));
+        let g = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let commit = |dir: &Path, path: &str, text: &str, message: &str| {
+            let file = dir.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+            g(dir, &["add", "-A"]);
+            g(dir, &["commit", "-q", "-m", message]);
+            g(dir, &["rev-parse", "HEAD"])
+        };
+        std::fs::create_dir_all(&origin).unwrap();
+        g(&origin, &["init", "-q", "-b", "main"]);
+        let list = ".github/design-hold";
+        commit(&origin, list, "src/held.rs\n", "first");
+        let (from, to) = (origin.to_str().unwrap(), clone.to_str().unwrap());
+        g(&root, &["clone", "-q", from, to]);
+        g(&clone, &["checkout", "-q", "-b", "makiba/t"]);
+        let test = "a test\n\nAcceptance-Test: tests/a.rs";
+        let sent = commit(&clone, "tests/a.rs", "// a\n", test);
+
+        let w = StateWriter::open(&root.join("state.db")).unwrap();
+        w.upsert_run(&RunUpsert {
+            task_id: "t",
+            project_slug: "p",
+            status: Some("in_use"),
+            ..Default::default()
+        })
+        .unwrap();
+        for (kind, payload) in [
+            ("delegate_sent", json!({"kind": "code", "trust_hold": true})),
+            ("change_kept", json!({"held": ["src/held.rs"]})),
+        ] {
+            write_event(&w, kind, "makibad", Some("t"), &payload).unwrap();
+        }
+        w.conn()
+            .execute(
+                "INSERT INTO pending (run_id, kind, question, context_json, status, answer,
+                                      answered_by)
+                 VALUES ((SELECT id FROM runs WHERE task_id = 't'), 'question', 'q',
+                         '{\"kind\": \"design\"}', 'answered', 'yes', 'makibad')",
+                [],
+            )
+            .unwrap();
+        let judge = || {
+            let mut j = job("t", None);
+            j.before = Before::read(&w, "t", "main".into()).unwrap();
+            let base = judged_base(&clone, &j).unwrap();
+            before_ci(&clone, &j, &base, &sent)
+        };
+        assert_eq!(judge(), Ok(()), "the list can be read");
+        commit(&origin, list, "src/held.rs and more\n", "broken");
+        let why = judge().unwrap_err();
+        assert!(why.contains("by the person") && why.contains(list), "{why}");
+        w.conn()
+            .execute("UPDATE pending SET answered_by = 'person'", [])
+            .unwrap();
+        assert_eq!(judge(), Ok(()), "the person's yes opens it");
     }
 }

@@ -906,38 +906,71 @@ pub(crate) fn hold_wait(
     task: &str,
     unreadable: &dyn Fn() -> rusqlite::Result<Option<&'static str>>,
 ) -> rusqlite::Result<Option<String>> {
+    let held = kept_held(c, task)?;
+    if held.is_empty() || person_approved(c, task)? {
+        return Ok(None);
+    }
+    if !makibad_only(c, task)? {
+        return Ok(Some(hold_words(task, &held, None)));
+    }
+    Ok(unreadable()?.map(|place| hold_words(task, &held, Some(place))))
+}
+
+/// Issue 2812: the paths of the hold list the `keep`s of `task` found changed (`change_kept`,
+/// `held`); none for a task that is no `trust_hold` task.
+fn kept_held(c: &Connection, task: &str) -> rusqlite::Result<Vec<String>> {
     if !trust_hold(c, task)? {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let held: Vec<String> = c
-        .prepare(
-            "SELECT DISTINCT h.value FROM events e JOIN runs r ON r.id = e.run_id
-             JOIN json_each(e.payload_json, '$.held') h
-             WHERE r.task_id = ?1 AND e.kind = 'change_kept' ORDER BY h.value",
-        )?
-        .query_map([task], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    if held.is_empty() {
-        return Ok(None);
+    c.prepare(
+        "SELECT DISTINCT h.value FROM events e JOIN runs r ON r.id = e.run_id
+         JOIN json_each(e.payload_json, '$.held') h
+         WHERE r.task_id = ?1 AND e.kind = 'change_kept' ORDER BY h.value",
+    )?
+    .query_map([task], |r| r.get(0))?
+    .collect()
+}
+
+/// Issue 2812: `kept_held` of a task whose hold makibad's yes alone opens, which holds only while
+/// the hold list can be read; else none. The push asks that at the base it fetches
+/// (`unreadable_wait`).
+pub(crate) fn opened_by_makibad(c: &Connection, task: &str) -> rusqlite::Result<Vec<String>> {
+    if !makibad_only(c, task)? {
+        return Ok(Vec::new());
     }
-    let by = yes_by(c, task)?;
-    if by.iter().any(|b| crate::spec::approved_for_the_person(b)) {
-        return Ok(None);
+    kept_held(c, task)
+}
+
+/// Issue 2812: why `task` waits although makibad approved its design: `opened`
+/// (`opened_by_makibad`) is not empty and the hold list at `base` cannot be read. `None` when it
+/// does not wait.
+pub(crate) fn unreadable_wait(
+    repo: &Path,
+    base: &str,
+    door: &Door,
+    task: &str,
+    opened: &[String],
+) -> Option<String> {
+    if opened.is_empty() {
+        return None;
     }
-    let mut only = String::new();
-    if by.iter().any(|b| b == BY) {
-        let Some(place) = unreadable()? else {
-            return Ok(None);
-        };
-        only = format!(
+    let place = hold_list(repo, base, door).err()?;
+    Some(hold_words(task, opened, Some(place)))
+}
+
+/// Issue 2812: why `task`, whose kept change touches `held`, waits. `unreadable`: the place of the
+/// hold list that cannot be read, while makibad's yes does not count.
+fn hold_words(task: &str, held: &[String], unreadable: Option<&str>) -> String {
+    let only = unreadable.map_or(String::new(), |place| {
+        format!(
             " by the person, whose yes alone counts while the hold list cannot be read ({place})"
-        );
-    }
-    Ok(Some(format!(
+        )
+    });
+    format!(
         "the change task {task} kept touches the project's hold list ({}) and no design of it is \
          approved{only}: {HOLD_NEXT}",
-        named(&held)
-    )))
+        named(held)
+    )
 }
 
 /// Whether `task` was dispatched `design_first` (Issue 337).
@@ -1535,5 +1568,89 @@ mod tests {
         assert_eq!(single, dropped, "the case needs the dropping side picked");
         assert!(drops_lines_name(repo, &base, &head));
         assert!(!drops_lines_name(repo, &base, &base));
+    }
+
+    /// A repository on `main` with one commit of `files`, and a git run in it that must pass.
+    fn repo_of(files: &[(&str, &str)]) -> (tempfile::TempDir, impl Fn(&[&str]) -> String + use<>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().to_path_buf();
+        let run = move |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", run_repo::HOOKS_OFF, "-c", "commit.gpgsign=false"])
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        put(tmp.path(), files);
+        run(&["add", "--all"]);
+        run(&["commit", "-q", "-m", "first"]);
+        (tmp, run)
+    }
+
+    fn put(repo: &Path, files: &[(&str, &str)]) {
+        for (path, text) in files {
+            let path = repo.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    }
+
+    /// Issue 2812, diff review round 1: a merge commit whose tree is exactly the one git writes
+    /// for a merge in conflict still changes the paths left in conflict.
+    #[test]
+    fn a_merge_that_keeps_gits_conflict_changes_the_conflicted_path() {
+        let (tmp, run) = repo_of(&[("held.rs", "first\n"), ("plain.rs", "first\n")]);
+        let side = |branch: &str, held: &str| {
+            run(&["checkout", "-q", "-b", branch, "main"]);
+            put(tmp.path(), &[("held.rs", held), (branch, "new\n")]);
+            run(&["add", "--all"]);
+            run(&["commit", "-q", "-m", branch]);
+            run(&["rev-parse", "HEAD"])
+        };
+        let (one, two) = (side("one", "ours\n"), side("two", "theirs\n"));
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(tmp.path())
+            .args(["merge-tree", "--write-tree", "--name-only", &one, &two])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "the merge is in conflict");
+        let out = String::from_utf8(out.stdout).unwrap();
+        let tree = out.lines().next().unwrap();
+        let merge = run(&["commit-tree", tree, "-p", &one, "-p", &two, "-m", "merge"]);
+        let changed = merge_changes(tmp.path(), &merge, &one, &two)
+            .map_err(|e| e.0)
+            .unwrap();
+        assert_eq!(changed, BTreeSet::from(["held.rs".to_string()]));
+    }
+
+    /// Issue 2812, diff review round 1: of two lists changed, one put back by a later commit is
+    /// enough to hold both; until then a change of the lists alone goes.
+    #[test]
+    fn one_of_two_changed_lists_put_back_ends_the_exemption() {
+        let [hold, trust] = [HOLD_FILES[0], TRUST_FILES[0]];
+        let (tmp, run) = repo_of(&[(hold, "src/a.rs\n"), (trust, "src/a.rs\n")]);
+        let base = run(&["rev-parse", "HEAD"]);
+        let commit = |files: &[(&str, &str)]| {
+            put(tmp.path(), files);
+            run(&["add", "--all"]);
+            run(&["commit", "-q", "-m", "lists"]);
+            run(&["rev-parse", "HEAD"])
+        };
+        let refusal = |sent: &str| hold_refusal(tmp.path(), &base, sent, &[], &Door::default());
+        let both = commit(&[(hold, "src/b.rs\n"), (trust, "src/b.rs\n")]);
+        assert_eq!(refusal(&both), None);
+        for (back, other) in [(hold, trust), (trust, hold)] {
+            run(&["reset", "-q", "--hard", &both]);
+            let sent = commit(&[(back, "src/a.rs\n")]);
+            let why = refusal(&sent).expect(back);
+            assert!(why.contains(back) && why.contains(other), "{why}");
+        }
     }
 }

@@ -279,6 +279,8 @@ pub fn hold_at(
 /// Issue 2812: what the whole worktree changes against its merge base with the default branch,
 /// tracked or new and whatever paths the worker named, and the hold list covers
 /// (`design_approval::held_paths`); with the place of the list that cannot be read, if one cannot.
+/// `files`, the paths of the patch `read` made, are judged too: the patch is against the index, so
+/// it can hold a file that the worktree has back as the merge base has it.
 /// New files are read with git's ignore rules, which leave out the empty files the sandbox keeps
 /// at places of its own (`run_repo::SANDBOX_MASKS`); one committed all the same is seen at the
 /// push. The worktree has no checked-out submodule (`read`).
@@ -286,6 +288,7 @@ pub fn held(
     gitdir: &Path,
     worktree: &Path,
     at: &HoldAt,
+    files: &[String],
 ) -> Result<(Vec<String>, Option<&'static str>), String> {
     let base = design_approval::clone_base(&at.clone, &at.branch).ok_or_else(|| {
         format!(
@@ -315,7 +318,8 @@ pub fn held(
         "--others",
         "--exclude-standard",
     ])?));
-    let held = design_approval::held_paths(&changed, &changed, &list);
+    let judged = changed.iter().chain(files).cloned().collect();
+    let held = design_approval::held_paths(&judged, &changed, &list);
     Ok((held, list.err()))
 }
 
@@ -516,5 +520,40 @@ mod tests {
         git_in(&t, &["add", "-N", "-f", "src/b.gen"]);
         let kept = read(&t.join(".git"), &t, &["src".to_string()]).unwrap();
         assert_eq!(kept.files, vec!["src/a.rs", "src/b.gen"]);
+    }
+
+    /// Issue 2812, diff review round 1: a held file changed in the index and put back in the
+    /// worktree is no net change, but the patch holds it, so the task is held for it.
+    #[test]
+    fn a_held_file_the_patch_alone_holds_is_held() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let (clone, tree) = (root.join("clone"), root.join("tree"));
+        std::fs::create_dir_all(clone.join(".github")).unwrap();
+        git_in(&clone, &["init", "-q", "-b", "main"]);
+        std::fs::write(clone.join(".github/design-hold"), "held.rs\n").unwrap();
+        std::fs::write(clone.join("held.rs"), "first\n").unwrap();
+        std::fs::write(clone.join("plain.rs"), "first\n").unwrap();
+        git_in(&clone, &["add", "-A"]);
+        git_in(&clone, &["commit", "-q", "-m", "first"]);
+        git_in(&clone, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let (from, to) = (clone.to_str().unwrap(), tree.to_str().unwrap());
+        git_in(&root, &["clone", "-q", from, to]);
+        let at = HoldAt {
+            clone,
+            branch: "main".into(),
+            door: Door::default(),
+        };
+        let held = |paths: &[&str]| {
+            let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+            let kept = read(&tree.join(".git"), &tree, &paths).unwrap();
+            held(&tree.join(".git"), &tree, &at, &kept.files).unwrap()
+        };
+        std::fs::write(tree.join("plain.rs"), "second\n").unwrap();
+        assert_eq!(held(&["plain.rs"]), (vec![], None));
+        std::fs::write(tree.join("held.rs"), "second\n").unwrap();
+        git_in(&tree, &["add", "held.rs"]);
+        std::fs::write(tree.join("held.rs"), "first\n").unwrap();
+        assert_eq!(held(&["held.rs"]), (vec!["held.rs".to_string()], None));
     }
 }
