@@ -11,7 +11,7 @@
 //!   `makibad`.
 //! - The door's lock is held during no call of gh.
 //! - Where an Issue came from outlives an edit (`request_mark`): the origins an edit takes out of a
-//!   trusted text are recorded before it is sent, and those it adds once GitHub may have them.
+//!   trusted text, and those it adds to an Issue no stranger opened, are recorded before it is sent.
 
 use super::*;
 use crate::daemon::request_mark::{self, Named};
@@ -97,13 +97,23 @@ struct Write {
     path: String,
     payload: Value,
     shows: Shows,
-    /// The origins an edit takes out of the Issue's text, to be recorded first, and those it adds.
-    taken: Named,
-    added: Named,
+    origins: OfEdit,
 }
 
-/// Says which of the origins an edit takes out of Issue `n` are to be recorded.
-type Taken<'a> = &'a dyn Fn(i64, Named) -> Result<Named, DoorError>;
+/// The origins to be recorded before an edit is sent: those it takes out of the Issue's text, and
+/// those it adds.
+#[derive(Default)]
+struct OfEdit {
+    taken: Named,
+    added: Named,
+    /// When GitHub was asked whose the text is: the accounts in force before, and those it was
+    /// judged by.
+    judged: Option<Box<(Option<issue_authors::Ids>, issue_authors::Ids)>>,
+}
+
+/// Says which of the origins an edit takes out of Issue `n`, and of those it adds, are to be
+/// recorded.
+type Origins<'a> = &'a dyn Fn(i64, Named, Named) -> Result<OfEdit, DoorError>;
 
 enum Shows {
     Created,
@@ -139,13 +149,14 @@ impl Door {
         // One edit at a time, from its last read to GitHub's answer: two edits made from one body
         // do not overwrite each other.
         let mut turn = None;
-        let taken = |n: i64, out: Named| self.taken_out(&target, &reads, n, out);
+        let origins =
+            |n: i64, out: Named, new: Named| self.origins_of_edit(&target, &reads, n, out, new);
         let next = match act {
             Act::Edit(..) => self.edit_turn(&reads).and_then(|t| {
                 turn = Some(t);
-                next(act, &target, &reads, &taken)
+                next(act, &target, &reads, &origins)
             }),
-            _ => next(act, &target, &reads, &taken),
+            _ => next(act, &target, &reads, &origins),
         };
         let w = self.writer();
         // The same request may have been recorded while the lock was released.
@@ -154,6 +165,10 @@ impl Door {
         {
             return first;
         }
+        let next = next.and_then(|next| match &next {
+            Next::Send(write) => still_judged(&w, &target, &write.origins).map(|()| next),
+            Next::Answer(_) => Ok(next),
+        });
         let write = match next {
             Ok(Next::Send(write)) => write,
             Ok(Next::Answer(v)) => {
@@ -173,7 +188,8 @@ impl Door {
         };
         let mut added = None;
         if let Shows::Edited(n) = write.shows {
-            match request_mark::before_edit(&w, &target.repo, n, &write.taken, &write.added) {
+            let of = &write.origins;
+            match request_mark::before_edit(&w, &target.repo, n, &of.taken, &of.added) {
                 Ok(id) => added = id.map(|id| (n, id)),
                 Err(e) => {
                     return Err(internal(format!(
@@ -203,14 +219,27 @@ impl Door {
         r
     }
 
-    /// Of the origins `out` an edit takes out of Issue `n`, those to be recorded: none when all are
-    /// recorded, or when the text is not one the project takes Issues from. Refused while GitHub
-    /// does not say whose the text is.
-    fn taken_out(&self, t: &Target, reads: &Reads, n: i64, out: Named) -> Result<Named, DoorError> {
-        if out.is_empty() {
-            return Ok(out);
+    /// Of the origins `out` an edit takes out of Issue `n`, and of those it adds (`new`), the ones
+    /// to be recorded: none when a stranger opened the Issue, and none taken out of a text that is
+    /// not trusted. GitHub is asked only when one is not recorded yet; the edit is refused while
+    /// it does not say whose the text is.
+    fn origins_of_edit(
+        &self,
+        t: &Target,
+        reads: &Reads,
+        n: i64,
+        out: Named,
+        new: Named,
+    ) -> Result<OfEdit, DoorError> {
+        let of = |taken: Named, added: Named, judged| OfEdit {
+            taken,
+            added,
+            judged,
+        };
+        if out.is_empty() && new.is_empty() {
+            return Ok(OfEdit::default());
         }
-        let (known, trusted) = {
+        let (known, before) = {
             let w = self.writer();
             let c = w.conn();
             (
@@ -218,25 +247,30 @@ impl Door {
                 issue_authors::in_force(c, &t.slug).map_err(internal)?,
             )
         };
-        if known.knows(&t.repo, n, &out) {
-            return Ok(Named::default());
+        if known.knows(&t.repo, n, &out) && known.knows(&t.repo, n, &new) {
+            return Ok(of(Named::default(), new, None));
         }
         let deadline = Some(Instant::now() + reads.left());
-        let whose = || -> Result<issue_authors::Text, String> {
+        let whose = || -> Result<(issue_authors::Text, issue_authors::Ids), String> {
             let own = match known.own {
                 Some(id) => id,
                 None => issue_authors::account(&reads.program, &reads.never, deadline)?,
             };
-            let trusted = trusted.unwrap_or_else(|| issue_authors::Ids::from([own]));
+            let by = before
+                .clone()
+                .unwrap_or_else(|| issue_authors::Ids::from([own]));
             let answer =
                 issue_authors::read(&reads.program, &t.repo, &[n], &reads.never, deadline)?;
-            Ok(answer.text(n, &trusted, Some(own)))
+            Ok((answer.text(n, &by, Some(own)), by))
         };
-        match whose().map_err(|e| unread(&e))? {
-            issue_authors::Text::Trusted => Ok(out),
-            issue_authors::Text::Stranger | issue_authors::Text::Touched => Ok(Named::default()),
+        let (text, by) = whose().map_err(|e| unread(&e))?;
+        let judged = Some(Box::new((before, by)));
+        match text {
+            issue_authors::Text::Trusted => Ok(of(out, new, judged)),
+            issue_authors::Text::Touched => Ok(of(Named::default(), new, judged)),
+            issue_authors::Text::Stranger => Ok(of(Named::default(), Named::default(), judged)),
             issue_authors::Text::Unknown => Err(unread(&format!(
-                "it does not say who wrote {}#{n}, whose origin this edit takes out",
+                "it does not say who wrote {}#{n}, whose origin this edit changes",
                 t.repo
             ))),
         }
@@ -630,7 +664,23 @@ fn labels(v: &Value) -> Vec<String> {
 
 // ---- the reads ----------------------------------------------------------------------------------
 
-fn next(act: Act, t: &Target, reads: &Reads, taken: Taken) -> Result<Next, DoorError> {
+/// Refuses an edit whose origins were judged by accounts that are not the project's any more.
+fn still_judged(w: &StateWriter, t: &Target, of: &OfEdit) -> Result<(), DoorError> {
+    let Some((before, by)) = of.judged.as_deref() else {
+        return Ok(());
+    };
+    let now = issue_authors::in_force(w.conn(), &t.slug).map_err(internal)?;
+    if now == *before || now.as_ref() == Some(by) {
+        return Ok(());
+    }
+    Err(refuse(
+        ErrorKind::Conflict,
+        format!("{}; nothing was sent", issue_authors::CHANGED),
+        "send the edit again",
+    ))
+}
+
+fn next(act: Act, t: &Target, reads: &Reads, origins: Origins) -> Result<Next, DoorError> {
     let repo = t.repo.as_str();
     let send = |method, path, payload, shows| {
         Ok(Next::Send(Write {
@@ -638,8 +688,7 @@ fn next(act: Act, t: &Target, reads: &Reads, taken: Taken) -> Result<Next, DoorE
             path,
             payload,
             shows,
-            taken: Named::default(),
-            added: Named::default(),
+            origins: OfEdit::default(),
         }))
     };
     match act {
@@ -681,7 +730,7 @@ fn next(act: Act, t: &Target, reads: &Reads, taken: Taken) -> Result<Next, DoorE
             let had = request_mark::named(text(&found["body"]), repo);
             let has = request_mark::named(&body, repo);
             // Whose the text is, asked after it was read.
-            let taken = taken(n, had.without(&has))?;
+            let origins = origins(n, had.without(&has), has.without(&had))?;
             // The last call before the write: the Issue is still the one the edit was made from.
             let (payload, _) = change.judge(&reads.own(repo, n)?, repo)?;
             Ok(Next::Send(Write {
@@ -689,8 +738,7 @@ fn next(act: Act, t: &Target, reads: &Reads, taken: Taken) -> Result<Next, DoorE
                 path: format!("repos/{repo}/issues/{n}"),
                 payload,
                 shows: Shows::Edited(n),
-                taken,
-                added: has.without(&had),
+                origins,
             }))
         }
         Act::Close(n, reason) => {

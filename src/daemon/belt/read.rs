@@ -7,7 +7,6 @@ use crate::db::Result;
 use crate::db::writer::StateWriter;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value, json};
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -264,10 +263,11 @@ pub(super) struct Spec {
     pub(super) authors: Option<issue_authors::Ids>,
 }
 
-/// What a read brings back from GitHub. `views`: an Issue read by itself (a listed one not open,
-/// a dependency not open), `None` when it could not be read. Each Issue of `open` and `views` is
-/// judged (`issue_authors::judge`), but for one of which the read has nothing but a doubt who wrote
-/// it (`request_mark::DOUBT_KEY`): it has its number alone.
+/// What a read brings back from GitHub. `open` and `views` are the one table of its Issues (Issue
+/// 2919): the read takes one answer for each, and everything it decides reads that one. `views`:
+/// an Issue that is not open, whatever it was asked for, `None` when it could not be read. Each
+/// Issue of the table is judged (`issue_authors::judge`), but for one of which the read has nothing
+/// but a doubt who wrote it: it has its number alone.
 pub(super) struct Fetched {
     pub(super) repo: String,
     pub(super) open: Vec<Value>,
@@ -277,6 +277,15 @@ pub(super) struct Fetched {
     pub(super) parents: BTreeSet<i64>,
     /// The accounts the texts were judged by: the read counts only while they are in force.
     pub(super) authors: issue_authors::Ids,
+}
+
+impl Fetched {
+    /// The Issues of the table that the read has something of.
+    pub(super) fn issues(&self) -> impl Iterator<Item = (i64, &Value)> {
+        let (open, views) = (self.open.iter(), self.views.iter());
+        open.filter_map(|i| Some((i["number"].as_i64()?, i)))
+            .chain(views.filter_map(|(n, v)| Some((*n, v.as_ref()?))))
+    }
 }
 
 /// The key `read` adds to an open Issue that a merged pull request already built (Issue 782):
@@ -347,8 +356,25 @@ impl NamingCache {
     }
 }
 
-/// A read, or why it failed and whether the project cannot be read at all.
-pub(super) type ReadResult = std::result::Result<Fetched, (String, bool)>;
+/// Why a read failed, whether the project cannot be read at all, and what the read had seen.
+pub(super) struct Unread {
+    pub(super) why: String,
+    pub(super) fatal: bool,
+    pub(super) seen: Option<Box<Fetched>>,
+}
+
+impl Unread {
+    /// A read that failed before it had seen anything.
+    pub(super) fn of((why, fatal): (String, bool)) -> Unread {
+        Unread {
+            why,
+            fatal,
+            seen: None,
+        }
+    }
+}
+
+pub(super) type ReadResult = std::result::Result<Fetched, Unread>;
 
 pub(super) struct Outcome {
     pub(super) range: Option<(Spec, ReadResult)>,
@@ -808,6 +834,43 @@ pub(super) fn read(
     naming: &Mutex<NamingCache>,
     cancel: &AtomicBool,
 ) -> ReadResult {
+    let mut f = Fetched {
+        repo,
+        open: Vec::new(),
+        prs: Vec::new(),
+        views: BTreeMap::new(),
+        parents: BTreeSet::new(),
+        authors: trusted.clone(),
+    };
+    match read_into(gh, s, known, waiting, naming, cancel, &mut f) {
+        Ok(()) => Ok(f),
+        Err((why, fatal)) => Err(Unread {
+            why,
+            fatal,
+            seen: Some(Box::new(f)),
+        }),
+    }
+}
+
+/// `read` into `f`: after a failure `f` holds what was read before it.
+fn read_into(
+    gh: &str,
+    s: &Spec,
+    known: &Origins,
+    waiting: &[i64],
+    naming: &Mutex<NamingCache>,
+    cancel: &AtomicBool,
+    f: &mut Fetched,
+) -> std::result::Result<(), (String, bool)> {
+    let Fetched {
+        repo,
+        open,
+        prs,
+        views,
+        parents,
+        authors: trusted,
+    } = f;
+    let (repo, trusted): (&str, &issue_authors::Ids) = (repo, trusted);
     let host = format!("github.com/{repo}");
     let list = |what: &str,
                 limit: usize,
@@ -835,31 +898,26 @@ pub(super) fn read(
         }
         Ok(rows)
     };
-    let mut open = list(
+    *open = list(
         "issue",
         ISSUE_LIMIT,
         "number,title,body,labels,milestone,comments,createdAt",
     )?;
+    // An Issue the list gives twice is the one of its first row.
+    let mut rows = BTreeSet::new();
+    open.retain(|i| i["number"].as_i64().is_none_or(|n| rows.insert(n)));
     // A project whose list was set before any account was recorded still needs makibad's own.
     let own = match known.own {
         None if known.asks() => issue_authors::account(gh, cancel, None).ok(),
         own => own,
     };
-    // The one place of a read that asks who wrote the texts. So it notes every Issue in doubt, for
-    // where its follow-ups came from (Issue 2884), whatever the asker does with the answer: no
-    // answer came, or it is neither trusted nor a stranger's.
-    let doubts = RefCell::new(BTreeSet::new());
-    let authors_of = |numbers: &[i64]| -> std::result::Result<_, (String, bool)> {
-        use issue_authors::Text::{Stranger, Trusted};
-        let answer = issue_authors::read(gh, &repo, numbers, cancel, None);
-        let clear = |n: &i64| {
-            let of = answer.as_ref().map(|a| a.text(*n, trusted, own));
-            matches!(of, Ok(Trusted | Stranger))
-        };
-        let in_doubt = numbers.iter().copied().filter(|n| !clear(n));
-        doubts.borrow_mut().extend(in_doubt);
-        answer.map_err(|e| (e, false))
+    // Who wrote the texts: what was answered, and whether all of it was.
+    let authors_of = |numbers: &[i64]| {
+        let mut answer = issue_authors::Answer::default();
+        let all = issue_authors::read_into(gh, repo, numbers, cancel, None, &mut answer);
+        (answer, all.map_err(|e| (e, false)))
     };
+    // With no answer who wrote it, an Issue is not trusted, and is no stranger's either.
     let judge = |i: &mut Value, n: i64, answer: &issue_authors::Answer| {
         issue_authors::judge(i, n, answer, trusted);
         if answer.text(n, trusted, own) == issue_authors::Text::Stranger {
@@ -867,12 +925,13 @@ pub(super) fn read(
         }
     };
     let numbers: Vec<i64> = open.iter().filter_map(|i| i["number"].as_i64()).collect();
-    let answer = authors_of(&numbers)?;
-    for i in &mut open {
+    let (answer, all) = authors_of(&numbers);
+    for i in open.iter_mut() {
         let n = i["number"].as_i64().unwrap_or(0);
         judge(i, n, &answer);
     }
-    let prs = list("pr", PR_LIMIT, "number,closingIssuesReferences")?;
+    all?;
+    *prs = list("pr", PR_LIMIT, "number,closingIssuesReferences")?;
     // Merged pull requests, most recently updated first, with the search `search` (Issue 782),
     // at most `limit` of them.
     let merged = |search: &str, limit: usize| -> std::result::Result<Vec<Value>, (String, bool)> {
@@ -921,14 +980,14 @@ pub(super) fn read(
         crate::daemon::triage::BUILT_MERGES,
     )?;
     let lock = || naming.lock().unwrap_or_else(|e| e.into_inner());
-    lock().see(&repo, &merges);
-    for i in &mut open {
-        if let Some((pr, _)) = crate::daemon::triage::built_by(i, &repo, &merges) {
+    lock().see(repo, &merges);
+    for i in open.iter_mut() {
+        if let Some((pr, _)) = crate::daemon::triage::built_by(i, repo, &merges) {
             i[BUILT_KEY] = json!(pr);
         } else if admissible(i)
             && let Some(n) = i["number"].as_i64()
         {
-            let kept = lock().get(&repo, &merges, n);
+            let kept = lock().get(repo, &merges, n);
             let found = match kept {
                 Some(rows) => rows,
                 None => {
@@ -941,13 +1000,13 @@ pub(super) fn read(
                     }
                     // A search that may have been cut short (Issue 1072) is not kept.
                     if rows.len() < crate::daemon::triage::NAMING_MERGES {
-                        lock().put(&repo, &merges, n, rows.clone());
+                        lock().put(repo, &merges, n, rows.clone());
                     }
                     rows
                 }
             };
             // A search cut short cannot tell the Issue built: the read is not whole (Issue 1072).
-            let by = crate::daemon::triage::built_by_search(i, &repo, &found).map_err(|()| {
+            let by = crate::daemon::triage::built_by_search(i, repo, &found).map_err(|()| {
                 (
                     format!(
                         "{} or more merged pull requests name #{n}: the read is not known to be whole",
@@ -969,12 +1028,12 @@ pub(super) fn read(
         .filter(|n| !open_numbers.contains(n))
         .collect();
     let mut others = crate::work_discovery::OtherStates::new();
-    for i in &mut open {
+    for i in open.iter_mut() {
         if !admissible(i) {
             continue;
         }
         let (home, other) =
-            dependencies(i["body"].as_str().unwrap_or(""), &repo).unwrap_or_default();
+            dependencies(i["body"].as_str().unwrap_or(""), repo).unwrap_or_default();
         need.extend(home.into_iter().filter(|d| !open_numbers.contains(d)));
         // A dependency of another repository is looked up by itself, once (Issue 1160).
         let mut states = Map::new();
@@ -998,54 +1057,115 @@ pub(super) fn read(
             i[OTHERS_KEY] = Value::Object(states);
         }
     }
-    // Issue 2454: the text of the Issues each admissible Issue names, and the ledger it asks for.
-    let snapshot = open.clone();
-    let mut looked: BTreeMap<i64, Option<Value>> = BTreeMap::new();
+    // The Issues not open whose text a brief may carry (Issue 2454): those each admissible Issue
+    // names. One leaves the set when its comments, or who wrote it, could not be read whole.
+    let mut carry: BTreeSet<i64> = BTreeSet::new();
     for i in open.iter().filter(|i| admissible(i)) {
         let own = i["number"].as_i64().unwrap_or(0);
         let refs = crate::daemon::belt::named::refs(i["body"].as_str().unwrap_or(""), own);
         for n in crate::daemon::belt::named::limit(refs).0 {
-            if open_numbers.contains(&n) || looked.contains_key(&n) || looked.len() >= NAMED_VIEWS {
+            if !open_numbers.contains(&n) && carry.len() < NAMED_VIEWS {
+                carry.insert(n);
+            }
+        }
+    }
+    // The one place that asks about Issues that are not open (Issue 2919): each of `numbers` that
+    // is not in the table yet, its text first and who wrote it after. Of one of `parents` it is
+    // asked who wrote it also when no text came. An error says that who wrote them was not answered
+    // whole; the table then holds what was. The uses come in the order of what a failure means for
+    // them, so that an Issue with two is asked under the stricter one.
+    let take = |numbers: &BTreeSet<i64>,
+                parents: &BTreeSet<i64>,
+                views: &mut BTreeMap<i64, Option<Value>>,
+                carry: &mut BTreeSet<i64>|
+     -> std::result::Result<issue_authors::Answer, (String, bool)> {
+        use issue_authors::Text::{Stranger, Trusted};
+        let view = |n: i64, fields: &str| -> Option<Value> {
+            let n = n.to_string();
+            let args = ["issue", "view", &n, "--repo", &host, "--json", fields];
+            gh_json(gh, &args, cancel).ok()
+        };
+        let mut found = BTreeMap::new();
+        for n in numbers {
+            if open_numbers.contains(n) || views.contains_key(n) {
                 continue;
             }
-            let v = gh_json(
-                gh,
-                &[
-                    "issue",
-                    "view",
-                    &n.to_string(),
-                    "--repo",
-                    &host,
-                    "--json",
-                    "number,title,state,body,comments",
-                ],
-                cancel,
-            )
-            .ok();
+            let mut v = None;
+            if carry.contains(n) {
+                v = view(*n, "number,title,state,body,comments");
+                if v.is_none() {
+                    carry.remove(n);
+                }
+            }
+            // Only a brief needs the comments: every other use goes on without them.
+            let v = v.or_else(|| view(*n, "number,title,state,body"));
             if cancel.load(Ordering::SeqCst) {
                 return Err(("cancelled".into(), false));
             }
-            looked.insert(n, v);
+            found.insert(*n, v);
         }
-    }
-    // Their authors, asked together. When that fails they are named as not read; the read goes on.
-    let numbers: Vec<i64> = looked
+        let asked = found
+            .iter()
+            .filter(|(n, v)| v.is_some() || parents.contains(n));
+        let (answer, all) = authors_of(&asked.map(|(n, _)| *n).collect::<Vec<_>>());
+        if all.is_err() {
+            carry.retain(|n| !found.contains_key(n));
+        }
+        for (n, mut v) in found {
+            if let Some(i) = &mut v {
+                judge(i, n, &answer);
+            } else if parents.contains(&n)
+                && !matches!(answer.text(n, trusted, own), Trusted | Stranger)
+            {
+                // The doubt who wrote it holds its follow-ups.
+                v = Some(json!({"number": n}));
+            }
+            views.insert(n, v);
+        }
+        all.map(|()| answer)
+    };
+    let none = BTreeSet::new();
+    // The Issues the range dispatched that are not open any more and that a follow-up names: one
+    // is followed only when its own text is trusted.
+    let closed_parents: BTreeSet<i64> = open
         .iter()
-        .filter(|(_, v)| v.is_some())
-        .map(|(n, _)| *n)
+        .filter(|_| s.follow_inside)
+        .flat_map(|i| local_refs_on_lines(issue_authors::body_to_match(i), "follow-up of", repo))
+        .filter(|n| s.dispatched.contains(n) && !open_numbers.contains(n))
         .collect();
-    let answer = authors_of(&numbers).ok();
+    need.extend(&closed_parents);
+    let answer = take(&need, &closed_parents, views, &mut carry)?;
+    *parents = closed_parents
+        .into_iter()
+        .filter(|n| answer.issue(*n, trusted))
+        .collect();
+    // The Issues of the range's open design-only waits and the `Follow-up of` chains above what
+    // they depend on (Issue 542). The body of one not trusted is taken as not read.
+    let mut failed = None;
+    design_waits(repo, waiting, |n| {
+        if let Some(i) = open.iter().find(|i| i["number"].as_i64() == Some(n)) {
+            return issue_authors::body(i);
+        }
+        if !cancel.load(Ordering::SeqCst) && failed.is_none() {
+            failed = take(&BTreeSet::from([n]), &none, views, &mut carry).err();
+        }
+        views.get(&n)?.as_ref().and_then(issue_authors::body)
+    });
     if cancel.load(Ordering::SeqCst) {
         return Err(("cancelled".into(), false));
     }
-    for (n, v) in &mut looked {
-        match (&answer, v.as_mut()) {
-            (Some(a), Some(i)) => issue_authors::judge(i, *n, a, trusted),
-            _ => *v = None,
-        }
+    if let Some(e) = failed {
+        return Err(e);
     }
+    // What only a brief names. When who wrote them cannot be read, the brief says so.
+    let _ = take(&carry.clone(), &none, views, &mut carry);
+    if cancel.load(Ordering::SeqCst) {
+        return Err(("cancelled".into(), false));
+    }
+    // Issue 2454: the text of the Issues each admissible Issue names, and the ledger it asks for.
+    let snapshot = open.clone();
     let mut ledger: Option<std::result::Result<String, String>> = None;
-    for i in &mut open {
+    for i in open.iter_mut() {
         if !admissible(i) {
             continue;
         }
@@ -1060,7 +1180,8 @@ pub(super) fn read(
         let (refs, mut unread) = crate::daemon::belt::named::limit(refs);
         for n in refs {
             let found = snapshot.iter().find(|o| o["number"].as_i64() == Some(n));
-            match found.or_else(|| looked.get(&n).and_then(Option::as_ref)) {
+            let carried = || views.get(&n).filter(|_| carry.contains(&n))?.as_ref();
+            match found.or_else(carried) {
                 Some(v) if issue_authors::is_trusted(v) => {
                     read.push(crate::daemon::belt::named::issue_of(n, v))
                 }
@@ -1069,140 +1190,35 @@ pub(super) fn read(
             }
         }
         let led = asks.then(|| {
-            let l = ledger.get_or_insert_with(|| crate::daemon::belt::named::ledger_text(&repo));
-            (repo.as_str(), l.clone())
+            let l = ledger.get_or_insert_with(|| crate::daemon::belt::named::ledger_text(repo));
+            (repo, l.clone())
         });
         let text = crate::daemon::belt::named::section(&read, &unread, led);
         if !text.is_empty() {
             i[NAMED_KEY] = Value::String(text);
         }
     }
-    let view = |n: i64| -> Option<Value> {
-        gh_json(
-            gh,
-            &[
-                "issue",
-                "view",
-                &n.to_string(),
-                "--repo",
-                &host,
-                "--json",
-                "number,title,state,body",
-            ],
-            cancel,
-        )
-        .ok()
-    };
-    let mut views = BTreeMap::new();
-    for n in need {
-        let v = view(n);
-        if cancel.load(Ordering::SeqCst) {
-            return Err(("cancelled".into(), false));
-        }
-        views.insert(n, v);
-    }
-    // The Issues the range dispatched that are not open any more and that a follow-up names: one
-    // is followed only when its own text is trusted.
-    let closed_parents: BTreeSet<i64> = open
-        .iter()
-        .filter(|_| s.follow_inside)
-        .flat_map(|i| local_refs_on_lines(issue_authors::body_to_match(i), "follow-up of", &repo))
-        .filter(|n| s.dispatched.contains(n) && !open_numbers.contains(n))
-        .collect();
-    let mut asked = closed_parents.clone();
-    asked.extend(views.iter().filter(|(_, v)| v.is_some()).map(|(n, _)| *n));
-    let answer = authors_of(&asked.into_iter().collect::<Vec<_>>())?;
-    let parents: BTreeSet<i64> = closed_parents
-        .into_iter()
-        .filter(|n| answer.issue(*n, trusted))
-        .collect();
-    for (n, v) in &mut views {
-        if let Some(i) = v {
-            judge(i, *n, &answer);
-        }
-    }
-    // The Issues of the range's open design-only waits and the `Follow-up of` chains above what
-    // they depend on (Issue 542): each such Issue not open is read by itself, once. The body of
-    // one not trusted is taken as not read.
-    let mut failed = None;
-    design_waits(&repo, waiting, |n| {
-        if let Some(i) = open.iter().find(|i| i["number"].as_i64() == Some(n)) {
-            return issue_authors::body(i);
-        }
-        if !cancel.load(Ordering::SeqCst) && failed.is_none() && !views.contains_key(&n) {
-            let mut v = view(n);
-            if let Some(i) = &mut v {
-                match authors_of(&[n]) {
-                    Ok(answer) => judge(i, n, &answer),
-                    Err(e) => failed = Some(e),
-                }
-            }
-            views.insert(n, v);
-        }
-        views.get(&n)?.as_ref().and_then(issue_authors::body)
-    });
-    if cancel.load(Ordering::SeqCst) {
-        return Err(("cancelled".into(), false));
-    }
-    if let Some(e) = failed {
-        return Err(e);
-    }
     // While a request is held, every Issue of this repository named as an origin that no read has
     // given yet, until none is left. One that cannot be read stays so, and holds its follow-ups.
     if known.asks() {
         let named = |i: &Value| {
             let body = issue_authors::body(i).unwrap_or_default();
-            known.unread_of(&repo, &request_mark::named(&body, &repo).follows)
+            known.unread_of(repo, &request_mark::named(&body, repo).follows)
         };
-        let mut next = known.unread_in(&repo);
+        let mut next = known.unread_in(repo);
         next.extend(open.iter().chain(views.values().flatten()).flat_map(named));
         loop {
             next.retain(|n| !open_numbers.contains(n) && !views.contains_key(n));
             if next.is_empty() {
                 break;
             }
-            let mut found = BTreeMap::new();
-            for n in std::mem::take(&mut next) {
-                found.insert(n, view(n));
-                if cancel.load(Ordering::SeqCst) {
-                    return Err(("cancelled".into(), false));
-                }
-            }
-            let there = found.iter().filter(|(_, v)| v.is_some());
-            let numbers: Vec<i64> = there.map(|(n, _)| *n).collect();
-            let answer = authors_of(&numbers).ok();
+            let _ = take(&next, &none, views, &mut carry);
             if cancel.load(Ordering::SeqCst) {
                 return Err(("cancelled".into(), false));
             }
-            for (n, mut v) in found {
-                match (&answer, v.as_mut()) {
-                    (Some(answer), Some(i)) => {
-                        judge(i, n, answer);
-                        next.extend(named(i));
-                    }
-                    _ => v = None,
-                }
-                views.insert(n, v);
-            }
+            let found = next.iter().filter_map(|n| views.get(n)?.as_ref());
+            next = found.flat_map(named).collect();
         }
     }
-    // Every doubt goes with the read, also of an Issue whose text it does not have.
-    for n in doubts.take() {
-        let i = match open.iter_mut().find(|i| i["number"].as_i64() == Some(n)) {
-            Some(i) => i,
-            None => {
-                let view = views.entry(n).or_default();
-                view.get_or_insert_with(|| json!({"number": n}))
-            }
-        };
-        i[request_mark::DOUBT_KEY] = json!(true);
-    }
-    Ok(Fetched {
-        repo,
-        open,
-        prs,
-        views,
-        parents,
-        authors: trusted.clone(),
-    })
+    Ok(())
 }

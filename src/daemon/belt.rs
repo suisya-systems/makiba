@@ -2278,13 +2278,14 @@ impl Belt {
                 // still due, is read next by what is then recorded. A project with no repository
                 // is not asked about: its range ends.
                 let mut account = None;
-                let f = read::repository(&spec, &repos_dir).and_then(|repo| match &spec.authors {
+                let repo = read::repository(&spec, &repos_dir).map_err(read::Unread::of);
+                let f = repo.and_then(|repo| match &spec.authors {
                     Some(trusted) => {
                         read(&gh, &spec, repo, trusted, &known, &waiting, &naming, cancel).map(Some)
                     }
                     None => {
                         let id = super::issue_authors::account(&gh, cancel, None)
-                            .map_err(|e| (e, false))?;
+                            .map_err(|e| read::Unread::of((e, false)))?;
                         account = Some(id);
                         Ok(None)
                     }

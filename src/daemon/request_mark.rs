@@ -99,7 +99,7 @@ pub(crate) fn named(body: &str, repo: &str) -> Named {
 // ---- what is recorded --------------------------------------------------------------------------
 
 /// From what an Issue's origins are recorded: a read of GitHub that gave its text whole, a text
-/// that an edit takes them out of, or an edit about to write them.
+/// that an edit takes them out of or that a read not used had seen, or an edit about to write them.
 #[derive(Clone, Copy, PartialEq)]
 enum By {
     Whole,
@@ -416,14 +416,27 @@ pub(crate) fn withdraw(w: &StateWriter, repo: &str, n: i64, id: i64) -> Result<(
     Ok(())
 }
 
-/// The key a read adds to an Issue when any of its questions who wrote the text got no answer, or
-/// one that is neither trusted nor a stranger's.
-pub(crate) const DOUBT_KEY: &str = "makibaOriginInDoubt";
+/// Record the origins the trusted texts name that a read of `repo` had seen before it failed, or
+/// before its range ended (Issue 2919). Nothing counts as read by it, and nothing must be read
+/// again. In the caller's transaction.
+pub(crate) fn names_seen<'a>(
+    w: &StateWriter,
+    repo: &str,
+    read: impl Iterator<Item = (i64, &'a Value)>,
+) -> Result<()> {
+    let mut known = Origins::all(w.conn())?;
+    for (n, i) in read {
+        if let Some(body) = issue_authors::body(i) {
+            known.note(w, repo, n, &named(&body, repo), By::Text)?;
+        }
+    }
+    Ok(())
+}
 
 /// Record the origins a complete read of `repo` brought: of each Issue whose text is trusted, and
-/// that a stranger's names none (`issue_authors::NO_FILING_KEY`). Any other text gives no origin.
-/// One like that, or in doubt (`DOUBT_KEY`), does not count as read, and an Issue read before must
-/// then be read again. In the caller's transaction. Answers what holds work back from then on.
+/// that a stranger's names none (`issue_authors::NO_FILING_KEY`). Any other text gives no origin:
+/// it is in doubt and does not count as read, and an Issue read before must then be read again. In
+/// the caller's transaction. Answers what holds work back from then on.
 pub(crate) fn see<'a>(
     w: &StateWriter,
     repo: &str,
@@ -439,7 +452,7 @@ pub(crate) fn see<'a>(
             } else {
                 Named::default()
             };
-            (n, of, clear && i[DOUBT_KEY] != json!(true))
+            (n, of, clear)
         })
         .collect();
     let origins: BTreeSet<Issue> = texts
@@ -449,7 +462,6 @@ pub(crate) fn see<'a>(
         .collect();
     for (n, of, clear) in &texts {
         if !clear {
-            known.note(w, repo, *n, of, By::Text)?;
             known.read_again(w, repo, *n)?;
         } else if !of.is_empty() || origins.contains(&issue(repo, *n)) {
             known.note(w, repo, *n, of, By::Whole)?;
