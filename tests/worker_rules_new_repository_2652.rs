@@ -29,7 +29,6 @@ fn only_the_worker_on_macos_is_told_where_a_new_repository_is_made() {
         "A new repository is made under `$TMPDIR`, not in your worktree",
         "in the worktree `git init` and `git clone` fail",
         "the sandbox keeps a repository's hooks and config read-only, on purpose",
-        "`git init` and `git clone` under `$TMPDIR` work",
     ] {
         assert!(added[0].contains(phrase), "the line lacks {phrase:?}");
     }

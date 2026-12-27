@@ -156,9 +156,15 @@ pub fn status() -> Value {
         "repo": "sample-org/sample-c", "pr": 108, "head": "d".repeat(40), "hand": true,
         "cause": "told", "reason": "Sample reason.",
         "after": [{"after": "pr", "number": 104, "words": "after 104"}]});
+    // An entry of each list whose work came from a request (Issue 2907).
+    let mut p22 = pending(22, Some("o-5"), "escalated", 20);
+    for p in [&mut p22, &mut p25, &mut p26] {
+        p["from_requests"] = json!([{"request": 2, "source": "sample-program",
+            "words": "This work came from a request sent through sample-program."}]);
+    }
     let pendings = vec![
         p21,
-        pending(22, Some("o-5"), "escalated", 20),
+        p22,
         pending(23, Some("o-1"), "open", 15),
         p24,
         p25,

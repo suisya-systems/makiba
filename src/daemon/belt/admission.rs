@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::daemon::belt::fill::{ahead_of, count};
 use crate::daemon::belt::lane::is_lane;
 use crate::daemon::belt::read::{
-    BUILT_KEY, Fetched, InClone, OTHERS_KEY, Outcome, Spec, dependencies, design_waiting,
+    BUILT_KEY, Fetched, InClone, OTHERS_KEY, Outcome, Spec, Unread, dependencies, design_waiting,
     design_waits,
 };
 use crate::daemon::belt::{CHAIN, NESTED_LIMIT, TAKES, end_told, event, fill, issue_ref};
@@ -608,21 +608,33 @@ pub(super) fn record(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        let row = row.filter(|(st, _)| st != "ended");
+        let in_force = issue_authors::in_force(w.conn(), &s.slug)?;
+        // Issue 2919: what the trusted texts name is kept also from a read that is not used.
+        let unused = match fetched {
+            Ok(f) => row.is_none().then_some(f),
+            Err(e) => e.seen.as_deref(),
+        };
+        if let Some(f) = unused
+            && in_force.as_ref() == Some(&f.authors)
+        {
+            request_mark::names_seen(w, &f.repo, f.issues())?;
+        }
         // A range that ended meanwhile is not read any more.
-        if let Some((status, approved_at)) = row.filter(|(st, _)| st != "ended") {
+        if let Some((status, approved_at)) = row {
             // Issue 2884: a read judged by accounts no longer in force is not used.
             let changed;
             let fetched = match fetched {
-                Ok(f)
-                    if issue_authors::in_force(w.conn(), &s.slug)?.as_ref() != Some(&f.authors) =>
-                {
-                    changed = (issue_authors::CHANGED.to_string(), false);
+                Ok(f) if in_force.as_ref() != Some(&f.authors) => {
+                    changed = Unread::of((issue_authors::CHANGED.to_string(), false));
                     Err(&changed)
                 }
                 other => other.as_ref(),
             };
             match fetched {
-                Err((error, fatal)) => {
+                Err(Unread {
+                    why: error, fatal, ..
+                }) => {
                     eprintln!("makibad: range {}: the read failed: {error}", s.id);
                     issue_authors::tell_unread(w, s.id, &s.slug, error)?;
                     event(
@@ -640,12 +652,7 @@ pub(super) fn record(
                 }
                 Ok(f) => {
                     // Issue 2884: where the Issues came from is recorded before any is judged.
-                    let views = f.views.iter().filter_map(|(n, v)| Some((*n, v.as_ref()?)));
-                    let texts = f
-                        .open
-                        .iter()
-                        .filter_map(|i| Some((i["number"].as_i64()?, i)));
-                    let origins = request_mark::see(w, &f.repo, texts.chain(views))?;
+                    let origins = request_mark::see(w, &f.repo, f.issues())?;
                     let cands = admit(w, s, f, approved_at.as_deref())?;
                     // What an approval of this read is made on, of each candidate whose text it had.
                     let from_requests: Vec<Value> = f

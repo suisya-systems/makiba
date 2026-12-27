@@ -968,8 +968,13 @@ pub enum Command {
     ///
     /// Since makiba#2884 makibad itself keeps an Issue filed for a request, and each follow-up of
     /// it, out of every range and lane until the person approved a range that lists it by its
-    /// number. The secretary's rules alone hold that it files the Issue under the request's name,
-    /// and a follow-up with its origin, and that it starts no such task with `dispatch`.
+    /// number. Since makiba#2919 one read of a range takes one answer from GitHub for each Issue,
+    /// so no second answer hides what the first one said. Not seen for sure: a line written on
+    /// GitHub itself into a closed Issue that was read before, and one taken out there again before
+    /// a read has recorded it. The secretary's rules alone hold that it files the Issue under the
+    /// request's name, and a follow-up with its origin, and that it starts no such task with
+    /// `dispatch`. So do not use a program that hands over requests on one press while makiba#2908
+    /// is open.
     Request {
         /// The caller's own name of the request, 32 characters 0-9a-f: the same request again
         /// takes the same key.
@@ -1916,6 +1921,12 @@ fn merge_preview(id: i64, yes: bool) -> Result<(String, String), Refusal> {
         None => {
             let mode = status["merge_approval_mode"].as_str().unwrap_or("unknown");
             println!("Merge approval mode: {mode} (makibad's)");
+        }
+    }
+    // Issue 2907: that the work came from a request, which is no part of the text either.
+    if let Some(p) = row("pending", "id", &json!(id)) {
+        for line in crate::status_local::request_lines(p) {
+            println!("{line}");
         }
     }
     if !warnings.is_empty() {

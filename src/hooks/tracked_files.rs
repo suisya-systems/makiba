@@ -2288,10 +2288,17 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
         // refused before it runs; run after, its files would be judged as Bash writes and its
         // commit would stop the run.
         if !only && let Some(step) = history_step(&super::command(payload)) {
+            // Issue 2874.
+            let take_in = match step.as_str() {
+                "merge" | "pull" | "rebase" | "cherry-pick" => {
+                    ". To take the base in: `git fetch origin` in one call, then `git merge --no-edit origin/<base>` alone in the next, not a rebase: the push refuses a file a rebase or a cherry-pick combined"
+                }
+                _ => "",
+            };
             return Err(Fail::Refuse(refusal(
                 call,
                 format!(
-                    "`git {step}` changes tracked files from commits, and the check after the call accepts that only when the step is alone in its call; nothing ran. Run it in a Bash call of its own, from the worktree: no pipe, no other command, no `cd`, no `-C` or `-c`, output redirected only to $TMPDIR or /dev/null"
+                    "`git {step}` changes tracked files from commits, and the check after the call accepts that only when the step is alone in its call; nothing ran. Run it in a Bash call of its own, from the worktree: no pipe, no other command, no `cd`, no `-C` or `-c`, output redirected only to $TMPDIR or /dev/null{take_in}"
                 ),
             )));
         }
@@ -3734,6 +3741,10 @@ fn undone_words(calls: &[String]) -> String {
     )
 }
 
+/// Issue 2874: the form of each step that writes a file past the file tools, named where the check
+/// undid such a write. The rules (`roles/worker/rules.md`) do not repeat all of it.
+const FORMS: &str = "a formatter runs only in its check form (`cargo fmt --all -- --check`, or the like), and each change it shows is made with the Edit tool; a code generator writes into $TMPDIR, and each file it makes is written in place with the Write tool; a file from .makiba-keep/ is written in place with the Write tool, not copied or moved (a moved one is gone from both places: write it again, or report blocked when you no longer have its text); a file handed over with transfer reaches a tracked path only with `place`";
+
 /// Judges the batch (every record in `done/` and every stale record not judged yet) against E:
 /// restores what no rule accepts, and replaces E. `undone` gets the words that name the file-tool
 /// calls on the paths put back.
@@ -4118,7 +4129,17 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         }
     }
     finish(p, after, &done, &stale, &background)?;
+    // Issue 2874: a program may have written, and no declared generator is to be run again: its own
+    // words say how, and `FORMS` would contradict them.
+    let name_forms = no_background
+        && batch.iter().any(|r| r.tool() == "Bash" && !r.b("git_only"))
+        && !batch.iter().any(|r| r.b("generator"));
     if past {
+        if name_forms {
+            undone.push_str(&format!(
+                ". Once the run goes on: {FORMS}; and stage or commit nothing in the call that runs such a program"
+            ));
+        }
         let mut cause = format!(
             "a Bash call changed what git tracks past the worktree (the index or a commit holds {})",
             paths.join(", ")
@@ -4148,6 +4169,9 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         "{who} {}, which git tracks, a file tool wrote, or no file tool wrote; the change is undone (a new file is removed); write such a file only with the Write tool or the Edit tool{undone}",
         paths.join(", ")
     );
+    if name_forms {
+        why.push_str(&format!(". The form of each such step: {FORMS}"));
+    }
     // Issue 2364: what a forward kept patch put back, and what a program may have made.
     let by_patch = |forward: bool| {
         let live = git_recs.iter().filter(|r| !r.b("stale"));
@@ -4163,7 +4187,7 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         })
     };
     if by_patch(true) {
-        why.push_str(". A kept patch put back with `git apply` must give back the bytes a file tool wrote; make the change again with the Edit tool or the Write tool");
+        why.push_str(". A kept patch put back with `git apply` must give back the bytes a file tool wrote; a file the base changed since the patch was kept cannot get them back this way: edit it again with the file tools; for any other file, make the change again with the Edit tool or the Write tool");
     }
     // Issue 2878.
     if by_patch(false) {
@@ -4197,8 +4221,13 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             incomplete_words(e.beside.as_deref())
         ));
     } else if !made.is_empty() {
+        let elsewhere = if name_forms {
+            " and it cannot write into $TMPDIR instead"
+        } else {
+            ""
+        };
         why.push_str(&format!(
-            ". Removed as new files no file tool wrote: {}; if a program you ran made one (a generator, a snapshot test), report blocked naming it, and do not work around the refusal",
+            ". Removed as new files no file tool wrote: {}; if a program you ran made one (a generator, a snapshot test){elsewhere}, report blocked naming it, and do not work around the refusal",
             made.join(", ")
         ));
     }

@@ -137,6 +137,13 @@ fn samples() -> Vec<(&'static str, &'static str, &'static str, Value)> {
             q,
             stop("gate", "gate:x", json!({"pr": "o/p#7"})),
         ),
+        // Issue 2906: a refusal made before the gate read the pull request, which takes no pass.
+        (
+            "gate_unread",
+            "question",
+            "refused: the gate stopped before it checked what the pull request changes.",
+            stop("gate", "gate:x", json!({"pr": "o/p#7"})),
+        ),
         (
             "gate_pass",
             "question",

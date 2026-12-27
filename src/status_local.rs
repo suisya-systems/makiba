@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The ranges that resuming `range` replaces, from `status`'s `ranges[]`: the other active and
 /// paused ranges of its project and lane kind, each with its status, active first and then by id,
@@ -562,6 +562,11 @@ fn read_open(
     reader: Reader,
     landings: Landings,
 ) -> Result<(Connection, Value), String> {
+    // Issue 2907: before the transaction that `open` begins, and never for `makibad`.
+    let clones = match reader {
+        Reader::Makibad => Clones::new(),
+        Reader::Person => clones_at(path),
+    };
     let conn = open(path)?;
     let row = conn.query_row(
         "SELECT pid, subscribed, heartbeat_at,
@@ -624,7 +629,7 @@ fn read_open(
         "conversation_language": crate::daemon::language::conversation_language(&conn).map_err(sql)?,
         "projects": projects,
         "runs": runs(&conn).map_err(sql)?, "terminals": terminals(&conn).map_err(sql)?,
-        "anomalies": anomalies(&conn).map_err(sql)?, "pending": pending(&conn).map_err(sql)?,
+        "anomalies": anomalies(&conn).map_err(sql)?, "pending": pending(&conn, &clones).map_err(sql)?,
         "pr_watches": pr_watches(&conn).map_err(sql)?,
         "pull_requests": prs,
         "pull_request_history": pr_history});
@@ -1330,10 +1335,114 @@ fn owner_name(url: &str) -> Option<String> {
     )
 }
 
+/// The time the clones may take in one read, all together (`ask_clones`).
+const CLONES_TIME: Duration = Duration::from_secs(2);
+/// The part of it kept for starting git and for ending one whose time is over: `gh::run_bounded`
+/// counts from after the start, and looks at its deadline and waits for the end in steps of 20 ms.
+const CLONES_END: Duration = Duration::from_millis(200);
+
+/// The repository each project's clone named, by the project's slug.
+type Clones = BTreeMap<String, String>;
+
+/// Issue 2907: the projects of the pending entries that name an Issue, whose recorded URL gives no
+/// repository; none while no request is held.
+fn unnamed_projects(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut q = conn.prepare(
+        "SELECT DISTINCT j.slug, j.origin_url, r.issue_refs
+         FROM pending p JOIN runs r ON r.id = p.run_id JOIN projects j ON j.id = r.project_id
+         WHERE p.status IN ('open', 'escalated') AND r.issue_refs IS NOT NULL",
+    )?;
+    let mut out = std::collections::BTreeSet::new();
+    for row in q.query_map([], |r| <(String, Option<String>, String)>::try_from(r))? {
+        let (slug, origin, refs) = row?;
+        if origin.as_deref().and_then(owner_name).is_none()
+            && own_issue(&slug, &json!(refs)).is_some()
+        {
+            out.insert(slug);
+        }
+    }
+    if out.is_empty() || !crate::daemon::request_mark::Origins::load(conn)?.asks() {
+        return Ok(Vec::new());
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// The repositories the clones of `projects` in the folder `repos` name, as a dispatch finds them.
+/// Only for the person's own read, and never while it holds a transaction: `makibad` reads the
+/// status under the door's lock and in a write transaction, where no program is started.
+///
+/// The clones are asked on a thread of their own, and what has not come when `CLONES_TIME` is over
+/// is not waited for, however long git takes to start or to end. None is asked while the caller's
+/// environment names a repository, which git would read in place of the clone.
+fn ask_clones(projects: Vec<String>, repos: &Path) -> Clones {
+    let named = |v: &str| std::env::var_os(v).is_some();
+    if projects.is_empty() || named("GIT_DIR") || named("GIT_COMMON_DIR") {
+        return Clones::new();
+    }
+    let until = Instant::now() + CLONES_TIME;
+    let left = move || until.saturating_duration_since(Instant::now());
+    let repos = repos.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for slug in projects {
+            let time = left().saturating_sub(CLONES_END);
+            if time.is_zero() {
+                break;
+            }
+            if let Some(repo) = crate::daemon::triage::repo_of_within(&slug, None, &repos, time)
+                && tx.send((slug, repo)).is_err()
+            {
+                break;
+            }
+        }
+    });
+    let mut out = Clones::new();
+    while let Ok((slug, repo)) = rx.recv_timeout(left()) {
+        out.insert(slug, repo);
+    }
+    out
+}
+
+/// What the clones name for one read of the `state.db` at `path`: asked over a connection of its
+/// own, closed before git is started, so that the read's own transaction begins after it. Nothing
+/// when `path` cannot be read, which the read itself then says.
+fn clones_at(path: &Path) -> Clones {
+    let projects = open(path).ok().and_then(|c| unnamed_projects(&c).ok());
+    ask_clones(
+        projects.unwrap_or_default(),
+        &crate::daemon::prepare::repos_from_env(),
+    )
+}
+
+/// `{request, source}` of each request Issue `n` of `project` came from; none where that is not
+/// known, or where the project's repository is not. `origin` is the project's recorded URL.
+fn requests_of(
+    origins: &crate::daemon::request_mark::Origins,
+    clones: &Clones,
+    project: &str,
+    origin: Option<&str>,
+    n: i64,
+) -> Vec<Value> {
+    if !origins.asks() {
+        return Vec::new();
+    }
+    let Some(repo) = origin
+        .and_then(owner_name)
+        .or_else(|| clones.get(project).cloned())
+    else {
+        return Vec::new();
+    };
+    match origins.evidence(&origins.mark(&repo, n), n)["requests"].take() {
+        Value::Array(requests) => requests,
+        _ => Vec::new(),
+    }
+}
+
 /// The open and escalated entries. An entry made from a screen (`prompt_text`) shows the first
 /// line of its question only: the screen may hold a message between two agents. A hand-merge
 /// request whose pull request is with GitHub is left out (Issue 1585, `door::with_github`).
-fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
+/// `clones` is what `ask_clones` answered before.
+fn pending(conn: &Connection, clones: &Clones) -> rusqlite::Result<Vec<Value>> {
     // Issue 1414: the payload of the `acceptance_gate` event a merge entry's context names
     // (`gate_event`); `context_json` has no CHECK, so it is read only when it is valid JSON.
     let held = json!(crate::daemon::door::with_github(conn)?).to_string();
@@ -1375,6 +1484,12 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
     // Issue 1533: the words of the questions makibad wrote itself, in the person's language.
     let language = crate::daemon::language::conversation_language(conn)?;
     let words = crate::screen::Words::new(language.as_deref().unwrap_or("en"));
+    // Issue 2907: read once for all entries, and only when one may name an Issue.
+    let origins = if out.iter().any(|p| p["issue_refs"].is_string()) {
+        crate::daemon::request_mark::Origins::load(conn)?
+    } else {
+        Default::default()
+    };
     for p in &mut out {
         let m = p.as_object_mut().expect("a row is an object");
         let screen = m.remove("screen") == Some(json!(1));
@@ -1400,12 +1515,24 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         let [project, origin, refs, title] =
             ["issue_project", "issue_origin", "issue_refs", "issue_title"]
                 .map(|key| m.remove(key).unwrap_or_default());
-        let issue = match own_issue(project.as_str().unwrap_or_default(), &refs) {
+        let project = project.as_str().unwrap_or_default();
+        let number = own_issue(project, &refs);
+        let issue = match number {
             Some(number) => json!({"repo": origin.as_str().and_then(owner_name),
                                    "number": number, "title": title}),
             None => Value::Null,
         };
         m.insert("issue".into(), issue);
+        // Issue 2907: the requests that Issue came from, each with its sentence; empty for any
+        // other entry.
+        let mut requests = number.map_or_else(Vec::new, |n| {
+            requests_of(&origins, clones, project, origin.as_str(), n)
+        });
+        for r in &mut requests {
+            let source = r["source"].as_str().unwrap_or("-").to_string();
+            r["words"] = json!(words.fill("range.from_request", &[("source", source)]));
+        }
+        m.insert("from_requests".into(), json!(requests));
         m.insert("context".into(), context(&parsed, screen));
         // Issue 1754: the hold whose question for the person this entry is; null for any other.
         m.insert("hold".into(), json!(parsed.hold()));
@@ -1709,6 +1836,17 @@ fn context(stored: &PendingContext, screen: bool) -> Value {
     Value::Object(parts.into_iter().collect())
 }
 
+/// Issue 2907: that the work of a row of `pending` came from a request, one line for each program
+/// that handed one over; none for any other row. No part of what the entry stores.
+pub fn request_lines(p: &Value) -> std::collections::BTreeSet<&str> {
+    p["from_requests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["words"].as_str())
+        .collect()
+}
+
 /// The lines `makiba status` prints for one row of `pending` (Issue 255), unmasked: the caller
 /// masks them. Also what `makiba answer` with no arguments shows of an entry (Issue 1764).
 pub fn pending_entry_lines(p: &Value) -> String {
@@ -1731,6 +1869,9 @@ pub fn pending_entry_lines(p: &Value) -> String {
             plain => &plain["question"],
         })
     ));
+    for line in request_lines(p) {
+        text.push_str(&format!("    {line}\n"));
+    }
     // Issue 1574: what a hand-merge request waits for, on one line.
     let after: Vec<&str> = p["merge"]["after"]
         .as_array()
@@ -1804,7 +1945,12 @@ pub fn pending_entry_lines(p: &Value) -> String {
 /// The text lines of the open and escalated entries (Issue 255): each with its context in short
 /// form, the first line of each part, masked as `--json` is.
 fn pending_text(conn: &Connection) -> String {
-    let rows = pending(conn).unwrap_or_default();
+    // Issue 2907: `report`'s connection begins no transaction, so none is held here.
+    let clones = ask_clones(
+        unnamed_projects(conn).unwrap_or_default(),
+        &crate::daemon::prepare::repos_from_env(),
+    );
+    let rows = pending(conn, &clones).unwrap_or_default();
     let mut text = if rows.is_empty() {
         String::from("pending: none\n")
     } else {
@@ -2693,6 +2839,39 @@ mod tests {
         assert_eq!(m.text(&format!("{key}{key}")), "<key><key>");
         assert_eq!(m.text(&other), other);
         assert_eq!(m.text("x lit-key-123 y"), "x <key> y");
+    }
+
+    /// Issue 2907: the clones share one time. One whose git never answers (its configuration is a
+    /// pipe nobody writes to) uses it up, and the next, which would answer, is not asked.
+    #[test]
+    fn a_clone_that_never_answers_uses_up_the_time_of_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            // A repository the environment names would be written to in place of these.
+            c.env_remove("GIT_DIR").env_remove("GIT_COMMON_DIR");
+            let out = c.current_dir(tmp.path()).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        for slug in ["a-stalled", "b-answers"] {
+            git(&["init", "-q", slug]);
+            let url = "https://github.com/example-org/page.git";
+            git(&["-C", slug, "config", "remote.origin.url", url]);
+        }
+        let config = tmp.path().join("a-stalled/.git/config");
+        std::fs::remove_file(&config).unwrap();
+        let name = std::ffi::CString::new(config.to_str().unwrap()).unwrap();
+        // SAFETY: a call with a path that lives through it.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+
+        let ask = |slugs: &[&str]| {
+            let slugs = slugs.iter().map(|s| s.to_string()).collect();
+            ask_clones(slugs, tmp.path())
+        };
+        let named = Clones::from([("b-answers".to_string(), "example-org/page".to_string())]);
+        assert_eq!(ask(&["b-answers"]), named);
+        assert_eq!(ask(&["b-answers", "a-stalled"]), named);
+        assert_eq!(ask(&["a-stalled", "b-answers"]), Clones::new());
     }
 
     /// A pull request an open run still names but another run merged is listed once, with the

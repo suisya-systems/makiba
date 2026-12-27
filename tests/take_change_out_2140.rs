@@ -281,7 +281,8 @@ impl Run {
     }
 }
 
-/// The rules name the take-out as calls of their own and the formatter's check form with Edit.
+/// The rules name the take-out as calls of their own and the formatter's check form. That each
+/// change it shows is made with Edit, the hook's refusal says (Issue 2874).
 #[test]
 fn the_installed_rules_name_both_forms() {
     root();
@@ -297,7 +298,6 @@ fn the_installed_rules_name_both_forms() {
         "then `git reset -q -- <path>` for each new file of the change",
         "Put the change back with `git apply .makiba-keep/change.patch`, alone",
         "Run a formatter only in its check form (`cargo fmt --all -- --check`",
-        "make each change it shows with the Edit tool",
     ] {
         assert!(
             text.contains(phrase),

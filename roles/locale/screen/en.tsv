@@ -360,6 +360,11 @@ own.gate.if_yes	Answering alone merges nothing: you merge it yourself on GitHub.
 own.gate.if_no	The secretary sends it back to be fixed, and it is checked again.
 own.gate.recommend	No.
 own.gate.why	A refusal stands until its cause is gone.
+own.gate_unread.question	The check before merging refused {pr} before it looked at what the change contains (the reason is shown below). Should it go in as it is?
+own.gate_unread.if_yes	Answering alone merges nothing: you merge it yourself on GitHub, after reading the change there.
+own.gate_unread.if_no	The secretary has the cause put right, and it is checked again.
+own.gate_unread.recommend	No.
+own.gate_unread.why	This check did not get as far as the change, so it cannot say whether safety lists or existing tests change.
 own.gate_pass.question	The check before merging refused {pr} (the reason is shown below). Should it go in as it is?
 own.gate_pass.if_yes	Answering alone lets nothing through: use the command makiba pass {id} yourself. The secretary then asks for the merge again, and that one goes through.
 own.gate_pass.if_no	The secretary sends it back to be fixed, and it is checked again.

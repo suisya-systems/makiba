@@ -488,6 +488,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.to",
     "$.tool_use_id",
     "$.trigger",
+    "$.trust_hold",
     "$.turn",
     "$.turn_event_id",
     "$.turn_key",
@@ -625,6 +626,13 @@ pub mod close_command {
 /// unknown, newest_at}`; a sum adds what calls reported and `unknown` names the kinds some call
 /// did not. A task with review rounds (Issue 2788) also has `rounds` (`{mode, round, verdict,
 /// running, worker, reviewer}`, the last two rows by model) and `since_rounds` (rows by model).
+///
+/// Not in it either, since an empty list has no path: `pending[].from_requests` (Issue 2907), the
+/// requests the Issue of the entry's task came from, each `{request, source, words}`, `words` the
+/// sentence that says so in the conversation language. Empty for any other entry. An empty list
+/// does not prove that there was no request: an origin not read yet is not named here, nor is one
+/// of a project whose repository this read does not know (only the person's own read asks the
+/// project's clone for it).
 pub const STATUS_FIELDS: &[(&str, &str)] = &[
     (
         "anomalies[].notice",
@@ -1062,11 +1070,11 @@ pub const EVENT_FIELDS: &[(&str, &str)] = &[
 /// Every path of one range of `ranges[]`; `places` and `stops_taken`, keyed by place and by kind,
 /// are one path each. `tests/belt.rs` compares it with the print.
 ///
-/// Not in it, since an empty list has no path there: two lists of a candidate that are empty unless
-/// its work came from a request (Issue 2884). `from_requests`: the requests it came from, as the
-/// read found them, each with its `request` and `source`. `origin_unread`: the Issues it came from
-/// that makibad could not read yet, each `owner/name#n`; while there is one, a request may be
-/// behind it.
+/// Not in it, since an empty list has no path there: two lists of a candidate (Issue 2884), both
+/// empty for most work. `from_requests`: the requests it came from, as the read found them, each
+/// with its `request` and `source`. `origin_unread`: the Issues it came from that makibad could not
+/// read yet, each `owner/name#n`. It can hold one with no request known: a request may be behind
+/// it.
 pub const RANGE_FIELDS: &[(&str, &str)] = &[
     ("ranges[].id", "the range's id"),
     ("ranges[].project", "the project's slug"),

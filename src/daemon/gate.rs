@@ -359,10 +359,10 @@ fn is_protected(path: &str, manifest: &[String]) -> bool {
     is_infra(path) || manifest.iter().any(|p| under(path, p))
 }
 
-type Tree = BTreeMap<String, (String, String)>;
+pub(super) type Tree = BTreeMap<String, (String, String)>;
 
 /// path -> (mode, object) of every entry of the commit's tree.
-fn tree(repo: &Path, sha: &str) -> Result<Tree, Reject> {
+pub(super) fn tree(repo: &Path, sha: &str) -> Result<Tree, Reject> {
     let mut out = Tree::new();
     for rec in git(repo, &["ls-tree", "-r", "-z", "--full-tree", sha])?.split('\0') {
         let Some((meta, path)) = rec.split_once('\t') else {
@@ -838,7 +838,11 @@ fn check_protected_held(
 
 /// The tree `git merge-tree --write-tree a b` writes, and the paths it left in conflict. A git
 /// that fails otherwise is an error.
-fn merge_tree(repo: &Path, a: &str, b: &str) -> Result<(Tree, BTreeSet<String>), Reject> {
+pub(super) fn merge_tree(
+    repo: &Path,
+    a: &str,
+    b: &str,
+) -> Result<(Tree, BTreeSet<String>), Reject> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo)
