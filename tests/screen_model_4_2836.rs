@@ -23,11 +23,12 @@ const ENTRIES_BYTES: usize = 1_900_000;
 const TOO_LARGE_BYTES: usize = 4_000;
 
 /// The lists of what is open, in the order they are filled.
-const LISTS: [&str; 18] = [
+const LISTS: [&str; 19] = [
     "answers.entries",
     "merges",
     "hand_merges",
     "setups",
+    "requests",
     "band.rows",
     "failures.rows",
     "ranges",

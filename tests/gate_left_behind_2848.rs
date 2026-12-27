@@ -1,7 +1,8 @@
 //! Issue 2848: what an earlier passed review round left to fix stays named at the merge gate while
 //! the review state does not hold it: the newest round is not established, no round read the head,
-//! or the gate refused the head before it read the review. With the person's pass of the refusal
-//! the head waits for the approval of the merge entry that names it.
+//! or the gate refused the head before it read the review. With the person's pass of a refusal of
+//! the first two the head waits for the approval of the merge entry that names it; the third takes
+//! no pass (Issue 2906).
 //!
 //! The world is that of `tests/gate_major_left_ways_2810.rs`, cut down (that file stays as it is).
 
@@ -393,6 +394,22 @@ impl Case {
         }
     }
 
+    /// The head is refused before the gate read the review, by a reason and a question that name
+    /// `line`.
+    fn refused_unread(&self, line: &str) {
+        let args = json!({"repo": self.repo, "pr": 7, "head": self.head});
+        let v = self.person("gate", args);
+        assert_eq!(v["allow"], json!(false), "{v}");
+        assert_ne!(v["warn"], json!(true), "{v}");
+        let v = self.request();
+        assert_eq!(v["status"], json!("refused"), "{v}");
+        assert!(v["review"]["state"].is_null(), "{v}");
+        let (_, question) = self.stop();
+        for text in [v["reason"].as_str().unwrap(), question.as_str()] {
+            assert!(text.contains(line), "{text}");
+        }
+    }
+
     /// The request lands nothing: it waits for the person's approval of an entry that warns of
     /// `line`. That entry's number.
     fn waits(&self, line: &str) -> Value {
@@ -465,7 +482,10 @@ fn what_is_left_stays_named_by_a_refusal_that_read_no_review() {
     let line = c.left(&[MAJOR]);
     c.not_established();
     c.view(C);
-    c.refused(None, &line);
+    c.refused_unread(&line);
+    // GitHub names the head again: refused after the review is read, which the person may pass.
+    c.view(&c.head);
+    c.refused(Some("not-established"), &line);
     c.pass();
     c.waits(&line);
 
@@ -473,9 +493,7 @@ fn what_is_left_stays_named_by_a_refusal_that_read_no_review() {
     let c = Case::new("glb-unread-blocker", TEST);
     let line = c.left(&[BLOCKER]);
     c.view(C);
-    c.refused(None, &line);
-    c.pass();
-    c.waits(&line);
+    c.refused_unread(&line);
 }
 
 #[test]

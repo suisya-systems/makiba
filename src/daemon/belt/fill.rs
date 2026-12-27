@@ -9,10 +9,12 @@ use std::path::Path;
 use crate::daemon::belt::admission::issue_model;
 use crate::daemon::belt::lane::lane_run_sql;
 use crate::daemon::belt::read::{CloneCheck, admitted_dependencies, read_repo};
+use crate::daemon::belt::verb::newest_complete_read;
 use crate::daemon::belt::{
     CHAIN, FIX_DUE, NOT_TAKEN, WAITING, early_line, event, index_line, issue_ref,
 };
 use crate::daemon::issue_authors::{HOLDS, LEFT_OUT_KEY};
+use crate::daemon::request_mark::Hold;
 
 // ---- the fill ------------------------------------------------------------------------------
 
@@ -427,7 +429,7 @@ pub(super) fn next_candidate(w: &StateWriter, id: i64, slug: &str) -> Result<Opt
 }
 
 /// `next_candidate`, and whether a ready candidate was passed over for a landing its base must
-/// hold (Issue 490): such a range is not used up.
+/// hold (Issue 490), or for the request it came from (Issue 2884): such a range is not used up.
 pub(super) fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>, bool)> {
     pick_only(w, id, slug, None)
 }
@@ -483,7 +485,18 @@ pub(super) fn pick_only(
             ))
         })?
         .collect::<std::result::Result<_, _>>()?;
+    let hold = if rows.is_empty() {
+        None
+    } else {
+        let read = newest_complete_read(w, id)?;
+        Hold::of(w.conn(), id, read, repo.as_deref())?
+    };
     for (issue, title, body, comments, waits, follow_up, named_all) in rows {
+        // Issue 2884: it came from a request the approval did not show; the next read says so.
+        if hold.as_ref().is_some_and(|h| h.holds(issue)) {
+            held = true;
+            continue;
+        }
         // Issue 2454: the text the read kept for this candidate, by its number.
         let named = named_all
             .and_then(|j| serde_json::from_str::<Value>(&j).ok())
@@ -665,7 +678,8 @@ pub(super) fn dispatch_with(
             worktree
         ],
     )?;
-    let mut sent = json!({"task_id": task, "spawn_id": spawn, "kind": "code"});
+    // Issue 2812: held while its changes touch the hold list and no design is approved.
+    let mut sent = json!({"task_id": task, "spawn_id": spawn, "kind": "code", "trust_hold": true});
     if design_first(w.conn(), id)? {
         sent["design_first"] = json!(true);
     }

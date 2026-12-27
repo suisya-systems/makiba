@@ -9,11 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::daemon::belt::fill::{ahead_of, count};
 use crate::daemon::belt::lane::is_lane;
 use crate::daemon::belt::read::{
-    BUILT_KEY, Fetched, InClone, OTHERS_KEY, Outcome, Spec, dependencies, design_waiting,
+    BUILT_KEY, Fetched, InClone, OTHERS_KEY, Outcome, Spec, Unread, dependencies, design_waiting,
     design_waits,
 };
 use crate::daemon::belt::{CHAIN, NESTED_LIMIT, TAKES, end_told, event, fill, issue_ref};
 use crate::daemon::issue_authors;
+use crate::daemon::request_mark::{self, Origins, Terms};
 
 /// One candidate as stored.
 pub(super) struct Candidate {
@@ -274,6 +275,9 @@ pub(super) fn admit(
             }
         }
     }
+    // What came from a request waits for an approval that lists it (`request_mark`).
+    let origins = Origins::load(w.conn())?;
+    let terms = Terms::of(w.conn(), s.id)?;
     // The range's Issues in this read: with `ask`, a follow-up of any of them is asked for.
     let members = numbers.clone();
     for n in numbers {
@@ -320,7 +324,16 @@ pub(super) fn admit(
         let labels = i["labels"].as_array().map_or(0, Vec::len);
         let comments: Vec<Value> = i["comments"].as_array().cloned().unwrap_or_default();
         let mut why: Option<String> = None;
-        if labels >= NESTED_LIMIT || comments.len() >= NESTED_LIMIT || too_many_refs {
+        let mark = origins.mark(&f.repo, n);
+        if !terms.take(n, &mark) {
+            why = Some(match records_why(w, s, n)? {
+                Some(r) => r,
+                None => origins.why(&mark, &f.repo, n),
+            });
+        }
+        if why.is_none()
+            && (labels >= NESTED_LIMIT || comments.len() >= NESTED_LIMIT || too_many_refs)
+        {
             why = Some("unreadable (too large to read whole)".into());
         }
         if why.is_none()
@@ -595,21 +608,33 @@ pub(super) fn record(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        let row = row.filter(|(st, _)| st != "ended");
+        let in_force = issue_authors::in_force(w.conn(), &s.slug)?;
+        // Issue 2919: what the trusted texts name is kept also from a read that is not used.
+        let unused = match fetched {
+            Ok(f) => row.is_none().then_some(f),
+            Err(e) => e.seen.as_deref(),
+        };
+        if let Some(f) = unused
+            && in_force.as_ref() == Some(&f.authors)
+        {
+            request_mark::names_seen(w, &f.repo, f.issues())?;
+        }
         // A range that ended meanwhile is not read any more.
-        if let Some((status, approved_at)) = row.filter(|(st, _)| st != "ended") {
+        if let Some((status, approved_at)) = row {
             // Issue 2884: a read judged by accounts no longer in force is not used.
             let changed;
             let fetched = match fetched {
-                Ok(f)
-                    if issue_authors::in_force(w.conn(), &s.slug)?.as_ref() != Some(&f.authors) =>
-                {
-                    changed = (issue_authors::CHANGED.to_string(), false);
+                Ok(f) if in_force.as_ref() != Some(&f.authors) => {
+                    changed = Unread::of((issue_authors::CHANGED.to_string(), false));
                     Err(&changed)
                 }
                 other => other.as_ref(),
             };
             match fetched {
-                Err((error, fatal)) => {
+                Err(Unread {
+                    why: error, fatal, ..
+                }) => {
                     eprintln!("makibad: range {}: the read failed: {error}", s.id);
                     issue_authors::tell_unread(w, s.id, &s.slug, error)?;
                     event(
@@ -626,7 +651,20 @@ pub(super) fn record(
                     }
                 }
                 Ok(f) => {
+                    // Issue 2884: where the Issues came from is recorded before any is judged.
+                    let origins = request_mark::see(w, &f.repo, f.issues())?;
                     let cands = admit(w, s, f, approved_at.as_deref())?;
+                    // What an approval of this read is made on, of each candidate whose text it had.
+                    let from_requests: Vec<Value> = f
+                        .open
+                        .iter()
+                        .filter(|i| issue_authors::is_trusted(i))
+                        .filter_map(|i| i["number"].as_i64())
+                        .filter(|n| cands.iter().any(|c| c.issue == *n))
+                        .map(|n| (n, origins.mark(&f.repo, n)))
+                        .filter(|(_, mark)| !mark.is_empty())
+                        .map(|(n, mark)| origins.evidence(&mark, n))
+                        .collect();
                     let refs: Vec<String> = cands
                         .iter()
                         .filter(|c| c.why.is_none())
@@ -656,6 +694,7 @@ pub(super) fn record(
                                "authors": true, "activation": activation, "repo": f.repo,
                                "candidate_refs": refs.join(","), "follow_ups": follow_ups,
                                "design_waits": waits, "follow_up_of": links,
+                               "from_requests": from_requests,
                                "named_text": named_text(&cands, &f.open)}),
                     )?;
                     w.conn()

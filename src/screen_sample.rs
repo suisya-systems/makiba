@@ -237,6 +237,7 @@ pub fn status() -> Value {
         "belt": [],
         "next_work": next_work(),
         "setups": [setup()],
+        "requests": requests(),
         "settings": settings(&["sample-a", "sample-b", "sample-c", "sample-d", "sample-e",
                                "sample-f"]),
     })
@@ -371,6 +372,24 @@ fn setup() -> Value {
            "notes": [{"kind": "cut", "x": "", "path": ""}],
            "checks": {"value": "ci"}, "ruleset": true,
            "pull": {"line": "unknown", "trust_list": []}})
+}
+
+/// The requests a program handed over, newest first: one of each state, and both ways of ending.
+fn requests() -> Value {
+    let row = |n: u32, state: &str, received: i64, taken: Value, ended: Value| {
+        json!({"key": format!("{n:032x}"), "received_at": at(received), "state": state,
+               "taken_at": taken, "ended_at": ended, "issues": [], "words": null})
+    };
+    let mut filed = row(2, "ended", 300, json!(at(290)), json!(at(280)));
+    filed["issues"] = json!(["sample-org/sample-b#30"]);
+    let mut none = row(1, "ended", 500, json!(at(490)), json!(at(480)));
+    none["words"] = json!("Sample reason: nothing to file.");
+    json!([
+        row(4, "waiting", 5, Value::Null, Value::Null),
+        row(3, "taken", 60, json!(at(55)), Value::Null),
+        filed,
+        none,
+    ])
 }
 
 /// The settings the screen shows, as `daemon::settings::read` gives them for a state where none
