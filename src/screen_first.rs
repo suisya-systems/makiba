@@ -32,11 +32,12 @@ pub const ANSWER_BYTES: usize = 2_000_000;
 pub const ENTRIES_BYTES: usize = 1_900_000;
 
 /// The lists of what is open, by their place in the model, in the order they are filled.
-pub const LISTS: [&str; 18] = [
+pub const LISTS: [&str; 19] = [
     "answers.entries",
     "merges",
     "hand_merges",
     "setups",
+    "requests",
     "band.rows",
     "failures.rows",
     "ranges",
@@ -339,6 +340,7 @@ fn items(name: &str, all: Vec<(Value, usize, Option<String>)>, w: &Words) -> Vec
 fn identity(name: &str, e: &Value, project: Option<&str>) -> Value {
     match name {
         "setups" => json!([e["repo"], e["read"]]),
+        "requests" => e["key"].clone(),
         "band.rows" | "failures.rows" => {
             json!([
                 e["kind"],
@@ -482,6 +484,7 @@ fn kind(name: &str, e: &Value) -> &'static str {
         "merges" => "merge",
         "hand_merges" => "hand_merge",
         "setups" => "setup",
+        "requests" => "request",
         "band.rows" | "failures.rows" => "failure",
         "ranges" if e["proposal"].is_object() => "proposal",
         "ranges" => "range",
@@ -503,6 +506,7 @@ fn title(name: &str, e: &Value) -> Value {
         "answers.entries" | "ranges" => vec![&e["heading"]],
         "merges" | "hand_merges" => vec![&of_pr, &e["row"]["title"]],
         "setups" => vec![&e["repo"]],
+        "requests" => vec![&e["key"]],
         "band.rows" | "failures.rows" => vec![&e["row"]["title"], &e["words"]],
         "one_off" | "usage.running" => vec![&e["title"], &e["task_id"]],
         "pull_requests" => vec![&e["title"], &of_pr],

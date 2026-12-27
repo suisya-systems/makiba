@@ -69,6 +69,11 @@ fn models() -> Vec<Value> {
     status["usage"] = json!({"tasks": [task], "overhead": part, "prices": null,
         "days": [{"day": "2026-11-24", "model": "m", "input": 1, "output": 1, "cache_write": 1,
                   "cache_read": 1, "calls": 1, "unknown": []}]});
+    // Issue 2883: a request, so the fields of `requests[]` are sent.
+    status["requests"] = json!([{"key": "00000000000000000000000000000000",
+        "received_at": "2026-11-24T09:00:00.000Z", "state": "ended",
+        "taken_at": "2026-11-24T09:05:00.000Z", "ended_at": "2026-11-24T09:30:00.000Z",
+        "issues": ["example-org/loom#1"], "words": null}]);
     vec![screen::model(&status, NOW_MS, &Words::new("en"))]
 }
 

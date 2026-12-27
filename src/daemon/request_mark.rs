@@ -141,6 +141,14 @@ impl Mark {
 impl Origins {
     /// All of it, whether or not a request was ever held.
     fn all(c: &Connection) -> rusqlite::Result<Origins> {
+        Origins::all_but(c, &BTreeSet::new())
+    }
+
+    /// The same without the filings `(request, owner/name, number)` of `not_filed`, in lower case.
+    fn all_but(
+        c: &Connection,
+        not_filed: &BTreeSet<(i64, String, i64)>,
+    ) -> rusqlite::Result<Origins> {
         let (sources, filed) = crate::daemon::door::requests_known(c)?;
         let mut out = Origins {
             sources,
@@ -148,6 +156,9 @@ impl Origins {
             ..Origins::default()
         };
         for (id, repo, n) in filed {
+            if not_filed.contains(&(id, repo.to_ascii_lowercase(), n)) {
+                continue;
+            }
             let requests = BTreeSet::from([id]);
             let follows = BTreeSet::new();
             out.add(issue(&repo, n), Named { requests, follows }, true);
@@ -375,6 +386,21 @@ impl Origins {
                 .iter()
                 .all(|f| follows.is_some_and(|a| a.contains(f)))
     }
+}
+
+/// The Issues made from each request: filed for it, named at its end, or with its line `Request:`.
+/// A follow-up of one of them is not one, and neither is what a filing of `not_filed` alone says.
+pub(crate) fn made_from(
+    c: &Connection,
+    not_filed: &BTreeSet<(i64, String, i64)>,
+) -> rusqlite::Result<BTreeMap<i64, BTreeSet<Issue>>> {
+    let mut out: BTreeMap<i64, BTreeSet<Issue>> = BTreeMap::new();
+    for (issue, requests) in Origins::all_but(c, not_filed)?.requests {
+        for id in requests {
+            out.entry(id).or_default().insert(issue.clone());
+        }
+    }
+    Ok(out)
 }
 
 /// What is recorded, also while no request was ever held: for a writer of origins.
