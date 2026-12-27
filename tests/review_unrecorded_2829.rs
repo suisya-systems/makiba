@@ -754,17 +754,18 @@ fn a_round_with_no_end_either_holds_the_head_until_a_round_passes() {
     o.passes();
 }
 
-/// 3. The person let a refusal go before the round was lost, one that read no review. That pass
-///    holds for no refusal after the loss, nor does a pass of one lost round for another's.
+/// 3. The person let a refusal go before the round was lost, one for a round that was not
+///    established. That pass holds for no refusal after the loss, nor does a pass of one lost round
+///    for another's.
 #[test]
 fn a_pass_from_before_the_loss_or_of_another_loss_lets_nothing_through() {
     let o = org("un-pass");
     o.in_range();
-    o.clean();
-    o.view(C);
+    let v = o.round(UNFINISHED);
+    assert_eq!(v["verdict"], "not-established", "{v}");
     let v = o.request();
     assert_eq!(v["status"], "refused", "{v}");
-    assert!(v["review"].is_null(), "{v}");
+    assert_eq!(v["review"]["state"], "not-established", "{v}");
     o.pass();
     let (_, first) = o.lose(CLEAN, NO_ANSWER);
     o.refused(&first);

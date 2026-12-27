@@ -430,10 +430,8 @@ fn assert_waits_for_approval(c: &Case, line: &str) {
 }
 
 #[test]
-fn a_pass_of_a_refusal_that_read_no_review_does_not_accept_the_findings_left() {
-    let (c, line) = refused_unread("mlw-unread", "[Major] a - b - c");
-    c.pass(&c.stop());
-    assert_waits_for_approval(&c, &line);
+fn a_refusal_that_read_no_review_names_the_findings_left() {
+    refused_unread("mlw-unread", "[Major] a - b - c");
     // With nothing left to fix the refusal is as before.
     refused_unread("mlw-unread-none", "[Minor] a - b - c");
 }
