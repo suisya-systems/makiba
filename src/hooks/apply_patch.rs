@@ -72,7 +72,11 @@ impl Target {
         spend(work, self.body.iter().map(|l| l.len() + 1).sum())?;
         let body: Vec<&str> = self.body.iter().map(|l| l.trim_end_matches('\r')).collect();
         if self.from.is_some() {
-            let source = std::str::from_utf8(source?).ok()?;
+            let source = source?;
+            spend(work, source.len())?;
+            let ends = source.iter().filter(|b| matches!(b, b'\r' | b'\n')).count();
+            spend(work, ends * LINE)?;
+            let source = std::str::from_utf8(source).ok()?;
             return updated(source, &body, work).map(String::into_bytes);
         }
         let lines = body.iter().map(|l| l.strip_prefix('+'));
@@ -110,8 +114,12 @@ fn update_body(line: &str) -> bool {
 }
 
 /// The most work the lines of one patch are searched with, over all its files, well within the
-/// hook's budget: each byte read, made or compared and each comparison counts one.
+/// hook's budget: each byte read, made or compared and each comparison counts one, and each line held
+/// `LINE`.
 pub const WORK: usize = 50_000_000;
+
+/// What a line held costs, beside its bytes, so that the work bounds the memory too.
+const LINE: usize = 16;
 
 /// Takes `n` from what is left of the work; `None` when that is less.
 fn spend(work: &mut usize, n: usize) -> Option<()> {
@@ -155,7 +163,7 @@ impl Lines<'_> {
         for (n, way) in WAYS.iter().enumerate() {
             let own = &self.own;
             if self.read[n].is_none() {
-                spend(self.work, size(&mut own.iter().map(|l| l.len())))?;
+                spend(self.work, size(&mut own.iter().map(|l| l.len() + LINE)))?;
             }
             spend(self.work, size(&mut want.iter().map(String::len)))?;
             let lines = self.read[n].get_or_insert_with(|| own.iter().map(|l| way(l)).collect());
@@ -205,10 +213,10 @@ type Chunk<'a> = (Option<&'a str>, Vec<(char, &'a str)>, bool);
 /// `source` as Codex's own applier leaves it after an Update of the lines `body`, by what
 /// codex-cli 0.179.0 was measured to do: a line the patch only names keeps the file's bytes, an
 /// added one ends as the file's first line does, and a last line with no end gets one. `None` where
-/// the lines are not found, or `work` is used up. Each line of it is one of `source`'s or one `body`
-/// adds.
+/// the lines are not found, or `work` is used up. Each line of it is one of `source`'s or one of
+/// `body`'s: one it adds, or a blank one it only names, which Codex adds where `source` has none.
+/// The caller has counted `source`'s bytes and lines.
 fn updated(source: &str, body: &[&str], work: &mut usize) -> Option<String> {
-    spend(work, source.len())?;
     let file = lines_of(source);
     let end = match file.first() {
         Some((_, end)) if !end.is_empty() => end,

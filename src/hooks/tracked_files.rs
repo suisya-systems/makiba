@@ -1762,7 +1762,7 @@ fn read_known(dir: &Path, sub: &str) -> (Vec<Rec>, bool) {
 
 /// Issue 2824: the error of a record that cannot be read, of those `scan` gave as `unread`, which
 /// counts for a day after the date of its file, as a call whose end was not seen does, so that
-/// none holds place, a patch or a no to a stop back for good.
+/// none holds place or a no to a stop back for good.
 fn lately_unread(unread: &[(u64, std::io::Error)], now: u64) -> Option<&std::io::Error> {
     let lately = |at: u64| now.saturating_sub(at) <= DAY_MS;
     unread.iter().find(|(at, _)| lately(*at)).map(|(_, e)| e)
@@ -2536,10 +2536,16 @@ fn patch_recs(
         let leaves = t.leaves(source.as_deref(), &mut work);
         v["leaves"] = json!(leaves.map(|bytes| blob_id(&bytes)));
         v["file"] = json!(file);
-        out.push(Rec {
-            name: format!("{name}.{n}"),
-            v,
-        });
+        let own = format!("{name}.{n}");
+        // The same patch registered again under its id: the post-hook cannot tell of which of the
+        // two it is, so where they start from or give different bytes, none are known.
+        let earlier = inflight
+            .iter()
+            .find(|r| r.name == own && r.v["input"] == v["input"]);
+        if earlier.is_some_and(|r| r.v["leaves"] != v["leaves"] || r.v["source"] != v["source"]) {
+            v["leaves"] = Value::Null;
+        }
+        out.push(Rec { name: own, v });
     }
     // Issue 2536: another tool's call on any of its files, one gone stale or marked refused too, is
     // marked as beside the patch, and the whole patch as beside it. An earlier patch gives its files
@@ -3366,8 +3372,8 @@ fn patch_open_words(open: &[String]) -> String {
     )
 }
 
-/// Issue 2806: what the agent is told of the late calls `names`. A patch that leaves a file as it
-/// was vouches for nothing, so with `by_patch` the file is removed before it is added whole.
+/// Issue 2806: what the agent is told of the late calls `names`, with `by_patch` in the ways a patch
+/// has.
 fn late_words(names: &[String], by_patch: bool) -> String {
     let whole = if by_patch {
         format!("it needs a certificate before you commit it. {PATCH_WAYS}")

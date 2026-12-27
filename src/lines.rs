@@ -2054,6 +2054,10 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/patch_own_bytes.rs",
                 func: None,
             },
+            Holder::Test {
+                file: "tests/patch_own_bytes_review.rs",
+                func: None,
+            },
         ],
     },
     Entry {
