@@ -75,6 +75,7 @@ pub mod shell_step;
 pub mod snapshot;
 pub mod suite;
 pub mod suite_stuck;
+mod test_first;
 mod tick;
 pub mod tracked_files;
 pub mod transfer;

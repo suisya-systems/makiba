@@ -807,8 +807,9 @@ fn refactor_outside(dir: &Path, base: &str, sent: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Whether a workflow at `base` runs on pull requests (`on_pull_request`).
-fn ci_on_pull_requests(dir: &Path, base: &str) -> std::result::Result<bool, String> {
+/// Whether a workflow at `base` runs on pull requests (`on_pull_request`). Issue 2876: `test_first`
+/// asks it too.
+pub(super) fn ci_on_pull_requests(dir: &Path, base: &str) -> std::result::Result<bool, String> {
     let files = git(
         dir,
         &["ls-tree", "-z", "--name-only", base, ".github/workflows/"],

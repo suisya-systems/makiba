@@ -1,0 +1,462 @@
+//! `test_first` (Issue 2876): makibad tells a worker, from the paths of its change, whether the
+//! change needs a test commit, why, and what the worker does then, so that its rules need not
+//! repeat the list by which the push and the merge gate judge.
+//!
+//! - It is made of the judgments the push and the gate make themselves: `push::branch_at_origin`,
+//!   `push::needs_test_first`, `push::ci_on_pull_requests`, `setup::ci_file`,
+//!   `setup::only_publishes`, and the path tests of `gate::docs_only`, `test_only`, `lists_only`
+//!   and `leaves_github`. This file holds only the order in which they are asked, and the words.
+//! - `test_commit` is true exactly when the first push the secretary asks for (`push::first_push`)
+//!   would be held under merge_approval_mode `acceptance`, with no declared test and no reviewed
+//!   `Refactor-Only` claim.
+//! - It is an answer, not a permission: no push, gate, review or approval reads that it was asked.
+//! - A read that fails gives no answer. The push reads such a failure as "nothing to hold", since
+//!   the gate stands behind it; nothing stands behind this answer.
+//!
+//! The base is the default branch in the project's own clone, which no worker writes, and is not
+//! fetched here. The door's lock is held during no read. `push::branch_at_origin` has no bound of
+//! its own, so a caller waits `WAIT` and a task has at most one read under way (`within`).
+
+use super::design_approval;
+use super::gate::{self, Tree};
+use super::{push, run_repo, setup};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, PoisonError, mpsc};
+use std::time::Duration;
+
+/// The most paths one call names.
+pub const MAX_PATHS: usize = 1000;
+
+/// How long a call waits for its reads: under the 30 s a client waits for the door.
+pub const WAIT: Duration = Duration::from_secs(25);
+
+/// The most bytes of one git answer from the run's repository.
+const OUT_MAX: usize = 1 << 20;
+
+const WORKFLOWS: &str = ".github/workflows/";
+
+const ASK_AGAIN: &str = "no answer was given: call it again, and when it is refused again, report \
+                         blocked with these words";
+
+/// Where the answer of one task is read.
+pub struct At {
+    /// The project's own clone, and its default branch.
+    pub clone: PathBuf,
+    pub default_branch: String,
+    /// The branch the task is pushed as.
+    pub branch: String,
+    /// The run's own repository and its worktree.
+    pub gitdir: PathBuf,
+    pub worktree: PathBuf,
+    /// The project's merge approval mode is `acceptance`.
+    pub acceptance: bool,
+}
+
+/// What the base's tree shows of CI.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ci {
+    None,
+    PublishOnly,
+    NoPullRequest,
+    PullRequest,
+}
+
+impl Ci {
+    fn as_str(self) -> &'static str {
+        match self {
+            Ci::None => "none",
+            Ci::PublishOnly => "publish_only",
+            Ci::NoPullRequest => "no_pull_request",
+            Ci::PullRequest => "pull_request",
+        }
+    }
+
+    /// The repository has no CI, as the worker's rules and the gate mean it.
+    fn absent(self) -> bool {
+        matches!(self, Ci::None | Ci::PublishOnly)
+    }
+}
+
+/// The task reads now under way, by their run's repository.
+static UNDER_WAY: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// `read` on a thread of its own, waited on for `wait`. The end of the wait does not stop the
+/// thread, so while it runs no other is started for `key`: calls against a stalled origin do not
+/// pile up.
+pub fn within<T: Send + 'static>(
+    key: &Path,
+    wait: Duration,
+    read: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    struct Slot(PathBuf);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            under_way().remove(&self.0);
+        }
+    }
+    fn under_way() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
+        UNDER_WAY.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    if !under_way().insert(key.to_path_buf()) {
+        return Err(format!(
+            "an earlier call of this task still reads origin; {ASK_AGAIN}"
+        ));
+    }
+    let slot = Slot(key.to_path_buf());
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let found = read();
+        drop(slot);
+        let _ = tx.send(found);
+    });
+    match rx.recv_timeout(wait) {
+        Ok(found) => found.map_err(|why| format!("{why}; {ASK_AGAIN}")),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "git did not answer within {} s; {ASK_AGAIN}",
+            wait.as_secs()
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(format!("the read ended without an answer; {ASK_AGAIN}"))
+        }
+    }
+}
+
+/// The answer for a change of `paths`, or why it cannot be given.
+pub fn answer(at: &At, paths: &BTreeSet<String>) -> Result<Value, String> {
+    let base = design_approval::clone_base(&at.clone, &at.default_branch).ok_or_else(|| {
+        format!(
+            "the default branch {} of the project's clone cannot be read",
+            at.default_branch
+        )
+    })?;
+    let tree = gate::tree(&at.clone, &base).map_err(|e| e.0)?;
+    let ci = ci(at, &base, &tree)?;
+    let at_origin = push::branch_at_origin(&at.clone, &at.branch).map_err(|e| {
+        // The push's words for what it then does say nothing here.
+        let read = e.split(", so the outgoing").next().unwrap_or(&e);
+        read.to_string()
+    })?;
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let mut a = judged(at_origin, ci, &paths);
+    if ["path", "no_ci", "no_pull_request_ci"].contains(&a.reason)
+        && at.acceptance
+        && paths.iter().any(|p| push::needs_test_first(p))
+    {
+        let start = start(at, &base)?;
+        let began = gate::tree(&at.clone, &start).map_err(|e| e.0)?;
+        let edited: Vec<&str> = paths
+            .iter()
+            .copied()
+            .filter(|p| gate::is_test(p) && (tree.contains_key(*p) || began.contains_key(*p)))
+            .collect();
+        a.mix = mix(a.reason, &edited, &paths);
+    }
+    let mut v = json!({
+        "test_commit": a.reason == "path", "reason": a.reason, "why": a.why, "next": a.next,
+        "ci": ci.as_str(), "base": base,
+    });
+    if let Some(p) = a.path {
+        v["path"] = json!(p);
+    }
+    if let Some(m) = a.mix {
+        v["mix"] = m;
+    }
+    Ok(v)
+}
+
+/// `path` is a folder of `worktree` that holds something, and no submodule: only files are judged.
+pub fn is_folder(worktree: &Path, path: &str) -> bool {
+    let here = worktree.join(path);
+    here.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && here.join(".git").symlink_metadata().is_err()
+        && std::fs::read_dir(&here).is_ok_and(|mut d| d.next().is_some())
+}
+
+/// The commit the task's branch began at: the merge base of `base` and the worktree's head.
+fn start(at: &At, base: &str) -> Result<String, String> {
+    let mut c = run_repo::git(&at.gitdir, &at.worktree);
+    c.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["merge-base", base, "HEAD"]);
+    let never = AtomicBool::new(false);
+    let ran = super::review::bounded_bytes(c, None, WAIT, &never, Some(OUT_MAX))
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !ran.ok {
+        return Err(format!(
+            "the commit the branch began at cannot be read ({})",
+            ran.err.trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&ran.out).trim().to_string())
+}
+
+fn ci(at: &At, base: &str, tree: &Tree) -> Result<Ci, String> {
+    if !tree.keys().any(|p| setup::ci_file(p)) {
+        return Ok(Ci::None);
+    }
+    let entries: Vec<Value> = tree
+        .iter()
+        .map(|(path, (mode, id))| json!({"path": path, "type": "blob", "mode": mode, "sha": id}))
+        .collect();
+    let listed: Vec<&Value> = entries.iter().collect();
+    let publishes = setup::only_publishes(&listed, &at.default_branch, |id| {
+        design_approval::git(&at.clone, &["cat-file", "blob", id])
+            .map(|text| String::from_utf8_lossy(&text).into_owned())
+            .ok_or_else(|| format!("the object {id} cannot be read"))
+    });
+    match publishes {
+        None => return Err("a workflow of the base cannot be read".into()),
+        Some(true) => return Ok(Ci::PublishOnly),
+        Some(false) => {}
+    }
+    Ok(if push::ci_on_pull_requests(&at.clone, base)? {
+        Ci::PullRequest
+    } else {
+        Ci::NoPullRequest
+    })
+}
+
+struct Judged<'a> {
+    reason: &'static str,
+    path: Option<&'a str>,
+    why: String,
+    next: String,
+    mix: Option<Value>,
+}
+
+/// The reason that holds first, with its words. `paths` is sorted by bytes, as git lists a change.
+fn judged<'a>(at_origin: bool, ci: Ci, paths: &[&'a str]) -> Judged<'a> {
+    let first = |f: &dyn Fn(&str) -> bool| paths.iter().copied().find(|p| f(p));
+    let closed = first(&gate::closed_to_refactor);
+    let refactor = match closed {
+        None => "A change that alters no behaviour goes by the rules' Refactor-Only line instead."
+            .to_string(),
+        Some(p) => format!(
+            "The rules' Refactor-Only line is closed to this change: it touches {p}, and nothing \
+             under .github/ or .makiba/ may go by it."
+        ),
+    };
+    let mut path = None;
+    let (reason, why, mut next) = if at_origin {
+        (
+            "at_origin",
+            "The task's branch is already at origin.".to_string(),
+            "Make no new test commit: go on with the branch, and never rebase it.".to_string(),
+        )
+    } else if let Some(p) = first(&|p| ci.absent() && p.starts_with(WORKFLOWS)) {
+        path = Some(p);
+        (
+            "changes_ci",
+            format!("The repository has no CI, and the change touches {p}."),
+            format!(
+                "Report blocked before your first commit, naming {p}: the merge gate takes a \
+                 repository as one without CI only while the files under {WORKFLOWS} stay as the \
+                 base has them."
+            ),
+        )
+    } else if gate::only_docs(paths) {
+        let mut next = "Commit with no test commit.".to_string();
+        path = first(&unusual);
+        if let Some(p) = path {
+            next.push_str(&format!(
+                " The merge gate may not read the name {p:?} as a document's, and the landing may \
+                 then be the person's: say so in your done report."
+            ));
+        }
+        (
+            "documents",
+            "The change is only Markdown or files under docs/.".to_string(),
+            next,
+        )
+    } else if gate::only_tests(paths) {
+        (
+            "tests",
+            "The change is only tests, with or without documents, and leaves the test setup alone."
+                .to_string(),
+            "Commit with no test commit. An existing test you change or delete still needs the \
+             yes you ask for first."
+                .to_string(),
+        )
+    } else if let Some(lists) = gate::only_lists(paths) {
+        (
+            "lists",
+            format!(
+                "The change is only makiba's own lists ({}), with or without documents; no CI \
+                 runs them.",
+                lists.join(", ")
+            ),
+            "Commit with no test commit, once a file under .github/ has the yes you ask for \
+             first. Under merge_approval_mode acceptance the landing is the person's entry."
+                .to_string(),
+        )
+    } else if ci.absent() {
+        (
+            "no_ci",
+            "The repository's default branch has no CI that checks a change.".to_string(),
+            "The test, where one fits, goes with the change, and no commit carries \
+             Acceptance-Test; but where your brief says the repository has CI, follow Test first \
+             from step 1. makibad's own push may hand the branch to the secretary for having no \
+             declared test: that asks nothing of you."
+                .to_string(),
+        )
+    } else if ci == Ci::NoPullRequest {
+        (
+            "no_pull_request_ci",
+            "The repository has CI files, but makibad read no workflow that runs on pull \
+             requests; it reads only the plain spellings of on:, and no other CI service's file."
+                .to_string(),
+            format!(
+                "Read the CI files yourself. Where CI does run on pull requests, follow Test \
+                 first from step 1; where it does not, no CI would judge a test commit: report \
+                 blocked before your first commit. {refactor}"
+            ),
+        )
+    } else if let Some(p) = first(&push::needs_test_first) {
+        path = Some(p);
+        let next = match first(&|p| p.starts_with(".github/")) {
+            None => format!("Follow Test first from step 1. {refactor}"),
+            Some(github) => format!(
+                "Report blocked before your first commit, naming {p} and {github}: a branch may \
+                 change .github/ neither in its test commit nor after it, so the change of \
+                 .github/ goes first, as a change of its own. {refactor}"
+            ),
+        };
+        ("path", format!("A test could cover {p}."), next)
+    } else {
+        path = first(&|p| !gate::is_doc(p) && (!gate::is_test(p) || gate::is_infra(p)));
+        let p = path.unwrap_or_default();
+        let blocked = format!(
+            "report blocked before your first commit, naming {p}: the push lets the change go, \
+             but the merge gate lands it by itself under none of its kinds."
+        );
+        let next = if closed.is_some() {
+            format!("Whatever it alters, {blocked} {refactor}")
+        } else {
+            format!("{refactor} Otherwise {blocked}")
+        };
+        (
+            "not_covered",
+            format!("No test is asked for, but {p} keeps it from being documents or tests alone."),
+            next,
+        )
+    };
+    if ci.absent() {
+        next.push_str(
+            " Unless your brief says the repository has CI: run its lint yourself, and say in \
+             your done report how you tried the change.",
+        );
+    }
+    next.push_str(
+        " This is an answer, not a permission: the push and the merge gate judge your commits.",
+    );
+    Judged {
+        reason,
+        path,
+        why,
+        next,
+        mix: None,
+    }
+}
+
+/// A name git may print in quotes, which `gate::docs_only` then does not read as a document's.
+fn unusual(path: &str) -> bool {
+    !path.is_ascii() || path.contains(|c: char| c.is_ascii_control() || c == '"' || c == '\\')
+}
+
+/// The existing tests `edited` beside a path that needs a test: what to do when the rest changes
+/// only comments, which paths cannot tell.
+fn mix(reason: &str, edited: &[&str], paths: &[&str]) -> Option<Value> {
+    if edited.is_empty() {
+        return None;
+    }
+    let (slice, rest): (Vec<&str>, Vec<&str>) = paths
+        .iter()
+        .copied()
+        .partition(|p| gate::is_test(p) || gate::is_doc(p));
+    let setup: Vec<&str> = if gate::only_tests(&slice) {
+        Vec::new()
+    } else {
+        slice
+            .into_iter()
+            .filter(|p| gate::is_infra(p) && !gate::is_doc(p))
+            .collect()
+    };
+    let closed: Vec<&str> = rest
+        .into_iter()
+        .filter(|p| gate::closed_to_refactor(p))
+        .collect();
+    let mut next = String::new();
+    if reason != "path" {
+        next.push_str(
+            "Where Test first holds all the same (your brief, or the CI files, say that CI runs \
+             on pull requests): ",
+        );
+    }
+    next.push_str(
+        "if the source files change only in comments, no test can fail first, and they cannot be \
+         pushed as one with the edited tests under merge_approval_mode acceptance. ",
+    );
+    if setup.is_empty() && closed.is_empty() {
+        next.push_str(
+            "Cut it: this task builds the tests, with any documents and no test commit; the \
+             comments leave as a later Refactor-Only change. Before your first commit report \
+             blocked with the design, that slice's Issue text and every existing test file this \
+             task changes or deletes (edits_tests).",
+        );
+    } else {
+        next.push_str("No cut into tests and comments goes here: report blocked before your first commit, naming ");
+        let mut why = Vec::new();
+        if !setup.is_empty() {
+            why.push(format!(
+                "{} (test setup, which does not go without a test commit)",
+                setup.join(", ")
+            ));
+        }
+        if !closed.is_empty() {
+            why.push(format!(
+                "{} (which cannot leave by the Refactor-Only line)",
+                closed.join(", ")
+            ));
+        }
+        next.push_str(&why.join(" and "));
+        next.push('.');
+    }
+    let mut v = json!({"tests": edited, "next": next});
+    if !setup.is_empty() {
+        v["setup"] = json!(setup);
+    }
+    if !closed.is_empty() {
+        v["closed"] = json!(closed);
+    }
+    Some(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A read past its wait is given up, and holds its task's place until it ends.
+    #[test]
+    fn a_read_that_stalls_is_given_up_and_not_started_twice() {
+        let (key, other) = (Path::new("/stalls"), Path::new("/other"));
+        let (go, wait) = mpsc::channel::<()>();
+        let why = within(key, Duration::ZERO, move || {
+            let _ = wait.recv();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(why.contains("did not answer"), "{why}");
+        let why = within(key, WAIT, || Ok(())).unwrap_err();
+        assert!(why.contains("an earlier call"), "{why}");
+        within(other, WAIT, || Ok(())).unwrap();
+        drop(go);
+        // The place is given back once the read ends.
+        while UNDER_WAY.lock().unwrap().contains(key) {
+            std::thread::yield_now();
+        }
+        within(key, WAIT, || Ok(())).unwrap();
+    }
+}
