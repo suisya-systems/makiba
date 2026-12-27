@@ -1338,6 +1338,15 @@ fn answers(c: &Ctx) -> Value {
             add_asked(&mut entry, p);
             add_words(&mut entry, words, &original);
             plain_words(c.w, &mut entry, p);
+            // Issue 2907: under the question, as the other lines a yes is about.
+            for line in add_requests(c, &mut entry, p) {
+                let line = str_of(&line).unwrap_or_default();
+                let question = str_of(&entry["question"]).unwrap_or_default();
+                entry["question"] = json!(format!("{question}\n{line}"));
+                if entry["plain"].is_object() {
+                    entry["plain"]["question"] = entry["question"].clone();
+                }
+            }
             offer_resume(c, &mut entry, p);
             add_issue(c, &mut entry, p);
             offer_explain(c, &mut entry, p);
@@ -1622,6 +1631,12 @@ fn merges(c: &Ctx) -> Value {
                 "approval": m["approval"], "age_s": c.age_s(&p["created_at"]),
                 "approve": approve,
             });
+            // Issue 2907: after what the gate's words say; no part of what is approved.
+            let requests = add_requests(c, &mut entry, p);
+            if !requests.is_empty() {
+                let gate = [vec![entry["card"]["gate_words"].take()], requests].concat();
+                entry["card"]["gate_words"] = joined(&gate);
+            }
             add_asked(&mut entry, p);
             // Issue 1603: the warnings in the model's language, for an entry that keeps their
             // parts; `warnings` stays the English the approval is bound to.
@@ -1798,6 +1813,7 @@ fn hand_merges(c: &Ctx) -> Vec<Value> {
                 };
                 Some(json!(c.w.fill(key, &[n(a["number"].as_i64()?)])))
             }));
+            detail.extend(from_requests(c, p));
             let row = row(
                 title_of(&[&title, &name]),
                 joined(&detail),
@@ -1812,6 +1828,7 @@ fn hand_merges(c: &Ctx) -> Vec<Value> {
                 "link": link, "cause": m["cause"], "reason": reason,
                 "age_s": c.age_s(&p["created_at"]),
             });
+            add_requests(c, &mut entry, p);
             add_asked(&mut entry, p);
             add_words(&mut entry, words, &original);
             yes_no_words(c.w, p, &mut entry);
@@ -1831,6 +1848,16 @@ fn add_issue(c: &Ctx, row: &mut Value, p: &Value) {
         add_words(&mut issue, words, &i["title"]);
         row["issue"] = issue;
     }
+}
+
+/// Issue 2907: the requests the work of the pending entry `p` came from (`{request, source}`), as
+/// `from_requests` of its entry, empty for any other. Answers the sentences that say so.
+fn add_requests(c: &Ctx, entry: &mut Value, p: &Value) -> Vec<Value> {
+    entry["from_requests"] = arr(&p["from_requests"])
+        .iter()
+        .map(|r| json!({"request": r["request"], "source": r["source"]}))
+        .collect();
+    from_requests(c, p)
 }
 
 fn control(c: &Ctx, key: &str, line: Value) -> Value {
@@ -2477,7 +2504,8 @@ fn held_questions(item: &Value) -> Vec<Value> {
 }
 
 /// Issue 2884: that a candidate's work came from a request, once for each program that handed one
-/// over, or that where it came from is not known.
+/// over, or that where it came from is not known. Issue 2907: also of a pending entry, which has
+/// no `origin_unread`.
 fn from_requests(c: &Ctx, k: &Value) -> Vec<Value> {
     let sources: std::collections::BTreeSet<&str> = arr(&k["from_requests"])
         .iter()

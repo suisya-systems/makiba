@@ -214,7 +214,8 @@ lead to, the recommendation, the plain words, and what a yes grants as far as th
 gate's reading the entry was written from. It leaves out what makiba notes beside them
 (`PendingContext::NOT_IN_VERSION`), the time that passed, an explanation given without new plain
 words, a switch of the conversation language, and what is read live beside the entry: titles, a
-merge's CI, what must land before a pull request the person merges by hand, and the
+merge's CI, what must land before a pull request the person merges by hand, that the work came from
+a request (`from_requests` and its sentence, Issue 2907), and the
 head of the pull request in a question about the language check. That question names files and no
 head: the pass that a yes to it writes names the newest head makibad has on record for the pull
 request when the answer comes. So a push in between changes no version, one makibad has not
@@ -269,9 +270,10 @@ Paths are from `model`; `[]` stands for each entry of a list.
 | `answers.entries[].id` | the pending entry's id |
 | `answers.entries[].task_id` | its task, or null |
 | `answers.entries[].project` | its project |
-| `answers.entries[].question` | the question, as asked |
+| `answers.entries[].question` | the question, as asked; under it, for each program in `from_requests`, a line in the person's language that the work came from a request sent through it (Issue 2907) |
+| `answers.entries[].from_requests` | the requests the Issue of its task came from, also through a line `Follow-up of`, each `{request, source}`: makibad's number of the request, which is not its `requests[].key`, and the name of the program that handed it over. Also a request that `requests` lists no more. Empty where none is known (Issue 2907) |
 | `answers.entries[].asked_at` | when it was asked (Issue 2387) |
-| `answers.entries[].version` | a version that changes when the question changes (Issue 2387) or any other of the words the person decides from, or what a yes grants (Issue 2390): see "Answering the version that was shown" |
+| `answers.entries[].version` | a version that changes when the question changes (Issue 2387) or any other of the words the person decides from, or what a yes grants (Issue 2390), but not with `from_requests` and its line: see "Answering the version that was shown" |
 | `answers.entries[].age_s` | seconds since it was asked |
 | `answers.entries[].row` | the entry's row (title, detail, state, bar) |
 | `answers.entries[].row.title` | the row's title |
@@ -284,6 +286,7 @@ Paths are from `model`; `[]` stands for each entry of a list.
 | `merges[].method` | the merge method |
 | `merges[].verdict` | the gate's verdict |
 | `merges[].warnings` | the warnings, in English |
+| `merges[].from_requests` | as `answers.entries[].from_requests` (Issue 2907) |
 | `merges[].asked_at` | when it was asked (Issue 2387) |
 | `merges[].version` | its version, as `answers.entries[].version` (Issue 2387) |
 | `requests` | the requests a program handed over with the person's key that are open or ended within the last 30 days, the newest first; empty with none (Issue 2883). The text of a request is not in the model |

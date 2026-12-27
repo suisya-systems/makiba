@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The ranges that resuming `range` replaces, from `status`'s `ranges[]`: the other active and
 /// paused ranges of its project and lane kind, each with its status, active first and then by id,
@@ -624,7 +624,7 @@ fn read_open(
         "conversation_language": crate::daemon::language::conversation_language(&conn).map_err(sql)?,
         "projects": projects,
         "runs": runs(&conn).map_err(sql)?, "terminals": terminals(&conn).map_err(sql)?,
-        "anomalies": anomalies(&conn).map_err(sql)?, "pending": pending(&conn).map_err(sql)?,
+        "anomalies": anomalies(&conn).map_err(sql)?, "pending": pending(&conn, reader).map_err(sql)?,
         "pr_watches": pr_watches(&conn).map_err(sql)?,
         "pull_requests": prs,
         "pull_request_history": pr_history});
@@ -1330,10 +1330,65 @@ fn owner_name(url: &str) -> Option<String> {
     )
 }
 
+/// The time the clones may take in one read, all together (`FromRequests`).
+const CLONES_TIME: Duration = Duration::from_secs(2);
+
+/// Issue 2907: which requests the Issue of a pending entry came from, for the entries of one read.
+struct FromRequests {
+    origins: crate::daemon::request_mark::Origins,
+    /// Whether a project's clone may be asked for its repository. Only in the person's own read:
+    /// `makibad` reads the status under the door's lock and in a write transaction, where no
+    /// program is started.
+    ask_clones: bool,
+    /// When the first clone was asked.
+    since: Option<Instant>,
+    /// The repository each project's clone named, by the project's slug.
+    clones: BTreeMap<String, Option<String>>,
+}
+
+impl FromRequests {
+    /// `{request, source}` of each request Issue `n` of `project` came from; none where that is not
+    /// known, or where the project's repository is not. `origin` is the project's recorded URL.
+    fn of(&mut self, project: &str, origin: Option<&str>, n: i64) -> Vec<Value> {
+        if !self.origins.asks() {
+            return Vec::new();
+        }
+        let Some(repo) = origin
+            .and_then(owner_name)
+            .or_else(|| self.repo_of_clone(project))
+        else {
+            return Vec::new();
+        };
+        let mark = self.origins.mark(&repo, n);
+        match self.origins.evidence(&mark, n)["requests"].take() {
+            Value::Array(requests) => requests,
+            _ => Vec::new(),
+        }
+    }
+
+    /// The repository of a project whose recorded URL gives none, as a dispatch finds it.
+    fn repo_of_clone(&mut self, project: &str) -> Option<String> {
+        if !self.ask_clones {
+            return None;
+        }
+        if let Some(known) = self.clones.get(project) {
+            return known.clone();
+        }
+        let since = self.since.get_or_insert_with(Instant::now);
+        let left = CLONES_TIME.saturating_sub(since.elapsed());
+        let repos = crate::daemon::prepare::repos_from_env();
+        let repo = (!left.is_zero())
+            .then(|| crate::daemon::triage::repo_of_within(project, None, &repos, left))
+            .flatten();
+        self.clones.insert(project.to_string(), repo.clone());
+        repo
+    }
+}
+
 /// The open and escalated entries. An entry made from a screen (`prompt_text`) shows the first
 /// line of its question only: the screen may hold a message between two agents. A hand-merge
 /// request whose pull request is with GitHub is left out (Issue 1585, `door::with_github`).
-fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
+fn pending(conn: &Connection, reader: Reader) -> rusqlite::Result<Vec<Value>> {
     // Issue 1414: the payload of the `acceptance_gate` event a merge entry's context names
     // (`gate_event`); `context_json` has no CHECK, so it is read only when it is valid JSON.
     let held = json!(crate::daemon::door::with_github(conn)?).to_string();
@@ -1375,6 +1430,17 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
     // Issue 1533: the words of the questions makibad wrote itself, in the person's language.
     let language = crate::daemon::language::conversation_language(conn)?;
     let words = crate::screen::Words::new(language.as_deref().unwrap_or("en"));
+    // Issue 2907: read once for all entries, and only when one may name an Issue.
+    let mut from_requests = FromRequests {
+        origins: if out.iter().any(|p| p["issue_refs"].is_string()) {
+            crate::daemon::request_mark::Origins::load(conn)?
+        } else {
+            Default::default()
+        },
+        ask_clones: reader == Reader::Person,
+        since: None,
+        clones: BTreeMap::new(),
+    };
     for p in &mut out {
         let m = p.as_object_mut().expect("a row is an object");
         let screen = m.remove("screen") == Some(json!(1));
@@ -1400,12 +1466,23 @@ fn pending(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
         let [project, origin, refs, title] =
             ["issue_project", "issue_origin", "issue_refs", "issue_title"]
                 .map(|key| m.remove(key).unwrap_or_default());
-        let issue = match own_issue(project.as_str().unwrap_or_default(), &refs) {
+        let project = project.as_str().unwrap_or_default();
+        let number = own_issue(project, &refs);
+        let issue = match number {
             Some(number) => json!({"repo": origin.as_str().and_then(owner_name),
                                    "number": number, "title": title}),
             None => Value::Null,
         };
         m.insert("issue".into(), issue);
+        // Issue 2907: the requests that Issue came from, each with its sentence; empty for any
+        // other entry.
+        let mut requests =
+            number.map_or_else(Vec::new, |n| from_requests.of(project, origin.as_str(), n));
+        for r in &mut requests {
+            let source = r["source"].as_str().unwrap_or("-").to_string();
+            r["words"] = json!(words.fill("range.from_request", &[("source", source)]));
+        }
+        m.insert("from_requests".into(), json!(requests));
         m.insert("context".into(), context(&parsed, screen));
         // Issue 1754: the hold whose question for the person this entry is; null for any other.
         m.insert("hold".into(), json!(parsed.hold()));
@@ -1709,6 +1786,17 @@ fn context(stored: &PendingContext, screen: bool) -> Value {
     Value::Object(parts.into_iter().collect())
 }
 
+/// Issue 2907: that the work of a row of `pending` came from a request, one line for each program
+/// that handed one over; none for any other row. No part of what the entry stores.
+pub fn request_lines(p: &Value) -> std::collections::BTreeSet<&str> {
+    p["from_requests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["words"].as_str())
+        .collect()
+}
+
 /// The lines `makiba status` prints for one row of `pending` (Issue 255), unmasked: the caller
 /// masks them. Also what `makiba answer` with no arguments shows of an entry (Issue 1764).
 pub fn pending_entry_lines(p: &Value) -> String {
@@ -1731,6 +1819,9 @@ pub fn pending_entry_lines(p: &Value) -> String {
             plain => &plain["question"],
         })
     ));
+    for line in request_lines(p) {
+        text.push_str(&format!("    {line}\n"));
+    }
     // Issue 1574: what a hand-merge request waits for, on one line.
     let after: Vec<&str> = p["merge"]["after"]
         .as_array()
@@ -1804,7 +1895,7 @@ pub fn pending_entry_lines(p: &Value) -> String {
 /// The text lines of the open and escalated entries (Issue 255): each with its context in short
 /// form, the first line of each part, masked as `--json` is.
 fn pending_text(conn: &Connection) -> String {
-    let rows = pending(conn).unwrap_or_default();
+    let rows = pending(conn, Reader::Person).unwrap_or_default();
     let mut text = if rows.is_empty() {
         String::from("pending: none\n")
     } else {
