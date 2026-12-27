@@ -853,6 +853,35 @@ pub fn push_judged(
     } else {
         format!("the base ({base})")
     };
+    // Issue 2874: the way back makes plain commits of these. That loses the merge that let its
+    // combined files through (`with_merges`), and the base as a parent.
+    let mut merged = false;
+    let mut base_merged = false;
+    for l in walk(&["--merges", "--parents"])?.lines() {
+        merged = true;
+        for parent in l.split_whitespace().skip(2) {
+            let ahead = git(
+                repo,
+                &["rev-list", "--max-count=1", parent, "--not", base, "--"],
+            )?;
+            base_merged |= ahead.is_empty();
+        }
+    }
+    let combined = if merged {
+        ", and so each file git combined in a merge among these commits"
+    } else {
+        ""
+    };
+    let again = if base_merged {
+        ", merge the base again after that commit"
+    } else {
+        ""
+    };
+    let all = if bad.len() > 20 {
+        ". `git diff --cached --name-only` after the reset lists every file to look at"
+    } else {
+        ""
+    };
     let refused = Check::Content {
         why: format!(
             "the unpushed commits hold content no file tool wrote in this run and that was not in \
@@ -864,7 +893,10 @@ pub fn push_judged(
              blocked naming these files, and the secretary puts them to the person with admit. \
              Anything else: rebuild the unpushed commits so that none holds it: for example `git \
              reset --soft` to {back}, write each named file you keep with the Write tool (or \
-             remove it), commit again, and push again{links_said}"
+             remove it){combined}, commit again{again}, and push again{links_said}{all}. The next \
+             time, take the base in with `git merge --no-edit origin/<base>` alone in its call, not \
+             with a rebase or a cherry-pick, which the push refuses where it combined a file; and \
+             write a conflicted file whole with the Write tool, never with Edit"
         ),
         files: bad,
     };
