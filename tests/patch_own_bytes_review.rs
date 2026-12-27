@@ -225,40 +225,62 @@ fn nothing_between_two_registrations_of_one_patch_hides_the_first() {
     }
 }
 
-/// What the pre-hook saw is kept whole or the patch counts for nothing: a file there that cannot be
-/// read takes the certificate, and where none can be written the patch does not start.
+/// What the pre-hook saw is kept whole or the patch does not start: neither where a file there
+/// cannot be read, nor where none can be written. It counts under the next id.
 #[test]
-fn what_a_patch_started_from_that_cannot_be_kept_or_read_certifies_nothing() {
+fn a_patch_whose_start_cannot_be_kept_or_read_does_not_start() {
     let input = update("@@\n-two\n+TWO");
     let left = "one\nTWO\n";
-    for (case, held) in [
-        ("empty", Some("")),
-        ("cut", Some("{\"a\": [")),
-        ("no object", Some("[]")),
-        ("a folder", None),
+    // The last stands where the file is written before it gets its name.
+    for (at, held) in [
+        ("toolu_patch.json", Some("")),
+        ("toolu_patch.json", Some("{\"a\": [")),
+        ("toolu_patch.json", Some("[]")),
+        ("toolu_patch.json", None),
+        (".toolu_patch.part", None),
     ] {
         let r = Run::new("one\ntwo\n");
-        let file = r.dir.join("patched/toolu_patch.json");
+        let file = r.dir.join("patched").join(at);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         match held {
             Some(text) => std::fs::write(&file, text).unwrap(),
             None => std::fs::create_dir(&file).unwrap(),
         }
-        r.pre(PATCH, &input, "toolu_patch");
+        let (code, err) = r.hook("PreToolUse", PATCH, &input, "toolu_patch");
+        let told = code == 2 && err.contains("nothing of the patch ran");
+        assert!(told, "{at} {held:?}: {code} {err}");
+        assert!(!err.contains("the run is stopped"), "{err}");
+        let inflight = std::fs::read_dir(r.dir.join("inflight"));
+        assert_eq!(inflight.map_or(0, Iterator::count), 0, "{at} {held:?}");
+        r.pre(PATCH, &input, "toolu_next");
         r.put(left);
-        let (code, err) = r.hook("PostToolUse", PATCH, &input, "toolu_patch");
-        assert_eq!(code, 2, "{case}: {err}");
-        assert!(!r.holds(left), "{case}");
+        let (code, err) = r.hook("PostToolUse", PATCH, &input, "toolu_next");
+        assert_eq!(code, 0, "{at} {held:?}: {err}");
+        assert!(r.holds(left), "{at} {held:?}");
     }
+}
+
+/// Nor is a patch forgotten that was sent while the file could not be read, once it can be again.
+#[test]
+fn a_patch_registered_while_the_file_could_not_be_read_is_not_forgotten() {
     let r = Run::new("one\ntwo\n");
-    // A folder where the file is written before it gets its name.
-    std::fs::create_dir_all(r.dir.join("patched/.toolu_patch.part")).unwrap();
-    let (code, err) = r.hook("PreToolUse", PATCH, &input, "toolu_patch");
-    let told = code == 2 && err.contains("nothing of the patch ran");
-    assert!(told, "{code} {err}");
-    let inflight = std::fs::read_dir(r.dir.join("inflight"));
-    assert_eq!(inflight.map_or(0, Iterator::count), 0);
-    assert!(!err.contains("the run is stopped"), "{err}");
+    let input = update("@@\n-two\n+TWO");
+    let other = patch("*** Add File: n.txt\n+n");
+    r.pre("Bash", &json!({"command": "true"}), "toolu_bash");
+    r.pre(PATCH, &other, "toolu_same");
+    let (file, aside) = (r.dir.join("patched/toolu_same.json"), r.dir.join("aside"));
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let (first, err) = r.hook("PreToolUse", PATCH, &input, "toolu_same");
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    r.put("one\ntwo\nmore\n");
+    r.pre(PATCH, &input, "toolu_same");
+    let left = "one\nTWO\nmore\n";
+    r.put(left);
+    r.hook("PostToolUse", PATCH, &input, "toolu_same");
+    // Either the first never ran, or the two are not told apart and neither counts.
+    assert!(first == 2 || !r.holds(left), "{first}: {err}");
 }
 
 /// A hook that ended between that file and the call's record leaves a call with no record, which

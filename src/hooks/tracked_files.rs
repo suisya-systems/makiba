@@ -2449,9 +2449,10 @@ fn register(p: &Places, call: &str, recs: Vec<Rec>) -> Result<(), Fail> {
 /// Writes to `patched/` what the pre-hook of the patch call `name` saw: the bytes at each path, the
 /// source and the bytes it leaves. A post-hook cannot tell two registrations of one patch under one
 /// id apart, so a patch registered again on anything else is known no more, for the rest of the
-/// run: `leaves` of its records `recs` is taken away. So it is where the file cannot be read. Where
-/// it cannot be written, the patch is refused, and nothing of it runs. The file is written before
-/// the call's records, so a hook cut off between them leaves no record that says more than it.
+/// run: `leaves` of its records `recs` is taken away. No patch starts without its place in the
+/// file: where it cannot be read or written, the patch is refused, and nothing of it runs. The file
+/// is written before the call's records, so a hook cut off between them leaves no record that says
+/// more than it.
 fn keep_patched(p: &Places, call: &str, name: &str, recs: &mut [Rec]) -> Result<(), Fail> {
     let seen: Vec<Value> = recs
         .iter()
@@ -2460,33 +2461,29 @@ fn keep_patched(p: &Places, call: &str, name: &str, recs: &mut [Rec]) -> Result<
     let seen = json!(seen);
     let input = recs.first().map(|r| r.s("input")).unwrap_or_default();
     let input = input.to_string();
-    let known = match read_object(&p.dir.join(PATCHED).join(format!("{name}.json"))) {
-        Ok(v) => Some(v),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(json!({})),
-        Err(_) => None,
-    };
-    let same = known.as_ref().is_some_and(|v| match v.get(&input) {
-        Some(before) => *before == seen,
-        None => true,
-    });
-    if !same {
-        for r in recs {
-            r.v["leaves"] = Value::Null;
-        }
-    }
-    let Some(mut v) = known else {
-        return Ok(());
-    };
-    v[input] = if same { seen } else { Value::Null };
-    let name = name.to_string();
-    write_rec(&p.dir, PATCHED, &Rec { name, v }).map_err(|e| {
+    let refuse = |e: String| {
         Fail::Refuse(refusal(
             call,
             format!(
                 "the check cannot keep what the patch starts from, and nothing of the patch ran: {e}; send it again, and refused so again, report blocked"
             ),
         ))
-    })
+    };
+    let file = p.dir.join(PATCHED).join(format!("{name}.json"));
+    let mut v = match read_object(&file) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(refuse(format!("{}: {e}", file.display()))),
+    };
+    let same = v.get(&input).is_none_or(|before| *before == seen);
+    if !same {
+        for r in recs {
+            r.v["leaves"] = Value::Null;
+        }
+    }
+    v[input] = if same { seen } else { Value::Null };
+    let name = name.to_string();
+    write_rec(&p.dir, PATCHED, &Rec { name, v }).map_err(refuse)
 }
 
 /// Issue 2517: the records of the `apply_patch` call `name`, one per path its patch changes, from
