@@ -87,8 +87,8 @@ impl Ci {
 /// The task reads now under way, by their run's repository: when each began.
 static UNDER_WAY: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
 
-/// How long a read that does not end keeps its task's place. Only the call to origin has a bound of
-/// its own; any other may stall too, as git fetches an object that a partial clone lacks.
+/// How long a read that does not end keeps its task's place. The call to origin has a bound of its
+/// own and a partial clone is refused (`partial`), so what is left is a disk that does not answer.
 const HELD: Duration = Duration::from_secs(5 * 60);
 
 /// `read` on a thread of its own, waited on for `wait`. The end of the wait does not stop the
@@ -162,6 +162,12 @@ pub enum Found {
 
 /// The answer for a change of `paths`, or why it cannot be given.
 pub fn answer(at: &At, paths: &BTreeSet<String>) -> Result<Found, String> {
+    if let Some(key) = partial(&at.clone)? {
+        return Err(format!(
+            "the project's clone is a partial clone ({key}): a read of it may fetch from origin \
+             and never end"
+        ));
+    }
     let base = design_approval::clone_base(&at.clone, &at.default_branch).ok_or_else(|| {
         format!(
             "the default branch {} of the project's clone cannot be read",
@@ -170,13 +176,17 @@ pub fn answer(at: &At, paths: &BTreeSet<String>) -> Result<Found, String> {
     })?;
     let tree = gate::tree(&at.clone, &base).map_err(|e| e.0)?;
     // A folder may stand where the change deletes a file of that name: the file is what is judged.
-    let folders: Vec<&String> = paths
+    // A path that is nowhere now may be a folder the change deletes.
+    let unknown: Vec<&String> = paths
         .iter()
-        .filter(|p| is_folder(&at.worktree, p) && !tree.contains_key(*p))
+        .filter(|p| !tree.contains_key(*p) && !is_file(&at.worktree, p))
         .collect();
-    if !folders.is_empty() {
+    if !unknown.is_empty() {
         let began = began(at, &base)?;
-        if let Some(folder) = folders.into_iter().find(|p| !began.contains_key(*p)) {
+        if let Some(folder) = unknown.into_iter().find(|p| {
+            !began.contains_key(*p)
+                && (is_folder(&at.worktree, p) || holds(&tree, p) || holds(&began, p))
+        }) {
             return Ok(Found::Folder(folder.clone()));
         }
     }
@@ -212,6 +222,56 @@ pub fn answer(at: &At, paths: &BTreeSet<String>) -> Result<Found, String> {
         v["mix"] = m;
     }
     Ok(Found::Answer(v))
+}
+
+/// The setting by which git takes `clone` for a partial clone (git-config(1)): then a read of an
+/// object it lacks fetches it from the promisor remote. Reading the settings reads no object.
+fn partial(clone: &Path) -> Result<Option<String>, String> {
+    let set = |more: &[&str]| -> Result<Option<String>, String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(clone)
+            .args(["config", "--null"])
+            .args(more)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot run git: {e}"))?;
+        // 1: no such setting.
+        if !out.status.success() && out.status.code() != Some(1) {
+            let why = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "the settings of the project's clone cannot be read ({})",
+                why.trim()
+            ));
+        }
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        Ok(text
+            .split('\0')
+            .filter_map(|entry| entry.split_once('\n'))
+            .find(|(_, value)| *value != "false")
+            .map(|(key, _)| key.to_string()))
+    };
+    let promisor = set(&["--type=bool", "--get-regexp", r"^remote\..*\.promisor$"])?;
+    if promisor.is_some() {
+        return Ok(promisor);
+    }
+    set(&[
+        "--get-regexp",
+        r"^(extensions\.partialclone|remote\..*\.partialclonefilter)$",
+    ])
+}
+
+/// `tree` holds something under the folder `path`.
+fn holds(tree: &Tree, path: &str) -> bool {
+    let under = format!("{path}/");
+    let next = tree.range(under.clone()..).next();
+    next.is_some_and(|(p, _)| p.starts_with(&under))
+}
+
+/// `path` is there in `worktree` and is no folder.
+fn is_file(worktree: &Path, path: &str) -> bool {
+    let here = worktree.join(path).symlink_metadata();
+    here.is_ok_and(|m| !m.is_dir())
 }
 
 /// `path` is a folder of `worktree` that holds something, and no submodule.
@@ -631,6 +691,80 @@ mod tests {
             asked(&at, &["foo", "foo/bar.md"]),
             Found::Answer(_)
         ));
+    }
+
+    /// A folder the change deletes, which the worktree no longer shows, is no file either, whatever
+    /// its name says.
+    #[test]
+    fn a_deleted_folder_is_not_judged_as_a_file_of_its_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = at(tmp.path());
+        std::fs::create_dir(at.worktree.join("old.md")).unwrap();
+        std::fs::write(at.worktree.join("old.md/lib.rs"), "code\n").unwrap();
+        git(&at.clone, &["add", "old.md/lib.rs"]);
+        git(&at.clone, &["commit", "-q", "-m", "a folder"]);
+        git(&at.clone, &["push", "-q", "origin", "main"]);
+        git(&at.clone, &["fetch", "-q", "origin"]);
+        git(&at.clone, &["rm", "-q", "-r", "old.md"]);
+        assert!(!at.worktree.join("old.md").exists());
+        assert!(matches!(asked(&at, &["old.md"]), Found::Folder(p) if p == "old.md"));
+        assert!(matches!(
+            asked(&at, &["old.md/lib.rs", "new.md"]),
+            Found::Answer(_)
+        ));
+        // A document in the folder's place is one.
+        std::fs::write(at.worktree.join("old.md"), "a\n").unwrap();
+        let Found::Answer(a) = asked(&at, &["old.md"]) else {
+            panic!("the new file is taken for a folder");
+        };
+        assert_eq!(a["reason"], json!("documents"), "{a}");
+    }
+
+    /// A partial clone gets no answer before anything is read that git may have to fetch: here its
+    /// workflow is missing and origin never answers.
+    #[test]
+    fn a_partial_clone_is_refused_before_it_can_fetch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut at = at(tmp.path());
+        let workflows = at.clone.join(".github/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(workflows.join("ci.yml"), "on: pull_request\n").unwrap();
+        git(&at.clone, &["add", ".github/workflows/ci.yml"]);
+        git(&at.clone, &["commit", "-q", "-m", "ci"]);
+        git(&at.clone, &["push", "-q", "origin", "main"]);
+        git(&at.clone, &["fetch", "-q", "origin"]);
+
+        // Each setting alone; a full clone, and one that says it is none, are answered.
+        assert!(matches!(asked(&at, &["foo"]), Found::Answer(_)));
+        git(&at.clone, &["config", "remote.origin.promisor", "false"]);
+        assert!(matches!(asked(&at, &["foo"]), Found::Answer(_)));
+        git(&at.clone, &["config", "--unset", "remote.origin.promisor"]);
+        for (key, value) in [
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.partialclonefilter", "blob:none"),
+            ("extensions.partialclone", "origin"),
+        ] {
+            git(&at.clone, &["config", key, value]);
+            assert_eq!(partial(&at.clone), Ok(Some(key.to_string())));
+            git(&at.clone, &["config", "--unset", key]);
+        }
+        assert_eq!(partial(&at.clone), Ok(None));
+
+        let bare = tmp.path().join("o.git");
+        git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+        let url = format!("file://{}", bare.display());
+        let clone = ["clone", "-q", "--no-checkout", "--filter=blob:none"];
+        git(tmp.path(), &[&clone[..], &[&url, "partial"]].concat());
+        at.clone = tmp.path().join("partial");
+        git(&at.clone, &["config", "protocol.ext.allow", "always"]);
+        let stalls = "ext::sleep 60";
+        git(&at.clone, &["remote", "set-url", "origin", stalls]);
+        let paths: BTreeSet<String> = ["foo".to_string()].into();
+        let r = within(&at.clone.clone(), Duration::from_secs(20), move || {
+            answer(&at, &paths).map(|_| ())
+        });
+        let why = r.unwrap_err();
+        assert!(why.contains("is a partial clone (remote.origin"), "{why}");
     }
 
     /// Where the worker is to find out by itself that there is CI, code beside .github/ is sent to
