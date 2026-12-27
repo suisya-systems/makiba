@@ -678,7 +678,8 @@ pub(super) fn dispatch_with(
             worktree
         ],
     )?;
-    let mut sent = json!({"task_id": task, "spawn_id": spawn, "kind": "code"});
+    // Issue 2812: held while its changes touch the hold list and no design is approved.
+    let mut sent = json!({"task_id": task, "spawn_id": spawn, "kind": "code", "trust_hold": true});
     if design_first(w.conn(), id)? {
         sent["design_first"] = json!(true);
     }

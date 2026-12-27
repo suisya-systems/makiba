@@ -584,6 +584,10 @@ pub(super) fn dispatch(
         if design_first {
             sent["design_first"] = json!(true);
         }
+        // Issue 2812: held while its changes touch the hold list and no design is approved.
+        if kind == "code" {
+            sent["trust_hold"] = json!(true);
+        }
         if let Some((pattern, form)) = candidate {
             sent["pattern"] = json!(pattern);
             sent["form"] = json!(form);

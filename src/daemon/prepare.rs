@@ -27,6 +27,7 @@ use crate::agents::{self, Agent, Role, TaskSettings};
 use crate::base::BaseDenies;
 use crate::db::Result;
 use crate::db::writer::{StateWriter, write_event};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -645,9 +646,15 @@ pub struct Prepare {
     /// Issue 2050: the machine's strings that pass puts in every write of the list, derived at
     /// makibad's start; `None` until it is told.
     list_machine: std::sync::Mutex<Option<Vec<crate::hooks::private_strings::Known>>>,
+    /// Issue 2812: per held task, when the project's hold list was last read for its marker and
+    /// what was found (`hold_unreadable`).
+    hold_read: std::sync::Mutex<HashMap<String, (std::time::Instant, Option<&'static str>)>>,
     /// Whether the settings are written for macOS, where they name the agents' shell (Issue 2724).
     macos: bool,
 }
+
+/// Issue 2812: how old a reading of the hold list may be for a marker.
+const HOLD_READ: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct Launch {
     id: i64,
@@ -673,6 +680,7 @@ impl Prepare {
             denies,
             list_written: std::sync::Mutex::new(Ok(())),
             list_machine: std::sync::Mutex::new(None),
+            hold_read: Default::default(),
             macos: cfg!(target_os = "macos"),
         }
     }
@@ -856,17 +864,26 @@ impl Prepare {
     /// Run each pass after `pass`, from committed records only, so an approval is seen at the next
     /// pass after its transaction and a write that failed is tried again. The marker is a
     /// projection of the ledger: `makibad` never reads it for a decision; the push holds the line.
+    /// Issue 2812: the same for every run whose `keep` found a held path (`change_kept`, `held`).
     pub fn design_markers(&self, w: &StateWriter) -> Result<()> {
-        let tasks: Vec<String> = w
+        let tasks: Vec<(String, bool)> = w
             .conn()
             .prepare(
-                "SELECT DISTINCT r.task_id FROM events e JOIN runs r ON r.id = e.run_id
-                 WHERE e.kind = 'delegate_sent'
-                   AND json_extract(e.payload_json, '$.design_first') = 1",
+                "SELECT DISTINCT r.task_id, r.status IN ('completed', 'abandoned')
+                 FROM events e JOIN runs r ON r.id = e.run_id
+                 WHERE (e.kind = 'delegate_sent'
+                        AND json_extract(e.payload_json, '$.design_first') = 1)
+                    OR (e.kind = 'change_kept'
+                        AND json_array_length(e.payload_json, '$.held') > 0)",
             )?
-            .query_map([], |r| r.get(0))?
+            .query_map([], |r| r.try_into())?
             .collect::<std::result::Result<_, _>>()?;
-        for task in tasks {
+        let dir = self.hooks_dir().map(|d| d.join(DESIGN_WAIT));
+        for (task, over) in tasks {
+            // A run that is over has nothing left to do once its marker is gone.
+            if over && matches!(&dir, Ok(d) if !d.join(&task).exists()) {
+                continue;
+            }
             if let Err(e) = self.design_marker(w, &task) {
                 eprintln!("makibad: the design marker of {task}: {e}");
             }
@@ -945,6 +962,27 @@ impl Prepare {
         })
     }
 
+    /// Issue 2812: `design_approval::hold_unreadable`, read again at most every `HOLD_READ`: the
+    /// markers are made to agree each pass, and this one reads git. The push reads it afresh.
+    fn hold_unreadable(
+        &self,
+        w: &StateWriter,
+        task: &str,
+    ) -> rusqlite::Result<Option<&'static str>> {
+        let mut read = self
+            .hold_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, found)) = read.get(task)
+            && at.elapsed() < HOLD_READ
+        {
+            return Ok(*found);
+        }
+        let found = super::design_approval::hold_unreadable(w.conn(), &self.places.repos, task)?;
+        read.insert(task.to_string(), (std::time::Instant::now(), found));
+        Ok(found)
+    }
+
     /// The marker of `task` made to agree with the ledger (`design_markers`).
     fn design_marker(&self, w: &StateWriter, task: &str) -> std::result::Result<(), String> {
         let db = |e: rusqlite::Error| format!("the design approval of {task}: {e}");
@@ -958,7 +996,8 @@ impl Prepare {
             )
             .map_err(db)?;
         let why = if open {
-            super::push::design_wait(w.conn(), task).map_err(|e| e.to_string())?
+            super::push::design_wait_with(w.conn(), task, &|| self.hold_unreadable(w, task))
+                .map_err(|e| e.to_string())?
         } else {
             None
         };
