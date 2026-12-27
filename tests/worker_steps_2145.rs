@@ -6,7 +6,8 @@
 //! Edits of files the base moved on and the files git's own merge of two judged parents
 //! combined. A rebase that combines, an Edit of conflict marks, a formatter or a generator run
 //! through Bash stay refused; their forms go through a file tool. Each command is the rules'
-//! form as written, and the installed rules name each form.
+//! form as written, and the installed rules name each form but what a refusal says in time (Issue
+//! 2874, tests/refusal_names_form_2874.rs).
 //!
 //! The harness follows tests/take_change_out_2140.rs and tests/tracked_files_after_2006.rs: the
 //! built hook is driven with the payloads Claude Code sends, a Bash line runs by `bash -c` in the
@@ -804,7 +805,8 @@ fn a_generator_writes_into_tmpdir() {
 
 // --- The words ---------------------------------------------------------------------------------
 
-/// The installed rules name each step's form, in the words this test runs.
+/// The installed rules name each step's form, in the words this test runs. That a git step stands
+/// alone in its call, and which file tool puts a program's output in place, the refusals say.
 #[test]
 fn the_installed_rules_name_each_form() {
     root();
@@ -814,20 +816,14 @@ fn the_installed_rules_name_each_form() {
     for phrase in [
         "Take the base in with `git fetch origin`, then `git merge --no-edit origin/<base>` in a \
          Bash call of its own",
-        "Run each git step that checks files out of commits (`merge`, `rebase`, `revert`, \
-         `reset`, `checkout`, `switch`, `cherry-pick`, `pull`, `am`) and `git apply` of a kept \
-         patch alone in its call, with no pipe, no `cd` and no other command",
-        "the tracked-files hook refuses such a step joined with anything else before it runs",
         "Where your branch and the base changed the same file, take the base in by that merge, \
          not by a rebase",
         "Resolve a conflict by writing each conflicted file whole with the Write tool, never \
          with Edit",
         "Then `git add <paths>` and `git commit --no-edit`; in a rebase, then `git rebase \
          --continue`, alone",
-        "Run a code generator with its output in `$TMPDIR`, and put each file it makes in place \
-         with the Write tool",
+        "Run a code generator with its output in `$TMPDIR`",
         "Run a formatter only in its check form (`cargo fmt --all -- --check`",
-        "make each change it shows with the Edit tool",
     ] {
         assert!(text.contains(phrase), "the rules do not say: {phrase}");
     }

@@ -113,11 +113,10 @@ fn role_files(role: Role) -> Option<(&'static str, &'static str)> {
 /// to do with a declared test that needs one.
 const NEW_REPOSITORY_ON_MACOS: &str = "- On macOS: A new repository is made under `$TMPDIR`, \
     not in your worktree: in the worktree `git init` and `git clone` fail, because the sandbox \
-    keeps a repository's hooks and config read-only, on purpose. `git init` and `git clone` under \
-    `$TMPDIR` work. Your commands have no connection to launchd: `ssh`, git over ssh and programs \
-    that ask the system for the account (Python's `pwd`) fail there. Report what you needed them \
-    for; do not look for another way. Use no local port and no Unix socket in a command, and do \
-    not try whether one works: makiba's settings close both, so take it that a test can neither listen \
+    keeps a repository's hooks and config read-only, on purpose. Your commands have no connection \
+    to launchd: `ssh`, git over ssh and programs that ask the system for the account (Python's \
+    `pwd`) fail there. Report what you needed them for. Use no local port and no Unix socket in a \
+    command, and do not try whether one works: makiba's settings close both, so take it that a test can neither listen \
     on 127.0.0.1 or any other address nor connect to another program there. Write a declared test \
     that needs one all the same, never one that skips itself or takes another branch because of \
     the sandbox, and let the system's own error show in its output. Run its cases that need none. \

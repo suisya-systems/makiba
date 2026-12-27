@@ -853,6 +853,45 @@ pub fn push_judged(
     } else {
         format!("the base ({base})")
     };
+    // Issue 2874: the way back makes plain commits of these. That loses the merge that let its
+    // combined files through (`with_merges`), and the base as a parent. These are words only: where
+    // git fails here, both are said, and the refusal keeps its files.
+    let merges = || -> std::result::Result<(bool, bool), String> {
+        let mut found = (false, false);
+        for l in walk(&["--merges", "--parents"])?.lines() {
+            found.0 = true;
+            for parent in l.split_whitespace().skip(2) {
+                let ahead = git(
+                    repo,
+                    &["rev-list", "--max-count=1", parent, "--not", base, "--"],
+                )?;
+                found.1 |= ahead.is_empty();
+            }
+        }
+        Ok(found)
+    };
+    let (merged, base_merged) = merges().unwrap_or((true, true));
+    let combined = if merged {
+        ", and so each file git combined in a merge among these commits"
+    } else {
+        ""
+    };
+    // The second merge takes the base's version, with no conflict, of a file that these commits
+    // left as it was at the reset's commit: by a resolution, or by a change after the first merge.
+    let again = if base_merged {
+        format!(
+            ", merge the base again after that commit, then read `git diff {head} HEAD`: make each \
+             file it shows as it was in {head}, with the Write tool (or remove it), and commit, \
+             until it shows only what you left out on purpose and what the base changed since"
+        )
+    } else {
+        String::new()
+    };
+    let all = if bad.len() > 20 {
+        ". `git diff --cached --name-only` after the reset lists every file to look at"
+    } else {
+        ""
+    };
     let refused = Check::Content {
         why: format!(
             "the unpushed commits hold content no file tool wrote in this run and that was not in \
@@ -864,7 +903,10 @@ pub fn push_judged(
              blocked naming these files, and the secretary puts them to the person with admit. \
              Anything else: rebuild the unpushed commits so that none holds it: for example `git \
              reset --soft` to {back}, write each named file you keep with the Write tool (or \
-             remove it), commit again, and push again{links_said}"
+             remove it){combined}, commit again{again}, and push again{links_said}{all}. The next \
+             time, take the base in with `git merge --no-edit origin/<base>` alone in its call, not \
+             with a rebase or a cherry-pick, which the push refuses where it combined a file; and \
+             write a conflicted file whole with the Write tool, never with Edit"
         ),
         files: bad,
     };
