@@ -49,39 +49,53 @@ fn the_way_back_that_merges_again_names_the_commit_to_compare_with() {
         std::fs::create_dir_all(d).unwrap();
     }
     git(&repo, &["init", "-q", "-b", "main"], 0);
-    commit(&repo, &[("kept.txt", "old\n"), ("conf.txt", "conf\n")]);
+    commit(
+        &repo,
+        &[
+            ("kept.txt", "old\n"),
+            ("gone.txt", "old too\n"),
+            ("conf.txt", "conf\n"),
+        ],
+    );
     git(&repo, &["switch", "-q", "-c", BRANCH], 0);
     let pushed = commit(&repo, &[("mine.txt", "mine\n")]);
     let origin = format!("refs/remotes/origin/{BRANCH}");
     git(&repo, &["update-ref", &origin, &pushed], 0);
     commit(
         &repo,
-        &[("kept.txt", "mine\n"), ("conf.txt", "conf mine\n")],
+        &[
+            ("kept.txt", "mine\n"),
+            ("gone.txt", "mine too\n"),
+            ("conf.txt", "conf mine\n"),
+        ],
     );
     git(&repo, &["switch", "-q", "main"], 0);
+    std::fs::remove_file(repo.join("gone.txt")).unwrap();
     let base = commit(
         &repo,
         &[("kept.txt", "main\n"), ("conf.txt", "conf main\n")],
     );
     git(&repo, &["switch", "-q", BRANCH], 0);
-    // Both files conflict; the resolution of one is what the branch held when it was pushed.
+    // Every file conflicts; the resolution of two is what the branch held when it was pushed.
     git(&repo, &["merge", "-q", &base], 1);
-    let head = commit(&repo, &[("kept.txt", "old\n"), ("conf.txt", "conf both\n")]);
+    let kept = [("kept.txt", "old\n"), ("gone.txt", "old too\n")];
+    let head = commit(&repo, &[kept[0], kept[1], ("conf.txt", "conf both\n")]);
 
     // No call of the run is on record, so what its commits hold is refused.
     let ledger = Ledger::default();
     let why = push_refusal(&hooks, &repo, "t", BRANCH, &base, &head, &ledger)
         .unwrap()
         .expect("content no file tool wrote is refused");
-    let compare = format!("merge the base again after that commit, then read `git diff {head}`");
-    assert!(why.contains(&compare), "{why}");
-    assert!(
-        why.contains("write again with the Write tool each file whose earlier resolution it lost"),
-        "{why}"
+    let compare = format!(
+        "merge the base again after that commit, then read `git diff {head} HEAD`: where that \
+         merge lost an earlier resolution, make it again with the Write tool (or remove the file) \
+         and commit it"
     );
+    assert!(why.contains(&compare), "{why}");
 
-    // The way back as it is worded: the second merge takes the base's file without a conflict,
-    // and the named comparison shows it.
+    // The way back as it is worded: the second merge takes the base's side of the two files
+    // without a conflict, and the named comparison of the commits shows it until they are
+    // written and committed again.
     git(&repo, &["reset", "-q", "--soft", &origin], 0);
     git(&repo, &["commit", "-q", "-m", "again"], 0);
     git(&repo, &["merge", "-q", &base], 1);
@@ -93,5 +107,14 @@ fn the_way_back_that_merges_again_names_the_commit_to_compare_with() {
     commit(&repo, &[("conf.txt", "conf both\n")]);
     let lost = std::fs::read_to_string(repo.join("kept.txt")).unwrap();
     assert_eq!(lost, "main\n", "the earlier resolution is gone");
-    assert_eq!(git(&repo, &["diff", "--name-only", &head], 0), "kept.txt");
+    assert!(!repo.join("gone.txt").exists());
+    let compared = || git(&repo, &["diff", "--name-only", &head, "HEAD"], 0);
+    assert_eq!(compared(), "gone.txt\nkept.txt");
+    for (path, content) in kept {
+        std::fs::write(repo.join(path), content).unwrap();
+    }
+    assert_eq!(compared(), "gone.txt\nkept.txt", "not committed yet");
+    commit(&repo, &kept);
+    assert_eq!(compared(), "");
+    git(&repo, &["merge-base", "--is-ancestor", &base, "HEAD"], 0);
 }

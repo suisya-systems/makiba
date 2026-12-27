@@ -880,8 +880,9 @@ pub fn push_judged(
     // it was at the reset's commit.
     let again = if base_merged {
         format!(
-            ", merge the base again after that commit, then read `git diff {head}` and write again \
-             with the Write tool each file whose earlier resolution it lost"
+            ", merge the base again after that commit, then read `git diff {head} HEAD`: where that \
+             merge lost an earlier resolution, make it again with the Write tool (or remove the \
+             file) and commit it"
         )
     } else {
         String::new()
