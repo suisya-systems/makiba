@@ -156,8 +156,8 @@ them are not given, and the cursor of the page of `open` that goes on after the 
 null when nothing is left out. All entries of all lists together have 1,900,000 bytes. The lists are
 filled in this order, and each stops at its first entry that does not fit:
 
-`answers.entries`, `merges`, `hand_merges`, `setups`, `band.rows`, `failures.rows`, `ranges`,
-`one_off`, `usage.running`, `pull_requests`, `projects`, `settings.main`, `settings.rest`,
+`answers.entries`, `merges`, `hand_merges`, `setups`, `requests`, `band.rows`, `failures.rows`,
+`ranges`, `one_off`, `usage.running`, `pull_requests`, `projects`, `settings.main`, `settings.rest`,
 `ready.needs_person`, `ready.rows`, `ready.held`, `ready.not_ready`, `ready.unranked`.
 
 `settings.main` is the `main` rows of all of `settings.groups` one after the other, and
@@ -175,7 +175,7 @@ no older record makes an entry too large or pushes one out. In its place stands
 in the answer and on the page alike, under 4,000 bytes and with no control, line or version.
 `title` has at most 200 characters; `id` is the same in every read and language while the entry is
 the same one; `words` names the command that prints it whole. `kind` is `question`, `step`,
-`merge`, `hand_merge`, `setup`, `failure`, `proposal`, `range`, `task`, `pull_request`, `project`,
+`merge`, `hand_merge`, `setup`, `request`, `failure`, `proposal`, `range`, `task`, `pull_request`, `project`,
 `setting` or `issue`.
 
 **Page `open`** (`makiba screen page --list open --of <name>`, `<name>` one of the lists above)
@@ -286,6 +286,14 @@ Paths are from `model`; `[]` stands for each entry of a list.
 | `merges[].warnings` | the warnings, in English |
 | `merges[].asked_at` | when it was asked (Issue 2387) |
 | `merges[].version` | its version, as `answers.entries[].version` (Issue 2387) |
+| `requests` | the requests a program handed over with the person's key that are open or ended within the last 30 days, the newest first; empty with none (Issue 2883). The text of a request is not in the model |
+| `requests[].key` | the key the program gave it: its receipt |
+| `requests[].received_at` | when makibad took it |
+| `requests[].state` | `waiting`, `taken` (the secretary had it) or `ended` |
+| `requests[].taken_at` | the first record that shows the secretary had it: its message confirmed, an Issue filed for it, a question about it, or its end; null while `waiting` |
+| `requests[].ended_at` | when the secretary ended it, or null |
+| `requests[].issues` | the Issues made from it, each `owner/name#n`: filed for it, named at its end, or with its line `Request:`; not their follow-ups. Empty until there is one |
+| `requests[].words` | the secretary's sentences on why there is no Issue, as written, or null. Promised, unlike the model's other `words` fields |
 | `band.rows` | the tasks that need attention now |
 | `failures.rows` | the failed tasks |
 | `failures.rows[].task_id` | the task |

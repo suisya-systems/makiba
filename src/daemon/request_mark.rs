@@ -377,6 +377,18 @@ impl Origins {
     }
 }
 
+/// The Issues made from each request: filed for it, named at its end, or with its line `Request:`.
+/// A follow-up of one of them is not one.
+pub(crate) fn made_from(c: &Connection) -> rusqlite::Result<BTreeMap<i64, BTreeSet<Issue>>> {
+    let mut out: BTreeMap<i64, BTreeSet<Issue>> = BTreeMap::new();
+    for (issue, requests) in Origins::all(c)?.requests {
+        for id in requests {
+            out.entry(id).or_default().insert(issue.clone());
+        }
+    }
+    Ok(out)
+}
+
 /// What is recorded, also while no request was ever held: for a writer of origins.
 pub(crate) fn recorded(c: &Connection) -> rusqlite::Result<Origins> {
     Origins::all(c)

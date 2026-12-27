@@ -7,6 +7,7 @@
 //! `requests_known` says which Issues were filed for one, for `request_mark` to hold them back.
 
 use super::*;
+use crate::spec::AGENT_PERSON;
 use std::collections::BTreeMap;
 
 /// The longest text of a request, in bytes.
@@ -372,6 +373,118 @@ pub(in crate::daemon) fn any_request(c: &Connection) -> rusqlite::Result<bool> {
         })?)
 }
 
+/// The requests the screen model lists (Issue 2883), as of the time `now`, the newest first: each
+/// one open, or ended within the last 30 days. Nothing of its text is read into a row; `words` is
+/// the secretary's reason of one that came to no Issue.
+///
+/// `taken_at` is the first record that shows that the secretary had the request: its message
+/// delivered, an Issue filed under its name, a question to the person about it, or its end. A push
+/// alone shows nothing, and neither does `show`.
+pub(crate) fn requests_listed(c: &Connection, now: &str) -> rusqlite::Result<Vec<Value>> {
+    if !any_request(c)? {
+        return Ok(Vec::new());
+    }
+    type Row = (
+        i64,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = c
+        .prepare(
+            "SELECT q.id, q.request_key, q.received_at, q.ended_at, q.why, d.delivered_at
+             FROM person_requests q
+             LEFT JOIN messages m ON m.id = q.message_id
+             LEFT JOIN event_deliveries d ON d.source_event_id = m.event_id
+               AND d.recipient = ?2 AND d.status = 'delivered'
+             WHERE q.ended_at IS NULL
+                OR q.ended_at >= strftime('%Y-%m-%dT%H:%M:%fZ', ?1, '-30 days')
+             ORDER BY q.id DESC",
+        )?
+        .query_map(params![now, AGENT_SECRETARY], |r| r.try_into())?
+        .collect::<rusqlite::Result<_>>()?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let acts = acts_on_requests(c)?;
+    let mut issues = crate::daemon::request_mark::made_from(c)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, key, received_at, ended_at, why, delivered_at)| {
+            let taken_at = [delivered_at.as_ref(), acts.get(&id), ended_at.as_ref()]
+                .into_iter()
+                .flatten()
+                .min();
+            let state = match (&ended_at, taken_at) {
+                (Some(_), _) => "ended",
+                (None, Some(_)) => "taken",
+                (None, None) => "waiting",
+            };
+            let issues: Vec<String> = issues
+                .remove(&id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(repo, n)| format!("{repo}#{n}"))
+                .collect();
+            json!({"key": key, "received_at": received_at, "state": state, "taken_at": taken_at,
+                   "ended_at": ended_at, "issues": issues, "words": why})
+        })
+        .collect())
+}
+
+/// When the secretary first filed an Issue under each request's name, or asked the person about it.
+/// A call counts once it is answered as done, and only when it was recorded after the request's own:
+/// a name can be used before there is a request.
+fn acts_on_requests(c: &Connection) -> rusqlite::Result<BTreeMap<i64, String>> {
+    let made: BTreeMap<i64, i64> = c
+        .prepare(
+            "SELECT q.id, min(k.id) FROM commands k
+             JOIN person_requests q ON q.request_key =
+               CASE WHEN json_valid(k.args_json) THEN json_extract(k.args_json, '$.key') END
+             WHERE k.actor = ?1 AND k.verb = 'request' AND k.status = 'done'
+             GROUP BY q.id",
+        )?
+        .query_map([AGENT_PERSON], |r| r.try_into())?
+        .collect::<rusqlite::Result<_>>()?;
+    type Act = (i64, String, Option<String>, Option<i64>, String);
+    let acts: Vec<Act> = c
+        .prepare(
+            "SELECT id, verb, idem,
+                    CASE WHEN json_valid(args_json)
+                          AND typeof(json_extract(args_json, '$.request')) = 'integer'
+                         THEN json_extract(args_json, '$.request') END,
+                    finished_at
+             FROM commands
+             WHERE actor = ?1 AND status = 'done' AND finished_at IS NOT NULL
+               AND verb IN ('issue', 'pending')
+               AND CASE WHEN json_valid(args_json)
+                        THEN json_extract(args_json, '$.action') END
+                   = CASE verb WHEN 'issue' THEN 'create' ELSE 'add' END",
+        )?
+        .query_map([AGENT_SECRETARY], |r| r.try_into())?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut first = BTreeMap::new();
+    for (command, verb, idem, asked, at) in acts {
+        let of = match verb.as_str() {
+            "issue" => idem
+                .as_deref()
+                .and_then(crate::daemon::request_mark::filing_of),
+            _ => asked,
+        };
+        if let Some(id) = of
+            && made.get(&id).is_some_and(|&own| command > own)
+        {
+            let held = first.entry(id).or_insert_with(|| at.clone());
+            if at < *held {
+                *held = at;
+            }
+        }
+    }
+    Ok(first)
+}
+
 /// Each request by its id with the program that handed it over, and each Issue known to be filed
 /// for one, `(request, owner/name, number)`: one the secretary filed under the request's name and
 /// GitHub answered of, and one `request_end` named.
@@ -538,4 +651,35 @@ pub(super) fn ask(w: &StateWriter, args: &Value) -> Response {
     )
     .map_err(internal)?;
     Ok(json!({"id": c.last_insert_rowid(), "status": "open"}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue 2883: a request ended exactly 30 days before the read is listed, one a millisecond
+    /// older is not.
+    #[test]
+    fn a_request_ended_30_days_before_the_read_is_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&tmp.path().join("state.db")).unwrap();
+        for (id, ended_at) in [
+            (1, "2026-01-01T12:00:00.000Z"),
+            (2, "2026-01-01T11:59:59.999Z"),
+        ] {
+            let message =
+                message_row(&w, "makibad", AGENT_SECRETARY, "request", None, "b").unwrap();
+            w.conn()
+                .execute(
+                    "INSERT INTO person_requests (id, request_key, source, words_by, text,
+                       message_id, ended_at)
+                     VALUES (?1, ?2, 'sample', 'ai', 't', ?3, ?4)",
+                    params![id, format!("{id:032x}"), message, ended_at],
+                )
+                .unwrap();
+        }
+        let listed = requests_listed(w.conn(), "2026-01-31T12:00:00.000Z").unwrap();
+        let keys: Vec<&Value> = listed.iter().map(|r| &r["key"]).collect();
+        assert_eq!(keys, [&json!(format!("{:032x}", 1))]);
+    }
 }

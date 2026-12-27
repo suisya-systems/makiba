@@ -597,6 +597,8 @@ pub(crate) fn model_with(
     if !hand.is_empty() {
         model["hand_merges"] = json!(hand);
     }
+    // Issue 2883: in every model, empty with no request.
+    model["requests"] = json!(arr(&status["requests"]));
     // Issue 1580: only when a proposal is kept.
     let setups = setups(&c);
     if !setups.is_empty() {
