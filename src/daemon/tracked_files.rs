@@ -876,13 +876,13 @@ pub fn push_judged(
     } else {
         ""
     };
-    // The second merge takes the base's version, with no conflict, of a file the first one left as
-    // it was at the reset's commit.
+    // The second merge takes the base's version, with no conflict, of a file that these commits
+    // left as it was at the reset's commit: by a resolution, or by a change after the first merge.
     let again = if base_merged {
         format!(
-            ", merge the base again after that commit, then read `git diff {head} HEAD`: where that \
-             merge lost an earlier resolution, make it again with the Write tool (or remove the \
-             file) and commit it"
+            ", merge the base again after that commit, then read `git diff {head} HEAD`: make each \
+             file it shows as it was in {head}, with the Write tool (or remove it), and commit, \
+             until it shows only what you left out on purpose and what the base changed since"
         )
     } else {
         String::new()

@@ -1,7 +1,7 @@
 //! Issue 2874: the push's way back that merges the base a second time can lose what the first
-//! merge kept. A file the branch changed only after its last push, and that the first merge left as
-//! it was at that push, is unchanged in the rebuilt commit, so git takes the base's version with no
-//! conflict. The refusal therefore names the commit to compare with.
+//! merge, or a commit after it, kept. A file that ends as it was at the last push is unchanged in
+//! the rebuilt commit, so git takes the base's version with no conflict. The refusal therefore
+//! names the commit to compare with.
 
 use makiba::daemon::tracked_files::{Ledger, dir, push_refusal};
 use std::path::Path;
@@ -54,6 +54,7 @@ fn the_way_back_that_merges_again_names_the_commit_to_compare_with() {
         &[
             ("kept.txt", "old\n"),
             ("gone.txt", "old too\n"),
+            ("back.txt", "old as well\n"),
             ("conf.txt", "conf\n"),
         ],
     );
@@ -73,13 +74,25 @@ fn the_way_back_that_merges_again_names_the_commit_to_compare_with() {
     std::fs::remove_file(repo.join("gone.txt")).unwrap();
     let base = commit(
         &repo,
-        &[("kept.txt", "main\n"), ("conf.txt", "conf main\n")],
+        &[
+            ("kept.txt", "main\n"),
+            ("back.txt", "main as well\n"),
+            ("conf.txt", "conf main\n"),
+        ],
     );
     git(&repo, &["switch", "-q", BRANCH], 0);
-    // Every file conflicts; the resolution of two is what the branch held when it was pushed.
+    // Three files conflict; the resolution of two is what the branch held when it was pushed. A
+    // commit after the merge takes the base's change of a fourth back, which had merged cleanly.
     git(&repo, &["merge", "-q", &base], 1);
-    let kept = [("kept.txt", "old\n"), ("gone.txt", "old too\n")];
-    let head = commit(&repo, &[kept[0], kept[1], ("conf.txt", "conf both\n")]);
+    let kept = [
+        ("kept.txt", "old\n"),
+        ("gone.txt", "old too\n"),
+        ("back.txt", "old as well\n"),
+    ];
+    commit(&repo, &[kept[0], kept[1], ("conf.txt", "conf both\n")]);
+    let merged = std::fs::read_to_string(repo.join("back.txt")).unwrap();
+    assert_eq!(merged, "main as well\n");
+    let head = commit(&repo, &[kept[2]]);
 
     // No call of the run is on record, so what its commits hold is refused.
     let ledger = Ledger::default();
@@ -87,13 +100,13 @@ fn the_way_back_that_merges_again_names_the_commit_to_compare_with() {
         .unwrap()
         .expect("content no file tool wrote is refused");
     let compare = format!(
-        "merge the base again after that commit, then read `git diff {head} HEAD`: where that \
-         merge lost an earlier resolution, make it again with the Write tool (or remove the file) \
-         and commit it"
+        "merge the base again after that commit, then read `git diff {head} HEAD`: make each file \
+         it shows as it was in {head}, with the Write tool (or remove it), and commit, until it \
+         shows only what you left out on purpose and what the base changed since"
     );
     assert!(why.contains(&compare), "{why}");
 
-    // The way back as it is worded: the second merge takes the base's side of the two files
+    // The way back as it is worded: the second merge takes the base's side of the three files
     // without a conflict, and the named comparison of the commits shows it until they are
     // written and committed again.
     git(&repo, &["reset", "-q", "--soft", &origin], 0);
@@ -109,11 +122,12 @@ fn the_way_back_that_merges_again_names_the_commit_to_compare_with() {
     assert_eq!(lost, "main\n", "the earlier resolution is gone");
     assert!(!repo.join("gone.txt").exists());
     let compared = || git(&repo, &["diff", "--name-only", &head, "HEAD"], 0);
-    assert_eq!(compared(), "gone.txt\nkept.txt");
+    assert_eq!(compared(), "back.txt\ngone.txt\nkept.txt");
     for (path, content) in kept {
         std::fs::write(repo.join(path), content).unwrap();
     }
-    assert_eq!(compared(), "gone.txt\nkept.txt", "not committed yet");
+    let shown = "back.txt\ngone.txt\nkept.txt";
+    assert_eq!(compared(), shown, "not committed yet");
     commit(&repo, &kept);
     assert_eq!(compared(), "");
     git(&repo, &["merge-base", "--is-ancestor", &base, "HEAD"], 0);
