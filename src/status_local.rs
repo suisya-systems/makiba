@@ -2848,6 +2848,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             let mut c = std::process::Command::new("git");
+            // A repository the environment names would be written to in place of these.
+            c.env_remove("GIT_DIR").env_remove("GIT_COMMON_DIR");
             let out = c.current_dir(tmp.path()).args(args).output().unwrap();
             assert!(out.status.success(), "git {args:?}: {out:?}");
         };

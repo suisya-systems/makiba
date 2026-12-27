@@ -322,6 +322,7 @@ impl Org {
             id,
         );
         card["age_s"].take();
+        card["row"]["age_words"].take();
         card
     }
 
@@ -511,7 +512,12 @@ fn a_clone_names_the_repository_in_the_persons_read_alone() {
             vec!["init", "-q", clone],
             vec!["-C", clone, "config", "remote.origin.url", &github],
         ] {
-            let out = Command::new("git").args(&args).output().unwrap();
+            let out = Command::new("git")
+                .args(&args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_COMMON_DIR")
+                .output()
+                .unwrap();
             assert!(out.status.success(), "git {args:?}: {out:?}");
         }
         org.w.ensure_project(slug, None, url).unwrap();
