@@ -92,13 +92,27 @@ impl Run {
     }
 
     fn put(&self, text: &str) {
-        std::fs::write(self.tree.join("a.txt"), text).unwrap();
+        self.put_at("a.txt", text);
     }
+
+    fn put_at(&self, rel: &str, text: &str) {
+        std::fs::write(self.tree.join(rel), text).unwrap();
+    }
+
+    fn holds(&self, text: &str) -> bool {
+        let raw = blob_id(text.as_bytes());
+        certified(&self.dir).iter().any(|c| c.raw == raw)
+    }
+}
+
+/// A patch of the lines `body`.
+fn patch(body: &str) -> Value {
+    json!({"command": format!("*** Begin Patch\n{body}\n*** End Patch")})
 }
 
 /// An Update of a.txt by the lines `body`.
 fn update(body: &str) -> Value {
-    json!({"command": format!("*** Begin Patch\n*** Update File: a.txt\n{body}\n*** End Patch")})
+    patch(&format!("*** Update File: a.txt\n{body}"))
 }
 
 /// Two registrations of one call id with one patch are told apart by nothing at the post-hook: where
@@ -120,10 +134,66 @@ fn one_patch_registered_twice_from_different_bytes_is_not_certified() {
         r.put(left);
         let (code, err) = r.hook("PostToolUse", PATCH, &input, "toolu_same");
         assert_eq!(code, if counts { 0 } else { 2 }, "{second:?}: {err}");
-        let raw = blob_id(left.as_bytes());
-        let has = certified(&r.dir).iter().any(|c| c.raw == raw);
-        assert_eq!(has, counts, "{second:?}");
+        assert_eq!(r.holds(left), counts, "{second:?}");
     }
+}
+
+/// Nor does another call registered under the id in between, of a patch or of another tool, make the
+/// first one forgotten.
+#[test]
+fn a_call_between_two_registrations_of_one_patch_does_not_hide_the_first() {
+    for between in [
+        (PATCH, patch("*** Add File: n.txt\n+n")),
+        ("Bash", json!({"command": "true"})),
+    ] {
+        let r = Run::new("one\ntwo\n");
+        let input = update("@@\n-two\n+TWO");
+        r.pre("Bash", &json!({"command": "true"}), "toolu_bash");
+        r.pre(PATCH, &input, "toolu_same");
+        r.pre(between.0, &between.1, "toolu_same");
+        r.put("one\ntwo\nmore\n");
+        r.pre(PATCH, &input, "toolu_same");
+        let left = "one\nTWO\nmore\n";
+        r.put(left);
+        let (code, err) = r.hook("PostToolUse", PATCH, &input, "toolu_same");
+        assert_eq!(code, 2, "{}: {err}", between.0);
+        assert!(!r.holds(left), "{}", between.0);
+    }
+}
+
+/// The bytes that stood where the patch writes count as well: a patch that leaves a file as it was
+/// vouches for nothing, and only one of the two registrations may have.
+#[test]
+fn one_patch_registered_twice_over_different_bytes_is_not_certified() {
+    let add = patch("*** Add File: n.txt\n+one\n+TWO");
+    let moved = patch("*** Update File: a.txt\n*** Move to: n.txt\n@@\n-two\n+TWO");
+    for (case, input) in [("add", add), ("move", moved)] {
+        let r = Run::new("one\ntwo\n");
+        let left = "one\nTWO\n";
+        r.pre("Bash", &json!({"command": "true"}), "toolu_bash");
+        r.put_at("n.txt", left);
+        r.pre(PATCH, &input, "toolu_same");
+        r.put_at("n.txt", "between\n");
+        r.pre(PATCH, &input, "toolu_same");
+        r.put_at("n.txt", left);
+        let (code, err) = r.hook("PostToolUse", PATCH, &input, "toolu_same");
+        assert_eq!(code, 2, "{case}: {err}");
+        assert!(!r.holds(left), "{case}");
+    }
+}
+
+/// A blank line a patch only names, with an added line after it, is added with it where the file has
+/// none: what codex-cli 0.179.0 was measured to do.
+#[test]
+fn a_blank_line_named_but_not_there_is_added_with_the_line_after_it() {
+    let r = Run::new("one\ntwo\n");
+    let input = update("@@\n two\n \n+x");
+    r.pre(PATCH, &input, "toolu_patch");
+    let left = "one\ntwo\n\nx\n";
+    r.put(left);
+    let (code, err) = r.hook("PostToolUse", PATCH, &input, "toolu_patch");
+    assert_eq!(code, 0, "{err}");
+    assert!(r.holds(left));
 }
 
 /// The file's length is counted before it is read, and its lines before each is held: a file of

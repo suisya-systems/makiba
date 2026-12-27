@@ -2427,15 +2427,45 @@ fn first_line(input: &Value) -> String {
 
 /// Writes the records of the call `call` to `inflight/`, all with the next place in the order.
 /// Issue 2517: they replace every record there of an earlier call of that id, so that none of an
-/// earlier patch's paths is left for the call's post-hook to find.
+/// earlier patch's paths is left for the call's post-hook to find. What each patch of that id knew
+/// is kept in `earlier`, whatever call replaced it: the post-hook cannot tell one registration of
+/// the same patch from another, so where they differ, the bytes it leaves are not known.
 fn register(p: &Places, call: &str, recs: Vec<Rec>) -> Result<(), Fail> {
     let seq = next_seq(&p.dir);
+    let knew = |r: &Rec| {
+        let v = &r.v;
+        json!([r.name, v["input"], v["before"], v["source"], v["leaves"]])
+    };
+    let mut earlier: Vec<Value> = Vec::new();
     for old in read_recs(&p.dir, INFLIGHT) {
-        if old.call() == call && !recs.iter().any(|r| r.name == old.name) {
+        if old.call() != call {
+            continue;
+        }
+        let mut known = old.v["earlier"].as_array().cloned().unwrap_or_default();
+        if old.tool() == apply_patch::TOOL {
+            known.push(knew(&old));
+        }
+        for k in known {
+            if !earlier.contains(&k) {
+                earlier.push(k);
+            }
+        }
+        if !recs.iter().any(|r| r.name == old.name) {
             remove_rec(&p.dir, INFLIGHT, &old.name);
         }
     }
     for mut r in recs {
+        let own = knew(&r);
+        if r.tool() == apply_patch::TOOL
+            && earlier
+                .iter()
+                .any(|k| k[0] == own[0] && k[1] == own[1] && *k != own)
+        {
+            r.v["leaves"] = Value::Null;
+        }
+        if !earlier.is_empty() {
+            r.v["earlier"] = json!(earlier);
+        }
         r.v["at_seq"] = json!(seq);
         write_rec(&p.dir, INFLIGHT, &r)?;
     }
@@ -2536,16 +2566,10 @@ fn patch_recs(
         let leaves = t.leaves(source.as_deref(), &mut work);
         v["leaves"] = json!(leaves.map(|bytes| blob_id(&bytes)));
         v["file"] = json!(file);
-        let own = format!("{name}.{n}");
-        // The same patch registered again under its id: the post-hook cannot tell of which of the
-        // two it is, so where they start from or give different bytes, none are known.
-        let earlier = inflight
-            .iter()
-            .find(|r| r.name == own && r.v["input"] == v["input"]);
-        if earlier.is_some_and(|r| r.v["leaves"] != v["leaves"] || r.v["source"] != v["source"]) {
-            v["leaves"] = Value::Null;
-        }
-        out.push(Rec { name: own, v });
+        out.push(Rec {
+            name: format!("{name}.{n}"),
+            v,
+        });
     }
     // Issue 2536: another tool's call on any of its files, one gone stale or marked refused too, is
     // marked as beside the patch, and the whole patch as beside it. An earlier patch gives its files
