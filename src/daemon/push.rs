@@ -105,6 +105,11 @@ struct Before {
     /// Issue 1422: the task's one design approval is makibad's (`design_approval::makibad_only`):
     /// its branch's changes are judged before they go (`design_approval::push_refusal`).
     makibad_approved: bool,
+    /// Issue 2812: the task is held while its commits touch the hold list and neither the person
+    /// nor the operator has approved a design of it (`design_approval::hold_refusal`).
+    hold: bool,
+    /// Issue 2812: the files of the design makibad approved (`design_approval::approved_files`).
+    approved_files: Vec<String>,
     /// Issue 1758: the everyday tests makibad's design approval covers
     /// (`design_approval::everyday_tests`), whose edits the push lets go.
     designed_tests: Vec<String>,
@@ -333,6 +338,9 @@ impl Before {
             unproven,
             design: design_wait(c, task)?,
             makibad_approved: super::design_approval::makibad_only(c, task)?,
+            hold: super::design_approval::trust_hold(c, task)?
+                && !super::design_approval::person_approved(c, task)?,
+            approved_files: super::design_approval::approved_files(c, task)?,
             designed_tests: super::design_approval::everyday_tests(c, task)?,
             open: Open::read(w, task)?,
             reported: None,
@@ -439,9 +447,24 @@ pub(crate) fn first_refusal(
 /// `None`. A task needs the person's approval of its design when its `delegate_sent` carries
 /// `design_first` (the secretary's `dispatch`, or a range proposed with it); the approval is a
 /// pending entry of the task of stop kind `design` answered `yes` by the person's key. A later
-/// design entry does not take an approval back. Read by the push's check before CI, and by
-/// `prepare` for the marker the worker's commit hook reads.
+/// design entry does not take an approval back. Issue 2812: any other task whose kept change
+/// touches the project's hold list needs a yes too, makibad's included
+/// (`design_approval::hold_wait`); its reason holds `design_approval::HOLD_NEXT`. Read by the
+/// push's check before CI, and by `prepare` for the marker the worker's commit hook reads.
 pub fn design_wait(c: &rusqlite::Connection, task: &str) -> Result<Option<String>> {
+    design_wait_with(c, task, &|| {
+        let repos = Places::from_env(Path::new("")).repos;
+        super::design_approval::hold_unreadable(c, &repos, task)
+    })
+}
+
+/// `design_wait` with `unreadable` saying whether the project's hold list can be read now, asked
+/// only of a held task whose one approval is makibad's.
+pub(super) fn design_wait_with(
+    c: &rusqlite::Connection,
+    task: &str,
+    unreadable: &dyn Fn() -> rusqlite::Result<Option<&'static str>>,
+) -> Result<Option<String>> {
     let marked: bool = c.query_row(
         "SELECT EXISTS (SELECT 1 FROM events e JOIN runs r ON r.id = e.run_id
                         WHERE r.task_id = ?1 AND e.kind = 'delegate_sent'
@@ -450,7 +473,7 @@ pub fn design_wait(c: &rusqlite::Connection, task: &str) -> Result<Option<String
         |r| r.get(0),
     )?;
     if !marked {
-        return Ok(None);
+        return Ok(super::design_approval::hold_wait(c, task, unreadable)?);
     }
     let mut st = c.prepare(
         "SELECT p.id, p.status, p.answer, p.answered_by FROM pending p
@@ -538,11 +561,17 @@ fn before_ci(dir: &Path, j: &Job, base: &str, sent: &str) -> std::result::Result
         && let Some((m, paths)) = gate::find_manifest(dir, base, sent)
             .map_err(|e| format!("{}; nothing was pushed", e.0))?
     {
+        // Issue 2812: the reason of a held task says itself who may approve.
+        let ask = if why.contains(super::design_approval::HOLD_NEXT) {
+            ""
+        } else {
+            ": add the design question with pending add, stop_kind design, escalate it, and the \
+             person answers yes"
+        };
         return Err(format!(
             "commit {} declares an acceptance test ({}: {}) and {why}. A declared test cannot \
              change after its test commit, so it goes to origin only after the design is \
-             approved: add the design question with pending add, stop_kind design, escalate it, \
-             and the person answers yes. Line L-K13; nothing was pushed",
+             approved{ask}. Line L-K13; nothing was pushed",
             &m[..m.len().min(12)],
             gate::TRAILER,
             paths.join(", ")
@@ -1618,25 +1647,27 @@ fn kept_merge(dir: &Path, task: &str, head: &str, base_id: &str) -> Option<Strin
 
 /// Issue 1422: a branch of a task whose one design approval is makibad's goes to origin only when
 /// its changes against the judged base touch no trust boundary (`design_approval::push_refusal`).
+/// Issue 2812: and the commits of a held task go only when none touches the hold list outside an
+/// approved design (`design_approval::hold_refusal`).
 fn approved_changes(
     dir: &Path,
     j: &Job,
     base: &str,
     sent: &str,
 ) -> std::result::Result<(), String> {
-    if !j.before.makibad_approved {
-        return Ok(());
+    use super::design_approval::{hold_refusal, push_refusal_with};
+    let b = &j.before;
+    if b.makibad_approved
+        && let Some(why) = push_refusal_with(dir, base, sent, &b.designed_tests, &b.door)
+    {
+        return Err(why);
     }
-    match super::design_approval::push_refusal_with(
-        dir,
-        base,
-        sent,
-        &j.before.designed_tests,
-        &j.before.door,
-    ) {
-        Some(why) => Err(why),
-        None => Ok(()),
+    if b.hold
+        && let Some(why) = hold_refusal(dir, base, sent, &b.approved_files, &b.door)
+    {
+        return Err(why);
     }
+    Ok(())
 }
 
 /// Issue 2001: what the acceptance check's judgement, run locally before a push, lets happen.

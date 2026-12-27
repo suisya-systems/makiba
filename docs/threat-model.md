@@ -112,7 +112,7 @@ The registry `src/lines.rs` names each line (what must not happen, ids `L-K` and
 | L-K10 | A worker's review by a second reader goes through makibad's gate, a bounded number of times. | makibad's door counts the rounds; the reader's verdict is a model's. | Yes, for the verdict |
 | L-K11 | A hook that cannot read its input refuses. | The hooks' own code. | No |
 | L-K12 | No secret enters git history. | git hooks at commit; makibad's scan of every commit at push. | No |
-| L-K13 | No commit, and no declared test pushed, before a design-first task's design is approved. | git hooks `commit-msg` and `prepare-commit-msg`; makibad's push. | No |
+| L-K13 | No commit, and no declared test pushed, before a design-first task's design is approved. No declared test pushed before that of a task whose kept change touches the hold list. No commit that touches the hold list pushed before that of its task, unless it changes makiba's lists alone, which the merge gate puts to the person. | git hooks `commit-msg` and `prepare-commit-msg` (for the hold list an early stop only); makibad's push; the merge gate for the lists. | No |
 | L-K14 | No string makibad knows to be private to the person's machine reaches the remote by its push. | git hooks at commit; makibad's push scan. | No |
 | L-K15 | No such private string is written into the curator's curated notes by its file tools. | Hook `worker-boundary`; the sandbox's write denies for its shell commands. | No |
 | L-K16 | The door records no brief holding a known private string. | makibad's door. | No |

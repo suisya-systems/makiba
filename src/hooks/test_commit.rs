@@ -255,8 +255,9 @@ const DESIGN_LINE: crate::lines::Id = crate::lines::L_K13;
 /// Issue 337 (line L-K13): a commit is refused while `makibad`'s marker
 /// `<hooks path>/design-wait/<task>` exists, the task being the name of the run's git folder
 /// `<state>/git/<task>`. The marker holds the reason: the task was dispatched design-first and the
-/// person has not said yes to its design (`push::design_wait`). A commit whose message declares a
-/// test (a line starting with the key, spaces or a tab allowed before the colon, case aside; or a
+/// person has not said yes to its design (`push::design_wait`); or, Issue 2812, its kept change
+/// touches the project's hold list and no design of it is approved yet. A commit whose message
+/// declares a test (a line starting with the key, spaces or a tab allowed before the colon, case aside; or a
 /// trailer git reads under it) is refused as a test commit before its design's yes. Issue 2463:
 /// any other commit is refused too, merge commits included: one made while the design waits would
 /// come before the test commit, which the push then refuses (line L-K9, `gate::check_first` wants
@@ -323,11 +324,17 @@ pub fn design_wait(file: &str, message: &[u8]) -> Result<(), Refusal> {
             ),
         ));
     }
+    // Issue 2812: the reason of a task held for the hold list says itself who may approve.
+    let wait = if why.contains(crate::daemon::design_approval::HOLD_NEXT) {
+        ""
+    } else {
+        ": report the design and wait for the person's yes to its pending entry of stop kind design"
+    };
     Err(Refusal::new(
         DESIGN_LINE,
         line,
         format!(
-            "{}; the test commit is not made before the design is approved: report the design and wait for the person's yes to its pending entry of stop kind design; {FINAL}",
+            "{}; the test commit is not made before the design is approved{wait}; {FINAL}",
             why.trim()
         ),
     ))
