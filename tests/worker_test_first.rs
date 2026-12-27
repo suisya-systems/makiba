@@ -185,16 +185,13 @@ fn assert_given_the_order(argv: &[String], brief: &str) {
         "Commit the change only once the secretary tells you that CI failed at the test commit",
         "never change the declared tests, a file the test commit changed, the test setup",
         "a data or helper file under `tests/` outside `tests/common/` and `tests/fixtures/`, or `.github/`",
-        // The changes that need no test commit.
-        "No test commit is made for:",
-        "a change of only Markdown or files under `docs/`, or of only tests under `tests/`",
-        "that leaves the test setup alone",
+        // Whether the change needs a test commit is makibad's answer (Issue 2876), but for what
+        // the worker itself claims.
+        "Before your first commit, call `test_first` with every path your change adds, edits or removes",
         "a change that alters no behaviour and nothing under `.github/`",
         "`Refactor-Only: <what is restructured and why behaviour is unchanged>`",
-        "a task that goes on with a branch already at origin",
         // What cannot go in this order, and a branch made out of it.
         "`report` `blocked` before your first commit",
-        "the repository has no CI that runs on pull requests",
         "once pushed, such a branch cannot be mended",
     ] {
         assert!(

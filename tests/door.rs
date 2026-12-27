@@ -487,7 +487,15 @@ fn each_role_is_listed_exactly_the_tools_of_its_verbs() {
     assert_eq!(
         org.tools(WORKER_KEY),
         set(&[
-            "report", "send", "show", "inbox", "review", "suite", "keep", "place"
+            "report",
+            "send",
+            "show",
+            "inbox",
+            "review",
+            "suite",
+            "keep",
+            "place",
+            "test_first"
         ])
     );
     assert_eq!(org.tools(CURATOR_KEY), limited);

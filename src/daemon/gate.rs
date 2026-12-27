@@ -1036,6 +1036,43 @@ fn manifest_digest(repo: &Path, msha: &str, manifest: &[String]) -> Result<Strin
         .collect())
 }
 
+/// A document: Markdown, or under `docs/`. Issue 2876: this and the path tests below are named so
+/// that `test_first` answers a worker by the judgments the gate itself makes.
+pub(super) fn is_doc(path: &str) -> bool {
+    path.ends_with(".md") || path.starts_with("docs/")
+}
+
+/// `docs_only` of the paths of a change.
+pub(super) fn only_docs(paths: &[&str]) -> bool {
+    !paths.is_empty() && paths.iter().all(|p| is_doc(p))
+}
+
+/// `test_only` of the paths of a change.
+pub(super) fn only_tests(paths: &[&str]) -> bool {
+    let test = |p: &str| is_test(p) && !is_infra(p);
+    paths.iter().any(|p| test(p)) && paths.iter().all(|p| test(p) || is_doc(p))
+}
+
+/// `lists_only` of the paths of a change.
+pub(super) fn only_lists(paths: &[&str]) -> Option<Vec<&'static str>> {
+    if !paths
+        .iter()
+        .all(|p| is_doc(p) || makiba_lists().contains(p))
+    {
+        return None;
+    }
+    let changed: Vec<&'static str> = makiba_lists()
+        .into_iter()
+        .filter(|l| paths.contains(l))
+        .collect();
+    (!changed.is_empty()).then_some(changed)
+}
+
+/// A path that no `Refactor-Only` change may touch (`leaves_github`).
+pub(super) fn closed_to_refactor(path: &str) -> bool {
+    under(path, ".github") || under(path, ".makiba")
+}
+
 /// Every path `base...head` changes is Markdown or under `docs/` (and there is at least one).
 pub fn docs_only(repo: &Path, base: &str, head: &str) -> bool {
     // --no-renames: a rename lists its source, so code moved into docs/ is not docs-only.
@@ -1052,13 +1089,7 @@ pub fn docs_only(repo: &Path, base: &str, head: &str) -> bool {
             &format!("{base}...{head}"),
         ],
     ) {
-        Ok(out) => {
-            let paths: Vec<&str> = out.lines().collect();
-            !paths.is_empty()
-                && paths
-                    .iter()
-                    .all(|p| p.ends_with(".md") || p.starts_with("docs/"))
-        }
+        Ok(out) => only_docs(&out.lines().collect::<Vec<_>>()),
         Err(_) => false,
     }
 }
@@ -1094,12 +1125,8 @@ pub fn own_paths(repo: &Path, base: &str, head: &str) -> Result<Vec<String>, Rej
 /// `tools/`, `.github/`, a root `pytest.ini`) is a change that is not test-only. A failed git is
 /// not test-only. An existing test it changes or deletes is still an edited test.
 pub fn test_only(repo: &Path, base: &str, head: &str) -> bool {
-    let Ok(paths) = own_paths(repo, base, head) else {
-        return false;
-    };
-    let test = |p: &str| is_test(p) && !is_infra(p);
-    let doc = |p: &str| p.ends_with(".md") || p.starts_with("docs/");
-    paths.iter().any(|p| test(p)) && paths.iter().all(|p| test(p) || doc(p))
+    own_paths(repo, base, head)
+        .is_ok_and(|ps| only_tests(&ps.iter().map(String::as_str).collect::<Vec<_>>()))
 }
 
 /// The trailer a worker puts on a commit of a change that alters no behaviour (Issue 1103).
@@ -1163,18 +1190,7 @@ pub fn makiba_lists() -> Vec<&'static str> {
 /// set), and at least one is a list. `None` otherwise, and when git fails.
 pub fn lists_only(repo: &Path, base: &str, head: &str) -> Option<Vec<&'static str>> {
     let paths = own_paths(repo, base, head).ok()?;
-    let doc = |p: &str| p.ends_with(".md") || p.starts_with("docs/");
-    if !paths
-        .iter()
-        .all(|p| doc(p) || makiba_lists().contains(&p.as_str()))
-    {
-        return None;
-    }
-    let changed: Vec<&'static str> = makiba_lists()
-        .into_iter()
-        .filter(|l| paths.iter().any(|p| p == l))
-        .collect();
-    (!changed.is_empty()).then_some(changed)
+    only_lists(&paths.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
 /// Issue 1103: the pull request's own change touches nothing under `.github/` (CI runs the pull
@@ -1182,10 +1198,7 @@ pub fn lists_only(repo: &Path, base: &str, head: &str) -> Option<Vec<&'static st
 /// under `.makiba/` (makiba's own lists, which only makibad reads: CI cannot show a change of them
 /// to alter nothing either). A failed git is a touch.
 pub fn leaves_github(repo: &Path, base: &str, head: &str) -> bool {
-    own_paths(repo, base, head).is_ok_and(|ps| {
-        ps.iter()
-            .all(|p| !under(p, ".github") && !under(p, ".makiba"))
-    })
+    own_paths(repo, base, head).is_ok_and(|ps| ps.iter().all(|p| !closed_to_refactor(p)))
 }
 
 /// The own changes of `a` and of `b` against `base` are byte-equal (Issue 263): what each adds to
