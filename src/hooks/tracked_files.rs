@@ -3945,7 +3945,8 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     let in_flight_bash = in_flight.iter().any(|r| r.tool() == "Bash");
     let command_near =
         in_flight_bash || !bash_recs.is_empty() || !background.is_empty() || !all_read;
-    let failed = |r: &Rec| r.b("failed") && command_near;
+    // The call's own record may say so too.
+    let failed = |r: &Rec| r.b("failed") && (command_near || r.b("bash_seen") || r.b("bash_open"));
     // Issue 2878: E is what a git step found only when no other git step may have run since E.
     let only_step = bash_recs.iter().filter(|r| r.b("git_only")).count() == 1;
     // Issue 2878: whether a step that applies a kept patch may have run, stale ones too. Beside it no
@@ -3969,20 +3970,23 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             forbidden.push((rel.clone(), Target::E(ef.clone())));
             continue;
         }
+        // Nor does a failed call take away the refusal of this one or of a failed one before it, for
+        // bytes that were not its own with a Bash call in its span. An earlier call's own come back.
+        let since = earlier.as_ref().and_then(|(o, _)| o.posted_order());
+        if last_failed.is_some_and(|r| failed_on_others(&batch, r, since, rel)) {
+            let own = earlier.as_ref().is_some_and(|(o, _)| o.b("matches"));
+            let back = if own { stood } else { ef };
+            forbidden.push((rel.clone(), Target::E(back.clone())));
+            continue;
+        }
         // What a failed call found at its end keeps nothing there: judged below, as with no call.
-        // Bytes that are not its own, with a Bash call in its span, are put back here as ever.
         let by_failed = last_failed.is_some_and(|r| {
-            (r.b("matches") || !r.b("bash_seen"))
-                && matches!(cf.kind, Kind::File | Kind::Exec)
-                && cf.raw.as_deref() == r.v["after"].as_str()
+            matches!(cf.kind, Kind::File | Kind::Exec) && cf.raw.as_deref() == r.v["after"].as_str()
         });
         if let Some(r) = last.get(rel).filter(|_| !by_failed) {
             // [r6-1] Bytes other than the input's, with a Bash call in the call's span.
-            // Issue 2956: to an earlier call's own bytes where this one failed.
             if !r.b("matches") && r.b("bash_seen") {
-                let own = earlier.as_ref().is_some_and(|(o, _)| o.b("matches"));
-                let back = if own { stood } else { ef };
-                forbidden.push((rel.clone(), Target::E(back.clone())));
+                forbidden.push((rel.clone(), Target::E(ef.clone())));
                 continue;
             }
             // [r7-2] A deletion, or an exec bit alone, is accepted first.
@@ -3998,7 +4002,7 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
                 }
                 Some(_) if last_failed.is_some() => Target::E(stood.clone()),
                 Some(after) => Target::After(after.to_string(), Kind::from(r.s("after_kind"))),
-                None if cf.same(ef) => continue,
+                None if cf.same(stood) => continue,
                 None => Target::E(stood.clone()),
             };
             // Issue 2200: git-only steps after the file tool's call that alone carried the path
@@ -4431,6 +4435,17 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         }
     }
     Err(Fail::Refuse(refusal(&matched, why)))
+}
+
+/// Issue 2956: whether the failed call `r`, or one that failed at `rel` before it and after `since`,
+/// left bytes that were not its own with a Bash call in its span.
+fn failed_on_others(batch: &[&Rec], r: &Rec, since: Option<(u64, u64)>, rel: &str) -> bool {
+    batch
+        .iter()
+        .filter(|o| o.is_file_tool() && o.s("file") == rel && o.b("failed") && !o.b("placed_over"))
+        .filter(|o| o.posted_order().is_some() && o.posted_order() <= r.posted_order())
+        .filter(|o| o.posted_order() > since)
+        .any(|o| !o.b("matches") && o.b("bash_seen"))
 }
 
 /// Issue 2956: the last file-tool call of the batch that ended before the failed call `r`, and did
