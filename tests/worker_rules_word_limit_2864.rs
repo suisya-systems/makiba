@@ -8,7 +8,7 @@
 use makiba::agents::{Role, rules_for};
 
 /// The most words of `roles/worker/rules.md`, counted as `wc -w` counts them.
-const LIMIT: usize = 3479;
+const LIMIT: usize = 3423;
 
 /// The most words the rules of a worker on macOS hold besides, counted the same way.
 const MACOS_LIMIT: usize = 297;

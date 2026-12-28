@@ -15,6 +15,9 @@
 //! makiba: refused by hook <name> (line <id>: <statement>): <reason>. Matched: "<text>"
 //! ```
 //!
+//! A refusal of a Bash call before it runs has a second line, the agent's next step
+//! (`next_step`, Issue 2877).
+//!
 //! For a hook whose refusals show no known private string (merge-gate), the refusals the frame
 //! makes itself under line L-K11 are redacted the same way, within a bound, and a panic prints no
 //! text of its own (Issue 2088).
@@ -284,6 +287,43 @@ const CHECK_STACK: usize = 512 * 1024 * 1024;
 /// role settings (Issue 2585). The matcher is not linear on some long commands.
 const CHECK_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// What every refusal of a Bash call before it runs says (Issue 2877).
+const NOTHING_RAN: &str = "Nothing in this call ran, what is chained in it included.";
+
+/// What a worker is told besides, where the hook found what it guards in the command's text.
+const ONLY_NAMED: &str = "When the refused text only names what the hook guards (a commit message, a search pattern), write it to a file inside your worktree with the Write tool and pass the file (`git commit -F <file>`): that is not a way around the hook.";
+
+/// The hooks of a worker's settings that find what they guard in the text of a Bash command.
+/// `tracked-files` is not one: it judges git steps and what earlier calls wrote.
+const TEXT_HOOKS: [&str; 8] = [
+    "deny-base",
+    "deny-push",
+    "deny-dangerous-git",
+    "deny-no-verify-code-run",
+    "deny-workers-delete",
+    "deny-rm-expansion",
+    "full-suite",
+    "worker-boundary",
+];
+
+/// The line under a refusal by hook `name` of the call `payload` describes: a Bash call before it
+/// runs has one, any other call none. It is chosen by the event, the tool, the hook and the
+/// launch, never by the command.
+fn next_step(name: &str, payload: &Value) -> Option<String> {
+    if field(payload, "/hook_event_name") != "PreToolUse" || field(payload, "/tool_name") != "Bash"
+    {
+        return None;
+    }
+    // makibad sets one of the two for a worker's launch, and for no other role's.
+    let worker = std::env::var_os("MAKIBA_TRACKED_DIR").is_some()
+        || std::env::var("MAKIBA_TRACKED").is_ok_and(|v| v == "off");
+    Some(if worker && TEXT_HOOKS.contains(&name) {
+        format!("{NOTHING_RAN} {ONLY_NAMED}")
+    } else {
+        NOTHING_RAN.to_string()
+    })
+}
+
 pub fn main(args: &[String]) -> ExitCode {
     let name = args.first().map(String::as_str);
     // The git hooks of the secret scanner (Issue 136) are run by git and read no payload.
@@ -332,6 +372,7 @@ pub fn main(args: &[String]) -> ExitCode {
     }
     let mut raw = Vec::new();
     let mut refused_before: Option<String> = None;
+    let mut next = None;
     let verdict = match std::io::stdin().read_to_end(&mut raw) {
         Err(e) => Err(Stop::Frame(payload_refused(format!(
             "cannot read the hook payload: {e}"
@@ -349,6 +390,9 @@ pub fn main(args: &[String]) -> ExitCode {
                 .ok()
                 .filter(|p| field(p, "/hook_event_name") == "PreToolUse")
                 .map(|p| field(&p, "/tool_use_id"));
+            next = read_payload(&raw)
+                .ok()
+                .and_then(|p| next_step(name.unwrap_or_default(), &p));
             let (tx, rx) = std::sync::mpsc::channel();
             let started = std::thread::Builder::new()
                 .stack_size(CHECK_STACK)
@@ -406,6 +450,9 @@ pub fn main(args: &[String]) -> ExitCode {
     let exit = verdict_exit(name, verdict);
     // After the refusal is said (Issue 274): the record changes nothing of it.
     if let Some(refusal) = refused {
+        if let Some(next) = next {
+            eprintln!("{next}");
+        }
         refusal_record::keep(name, &refusal);
         if let Some(id) = &refused_before {
             tracked_files::mark_refused(id);
