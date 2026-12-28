@@ -257,8 +257,8 @@ use self::lane::{lane_count_in, setting_of};
 pub(crate) use self::lane::{lane_run_sql, lane_sql};
 use self::propose::{draft_successor, end_repeating_drafts};
 use self::read::{
-    Found, Job, NamingCache, Outcome, check_clone, clone_checks, design_waiting, due,
-    merge_recorded, read, record_closed,
+    Found, Job, NamingCache, Outcome, check_clone, clone_checks_due, design_waiting, due, read,
+    record_closed,
 };
 pub use self::read::{LANDING_RETRY_ENV, Takes};
 pub(super) use self::surface::{in_force_line, one_range, recorded_capacity};
@@ -441,14 +441,16 @@ fn withdraw_pause(w: &StateWriter, id: i64) -> Result<()> {
 /// Withdraw the escalated `budget_tasks` stop of range `id` (Issue 927): its budget is no longer
 /// spent.
 fn withdraw_budget(w: &StateWriter, id: i64) -> Result<()> {
-    w.conn().execute(
-        "UPDATE pending SET status = 'withdrawn',
-           context_json = json_set(context_json, '$.withdrawn_by', 'makibad')
-         WHERE status = 'escalated' AND json_extract(context_json, '$.range_id') = ?1
-           AND json_extract(context_json, '$.key') = 'budget_tasks:' || ?1",
-        [id],
-    )?;
-    Ok(())
+    const ASKED: &str = "status = 'escalated' AND json_extract(context_json, '$.range_id') = ?1
+           AND json_extract(context_json, '$.key') = 'budget_tasks:' || ?1";
+    // Read first (Issue 2970): a write statement takes the write lock even when it changes nothing,
+    // and every fill of a range with budget left comes here.
+    let ids: Vec<i64> = w
+        .conn()
+        .prepare(&format!("SELECT id FROM pending WHERE {ASKED}"))?
+        .query_map([id], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    withdraw_own(w, &ids)
 }
 
 // ---- a spent budget that keeps out what a task waits for (Issue 2496) -------------------------
@@ -539,11 +541,17 @@ fn waiters(w: &StateWriter, id: i64, slug: &str) -> Result<BTreeMap<i64, Vec<Str
 /// of them, once per range and Issue (`stop` keeps the newest entry of a key). An escalated one
 /// whose wait is gone, or whose budget is no longer spent, is withdrawn as makibad's own, so that
 /// it may ask again.
-fn budget_waits(w: &StateWriter, id: i64, slug: &str, spent: Option<&str>) -> Result<()> {
+fn budget_waits(
+    w: &StateWriter,
+    id: i64,
+    slug: &str,
+    spent: Option<&str>,
+    deps: &fill::Deps,
+) -> Result<()> {
     let mut asked: BTreeMap<i64, String> = BTreeMap::new();
     if let Some(which) = spent {
         for (issue, tasks) in waiters(w, id, slug)? {
-            let Some(next) = fill::pick_only(w, id, slug, Some(issue))?.0 else {
+            let Some(next) = fill::pick_only(w, id, slug, Some(issue), deps)?.0 else {
                 continue;
             };
             if waits_for_any(&next, &tasks) {
@@ -656,6 +664,7 @@ fn budget_extended(
     id: i64,
     slug: &str,
     head: &str,
+    deps: &fill::Deps,
 ) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let Some(read) = fresh_read(w, id)? else {
@@ -684,7 +693,7 @@ fn budget_extended(
     }
     let waiting = waiters(w, id, slug)?;
     for (issue, pending, task) in yeses {
-        let Some(next) = fill::pick_only(w, id, slug, Some(issue))?.0 else {
+        let Some(next) = fill::pick_only(w, id, slug, Some(issue), deps)?.0 else {
             continue;
         };
         // Every task that waits for it now, and the one the question named.
@@ -702,6 +711,7 @@ fn budget_extended(
             &next,
             Some(pending),
         )?);
+        deps.dispatched(slug, &next);
     }
     Ok(out)
 }
@@ -2044,6 +2054,8 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
         .collect::<std::result::Result<_, _>>()?;
     withdraw_own(w, &ended)?;
     let mut out = Vec::new();
+    // Issue 2970: what this fill reads of the history to judge dependencies, each at most once.
+    let deps = fill::Deps::of(w);
     for (id, at_once, budget, head, slug, recorded, past_now, approved_at, hours, project, lane) in
         ranges
     {
@@ -2084,13 +2096,14 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
         }
         if fresh_read(w, id)?.is_some() {
             while !hours_past && taken(w)? < budget && room(w)? {
-                let Some(next) = next_candidate(w, id, &slug)? else {
+                let Some(next) = next_candidate(w, id, &slug, &deps)? else {
                     break;
                 };
                 out.push(dispatch(w, agent, id, &slug, &head, &next)?);
+                deps.dispatched(&slug, &next);
             }
             // Issue 2496: what the person's yes starts outside the budget.
-            out.extend(budget_extended(w, agent, id, &slug, &head)?);
+            out.extend(budget_extended(w, agent, id, &slug, &head, &deps)?);
             // A spent budget is the person's to widen: its stop asks them, and no draft is made.
             if !lane && !hours_past && taken(w)? < budget {
                 draft_successor(w, id, project, &slug)?;
@@ -2109,7 +2122,7 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
             if let Some(which) = spent
                 && !by_setting
                 && open_runs(w, id)? > 0
-                && let Some(next) = next_candidate(w, id, &slug)?
+                && let Some(next) = next_candidate(w, id, &slug, &deps)?
             {
                 stop(
                     w,
@@ -2137,7 +2150,7 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
             // Issue 2496: a spent budget that keeps out an Issue a task of the range waits for
             // asks the person at once, also in a lane the setting started; a wait gone, or a
             // budget no longer spent, withdraws the question.
-            budget_waits(w, id, &slug, spent)?;
+            budget_waits(w, id, &slug, spent, &deps)?;
         }
         // Issue 2932: a spent lane of the setting does not wait for the person's yes to a design;
         // the next lane follows below, and the task goes on in the ended one.
@@ -2155,7 +2168,7 @@ pub fn fill(w: &StateWriter, agent: &str) -> Result<Vec<String>> {
             end_range(w, id, "budget_hours", "makibad")?;
         } else if !lane
             && fresh_read(w, id)?.is_some()
-            && matches!(pick(w, id, &slug)?, (None, false))
+            && matches!(pick(w, id, &slug, &deps)?, (None, false))
             && count(
                 w,
                 // A candidate its newest read left out as dispatched that nothing takes any more
@@ -2339,12 +2352,7 @@ impl Belt {
         // Only a dependency whose merge is recorded (by the PR watch, Issue 388): the belt
         // reads no pull request's state, and reads one again only for the commit of a merge
         // recorded without it.
-        let mut checks = Vec::new();
-        for c in clone_checks(w)? {
-            if c.merge.is_some() || merge_recorded(w, &c.task)? {
-                checks.push(c);
-            }
-        }
+        let mut checks = clone_checks_due(w)?;
         // And the merges a held ready candidate's base must hold (Issue 490).
         for c in held_checks(w)? {
             if !checks
