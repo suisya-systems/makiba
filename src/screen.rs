@@ -1110,7 +1110,7 @@ pub(crate) fn own_words(w: &Words, plain: &mut Value) {
     // Issue 2139: a transfer's file name and size. Issue 2176: a shell step's reason. Issue
     // 2491: the head a known limit is accepted for, in its short form.
     let mut values: Vec<(&str, String)> = [
-        "n", "pr", "id", "task", "path", "project", "name", "size", "why", "head",
+        "n", "pr", "id", "task", "path", "project", "name", "size", "why", "head", "since",
     ]
     .into_iter()
     .filter_map(|name| match &fixed[name] {
@@ -1126,6 +1126,20 @@ pub(crate) fn own_words(w: &Words, plain: &mut Value) {
         }
         "merge" | "merge_sign" | "merge_sign_limits" => {
             values.push(("cmd", format!("makiba merge refuse {}", fixed["id"])));
+        }
+        // Issue 2933: each reason in the reader's words, with its Issues.
+        "idle" => {
+            let reasons: Vec<String> = fixed["reasons"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|r| {
+                    let class = r["class"].as_str().unwrap_or("other");
+                    let x = r["issues"].as_str().unwrap_or_default().to_string();
+                    w.fill(&format!("idle.reason.{class}"), &[("x", x)])
+                })
+                .collect();
+            values.push(("x", reasons.join(" ")));
         }
         // Issue 2176: the step's command, built again from its checked parts.
         "shell_step" => {

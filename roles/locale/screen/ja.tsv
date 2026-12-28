@@ -430,6 +430,22 @@ own.starved.if_yes	秘書がこのプロジェクトの作業を計画し、設�
 own.starved.if_no	プロジェクトはそのままにします。未解決の Issue が今のままである間、makiba は聞き直しません。
 own.starved.recommend	作業を計画してください。
 own.starved.why	作業が提案されるまで、このプロジェクトでは何も進みません。
+own.idle.question	プロジェクト {project} のまとめて任せた仕事 #{n} は、{since} から新しいタスクを始めておらず、終わっていないタスクもありません。{x}先に進めるために何が必要か、秘書に調べさせますか?
+own.idle.if_yes	秘書が、自分で片付けられるものを片付け、あなたにしか決められないものを持ってきます。
+own.idle.if_no	この仕事はそのままにします。理由が同じ間、makiba は聞き直しません。着手できる Issue が出れば、自動で先に進みます。
+own.idle.recommend	はい。
+own.idle.why	これらの理由のどれかがなくなるまで、この仕事では何も進みません。
+idle.reason.waits	ほかの作業が終わるのを待っています: {x}。
+idle.reason.yours	あなたの判断を待っています: {x}。
+idle.reason.later	後回しにしてあります: {x}。
+idle.reason.goal	プロジェクトの目標のどれも挙げていません: {x}。
+idle.reason.ledger	プロジェクトの目標を読み取れませんでした: {x}。
+idle.reason.unread	Issue の全体を読み取れませんでした: {x}。
+idle.reason.asker	だれの依頼から来たものか確かめられませんでした: {x}。
+idle.reason.done	すでに終わっているようです: {x}。
+idle.reason.other	ほかの理由で止まっています: {x}。
+idle.reason.read	プロジェクトの Issue を読み取れませんでした。
+idle.reason.none	開いている Issue が残っていません。
 own.deps_fetch.question	プロジェクト {project} に変更が入ったあと、必要なライブラリをこのコンピューターにダウンロードできませんでした（コマンドと出力の最後の行は下にあります）。ダウンロードが成功するまで、このプロジェクトの新しいタスクは始まりません。成功するように、このコンピューターを直しますか?
 own.deps_fetch.if_yes	makiba は数分ごとにダウンロードをやり直します。成功すると、このプロジェクトの新しいタスクが始まります。
 own.deps_fetch.if_no	ダウンロードなしで新しいタスクを始めるには、ご自身で makiba config set deps_fetch off --project {project} を実行してください。その場合、ビルドに失敗することがあります。
@@ -632,6 +648,10 @@ setting.conversation_language	makiba があなたと話す言語
 setting.conversation_language.does	窓口はこの言語であなたに返事をします。
 setting.max_concurrent_workers	同時に動くワーカーの数
 setting.max_concurrent_workers.does	makiba が同時に動かすワーカーの上限です（トリアージ枠のワーカーは別に数えます）。
+setting.range_idle_minutes	任せた仕事が止まっていると秘書に知らせるまでの時間（分）
+setting.range_idle_minutes.does	まとめて任せた仕事で、何も始まらず、終わっていないタスクもない状態がこの分数続くと、その理由を秘書に知らせます（未設定なら 60 分）。作業者の空きを待っているだけの時間は数えません。
+setting.range_idle_person_minutes	そのあと、あなたに聞くまでの時間（分）
+setting.range_idle_person_minutes.does	秘書に知らせてからこの分数がたっても何も始まらなければ、あなたに一度だけ聞きます（未設定なら 180 分）。
 setting.renew_idle_minutes	入れ替えまでの待ち時間（分）
 setting.renew_idle_minutes.does	あなたが秘書に入力しない状態がこの分数続いてから、秘書を入れ替えます（未設定なら 5 分）。
 setting.notify_command	通知

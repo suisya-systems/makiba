@@ -1430,16 +1430,24 @@ fn starved_repos(
 /// The line of the pending entry of a project with nothing to start (`context_json` `stop_line`).
 const STARVED_LINE: &str = "starved_project";
 
-/// The projects starved now, as the scan event records them, with the entries this scan raises
-/// and withdraws (Issue 2399). A project is starved when its repository is, and no run of it is
-/// open. It is told when it was not starved at the newest scan that could tell; a project whose
-/// repository could not be read whole keeps its state from that scan. `None` for a failed scan.
-fn starvation(w: &StateWriter, o: &Outcome) -> Result<Option<Vec<String>>> {
-    if o.scan.is_err() {
-        return Ok(None);
-    }
-    let before: Option<String> = w
-        .conn()
+/// Whether the newest scan is of the makibad that runs now and of every close so far, whatever it
+/// came to: no scan is due or under way that a start or a close asked for, which may find a
+/// project newly starved.
+pub(super) fn scan_is_current(c: &Connection) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events s
+           WHERE s.id = (SELECT max(id) FROM events WHERE kind = 'work_discovery_scanned')
+             AND s.id > (SELECT coalesce(max(id), 0) FROM events WHERE kind = 'dispatcher_started')
+             AND coalesce(json_extract(s.payload_json, '$.through_close_id'), 0) >=
+                 (SELECT coalesce(max(id), 0) FROM events WHERE kind = 'run_closed'))",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// The projects starved at the newest scan that could tell.
+pub(super) fn starved_now(c: &Connection) -> rusqlite::Result<Vec<String>> {
+    let newest: Option<String> = c
         .query_row(
             "SELECT json_extract(payload_json, '$.starved') FROM events
              WHERE kind = 'work_discovery_scanned'
@@ -1449,9 +1457,20 @@ fn starvation(w: &StateWriter, o: &Outcome) -> Result<Option<Vec<String>>> {
             |r| r.get(0),
         )
         .optional()?;
-    let before: Vec<String> = before
+    Ok(newest
         .and_then(|b| serde_json::from_str(&b).ok())
-        .unwrap_or_default();
+        .unwrap_or_default())
+}
+
+/// The projects starved now, as the scan event records them, with the entries this scan raises
+/// and withdraws (Issue 2399). A project is starved when its repository is, and no run of it is
+/// open. It is told when it was not starved at the newest scan that could tell; a project whose
+/// repository could not be read whole keeps its state from that scan. `None` for a failed scan.
+fn starvation(w: &StateWriter, o: &Outcome) -> Result<Option<Vec<String>>> {
+    if o.scan.is_err() {
+        return Ok(None);
+    }
+    let before = starved_now(w.conn())?;
     let mut open_run = w.conn().prepare(
         "SELECT EXISTS (SELECT 1 FROM runs r JOIN projects p ON p.id = r.project_id
                         WHERE p.slug = ?1 AND r.status NOT IN ('completed', 'failed', 'abandoned'))",
@@ -1469,6 +1488,8 @@ fn starvation(w: &StateWriter, o: &Outcome) -> Result<Option<Vec<String>>> {
         match starved {
             Some(s) if !running => {
                 now.push(slug.clone());
+                // Issue 2933: this entry speaks for the project's ranges too.
+                super::belt::project_asked(w, slug)?;
                 let now_set = json!(s.open_set).to_string();
                 let declined = declined_set(w, slug)?;
                 // Newly starved: told, unless a no stands on this very set. Still starved: told

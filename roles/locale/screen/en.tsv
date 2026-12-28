@@ -432,6 +432,22 @@ own.starved.if_yes	The secretary plans work for the project: it files a design I
 own.starved.if_no	The project stays idle. makiba does not ask again while the project's open Issues stay as they are now.
 own.starved.recommend	Plan work.
 own.starved.why	Nothing moves in the project until work is proposed.
+own.idle.question	Approved work #{n} of project {project} has started no task since {since}, and none of its tasks is open. {x} Should the secretary find out what it needs to go on?
+own.idle.if_yes	The secretary clears what it can, and brings you what only you can decide.
+own.idle.if_no	The work stays as it is, and makiba does not ask again for the same reasons. It goes on by itself once one of its Issues can start.
+own.idle.recommend	Yes.
+own.idle.why	Nothing moves in this work until one of these reasons is gone.
+idle.reason.waits	Waiting for other work to finish: {x}.
+idle.reason.yours	Waiting for a decision from you: {x}.
+idle.reason.later	Set aside for later: {x}.
+idle.reason.goal	Names none of the project's goals: {x}.
+idle.reason.ledger	The project's goals could not be read: {x}.
+idle.reason.unread	The Issue could not be read whole: {x}.
+idle.reason.asker	Who asked for it could not be found out: {x}.
+idle.reason.done	Looks finished already: {x}.
+idle.reason.other	Held for another reason: {x}.
+idle.reason.read	The project's Issues could not be read.
+idle.reason.none	It has no open Issue left.
 own.deps_fetch.question	After a change landed in project {project}, makiba could not download the libraries it needs on this computer (the command and its last lines are shown below). New tasks of the project wait until the download succeeds. Will you fix this computer so that it succeeds?
 own.deps_fetch.if_yes	makiba tries the download again every few minutes. New tasks of the project start once it succeeds.
 own.deps_fetch.if_no	To let new tasks start without the download, use the command makiba config set deps_fetch off --project {project} yourself. They may then fail to build.
@@ -634,6 +650,10 @@ setting.conversation_language	The language makiba talks to you in
 setting.conversation_language.does	The secretary writes to you in this language.
 setting.max_concurrent_workers	Workers at once
 setting.max_concurrent_workers.does	makiba runs up to this many workers at the same time, and one more for each triage lane.
+setting.range_idle_minutes	Minutes until the secretary hears that approved work stands still
+setting.range_idle_minutes.does	When approved work has started nothing and has no open task for this many minutes, the secretary is told why (60 when not set). Time spent only waiting for a free worker does not count.
+setting.range_idle_person_minutes	Minutes more until you are asked about it
+setting.range_idle_person_minutes.does	When still nothing has started this many minutes after the secretary was told, you are asked once (180 when not set).
 setting.renew_idle_minutes	Minutes idle before a renewal
 setting.renew_idle_minutes.does	The secretary is replaced only once you have not typed to it for this many minutes (5 when not set).
 setting.notify_command	Notification

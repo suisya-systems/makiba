@@ -746,6 +746,7 @@ pub(super) fn dispatch_with(
         payload["outside_budget"] = json!(pending);
     }
     event(w, "belt_dispatched", "makibad", Some(&task), payload)?;
+    crate::daemon::belt::idle::settle(w, id)?;
     Ok(task)
 }
 

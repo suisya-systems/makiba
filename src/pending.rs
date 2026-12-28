@@ -52,6 +52,7 @@ impl PendingContext {
         "hand",
         "head",
         "helpers",
+        "idle",
         "if_no",
         "if_yes",
         "key",
@@ -319,7 +320,7 @@ impl PendingContext {
             _ => return None,
         };
         let n = match case {
-            "ended" | "spent_tasks" | "spent_hours" | "pause_gate" | "pause_launch" => {
+            "ended" | "spent_tasks" | "spent_hours" | "pause_gate" | "pause_launch" | "idle" => {
                 Some(self.0["range_id"].as_i64()?)
             }
             "ahead" => Some(self.0["ahead_issue"].as_i64()?),
@@ -412,6 +413,14 @@ impl PendingContext {
             "starved" | "deps_fetch" | "deps_unscanned" | "request_start" | "request_start_unknown"
         ) {
             fixed["project"] = self.str("project")?.into();
+        }
+        // Issue 2933: since when, and the Issues by the class of what holds them, which the reader
+        // words in its own language.
+        if case == "idle" {
+            let idle = &self.0["idle"];
+            fixed["project"] = self.str("project")?.into();
+            fixed["since"] = idle["since"].as_str()?.into();
+            fixed["reasons"] = idle["reasons"].as_array()?.clone().into();
         }
         // Issue 2139: what a transfer copies, and to which task.
         if matches!(case, "transfer" | "transfer_push") {
@@ -550,6 +559,8 @@ impl PendingContext {
             crate::daemon::tracked_files::LINE => "tracked_write",
             // Issue 2399: a project with nothing to start and no run open.
             "starved_project" => "starved",
+            // Issue 2933: a range that starts nothing while nothing of it runs.
+            "idle" => "idle",
             // Issue 2424: a failed dependency fetch, and a landing not scanned yet.
             crate::daemon::deps_fetch::LINE if self.str("reason") == Some("unscanned") => {
                 "deps_unscanned"

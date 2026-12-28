@@ -17,6 +17,10 @@ pub const CAPACITY_KEY: &str = "max_concurrent_workers";
 pub const RENEW_IDLE_KEY: &str = "renew_idle_minutes";
 /// The minutes when the person set none.
 pub const RENEW_IDLE_DEFAULT: u32 = 5;
+/// After how many minutes in which an approved range started nothing the secretary is told (Issue
+/// 2933), and after how many more the person is asked: 60 and 180 when never set.
+pub const IDLE_SECRETARY_KEY: &str = "range_idle_minutes";
+pub const IDLE_PERSON_KEY: &str = "range_idle_person_minutes";
 /// Whether makibad keeps a triage lane of the project running (Issue 2151): `on` or `off`, off
 /// when never set. Setting it `on` is the person's approval of the lane (`belt::keep_setting_lanes`).
 pub const TRIAGE_LANE_KEY: &str = "triage_lane";
@@ -125,7 +129,7 @@ fn on_off() -> Vec<&'static str> {
 const LANG: &str = "settings.lang.";
 
 /// Every setting `config` knows (spec section 12).
-pub static SETTINGS: [Setting; 17] = [
+pub static SETTINGS: [Setting; 19] = [
     setting(
         CAPACITY_KEY,
         false,
@@ -134,6 +138,18 @@ pub static SETTINGS: [Setting; 17] = [
     ),
     setting(
         RENEW_IDLE_KEY,
+        false,
+        Kind::Number("settings.hint.number"),
+        false,
+    ),
+    setting(
+        IDLE_SECRETARY_KEY,
+        false,
+        Kind::Number("settings.hint.number"),
+        false,
+    ),
+    setting(
+        IDLE_PERSON_KEY,
         false,
         Kind::Number("settings.hint.number"),
         false,

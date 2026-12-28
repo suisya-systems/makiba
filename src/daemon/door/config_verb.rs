@@ -214,7 +214,14 @@ fn config_value(w: &StateWriter, actor: &str, args: &Value) -> Response {
     if key == super::review::DIFF_MAX_KEY || key == super::review::DESIGN_MAX_KEY {
         return review_max_setting(w, key, actor, action, args);
     }
-    if key == super::settings::CAPACITY_KEY || key == super::settings::RENEW_IDLE_KEY {
+    if [
+        super::settings::CAPACITY_KEY,
+        super::settings::RENEW_IDLE_KEY,
+        super::settings::IDLE_SECRETARY_KEY,
+        super::settings::IDLE_PERSON_KEY,
+    ]
+    .contains(&key)
+    {
         return number_setting(w, key, actor, action, args);
     }
     let Some((kind, per_project)) = super::language::kind_of(key) else {

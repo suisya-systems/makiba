@@ -233,6 +233,7 @@ const COUNTED: &str = "(SELECT count(*) FROM runs r WHERE r.range_id = g.id
 
 mod admission;
 mod fill;
+mod idle;
 mod lane;
 pub(in crate::daemon) mod named;
 mod propose;
@@ -247,6 +248,7 @@ use self::fill::{
     open_runs_decided, pick, range_count,
 };
 pub(crate) use self::fill::{current_pr_sql, pr_ci, pr_closed_sql, pr_head_sql};
+pub(super) use self::idle::project_asked;
 pub use self::lane::{
     LANE_DESIGNS_MAX, LANE_TRIAGE, SETTING_LANE_BUDGET, end_setting_lanes, keep_setting_lanes,
     lanes_set, setting_held, setting_lane_head, sync_lane_limits,
@@ -322,6 +324,7 @@ fn end_told(
         json!({"range_id": id, "reason": reason}),
     )?;
     withdraw_pause(w, id)?;
+    idle::settle(w, id)?;
     // Issue 1970: the report is made for every end; it is told only where an end is told.
     let report = super::range_words::write_report(w, id, "ended", Some(reason))?;
     if ["secretary", "replaced"].contains(&reason) {
@@ -1188,6 +1191,7 @@ fn pause(w: &StateWriter, id: i64, reason: &str) -> Result<()> {
             None,
             json!({"range_id": id, "reason": reason}),
         )?;
+        idle::settle(w, id)?;
         // Only the person resumes it, so the pause is a stop for the person (Issue 665); the
         // stop's notice is the pause's one notice.
         let slug = slug_of(w, id)?;
@@ -2221,6 +2225,8 @@ pub struct Belt {
     naming: Arc<Mutex<NamingCache>>,
     last_landing: Option<Instant>,
     landing_retry: Duration,
+    /// Issue 2933: what the newest committed look at the idle ranges saw.
+    idle: idle::Looked,
 }
 
 impl Belt {
@@ -2249,6 +2255,7 @@ impl Belt {
                     .and_then(|v| v.trim().parse().ok())
                     .unwrap_or(RETRY_MS as u64),
             ),
+            idle: idle::Looked::default(),
         }
     }
 
@@ -2269,9 +2276,11 @@ impl Belt {
         // The catch-all: a design-only wait settled by what changed elsewhere (a dependency
         // abandoned or failed), a slot freed where no fill ran (a restart, a launch settled).
         // Read first (Issue 578): a pass with nothing to settle or fill takes no write lock.
-        w.transaction_read_first(|w| {
+        // It may run twice, so what the idle look saw is kept only once it is committed.
+        self.idle = w.transaction_read_first(|w| {
             super::ahead::settle(w)?;
-            fill(w, &self.agent)
+            fill(w, &self.agent)?;
+            idle::pass(w, &self.idle)
         })?;
         // Each range due and not read already is read in a job of its own, the fresh ones first;
         // while a fresh range is read, no other range's read starts (Issue 1139), but a fresh
