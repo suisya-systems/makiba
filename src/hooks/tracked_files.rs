@@ -3910,7 +3910,17 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     }
     // Issue 2343: a new file a file tool wrote is taken into the next E, so that a later Bash
     // change of it is judged as one of a tracked file; it is judged only from the next batch on.
-    let mut added = added_paths(p, e, &last);
+    // Issue 2956: also where a failed call found no file after an earlier call wrote it.
+    let mut wrote = last.clone();
+    for (rel, r) in &mut wrote {
+        if r.b("failed")
+            && !r.v["after"].is_string()
+            && let Some((earlier, _)) = left_before(&batch, r, rel, &Info::absent())
+        {
+            *r = earlier;
+        }
+    }
+    let mut added = added_paths(p, e, &wrote);
     let mut e_paths: Vec<String> = e.files.keys().cloned().collect();
     e_paths.extend(added.iter().filter(|a| !e.files.contains_key(*a)).cloned());
     let mut c = State::take(p, Some(e), &e.generation, &e_paths)?;
@@ -3962,7 +3972,7 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         // What stood there before the last call, where that one failed: what an earlier call left,
         // else E's.
         let last_failed = last.get(rel).filter(|r| failed(r));
-        let earlier = last_failed.and_then(|r| left_before(&batch, r, rel));
+        let earlier = last_failed.and_then(|r| left_before(&batch, r, rel, ef));
         let stood = earlier.as_ref().and_then(|(_, left)| left.as_ref());
         let stood = stood.unwrap_or(ef);
         // An earlier call that is refused whatever stands there now is refused still.
@@ -4002,7 +4012,9 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
                 }
                 Some(_) if last_failed.is_some() => Target::E(stood.clone()),
                 Some(after) => Target::After(after.to_string(), Kind::from(r.s("after_kind"))),
-                None if cf.same(stood) => continue,
+                // Issue 2956: an earlier call's bytes made again are refused all the same, so that
+                // the index is looked at too.
+                None if cf.same(ef) && cf.same(stood) => continue,
                 None => Target::E(stood.clone()),
             };
             // Issue 2200: git-only steps after the file tool's call that alone carried the path
@@ -4449,9 +4461,15 @@ fn failed_on_others(batch: &[&Rec], r: &Rec, since: Option<(u64, u64)>, rel: &st
 }
 
 /// Issue 2956: the last file-tool call of the batch that ended before the failed call `r`, and did
-/// not fail, with what it left at `rel`: `None` where a command in its span may have written that,
+/// not fail, with what is to stand at `rel` after it: what it left, or `ef`, E's, where it left no
+/// file, as with no failed call; `None` where a command in its span may have written what it left,
 /// which is put back to the state E with no failed call too.
-fn left_before<'a>(batch: &[&'a Rec], r: &Rec, rel: &str) -> Option<(&'a Rec, Option<Info>)> {
+fn left_before<'a>(
+    batch: &[&'a Rec],
+    r: &Rec,
+    rel: &str,
+    ef: &Info,
+) -> Option<(&'a Rec, Option<Info>)> {
     let earlier: &Rec = batch
         .iter()
         .filter(|o| o.is_file_tool() && o.s("file") == rel && !o.b("failed") && !o.b("placed_over"))
@@ -4466,7 +4484,7 @@ fn left_before<'a>(batch: &[&'a Rec], r: &Rec, rel: &str) -> Option<(&'a Rec, Op
             raw: Some(after.to_string()),
             tuple: None,
         },
-        None => Info::absent(),
+        None => ef.clone(),
     };
     Some((earlier, Some(left)))
 }

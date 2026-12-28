@@ -1,6 +1,6 @@
-//! Issue 2956, diff review round 1: what an earlier call leaves, or is refused for, stays also where
-//! a command makes the file again with the bytes from before both, and where two calls in a row
-//! failed; and a command's staged write beside them stops the run.
+//! Issue 2956, from its diff reviews: what an earlier call leaves, or is refused for, stays also
+//! where a command makes the file again, and where two calls in a row failed; and a command's staged
+//! write beside them stops the run.
 //!
 //! The harness is a small copy of tests/failed_call_effects_2956.rs's.
 
@@ -136,6 +136,38 @@ impl Run {
         self.hook("PostToolUse", "Write", &input, "toolu_other")
     }
 
+    /// `last` refuses over a.txt; it stops the run, for what the index holds there, only where the
+    /// command staged its write.
+    fn refuses(&self, staged: bool, case: &str) {
+        let (code, err) = self.last();
+        assert_eq!(code, 2, "{case}: {err}");
+        assert!(err.contains("a.txt"), "{case}: {err}");
+        let index = "past the worktree (the index or a commit holds a.txt)";
+        assert_eq!(err.contains(index), staged, "{case}: {err}");
+        assert_eq!(!stops(&self.dir).is_empty(), staged, "{case}: {err}");
+    }
+
+    /// A whole Write of `rel` that succeeds.
+    fn writes(&self, rel: &str, content: &str, id: &str) {
+        let input = self.write(rel, content);
+        self.pre("Write", &input, id);
+        std::fs::write(self.tree.join(rel), content).unwrap();
+        self.passes("PostToolUse", "Write", &input, id);
+    }
+
+    /// The inputs of the four tools for a call on n.txt, which holds "new\n".
+    fn making(&self) -> [Value; 4] {
+        let at = self.tree.join("n.txt");
+        let body = "*** Begin Patch\n*** Update File: n.txt\n@@\n-new\n+NEW\n*** End Patch";
+        let edit = json!({"old_string": "new", "new_string": "NEW"});
+        [
+            json!({"command": body}),
+            self.write("n.txt", "NEW\n"),
+            json!({"file_path": at, "old_string": "new", "new_string": "NEW"}),
+            json!({"file_path": at, "edits": [edit]}),
+        ]
+    }
+
     fn write(&self, rel: &str, content: &str) -> Value {
         json!({"file_path": self.tree.join(rel), "content": content})
     }
@@ -184,10 +216,7 @@ fn a_file_made_again_as_it_was_costs_an_earlier_call_nothing() {
         let case = format!("{tool}, an earlier call: {earlier}");
         let own = "zero\none\ntwo\n";
         if earlier {
-            let first = r.write("a.txt", own);
-            r.pre("Write", &first, "toolu_first");
-            r.put(Some(own));
-            r.passes("PostToolUse", "Write", &first, "toolu_first");
+            r.writes("a.txt", own, "toolu_first");
         }
         r.fails(tool, input, "toolu_file", None);
         r.command(START, "toolu_bash");
@@ -215,10 +244,7 @@ fn a_failed_calls_refusal_stays_after_another_failed_call() {
         r.put(Some(START));
         r.passes("PostToolUse", "Bash", &look(), "toolu_bash");
         r.fails(tool, input, "toolu_file", Some(START));
-        let (code, err) = r.last();
-        assert_eq!(code, 2, "{case}: {err}");
-        assert!(err.contains("a.txt"), "{case}: {err}");
-        assert_eq!(!stops(&r.dir).is_empty(), staged, "{case}: {err}");
+        r.refuses(staged, &case);
     });
 }
 
@@ -241,8 +267,82 @@ fn a_staged_write_beside_an_earlier_call_stops_the_run_after_a_failed_call() {
         r.put(Some(START));
         r.passes("PostToolUse", "Bash", &look(), "toolu_bash");
         r.fails(tool, input, "toolu_file", Some(START));
+        r.refuses(staged, &case);
+    });
+}
+
+/// A command that makes the file again as the earlier call left it, where a failed call found none,
+/// is refused all the same, and its staged write stops the run. The earlier call's bytes stand.
+#[test]
+fn a_file_made_again_as_an_earlier_call_left_it_hides_no_staged_write() {
+    each_tool(|n, staged| {
+        let r = Run::new();
+        let (tool, input) = &r.asking()[n];
+        let case = format!("{tool}, staged: {staged}");
+        let own = "zero\none\ntwo\n";
+        r.writes("a.txt", own, "toolu_first");
+        r.fails(tool, input, "toolu_file", None);
+        r.pre("Bash", &look(), "toolu_bash");
+        if staged {
+            r.put(Some("command\n"));
+            git(&r.tree, &["add", "a.txt"]);
+        }
+        r.put(Some(own));
+        r.passes("PostToolUse", "Bash", &look(), "toolu_bash");
+        r.refuses(staged, &case);
+        assert_eq!(r.read().as_deref(), Some(own), "{case}");
+    });
+}
+
+/// A new file an earlier call made is watched from the next batch on, also where a failed call then
+/// found none and a command made it again.
+#[test]
+fn a_new_file_of_an_earlier_call_is_watched_after_a_failed_call() {
+    each_tool(|n, failed| {
+        let r = Run::new();
+        let (tool, _) = &r.asking()[n];
+        let input = &r.making()[n];
+        let case = format!("{tool}, a failed call between: {failed}");
+        let new = r.tree.join("n.txt");
+        r.writes("n.txt", "new\n", "toolu_first");
+        if failed {
+            r.pre(tool, input, "toolu_file");
+            std::fs::remove_file(&new).unwrap();
+            r.passes("PostToolUseFailure", tool, input, "toolu_file");
+        }
+        r.pre("Bash", &look(), "toolu_bash");
+        std::fs::write(&new, "new\n").unwrap();
+        r.passes("PostToolUse", "Bash", &look(), "toolu_bash");
         let (code, err) = r.last();
+        assert_eq!(code, 0, "{case}: {err}");
+        r.pre("Bash", &look(), "toolu_next");
+        std::fs::write(&new, "changed\n").unwrap();
+        let (code, err) = r.hook("PostToolUse", "Bash", &look(), "toolu_next");
         assert_eq!(code, 2, "{case}: {err}");
-        assert_eq!(!stops(&r.dir).is_empty(), staged, "{case}: {err}");
+        let left = std::fs::read_to_string(&new).ok();
+        assert_eq!(left.as_deref(), Some("new\n"), "{case}: {err}");
+    });
+}
+
+/// Where an earlier call removed the file and a command made it again, what the commit holds comes
+/// back, with a failed call between as without.
+#[test]
+fn a_file_made_again_after_an_earlier_calls_removal_goes_back_to_the_commits() {
+    each_tool(|n, failed| {
+        let r = Run::new();
+        let (tool, input) = &r.asking()[n];
+        let case = format!("{tool}, a failed call between: {failed}");
+        let gone = "*** Begin Patch\n*** Delete File: a.txt\n*** End Patch";
+        let gone = json!({"command": gone});
+        r.pre(PATCH, &gone, "toolu_first");
+        r.put(None);
+        r.passes("PostToolUse", PATCH, &gone, "toolu_first");
+        if failed {
+            r.pre(tool, input, "toolu_file");
+            r.passes("PostToolUseFailure", tool, input, "toolu_file");
+        }
+        r.command("made\n", "toolu_bash");
+        r.refuses(false, &case);
+        assert_eq!(r.read().as_deref(), Some(START), "{case}");
     });
 }
