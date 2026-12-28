@@ -457,7 +457,7 @@ fn a_hard_link_or_an_old_refusal_mark_hides_no_call() {
 }
 
 /// A patch's Move in flight, then an Edit of the file it moves: the Move's target may hold the
-/// Edit's bytes, so it is not certified.
+/// Edit's bytes, so it is not certified, and the agent is told.
 #[test]
 fn a_move_certifies_nothing_once_an_edit_is_beside_it() {
     let r = Run::new(START);
@@ -467,7 +467,14 @@ fn a_move_certifies_nothing_once_an_edit_is_beside_it() {
     r.pre("Edit", &r.edit("two", "TWO"), "toolu_edit");
     std::fs::write(r.tree.join("m.txt"), "one\nTWO\nthree\nm\n").unwrap();
     std::fs::remove_file(r.tree.join("a.txt")).unwrap();
-    r.post("apply_patch", &patch, "toolu_move");
+    let (code, err) = r.hook(
+        "tracked-files",
+        "PostToolUse",
+        "apply_patch",
+        &patch,
+        "toolu_move",
+    );
+    assert!(code == 2 && err.contains("m.txt"), "{code} {err}");
     assert_eq!(r.certs(), []);
 }
 

@@ -170,9 +170,10 @@ fn a_patch_never_certifies_what_an_edit_beside_it_wrote() {
         r.pre("apply_patch", &patch, "toolu_patch");
         r.put("one\nTWO\nthree\n");
         let (code, err) = r.hook("PostToolUse", "apply_patch", &patch, "toolu_patch");
-        // The bytes stay, with no certificate for the push.
+        // The bytes stay, with no certificate for the push, and the agent is told.
         let left = "one\nTWO\nthree\n";
-        assert_eq!((code, r.read().as_str()), (0, left), "stale {stale}: {err}");
+        assert_eq!((code, r.read().as_str()), (2, left), "stale {stale}: {err}");
+        assert!(err.contains("a.txt"), "stale {stale}: {err}");
         assert!(certified(&r.dir).is_empty(), "stale {stale}");
     }
 }
@@ -203,7 +204,9 @@ fn a_call_with_the_id_of_one_in_flight_never_certifies_that_ones_bytes() {
             r.put(left);
             let (code, err) = r.hook("PostToolUse", then, its, "toolu_same");
             let case = format!("{tool} first, stale {stale}: {err}");
-            assert_eq!((code, r.read().as_str()), (0, left), "{case}");
+            // Of a patch's file the agent is told.
+            let told = if patch_first { 0 } else { 2 };
+            assert_eq!((code, r.read().as_str()), (told, left), "{case}");
             assert!(certified(&r.dir).is_empty(), "{case}");
         }
     }
