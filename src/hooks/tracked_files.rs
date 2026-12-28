@@ -2293,7 +2293,7 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
             return Err(Fail::Refuse(refusal(
                 call,
                 format!(
-                    "`git {step}` changes tracked files from commits, and the check after the call accepts that only when the step is alone in its call; nothing ran. Run it in a Bash call of its own, from the worktree: no pipe, no other command, no `cd`, no `-C` or `-c`, output redirected only to $TMPDIR or /dev/null{take_in}"
+                    "`git {step}` changes tracked files from commits, and the check after the call accepts that only when the step is alone in its call. Run it in a Bash call of its own, from the worktree: no pipe, no other command, no `cd`, no `-C` or `-c`, output redirected only to $TMPDIR or /dev/null{take_in}"
                 ),
             )));
         }
