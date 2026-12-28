@@ -42,10 +42,14 @@ pub(crate) fn whole() -> String {
 
 /// Whether `line`, the first after an opener of the section Cut that is not blank, is text of that
 /// section: it holds a letter or a digit, and is no heading, no second opener and none of the
-/// note's own labels.
+/// note's own labels. A line that starts with `#` is a heading, but for the number of an Issue
+/// (`#12`).
 fn is_cut_text(line: &str) -> bool {
+    let heading = line
+        .strip_prefix('#')
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()));
     line.chars().any(char::is_alphanumeric)
-        && !line.starts_with('#')
+        && !heading
         && !line.starts_with("**Cut**")
         && !["Files:", "Fixes:", NO_PENDING_WRITER].contains(&line)
         && !line.starts_with("Lessons:")
@@ -96,4 +100,21 @@ pub(crate) fn missing(note: &str, repo: &Path, base: &str) -> Option<String> {
             parts.join("\n- ")
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_cut;
+
+    /// Diff review round 1: a section may start with the number of an Issue.
+    #[test]
+    fn a_cut_that_starts_with_an_issue_number_is_text_and_a_heading_is_not() {
+        for opener in ["## Cut\n", "## Cut\n\n", "**Cut**\n"] {
+            let has = |line: &str| has_cut(&format!("{opener}{line}\n"));
+            assert!(has("#2875 is one slice: it changes one owner."), "{opener}");
+            for heading in ["# 2 Limits", "## Limits", "##Cut", "#Limits", "## 2875"] {
+                assert!(!has(heading), "{opener}{heading}");
+            }
+        }
+    }
 }
