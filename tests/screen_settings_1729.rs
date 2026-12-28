@@ -282,6 +282,8 @@ fn the_groups_set_apart_what_a_person_changes_and_show_the_values() {
         sorted(&groups[0]["rest"]),
         [
             "allowed_repo_owners",
+            "range_idle_minutes",
+            "range_idle_person_minutes",
             "renew_idle_minutes",
             "review_design_rounds_max",
             "review_diff_rounds_max"

@@ -805,6 +805,7 @@ pub(super) fn move_status(
             payload["replaced"] = json!(replaced);
         }
         event(w, kind, actor, None, payload)?;
+        crate::daemon::belt::idle::settle(w, g.id)?;
         if to == "paused" {
             // Issue 1970: told in the one notice of the pause (`person_told`).
             report_text = crate::daemon::range_words::write_report(w, g.id, "paused", reason)?;
