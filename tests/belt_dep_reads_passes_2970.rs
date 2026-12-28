@@ -21,7 +21,7 @@ static PLACES: LazyLock<tempfile::TempDir> = LazyLock::new(|| {
     for d in ["knowledge", "repos", "workers", "goals", "docs"] {
         std::fs::create_dir(dir.path().join(d)).unwrap();
     }
-    common::exe::write(&dir.path().join("gh"), "#!/bin/sh\nexit 1\n".to_string());
+    common::exe::write(&dir.path().join("gh"), "#!/bin/sh\nexit 1\n");
     // SAFETY: every test of this file comes here first and waits until this is done.
     unsafe {
         std::env::set_var("MAKIBA_GH", dir.path().join("gh"));
