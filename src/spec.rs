@@ -478,6 +478,7 @@ pub const EVENT_PAYLOAD_PATHS: &[&str] = &[
     "$.step",
     "$.stop_entry",
     "$.stop_id",
+    "$.stop_line",
     "$.successor_of",
     "$.suppressed",
     "$.task",
@@ -1190,6 +1191,10 @@ pub const RANGE_FIELDS: &[(&str, &str)] = &[
         "ranges[].candidates[].model",
         "the model the Issue chooses, else null",
     ),
+    (
+        "ranges[].candidates[].design_first",
+        "whether the lane admits it with its design first, built only after the person's yes",
+    ),
     ("ranges[].items[].issue", "an Issue of the whole range"),
     (
         "ranges[].items[].title",
@@ -1202,6 +1207,10 @@ pub const RANGE_FIELDS: &[(&str, &str)] = &[
         "how a run with no pull request ended: decided, declined, backlog or not_landed; null when no record tells",
     ),
     ("ranges[].items[].stage", "the stage of its work or review"),
+    (
+        "ranges[].items[].design_first",
+        "whether a lane starts, or started, it with its design and the person's yes is not given",
+    ),
     ("ranges[].items[].since", "since when it is there"),
     ("ranges[].items[].task_id", "its task"),
     (

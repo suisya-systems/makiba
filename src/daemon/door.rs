@@ -3365,6 +3365,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             if !run_exists(w, task)? {
                 return Err(refuse(ErrorKind::NotFound, format!("no task {task:?}"), ""));
             }
+            super::design_approval::mark_decision(c, task, &mut context).map_err(internal)?;
             // Issue 2491: the known limit a yes accepts, for the head it names; makibad words
             // such an entry itself.
             let mut limit = accepts_limit_arg(args, task)?;
@@ -9889,6 +9890,8 @@ fn merge_hold(
                     )));
                 }
             }
+            let mut context = context.clone();
+            super::design_approval::mark_decision(w.conn(), &task, &mut context)?;
             w.conn().execute(
                 "INSERT INTO pending (run_id, kind, question, context_json)
                  VALUES ((SELECT id FROM runs WHERE task_id = ?1), 'question', ?2, ?3)",

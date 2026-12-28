@@ -105,6 +105,9 @@ struct Before {
     /// whether or not the hold list can be read: that is asked at the fetched base, for
     /// `makibad_opened`.
     design: Option<String>,
+    /// Issue 2932: a task a lane started from a `decision` Issue without the person's own yes to
+    /// its design (`design_approval::decided`): nothing of it is pushed.
+    undecided: bool,
     /// Issue 2812: the held paths of the task's kept change that makibad's yes alone lets go
     /// (`design_approval::opened_by_makibad`).
     makibad_opened: Vec<String>,
@@ -343,6 +346,7 @@ impl Before {
             failed,
             unproven,
             design: design_wait_with(c, task, &|| Ok(None))?,
+            undecided: super::design_approval::decided(c, task)? == Some(false),
             makibad_opened: super::design_approval::opened_by_makibad(c, task)?,
             makibad_approved: super::design_approval::makibad_only(c, task)?,
             hold: super::design_approval::trust_hold(c, task)?
@@ -454,9 +458,10 @@ pub(crate) fn first_refusal(
 /// `None`. A task needs the person's approval of its design when its `delegate_sent` carries
 /// `design_first` (the secretary's `dispatch`, or a range proposed with it); the approval is a
 /// pending entry of the task of stop kind `design` answered `yes` by the person's key. A later
-/// design entry does not take an approval back. Issue 2812: any other task whose kept change
-/// touches the project's hold list needs a yes too, makibad's included
-/// (`design_approval::hold_wait`); its reason holds `design_approval::HOLD_NEXT`. Read by `prepare`
+/// design entry does not take an approval back. Issue 2932: of a task a lane started from an Issue
+/// with the stop line `decision`, only the person's own yes counts, not the operator's.
+/// Issue 2812: any other task whose kept change touches the project's hold list needs a yes too,
+/// makibad's included (`design_approval::hold_wait`); its reason holds `design_approval::HOLD_NEXT`. Read by `prepare`
 /// for the marker the worker's commit hook reads, and by the push's check before CI, which asks
 /// whether the hold list can be read at the base it fetched (`before_ci`).
 pub fn design_wait(c: &rusqlite::Connection, task: &str) -> Result<Option<String>> {
@@ -493,6 +498,9 @@ pub(super) fn design_wait_with(
     let entries: Vec<(i64, String, Option<String>, Option<String>)> = st
         .query_map([task], |r| r.try_into())?
         .collect::<std::result::Result<_, _>>()?;
+    // Issue 2932: for a task a lane started from a `decision` Issue only the person's own yes
+    // counts, not the operator's.
+    let decided = super::design_approval::decided(c, task)?;
     let approved = |(_, status, answer, by): &(i64, String, Option<String>, Option<String>)| {
         status == "answered"
             && answer.as_deref() == Some("yes")
@@ -500,7 +508,7 @@ pub(super) fn design_wait_with(
                 .as_deref()
                 .is_some_and(crate::spec::approved_for_the_person)
     };
-    if entries.iter().any(approved) {
+    if decided.unwrap_or_else(|| entries.iter().any(approved)) {
         return Ok(None);
     }
     if entries.is_empty() {
@@ -1456,6 +1464,21 @@ fn work(places: &Places, j: &Job) -> Outcome {
              it and the worker has committed again (Issue 2312); nothing was pushed"
                 .into(),
         );
+    }
+    // Issue 2932: a task a lane started from a `decision` Issue sends nothing before the person's
+    // own yes, whatever the branch holds and whether or not its run is closed; first, so that its
+    // head does not even reach the project's clone.
+    if j.before.undecided {
+        return Err(format!(
+            "{}; a triage lane started it from an Issue whose stop line is decision, so nothing of \
+             it goes to origin, documents and tests included, before the person themself answers \
+             yes: add the design question with pending add, stop_kind design, and escalate it. \
+             Line L-K13; nothing was pushed",
+            j.before
+                .design
+                .as_deref()
+                .unwrap_or("the design waits for the person's yes")
+        ));
     }
     // Issue 2010: before any step that could name the branch in its error.
     let private = known(j)?;

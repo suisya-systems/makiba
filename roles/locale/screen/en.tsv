@@ -187,6 +187,8 @@ stage.budget	the budget is used up
 stage.waits_for	waits for #{n}
 stage.starting	starting
 stage.design_only	writing its design first
+stage.design_first	starts with its design; built only after your yes
+stage.designs_open	waits: {n} designs are being written or wait for your yes
 stage.waits_landing	waits for #{n} to land
 turn.waiting	Waiting for its turn to build or test, {age} (now: {tasks})
 turn.waiting.alone	Waiting for its turn to build or test, {age}
@@ -645,10 +647,10 @@ setting.repository_mode.does	Whether makiba proposes changes to this repository'
 setting.repository_mode.adapt	Adapt the repository
 setting.repository_mode.limits	Work within its limits
 setting.triage_lane	Triage lane
-setting.triage_lane.does	One more worker takes this project's Issues that serve its goals, in the goals' order, without asking you first.
+setting.triage_lane.does	One more worker takes this project's Issues that serve its goals, in the goals' order, without asking you first. For an Issue that needs your decision it writes the design, and builds only after your yes.
 setting.triage_lane.on	On
 setting.triage_lane.off	Off
-setting.triage_lane.on.confirm	Work on the Issues that serve this project's goals then starts by itself, 5 tasks at a time, without asking you first, until you turn this off.
+setting.triage_lane.on.confirm	Work on the Issues that serve this project's goals then starts by itself, 5 tasks at a time, without asking you first, until you turn this off. An Issue that needs your decision starts with its design and is built only after your yes; at most 3 such designs are open at a time.
 setting.artifact_language	The language of pull requests and Issues
 setting.artifact_language.does	makiba writes this project's pull requests, Issues and commit messages in this language.
 setting.allowed_repo_owners	GitHub owners the secretary may add repositories from

@@ -6,8 +6,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::path::Path;
 
-use crate::daemon::belt::admission::issue_model;
-use crate::daemon::belt::lane::lane_run_sql;
+use crate::daemon::belt::admission::{DECISION, issue_model, starts_design_first};
+use crate::daemon::belt::lane::{LANE_DESIGNS_MAX, designs_open, is_lane, lane_run_sql};
 use crate::daemon::belt::read::{CloneCheck, admitted_dependencies, read_repo};
 use crate::daemon::belt::verb::newest_complete_read;
 use crate::daemon::belt::{
@@ -109,6 +109,20 @@ pub(super) fn open_runs(w: &StateWriter, id: i64) -> Result<i64> {
         &format!(
             "{CHAIN} SELECT count(*) FROM runs r WHERE r.range_id IN (SELECT id FROM chain)
                AND r.status NOT IN ('completed', 'abandoned')"
+        ),
+        [id],
+    )
+}
+
+/// Issue 2932: `open_runs`, less the runs whose design still waits for the person's own yes
+/// (`design_approval::undecided_sql`): these do not hold a spent lane of the setting open.
+pub(super) fn open_runs_decided(w: &StateWriter, id: i64) -> Result<i64> {
+    count(
+        w,
+        &format!(
+            "{CHAIN} SELECT count(*) FROM runs r WHERE r.range_id IN (SELECT id FROM chain)
+               AND r.status NOT IN ('completed', 'abandoned') AND NOT {}",
+            crate::daemon::design_approval::undecided_sql("r")
         ),
         [id],
     )
@@ -429,7 +443,8 @@ pub(super) fn next_candidate(w: &StateWriter, id: i64, slug: &str) -> Result<Opt
 }
 
 /// `next_candidate`, and whether a ready candidate was passed over for a landing its base must
-/// hold (Issue 490), or for the request it came from (Issue 2884): such a range is not used up.
+/// hold (Issue 490), for the request it came from (Issue 2884) or for the designs that wait for the
+/// person's yes (Issue 2932): such a range is not used up.
 pub(super) fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>, bool)> {
     pick_only(w, id, slug, None)
 }
@@ -491,7 +506,13 @@ pub(super) fn pick_only(
         let read = newest_complete_read(w, id)?;
         Hold::of(w.conn(), id, read, repo.as_deref())?
     };
+    // Issue 2932: a lane at its limit of designs passes over the next Issue that starts with one.
+    let designs_full = is_lane(w.conn(), id)? && designs_open(w.conn(), id)? >= LANE_DESIGNS_MAX;
     for (issue, title, body, comments, waits, follow_up, named_all) in rows {
+        if designs_full && starts_design_first(&body) {
+            held = true;
+            continue;
+        }
         // Issue 2884: it came from a request the approval did not show; the next read says so.
         if hold.as_ref().is_some_and(|h| h.holds(issue)) {
             held = true;
@@ -557,9 +578,10 @@ pub(in crate::daemon) fn named(issues: &[i64]) -> String {
 }
 
 /// The brief of a range task: the range's head, then the Issue's title, body and comments, then,
-/// for a task dispatched for its design only, what it waits for and what to do (belt.md 4.3), then
-/// `early` (`early_line`), then the line naming the curated index (`index_line`).
-pub(super) fn brief(head: &str, n: &Next, early: &str) -> String {
+/// for a task dispatched for its design only, what it waits for and what to do (belt.md 4.3), then,
+/// with `decision`, that the person decides on its design first (Issue 2932), then `early`
+/// (`early_line`), then the line naming the curated index (`index_line`).
+pub(super) fn brief(head: &str, n: &Next, decision: bool, early: &str) -> String {
     let comments: Vec<Value> = serde_json::from_str(&n.comments).unwrap_or_default();
     let mut b = format!(
         "{}{}",
@@ -577,10 +599,16 @@ pub(super) fn brief(head: &str, n: &Next, early: &str) -> String {
             "\nDesign only: {what} {verb} not landed. Write the design and have it read as the brief head says, then report blocked with the design, and stop: no code and no commit. When {what} {verb} landed you are woken on this conversation, told what landed, and you bring your branch up to the base and build.\n"
         ));
     }
+    if decision {
+        b.push_str(DECISION_BRIEF);
+    }
     b.push_str(early);
     b.push_str(&index_line());
     b
 }
+
+/// What a worker is told of an Issue a lane starts with its design (Issue 2932).
+const DECISION_BRIEF: &str = "\nDesign first: this Issue's stop line is `decision`, so the person decides on its design before anything is built. Write the design, have it reviewed (`review`, kind design), then report it blocked. Begin that report with \"Design for the person's decision\", and give the options, your recommendation and, in plain words, what changes for the person. Name each finding of the last review round that is still open and each change you made after that round. Until the person's own yes is recorded, make no commit: the commit hook refuses it and makibad pushes nothing of your branch, documents and tests included. makibad does not approve this design itself. The answer reaches you on this conversation.\n";
 
 /// An Issue as a brief carries it after its head, a range's or a dispatch's own (Issue 317): its
 /// title, body and comments, each comment `{author, at, body}`, and how many were left out
@@ -645,6 +673,8 @@ pub(super) fn dispatch_with(
         .display()
         .to_string();
     let r = issue_ref(slug, n.issue);
+    // Issue 2932: read from the body the admission judged.
+    let decision = is_lane(w.conn(), id)? && starts_design_first(&n.body);
     let title = if n.title.trim().is_empty() {
         format!("#{}", n.issue)
     } else {
@@ -674,14 +704,18 @@ pub(super) fn dispatch_with(
                 Some(m) => Some(m.to_string()),
                 None => model(w.conn(), id)?,
             },
-            brief(head, n, &early_line(w.conn(), slug)?),
+            brief(head, n, decision, &early_line(w.conn(), slug)?),
             worktree
         ],
     )?;
     // Issue 2812: held while its changes touch the hold list and no design is approved.
     let mut sent = json!({"task_id": task, "spawn_id": spawn, "kind": "code", "trust_hold": true});
-    if design_first(w.conn(), id)? {
+    if decision || design_first(w.conn(), id)? {
         sent["design_first"] = json!(true);
+    }
+    // Issue 2932: nothing of it is pushed before the person's own yes (`design_approval`).
+    if decision {
+        sent["stop_line"] = json!(DECISION);
     }
     // Issue 2483: the goal clause the Issue names; left out when it names none.
     if let Some(c) = crate::work_discovery::goals::named_clause(&n.body) {
