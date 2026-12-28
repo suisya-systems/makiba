@@ -4,9 +4,9 @@
 //! The record is `range_idle`, written by this pass alone; the newest one of a range holds the
 //! whole state: `since` (when this pass first saw the standstill), `counting` (false while the
 //! time does not count), `counted_ms` (the time counted up to the event), `told` (the kinds of
-//! reasons the secretary was told), `taken` (those of them told before the newest notice, which
-//! stay told when that one is taken back), `told_ms` (what was counted when the secretary was last
-//! told), `message` (that notice) and `asked_message` (the notice of the person's newest entry). What the
+//! reasons the secretary was told), `told_ms` (what was counted when the secretary was last told),
+//! `taken` and `taken_ms` (both as they were before the newest notice, for when that one is taken
+//! back), `message` (that notice) and `asked_message` (the notice of the person's newest entry). What the
 //! person was asked stands on their entries alone (`asked`). A standstill is over once the range
 //! is approved, resumed or starts a task after the event: nothing is written for its end, so a
 //! restart reads the same.
@@ -293,8 +293,8 @@ pub(super) fn pass(w: &StateWriter, before: &Looked) -> Result<Looked> {
                     "makibad",
                     None,
                     json!({"range_id": id, "since": since, "counting": true, "counted_ms": 0,
-                           "told": [], "taken": [], "told_ms": null, "message": null,
-                           "asked_message": null}),
+                           "told": [], "told_ms": null, "taken": [], "taken_ms": null,
+                           "message": null, "asked_message": null}),
                 )?;
             }
             None => {}
@@ -321,9 +321,7 @@ fn one(
         // A telling not taken yet goes too, and counts as told no more.
         if not_given(w, id, "$.message")? {
             now["told"] = now["taken"].clone();
-            if texts(&now["told"]).is_empty() {
-                now["told_ms"] = Value::Null;
-            }
+            now["told_ms"] = now["taken_ms"].clone();
             now["message"] = Value::Null;
             changed = true;
         }
@@ -428,9 +426,12 @@ fn one(
         // This notice says all of the one before it, and more; one not taken told nothing.
         let told = match not_given(w, id, "$.message")? {
             true => texts(&now["taken"]),
-            false => told,
+            false => {
+                now["taken"] = json!(told);
+                now["taken_ms"] = now["told_ms"].clone();
+                told
+            }
         };
-        now["taken"] = json!(told);
         let message = crate::daemon::door::notice_untasked(
             w,
             crate::spec::AGENT_SECRETARY,
@@ -547,20 +548,17 @@ fn withdraw(w: &StateWriter, id: i64) -> Result<()> {
 
 /// `withdraw` in a standstill that is not over: an Issue can start and waits only for a place, so
 /// the reasons on the entry are gone. It no longer counts as asked (`asked`): when the range
-/// stands still again before a start, the person is asked again.
+/// stands still again before a start, the person is asked again. An answered entry stays, and only
+/// its notice goes.
 fn take_back(w: &StateWriter, id: i64) -> Result<()> {
-    let entries = unanswered(w.conn(), id)?;
-    for entry in &entries {
+    for entry in unanswered(w.conn(), id)? {
         w.conn().execute(
             "UPDATE pending SET context_json = json_set(context_json, '$.idle.kinds', json('[]'))
              WHERE id = ?1",
             [entry],
         )?;
     }
-    match entries.is_empty() {
-        true => Ok(()),
-        false => withdraw(w, id),
-    }
+    withdraw(w, id)
 }
 
 /// The notice the newest `range_idle` of range `id` names at `path` is given to no secretary that
@@ -960,6 +958,44 @@ mod tests {
             l.read(&[(1, LATER), (2, YOURS)]);
             assert_eq!(l.to_give("stands still").len(), 1, "never told of it");
         }
+    }
+
+    /// A telling that is taken back leaves the time of the one before it: the question about what
+    /// that one told comes when it would have come.
+    #[test]
+    fn a_telling_taken_back_puts_the_question_off_no_longer() {
+        let mut l = Lane::new();
+        l.read(&[(1, LATER)]);
+        l.later(61);
+        l.taken();
+        l.later(170);
+        l.read(&[(1, LATER), (2, YOURS)]);
+        assert_eq!(l.to_give("stands still").len(), 1);
+        let read = l.reads();
+        l.candidate(read, 1, "Do it.", None);
+        l.look();
+        l.read(&[(1, LATER)]);
+        l.scanned(&[]);
+        l.later(11);
+        assert_eq!(l.cards(), [card("escalated", &["lane (backlog"])]);
+    }
+
+    /// The person answered before the secretary took the notice of the question: it goes too when
+    /// the range can start.
+    #[test]
+    fn a_range_that_can_start_takes_back_the_notice_of_an_answered_question() {
+        let mut l = Lane::new();
+        l.read(&[(1, LATER)]);
+        l.later(61);
+        l.scanned(&[]);
+        l.later(181);
+        l.answer_no();
+        assert_eq!(l.to_give("line idle").len(), 1);
+        let read = l.reads();
+        l.candidate(read, 1, "Do it.", None);
+        l.look();
+        assert_eq!(l.to_give("Range").len(), 0);
+        assert_eq!(l.cards(), [card("answered", &["lane (backlog"])]);
     }
 
     /// The question changes before the secretary took its notice: the one that waits for them says
