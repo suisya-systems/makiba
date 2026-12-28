@@ -1683,7 +1683,7 @@ fn v16(db: &Path, half: bool) -> Connection {
 }
 
 fn is_v17(c: &Connection, before: &Option<String>) {
-    assert_eq!(number(c, "SELECT max(version) FROM schema_migrations"), 17);
+    assert_eq!(number(c, "SELECT max(version) FROM schema_migrations"), 18);
     assert_eq!(&text(c, MESSAGES), before);
     assert_eq!(
         number(c, "SELECT count(*) FROM pragma_foreign_key_check"),
@@ -1692,6 +1692,7 @@ fn is_v17(c: &Connection, before: &Option<String>) {
     assert_eq!(number(c, "PRAGMA foreign_keys"), 1);
     for name in [
         "idx_messages_recipient",
+        "idx_messages_run",
         "idx_person_request_issues_issue",
         "person_requests",
         "person_request_issues",

@@ -8,8 +8,8 @@
 //! `schema_v12.sql` the pending kind `merge`, `schema_v13.sql` the ended reason `operator` of a
 //! range, `schema_v14.sql` the pending status `set_aside`, `schema_v15.sql` the tokens of each
 //! launched session, `schema_v16.sql` a call of no launched session, `schema_v17.sql` the requests
-//! for new work that came with the person's key. `open` opens a database with the project's pragmas
-//! and `migrate` brings it to v17.
+//! for new work that came with the person's key, `schema_v18.sql` three indexes. `open` opens a
+//! database with the project's pragmas and `migrate` brings it to v18.
 
 use std::fmt;
 use std::path::Path;
@@ -63,6 +63,9 @@ pub const SCHEMA_V16: &str = include_str!("schema_v16.sql");
 /// new work that came with the person's key (Issue 2882). `messages` is made again with every row
 /// kept; the script leaves its transaction open, as v10's does.
 pub const SCHEMA_V17: &str = include_str!("schema_v17.sql");
+/// v18: indexes on `messages(run_id, kind)`, `run_launch(stage)` and `pending(run_id)` (Issue 2963).
+/// Indexes are only added.
+pub const SCHEMA_V18: &str = include_str!("schema_v18.sql");
 
 /// A row as a map of column name to value (what the carried Python returned as a dict).
 pub type Row = serde_json::Map<String, Value>;
@@ -170,24 +173,27 @@ fn ddl_of(table: &str) -> String {
 
 /// The newest schema version this build knows: an upgrade refuses a release whose own is older
 /// than the ledger's (Issue 1583).
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 
 /// Whether every step of `migrate` is already done: versions 1 to `SCHEMA_VERSION` recorded, the session row and
-/// the delivery ledger present. It only reads, so a current ledger is opened without the write
-/// lock (Issue 288).
+/// the delivery ledger present, and the indexes of v18, which an earlier step that makes a table
+/// again drops: a process that stops between the two leaves every version recorded. It only reads,
+/// so a current ledger is opened without the write lock (Issue 288).
 fn is_current(conn: &Connection) -> Result<bool> {
     for table in ["schema_migrations", "org_sessions", "event_deliveries"] {
         if !has_table(conn, table)? {
             return Ok(false);
         }
     }
-    let (versions, session): (i64, i64) = conn.query_row(
+    let (versions, session, indexes): (i64, i64, i64) = conn.query_row(
         "SELECT (SELECT COUNT(DISTINCT version) FROM schema_migrations WHERE version BETWEEN 1 AND ?1),
-                (SELECT COUNT(*) FROM org_sessions WHERE id = 1)",
+                (SELECT COUNT(*) FROM org_sessions WHERE id = 1),
+                (SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name COLLATE NOCASE IN
+                     ('idx_messages_run', 'idx_run_launch_stage', 'idx_pending_run'))",
         [SCHEMA_VERSION],
         |r| r.try_into(),
     )?;
-    Ok(versions == SCHEMA_VERSION && session == 1)
+    Ok(versions == SCHEMA_VERSION && session == 1 && indexes == 3)
 }
 
 /// Bring a database to v9: apply v3 to an empty one, upgrade an older one in place, then add v4 to v9.
@@ -376,6 +382,14 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         checked_rebuild(conn, 17, SCHEMA_V17)?;
     }
     conn.pragma_update(None, "foreign_keys", true)?;
+    // v18 only adds the indexes that are not there (Issue 2963), in a transaction of its own. It
+    // runs also where it is recorded: a step above that made a table again has dropped its index.
+    if let Err(e) = conn.execute_batch(SCHEMA_V18) {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -467,7 +481,7 @@ mod tests {
         );
         assert!(!is_current(&conn).unwrap());
         migrate(&mut conn).unwrap();
-        assert_eq!(n(&conn, "SELECT MAX(version) FROM schema_migrations"), 17);
+        assert_eq!(n(&conn, "SELECT MAX(version) FROM schema_migrations"), 18);
         assert_eq!(
             n(
                 &conn,
@@ -475,6 +489,21 @@ mod tests {
             ),
             1
         );
+        assert!(is_current(&conn).unwrap());
+    }
+
+    /// SQLite takes an index's name in any case, so the script of v18 makes no second one beside a
+    /// name in capitals: the ledger is current with it, and is not migrated at each open.
+    #[test]
+    fn an_index_named_in_capitals_is_the_index_of_v18() {
+        let mut conn = open_in_memory().unwrap();
+        migrate(&mut conn).unwrap();
+        conn.execute_batch(
+            "DROP INDEX idx_messages_run;
+             CREATE INDEX IDX_MESSAGES_RUN ON messages(run_id, kind);",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
         assert!(is_current(&conn).unwrap());
     }
 
@@ -505,9 +534,9 @@ mod tests {
         migrate(&mut conn).unwrap();
         migrate(&mut conn).unwrap();
         let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 17);
+        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 18);
         // Issue 1583: the version `upgrade --preflight` compares a ledger with.
-        assert_eq!(SCHEMA_VERSION, 17);
+        assert_eq!(SCHEMA_VERSION, 18);
         assert_eq!(n("PRAGMA foreign_keys"), 1);
         assert_eq!(n("SELECT count(*) FROM pragma_foreign_key_check"), 0);
         let row: (String, i64, i64, String, String, Option<f64>, i64) = conn
@@ -609,7 +638,7 @@ mod tests {
         migrate(&mut conn).unwrap();
         assert!(is_current(&conn).unwrap());
         let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 17);
+        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 18);
         assert_eq!(n("PRAGMA foreign_keys"), 1);
         assert_eq!(n("SELECT count(*) FROM pragma_foreign_key_check"), 0);
         assert_eq!(n("SELECT count(*) FROM run_launch WHERE run_id = 7"), 1);
@@ -692,7 +721,7 @@ mod tests {
         migrate(&mut conn).unwrap();
         assert!(is_current(&conn).unwrap());
         let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 17);
+        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 18);
         assert_eq!(n("SELECT count(*) FROM ranges"), 1);
         assert_eq!(n("SELECT count(*) FROM range_candidates"), 1);
         let (follow, ahead, waits): (String, i64, Option<String>) = conn

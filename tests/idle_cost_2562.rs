@@ -5,7 +5,8 @@
 //! Each pass runs alone, twice, on a settled ledger where it has nothing to do: first cold, on a
 //! handle that has read nothing yet, then warm, with nothing written in between.
 //!
-//! - Cold, twice the history costs it more: the pass reaches its reads of the history.
+//! - Cold, twice the history costs it more: the pass reaches its reads of the history. Where those
+//!   reads use an index (Issue 2963) it costs the same, and that they are made is asked directly.
 //! - Warm, twice the history costs it the same.
 //! - What another connection or makibad itself commits is acted on by the very next pass.
 //! - It reads no row of `dispatcher`, the one table whose write (the heartbeat's) is no change.
@@ -385,6 +386,43 @@ fn holds(name: &str, long: Size) {
     );
 }
 
+/// As `holds`, for a pass whose read of `table` uses an index (Issue 2963): cold it costs the same
+/// on both lengths, and it reads `table` in its cold call and not in the warm one. A new authorizer
+/// makes SQLite compile every statement again before it first runs, a cached one too, so a call that
+/// reads `table` is seen.
+fn holds_by_index(name: &str, long: Size, table: &'static str) {
+    let l = Ledger::new(long);
+    let (cold, warm) = Ledger::new(SHORT).steps(name);
+    let (cold_long, warm_long) = l.steps(name);
+    println!("{name}: cold {cold} and {cold_long} steps, warm {warm} and {warm_long}");
+    assert_eq!(cold, cold_long, "{name} reads all of what is twice as long");
+    assert_eq!(
+        warm, warm_long,
+        "{name} reads the history again although nothing changed"
+    );
+    let mut w = StateWriter::open(&l.path()).unwrap();
+    let mut pass = l.pass(name);
+    let mut reads = || {
+        let count = Arc::new(AtomicU64::new(0));
+        let of = count.clone();
+        w.conn_mut()
+            .authorizer(Some(move |c: AuthContext<'_>| {
+                if let AuthAction::Read { table_name, .. } = c.action
+                    && table_name == table
+                {
+                    of.fetch_add(1, Ordering::Relaxed);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        pass(&w);
+        count.load(Ordering::Relaxed)
+    };
+    let (first, second) = (reads(), reads());
+    assert!(first > 0, "{name} does not read {table}");
+    assert_eq!(second, 0, "{name} reads {table} again");
+}
+
 const TWICE_THE_RUNS: Size = Size {
     runs: 2 * H,
     ..SHORT
@@ -417,7 +455,7 @@ fn tracked_files_does_not_read_an_unchanged_history_again() {
 
 #[test]
 fn prepare_does_not_read_an_unchanged_history_again() {
-    holds("prepare", TWICE_THE_RUNS);
+    holds_by_index("prepare", TWICE_THE_RUNS, "run_launch");
 }
 
 #[test]
@@ -427,18 +465,19 @@ fn design_markers_does_not_read_an_unchanged_history_again() {
 
 #[test]
 fn launch_does_not_read_an_unchanged_history_again() {
-    holds("launch", TWICE_THE_RUNS);
+    holds_by_index("launch", TWICE_THE_RUNS, "run_launch");
 }
 
 /// The pass lists every run, so the runs stay as they are and one kind of record grows at a time.
 #[test]
 fn anomalies_does_not_read_unchanged_messages_again() {
-    holds(
+    holds_by_index(
         "anomalies",
         Size {
             messages: 2 * H,
             ..SHORT
         },
+        "messages",
     );
 }
 
