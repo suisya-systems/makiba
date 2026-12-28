@@ -1185,6 +1185,9 @@ pub struct Door {
     state: PathBuf,
     /// The readers' programs, read when the door is made, so no request chooses them.
     review: super::review::Programs,
+    /// Issue 2875: whether a design note that lacks a part of its form is refused. On in every
+    /// door makibad makes; off only in one a test gives stand-in readers.
+    note_form: bool,
     /// Issue 2214: the waits before each retry of a round whose reader was unavailable.
     review_waits: Vec<std::time::Duration>,
     /// The tasks whose review runs now, one at a time per task, each with its round's start. Issue
@@ -1212,6 +1215,7 @@ impl Door {
             agent,
             state,
             review: super::review::Programs::from_env(),
+            note_form: true,
             review_waits: super::review::RETRY_WAITS.to_vec(),
             reviewing: Rounds::default(),
             issue_edits: Mutex::new(()),
@@ -1251,10 +1255,14 @@ impl Door {
         self.reopens.clone()
     }
 
-    /// The readers of `review` (Issue 135): the other model's program and the same model's.
+    /// Stand-in readers of `review` (Issue 135): the other model's program and the same model's.
+    /// For tests only: makibad's doors read theirs from its environment (`Door::new`). Such a door
+    /// does not check a design note's form (Issue 2875), so that a test of the rounds sends any
+    /// note; a test of the form names its readers as makibad does.
     pub fn with_review_programs(mut self, other: PathBuf, same: PathBuf) -> Door {
         self.review.other = other;
         self.review.same = same;
+        self.note_form = false;
         self
     }
 

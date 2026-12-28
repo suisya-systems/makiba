@@ -1904,6 +1904,19 @@ impl Drop for Reviewing<'_> {
 }
 
 impl Door {
+    /// The readers that can run for a round of kind `mode`, or the answer `not-established` when
+    /// none can.
+    fn reader_plan(&self, mode: &str) -> Result<super::review::Plan, Value> {
+        let plan = super::review::Plan::find(&self.review);
+        match plan.none() {
+            None => Ok(plan),
+            Some(why) => Err(json!({
+                "verdict": "not-established", "kind": mode, "reader": "none",
+                "reason": super::review::scrub(why), "next": NOT_ESTABLISHED_NEXT,
+            })),
+        }
+    }
+
     /// `review` by a worker (Issue 135): one round of `kind` (`diff` or `design`) on its own task.
     /// Checked and counted under the door's lock; the reader runs with the lock released.
     pub(super) fn review(
@@ -1957,7 +1970,8 @@ impl Door {
         }
         if design && note.is_some_and(|n| n.trim().len() < DESIGN_NOTE_MIN) {
             return Err(usage(format!(
-                "a design note of fewer than {DESIGN_NOTE_MIN} bytes is not a design: {SEES_ONLY}"
+                "a design note of fewer than {DESIGN_NOTE_MIN} bytes is not a design: {SEES_ONLY}. For the form, {}",
+                crate::daemon::design_form::whole()
             )));
         }
         if !design && note.is_some_and(|n| n.len() > super::review::QUESTION_MAX) {
@@ -2005,15 +2019,15 @@ impl Door {
         drop(w);
         // Before a round is spent: which reader can run, and the snapshot it will read.
         let places = super::prepare::Places::from_env(&self.state);
-        let plan = super::review::Plan::find(&self.review);
-        let base_answer = |verdict: &str, reader: &str, reason: &str| json!({"verdict": verdict, "kind": mode, "reader": reader, "reason": reason});
-        if let Some(why) = plan.none() {
-            let w = self.writer();
-            let why = super::review::scrub(why);
-            let mut answer = base_answer("not-established", "none", &why);
-            answer["next"] = json!(NOT_ESTABLISHED_NEXT);
-            return fail(&w, Ok(answer));
-        }
+        // Issue 2875: a design's reader is looked for once its note has its form, below.
+        let found = if design {
+            None
+        } else {
+            match self.reader_plan(mode) {
+                Ok(p) => Some(p),
+                Err(answer) => return fail(&self.writer(), Ok(answer)),
+            }
+        };
         // Issue 2269: the changes the person accepted at design, read from the ledger, which the
         // snapshot gives a refactor-only diff round's reader.
         let accepted = if design {
@@ -2078,7 +2092,21 @@ impl Door {
                     "the design note names {p}, which is in the worktree but not in the committed head: {SEES_ONLY}"
                 )));
             }
+            // Issue 2875: nor does one that lacks a part of its form.
+            let repo = places.repos.join(&run.project);
+            if self.note_form
+                && let Some(why) = crate::daemon::design_form::missing(n, &repo, &snap.base)
+            {
+                return Err(usage(why));
+            }
         }
+        let plan = match found {
+            Some(p) => p,
+            None => match self.reader_plan(mode) {
+                Ok(p) => p,
+                Err(answer) => return fail(&self.writer(), Ok(answer)),
+            },
+        };
         // Admission: count and record the round, or refuse it, in one short transaction.
         let (round, allowed, extra, started, asks, extension, short, carry) = {
             let w = self.writer();

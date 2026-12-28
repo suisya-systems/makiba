@@ -22,6 +22,7 @@ pub mod curator;
 pub mod delivery;
 pub mod deps_fetch;
 pub mod design_approval;
+mod design_form;
 mod dialogs;
 pub mod dispatch;
 pub mod door;
