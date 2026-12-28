@@ -3,8 +3,10 @@
 //! makibad's loop asks the same questions of the history on every tick, about ten times a second,
 //! while hardly anything is written. `StateWriter::kept` answers from memory while the ledger's
 //! mark is the one the result was read at, so a kept result is what the query would answer now, not
-//! what it answered a while ago. The mark is two numbers of SQLite's own:
+//! what it answered a while ago. The mark is three numbers of SQLite's own:
 //!
+//! - `PRAGMA schema_version` moves with a table, index or trigger made, renamed or dropped, which
+//!   this connection's other two do not see;
 //! - `PRAGMA data_version` moves when another connection, of this process or another, committed;
 //! - `total_changes` moves with every row this connection inserts, changes or deletes, by a trigger
 //!   or a foreign key action too. It does not move back on a rollback.
@@ -23,9 +25,9 @@ use std::collections::HashMap;
 
 use rusqlite::{Connection, DEFAULT_NAME, TransactionState};
 
-/// (`data_version`, `total_changes` less those of `unmarked`). It never comes back to an earlier
-/// value.
-type Mark = (i64, u64);
+/// (`schema_version`, `data_version`, `total_changes` less those of `unmarked`). It comes back to an
+/// earlier value only by the rollback of a schema change, inside which nothing is kept.
+type Mark = (i64, i64, u64);
 
 /// The kept results of one connection, all read at one mark.
 #[derive(Default)]
@@ -87,10 +89,12 @@ impl Kept {
     }
 
     fn mark(&self, c: &Connection) -> rusqlite::Result<Mark> {
-        let version = c
-            .prepare_cached("PRAGMA data_version")?
-            .query_row([], |r| r.get(0))?;
-        Ok((version, c.total_changes() - self.unmarked.get()))
+        let version = |pragma| c.prepare_cached(pragma)?.query_row([], |r| r.get(0));
+        Ok((
+            version("PRAGMA schema_version")?,
+            version("PRAGMA data_version")?,
+            c.total_changes() - self.unmarked.get(),
+        ))
     }
 }
 
@@ -244,6 +248,55 @@ pub(crate) mod tests {
         assert_eq!(s.ask(), (1, 1), "and none is kept");
         s.w.rollback().unwrap();
         assert_eq!(s.ask(), (0, 1));
+    }
+
+    #[test]
+    fn a_table_renamed_and_made_again_is_read_again() {
+        let s = Scene::new();
+        s.w.conn()
+            .execute_batch("CREATE TABLE t (a); INSERT INTO t VALUES (1)")
+            .unwrap();
+        let count = || -> Result<i64> {
+            s.w.kept("t", || {
+                Ok(s.w
+                    .conn()
+                    .query_row("SELECT count(*) FROM t", [], |r| r.get(0))?)
+            })
+        };
+        assert_eq!(count().unwrap(), 1);
+        s.w.conn()
+            .execute_batch("ALTER TABLE t RENAME TO old; CREATE TABLE t (a)")
+            .unwrap();
+        assert_eq!(count().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_read_transaction_keeps_to_its_snapshot_and_its_end_shows_the_commit() {
+        let s = Scene::new();
+        s.w.conn().execute_batch("BEGIN DEFERRED").unwrap();
+        assert_eq!(s.ask(), (0, 1));
+        insert(&s.other);
+        assert_eq!(s.ask(), (0, 0), "what the query would answer here too");
+        assert_eq!(s.count(), 0);
+        s.w.conn().execute_batch("COMMIT").unwrap();
+        assert_eq!(s.ask(), (1, 1));
+    }
+
+    #[test]
+    fn a_read_around_a_newer_one_is_not_kept_at_the_newer_ones_mark() {
+        let s = Scene::new();
+        let outer =
+            s.w.kept("outer", || {
+                let old = s.count();
+                insert(&s.other);
+                assert_eq!(s.ask(), (1, 1));
+                Result::Ok(old)
+            })
+            .unwrap();
+        assert_eq!(outer, 0);
+        assert_eq!(s.ask(), (1, 0), "the inner one is kept");
+        let again = s.w.kept("outer", || Result::Ok(s.count())).unwrap();
+        assert_eq!(again, 1, "the outer one is read again");
     }
 
     #[test]
