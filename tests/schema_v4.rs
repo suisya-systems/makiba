@@ -178,7 +178,7 @@ fn fresh_database_is_at_v4_with_every_table() {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(max, 17);
+    assert_eq!(max, 18);
     for (table, columns) in V4_TABLES {
         let got = names(
             &conn,
@@ -202,7 +202,9 @@ fn migrate_twice_changes_nothing() {
         .collect();
     assert_eq!(
         versions,
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+        ]
     );
 }
 

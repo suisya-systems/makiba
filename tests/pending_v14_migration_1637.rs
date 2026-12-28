@@ -86,6 +86,14 @@ fn v14_keeps_every_row_and_admits_set_aside() {
         )
         .unwrap();
     assert_eq!(index, 1);
+    let by_run: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name = 'idx_pending_run'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(by_run, 1, "the index of v18 is made again");
     conn.execute("UPDATE pending SET status = 'set_aside' WHERE id = 2", [])
         .unwrap();
     let version: i64 = conn
@@ -93,5 +101,5 @@ fn v14_keeps_every_row_and_admits_set_aside() {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
 }
