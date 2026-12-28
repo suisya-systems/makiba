@@ -406,7 +406,7 @@ fn a_design_first_task_with_no_design_entry_is_refused() {
 }
 
 /// 3. The secretary answering the design question `yes` is not the person's approval: the answer is
-/// refused (Issue 2935) and the test commit stays held.
+///    refused (Issue 2935) and the test commit stays held.
 #[test]
 fn the_secretarys_yes_is_not_the_persons_approval() {
     let mut org = org("d3", true);
