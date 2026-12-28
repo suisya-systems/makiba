@@ -244,7 +244,8 @@ impl Merge {
                 }
             }
         }
-        for a in open_attempts(w)? {
+        // Kept until the ledger changes (Issue 2562), as the open requests below.
+        for a in w.kept("merge: open attempts", || open_attempts(w))? {
             let pair = (a.repo.to_lowercase(), a.pr);
             if self.running.contains(&a.id)
                 || self.busy.contains(&pair)
@@ -997,7 +998,7 @@ impl Merge {
                 }
             }
         }
-        for r in open_requests(w)? {
+        for r in w.kept("merge: open requests", || open_requests(w))? {
             if self.dq.running.contains(&r.id)
                 || self
                     .dq

@@ -656,6 +656,7 @@ pub struct Prepare {
 /// Issue 2812: how old a reading of the hold list may be for a marker.
 const HOLD_READ: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[derive(Clone)]
 struct Launch {
     id: i64,
     /// `None`: a launch without a run (Issue 166); `project` and `default_branch` are empty then.
@@ -709,29 +710,25 @@ impl Prepare {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = done;
     }
 
-    /// One pass: moves every taken launch still `planned` or `worktree_ready` as far as it goes.
-    /// Returns the task ids that reached `settings_ready`. Each stage is written only over the one
-    /// read (Issue 163): a launch moved meanwhile by somebody else is left as it is. A launch that cannot be prepared goes
-    /// through the failure path of M3-6 (Issue 124): `worker_spawn_failed` with the stage and the
-    /// reason, the launch and its run `failed`, and a notice to the secretary, in one transaction.
-    pub fn pass(&self, w: &StateWriter) -> Result<Vec<String>> {
-        let launches: Vec<Launch> = {
-            let mut st = w.conn().prepare(
-                "SELECT l.id, r.task_id, l.role, COALESCE(p.slug, ''),
-                        COALESCE(p.default_branch, 'main'),
-                        r.branch, l.kind, l.agent, l.stage, l.worktree, l.spawn_id,
-                        (SELECT json_extract(b.payload_json, '$.landed') FROM events b
-                         WHERE b.run_id = r.id AND b.kind = 'belt_dispatched'
-                         ORDER BY b.id DESC LIMIT 1)
-                 FROM run_launch l LEFT JOIN runs r ON r.id = l.run_id
-                 LEFT JOIN projects p ON p.id = r.project_id
-                 WHERE l.stage IN ('planned', 'worktree_ready')
-                   AND (l.run_id IS NULL
-                        OR EXISTS (SELECT 1 FROM events e WHERE e.kind = 'run_taken'
-                                   AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id))
-                 ORDER BY l.id",
-            )?;
-            st.query_map([], |r| {
+    /// The taken launches still `planned` or `worktree_ready`.
+    fn taken(w: &StateWriter) -> Result<Vec<Launch>> {
+        let mut st = w.conn().prepare(
+            "SELECT l.id, r.task_id, l.role, COALESCE(p.slug, ''),
+                    COALESCE(p.default_branch, 'main'),
+                    r.branch, l.kind, l.agent, l.stage, l.worktree, l.spawn_id,
+                    (SELECT json_extract(b.payload_json, '$.landed') FROM events b
+                     WHERE b.run_id = r.id AND b.kind = 'belt_dispatched'
+                     ORDER BY b.id DESC LIMIT 1)
+             FROM run_launch l LEFT JOIN runs r ON r.id = l.run_id
+             LEFT JOIN projects p ON p.id = r.project_id
+             WHERE l.stage IN ('planned', 'worktree_ready')
+               AND (l.run_id IS NULL
+                    OR EXISTS (SELECT 1 FROM events e WHERE e.kind = 'run_taken'
+                               AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id))
+             ORDER BY l.id",
+        )?;
+        let rows = st
+            .query_map([], |r| {
                 Ok(Launch {
                     id: r.get(0)?,
                     task: r.get(1)?,
@@ -747,8 +744,18 @@ impl Prepare {
                     landed: r.get(11)?,
                 })
             })?
-            .collect::<std::result::Result<_, _>>()?
-        };
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// One pass: moves every taken launch still `planned` or `worktree_ready` as far as it goes.
+    /// Returns the task ids that reached `settings_ready`. Each stage is written only over the one
+    /// read (Issue 163): a launch moved meanwhile by somebody else is left as it is. A launch that cannot be prepared goes
+    /// through the failure path of M3-6 (Issue 124): `worker_spawn_failed` with the stage and the
+    /// reason, the launch and its run `failed`, and a notice to the secretary, in one transaction.
+    pub fn pass(&self, w: &StateWriter) -> Result<Vec<String>> {
+        // Kept until the ledger changes (Issue 2562).
+        let launches = w.kept("prepare: launches", || Self::taken(w))?;
         let mut ready = Vec::new();
         for l in launches {
             match self.prepare(w, &l) {
@@ -857,16 +864,9 @@ impl Prepare {
         Ok(())
     }
 
-    /// Issue 337 (line L-K13): the marker `<state>/git-hooks/design-wait/<task>` that the worker's
-    /// commit hook reads (`hooks::test_commit::design_wait`), kept in agreement with the ledger
-    /// for every run dispatched design-first: present, holding the reason, while
-    /// `push::design_wait` gives one and the run is not completed or abandoned; absent otherwise.
-    /// Run each pass after `pass`, from committed records only, so an approval is seen at the next
-    /// pass after its transaction and a write that failed is tried again. The marker is a
-    /// projection of the ledger: `makibad` never reads it for a decision; the push holds the line.
-    /// Issue 2812: the same for every run whose `keep` found a held path (`change_kept`, `held`).
-    pub fn design_markers(&self, w: &StateWriter) -> Result<()> {
-        let tasks: Vec<(String, bool)> = w
+    /// The tasks that may have a design marker, each with whether its run is over.
+    fn may_be_marked(w: &StateWriter) -> Result<Vec<(String, bool)>> {
+        let rows = w
             .conn()
             .prepare(
                 "SELECT DISTINCT r.task_id, r.status IN ('completed', 'abandoned')
@@ -878,6 +878,20 @@ impl Prepare {
             )?
             .query_map([], |r| r.try_into())?
             .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Issue 337 (line L-K13): the marker `<state>/git-hooks/design-wait/<task>` that the worker's
+    /// commit hook reads (`hooks::test_commit::design_wait`), kept in agreement with the ledger
+    /// for every run dispatched design-first: present, holding the reason, while
+    /// `push::design_wait` gives one and the run is not completed or abandoned; absent otherwise.
+    /// Run each pass after `pass`, from committed records only, so an approval is seen at the next
+    /// pass after its transaction and a write that failed is tried again. The marker is a
+    /// projection of the ledger: `makibad` never reads it for a decision; the push holds the line.
+    /// Issue 2812: the same for every run whose `keep` found a held path (`change_kept`, `held`).
+    pub fn design_markers(&self, w: &StateWriter) -> Result<()> {
+        // The list is kept until the ledger changes (Issue 2562); each marker file is looked at now.
+        let tasks = w.kept("prepare: may be marked", || Self::may_be_marked(w))?;
         let dir = self.hooks_dir().map(|d| d.join(DESIGN_WAIT));
         for (task, over) in tasks {
             // A run that is over has nothing left to do once its marker is gone.

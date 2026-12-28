@@ -135,6 +135,7 @@ impl Rule {
 }
 
 /// A terminal's latest status record: when it was written, and what it said.
+#[derive(Clone)]
 pub struct Status {
     pub at: i64,
     pub state: String,
@@ -142,6 +143,7 @@ pub struct Status {
 }
 
 /// What the worker rules need to know about one run.
+#[derive(Clone)]
 pub struct RunScene {
     /// The latest launch, if one is recorded.
     pub launched: Option<i64>,
@@ -599,7 +601,10 @@ fn evaluate(w: &StateWriter, open: &HashSet<Subject>, now: i64) -> Result<Vec<Su
         if !active && !open.contains(&held_gone) {
             continue;
         }
-        for rule in run_rules(&run_scene(w, id)?, now) {
+        // The scene holds times, not ages: it is kept until the ledger changes (Issue 2562), and
+        // the rules compare it with the clock on each pass.
+        let scene = w.kept(format!("anomalies: run {id}"), || run_scene(w, id))?;
+        for rule in run_rules(&scene, now) {
             if active || rule == Rule::Gone {
                 out.push(Subject {
                     task: Some(task.clone()),
@@ -881,13 +886,20 @@ fn secretary_scene(w: &StateWriter, launched: i64, spawn: Option<&str>) -> Resul
     } else {
         "AND ?2 IS NULL"
     };
-    let status_at: Option<i64> = c.query_row(
-        &format!(
-            "SELECT MAX({at}) FROM events e WHERE kind = 'terminal_status'
-             AND json_extract(payload_json, '$.role') = 'secretary' AND {at} >= ?1 {mine}"
-        ),
-        params![launched, spawn],
-        |r| r.get(0),
+    // Kept until the ledger changes (Issue 2562): the statuses of every terminal there was are read
+    // for it. `None` and a terminal of any name have keys of their own.
+    let status_at: Option<i64> = w.kept(
+        format!("anomalies: secretary status {launched} {spawn:?}"),
+        || {
+            c.query_row(
+                &format!(
+                    "SELECT MAX({at}) FROM events e WHERE kind = 'terminal_status'
+                     AND json_extract(payload_json, '$.role') = 'secretary' AND {at} >= ?1 {mine}"
+                ),
+                params![launched, spawn],
+                |r| r.get(0),
+            )
+        },
     )?;
     // A gone inside a renewal (under way, or done and the gone came in while it took) is no gone,
     // when it is the gone of the terminal the renewal replaces (`old` of its result, Issue 46): the

@@ -61,6 +61,7 @@ pub fn timeout_from_env() -> Duration {
         .unwrap_or(TIMEOUT)
 }
 
+#[derive(Clone)]
 struct Row {
     id: i64,
     /// `None` for a launch without a run (Issue 166), and `task` with it.
@@ -135,6 +136,35 @@ impl Verify {
         self.written = Some(at);
     }
 
+    /// The launches at `launched` and `dialog_passed`.
+    fn under_way(w: &StateWriter) -> Result<Vec<Row>> {
+        let mut st = w.conn().prepare(
+            "SELECT l.id, r.id, r.task_id, l.spawn_id, l.stage, l.agent, l.worktree,
+               COALESCE(
+                 (SELECT max(e.occurred_at) FROM events e WHERE e.kind = 'worker_spawned'
+                  AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id),
+                 l.created_at)
+             FROM run_launch l LEFT JOIN runs r ON r.id = l.run_id
+             WHERE l.stage IN ('launched', 'dialog_passed')
+             ORDER BY l.id",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(Row {
+                    id: r.get(0)?,
+                    run_id: r.get(1)?,
+                    task: r.get(2)?,
+                    spawn: r.get(3)?,
+                    stage: r.get(4)?,
+                    agent: r.get(5)?,
+                    worktree: r.get(6)?,
+                    launched: r.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
     /// One pass over the launches at `launched` and `dialog_passed`, at most once a second.
     /// `keyed`: per spawn id, the last key of the dialog step that restarts its clock. `tick`:
     /// when the loop's tick that calls this began. Every call, a pass or not, looks for a stall:
@@ -160,31 +190,8 @@ impl Verify {
             return Ok(());
         }
         self.next = began + EVERY;
-        let rows: Vec<Row> = {
-            let mut st = w.conn().prepare(
-                "SELECT l.id, r.id, r.task_id, l.spawn_id, l.stage, l.agent, l.worktree,
-                   COALESCE(
-                     (SELECT max(e.occurred_at) FROM events e WHERE e.kind = 'worker_spawned'
-                      AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id),
-                     l.created_at)
-                 FROM run_launch l LEFT JOIN runs r ON r.id = l.run_id
-                 WHERE l.stage IN ('launched', 'dialog_passed')
-                 ORDER BY l.id",
-            )?;
-            st.query_map([], |r| {
-                Ok(Row {
-                    id: r.get(0)?,
-                    run_id: r.get(1)?,
-                    task: r.get(2)?,
-                    spawn: r.get(3)?,
-                    stage: r.get(4)?,
-                    agent: r.get(5)?,
-                    worktree: r.get(6)?,
-                    launched: r.get(7)?,
-                })
-            })?
-            .collect::<std::result::Result<_, _>>()?
-        };
+        // Kept until the ledger changes (Issue 2562).
+        let rows = w.kept("verify: launches", || Self::under_way(w))?;
         self.graced
             .retain(|spawn, _| rows.iter().any(|r| &r.spawn == spawn));
         let timeout = self.timeout.as_millis() as i64;
@@ -651,6 +658,18 @@ mod tests {
             v.next = Instant::now();
             v.pass(w, base, &BTreeMap::new(), Instant::now()).unwrap();
         }
+    }
+
+    #[test]
+    fn a_pass_does_not_read_unchanged_launches_again() {
+        let (mut v, base) = (Verify::new(TIMEOUT), Stub::new());
+        crate::db::kept::tests::reads_launches_once(|w| {
+            // Past the one-second guard, and seen to have gone on from it.
+            let now = Instant::now();
+            v.next = now;
+            v.pass(w, &base, &BTreeMap::new(), now).unwrap();
+            assert!(v.next > now);
+        });
     }
 
     #[test]
