@@ -830,30 +830,47 @@ fn only_the_persons_own_yes_opens_it() {
     assert!(waits(&org));
     org.ok(&org.secretary, "pending", withdraw(id));
 
-    // One of `merge hold`, for the person.
-    let r = org.ok(
-        &org.secretary,
-        "merge",
-        json!({"action": "hold", "task": task, "for_person": true,
-               "reason": "Approve this design?", "background": "b", "if_yes": "y", "if_no": "n",
-               "recommend": "yes", "why": "w", "stop_kind": "design", "recommend_answer": "yes"}),
-    );
+    // `merge hold` does not ask for it: its yes would also lift the hold (Issue 2935).
+    let e = org
+        .call(
+            &org.secretary,
+            "merge",
+            json!({"action": "hold", "task": task, "for_person": true,
+                   "reason": "Approve this design?", "background": "b", "if_yes": "y",
+                   "if_no": "n", "recommend": "yes", "why": "w", "stop_kind": "design",
+                   "recommend_answer": "yes"}),
+        )
+        .expect_err("the hold asked for the design");
+    assert_eq!(e.kind, ErrorKind::Conflict, "{e:?}");
     let held: i64 = org
         .conn()
         .query_row(
-            "SELECT id FROM pending WHERE question = 'Approve this design?'",
+            "SELECT count(*) FROM pending WHERE question = 'Approve this design?'",
             [],
             |r| r.get(0),
         )
-        .unwrap_or_else(|e| panic!("{e}: {r}"));
-    denied(org.say(&org.operator, held, "yes"));
-    denied(org.call(&org.operator, "pending", withdraw(held)));
-    org.ok(&org.secretary, "pending", withdraw(held));
+        .unwrap();
+    assert_eq!(held, 0, "the refused hold left its question");
+    assert!(waits(&org));
 
-    // The secretary's yes, and yeses recorded on entries without the mark.
+    // The secretary's yes, which is refused and leaves the question to the person (Issue 2935), and
+    // yeses recorded on entries without the mark.
     let id = org.asked(&task);
-    org.say(&org.secretary, id, "yes").unwrap();
+    let e = org
+        .say(&org.secretary, id, "yes")
+        .expect_err("the secretary's yes was taken");
+    assert_eq!(e.kind, ErrorKind::Denied, "{e:?}");
+    let left: (String, Option<String>) = org
+        .conn()
+        .query_row(
+            "SELECT status, answer FROM pending WHERE id = ?1",
+            [id],
+            |r| r.try_into(),
+        )
+        .unwrap();
+    assert_eq!(left, ("escalated".to_string(), None));
     assert!(waits(&org), "the secretary's yes");
+    org.ok(&org.secretary, "pending", withdraw(id));
     for by in ["operator", "makibad"] {
         org.w
             .conn()

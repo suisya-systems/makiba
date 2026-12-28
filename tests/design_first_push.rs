@@ -405,7 +405,8 @@ fn a_design_first_task_with_no_design_entry_is_refused() {
     org.assert_notice(&["no pending entry of stop kind design"]);
 }
 
-/// 3. The secretary answering the design question `yes` is not the person's approval.
+/// 3. The secretary answering the design question `yes` is not the person's approval: the answer is
+/// refused (Issue 2935) and the test commit stays held.
 #[test]
 fn the_secretarys_yes_is_not_the_persons_approval() {
     let mut org = org("d3", true);
@@ -413,7 +414,7 @@ fn the_secretarys_yes_is_not_the_persons_approval() {
     org.start();
     let id = org.escalated_design_question();
     let r = org.secretary("answer", json!({"id": id, "answer": "yes"}));
-    assert!(r.is_ok(), "the secretary's answer: {r:?}");
+    assert!(r.is_err(), "the secretary's answer was taken: {r:?}");
     assert_eq!(org.push(&test), "failed");
     assert_eq!(
         at_origin(&org.branch),
