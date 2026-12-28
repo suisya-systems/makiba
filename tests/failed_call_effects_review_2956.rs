@@ -343,6 +343,76 @@ fn an_open_commands_bytes_at_an_earlier_calls_end_are_not_put_back() {
     each_tool(|n, again| case(n, again, true));
 }
 
+/// Nor are a command's bytes that an earlier patch asked for too and so left as they were.
+#[test]
+fn a_commands_bytes_an_earlier_patch_left_alone_are_not_put_back() {
+    each_tool(|n, again| {
+        let r = Run::new();
+        let (tool, input) = &r.asking()[n];
+        let case = format!("{tool}, the same bytes again: {again}");
+        r.command("command\n", "toolu_bash");
+        let same = "*** Begin Patch\n*** Add File: a.txt\n+command\n*** End Patch";
+        let same = json!({"command": same});
+        r.pre(PATCH, &same, "toolu_first");
+        r.hook("PostToolUse", PATCH, &same, "toolu_first");
+        r.fails(tool, input, "toolu_file", None);
+        r.command(if again { "command\n" } else { "other\n" }, "toolu_next");
+        r.refuses(false, &case);
+        assert_eq!(r.read().as_deref(), Some(START), "{case}");
+    });
+}
+
+/// Nor are the bytes of an earlier patch that gave the file up to a later one, its end not seen by
+/// then: a command wrote them here, before the patch's late end.
+#[test]
+fn the_bytes_of_an_earlier_patch_that_gave_the_file_up_are_not_put_back() {
+    each_tool(|n, again| {
+        let r = Run::new();
+        let asking = r.asking();
+        let (tool, input) = &asking[n];
+        let case = format!("{tool}, the same bytes again: {again}");
+        let (_, patch) = &asking[0];
+        let asked = "one\nTWO\n";
+        r.pre(PATCH, patch, "toolu_first");
+        let file = r.dir.join("inflight/toolu_first.0.json");
+        let record =
+            || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+        let mut stale = record();
+        stale["stale"] = json!(true);
+        std::fs::write(&file, stale.to_string()).unwrap();
+        r.pre(PATCH, patch, "toolu_later");
+        assert_eq!(record()["given_up"], json!(true), "{case}");
+        r.passes("PostToolUseFailure", PATCH, patch, "toolu_later");
+        r.command(asked, "toolu_bash");
+        r.hook("PostToolUse", PATCH, patch, "toolu_first");
+        r.fails(tool, input, "toolu_file", None);
+        r.command(if again { asked } else { "other\n" }, "toolu_next");
+        r.refuses(false, &case);
+        assert_eq!(r.read().as_deref(), Some(START), "{case}");
+    });
+}
+
+/// What an earlier call left that the check cannot tell beforehand comes back where the failed call
+/// found it unchanged and a command wrote over it only then.
+#[test]
+fn an_earlier_notebook_edit_comes_back_where_a_failed_call_found_it() {
+    each_tool(|n, failed| {
+        let r = Run::new();
+        let (tool, input) = &r.asking()[n];
+        let case = format!("{tool}, a failed call between: {failed}");
+        let first = json!({"notebook_path": r.tree.join("a.txt"), "new_source": "cell"});
+        r.pre("NotebookEdit", &first, "toolu_first");
+        r.put(Some("notebook\n"));
+        r.hook("PostToolUse", "NotebookEdit", &first, "toolu_first");
+        if failed {
+            r.fails(tool, input, "toolu_file", Some("notebook\n"));
+        }
+        r.command("command\n", "toolu_bash");
+        r.refuses(false, &case);
+        assert_eq!(r.read().as_deref(), Some("notebook\n"), "{case}");
+    });
+}
+
 /// A new file an earlier call made is watched from the next batch on, also where a failed call then
 /// found none and a command made it again.
 #[test]

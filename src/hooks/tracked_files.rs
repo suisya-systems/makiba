@@ -3975,10 +3975,14 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         let earlier = last_failed.and_then(|r| left_before(&batch, r, rel, ef));
         let stood = earlier.as_ref().and_then(|(_, left)| left.as_ref());
         let stood = stood.unwrap_or(ef);
-        // What a refusal puts back: an earlier call's bytes only where they were its own, else E's.
-        // Others may be a command's, also of one its record does not tell of.
-        let own = earlier.as_ref().is_some_and(|(o, _)| o.b("matches"));
-        let back = if own { stood } else { ef };
+        // What a refusal puts back: an earlier call's bytes only where they were its own, or where
+        // the failed call found them, whose bytes are put back in any case; else E's. Others may be
+        // a command's, also of one its record does not tell of.
+        let own = earlier.as_ref().is_some_and(|(o, _)| gave(o));
+        let found = last_failed.is_some_and(|r| {
+            r.v["after"].is_string() && r.v["after"].as_str() == stood.raw.as_deref()
+        });
+        let back = if own || found { stood } else { ef };
         // An earlier call that is refused whatever stands there now is refused still.
         if matches!(earlier, Some((_, None))) {
             forbidden.push((rel.clone(), Target::E(ef.clone())));
@@ -4449,6 +4453,14 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         }
     }
     Err(Fail::Refuse(refusal(&matched, why)))
+}
+
+/// Issue 2956: whether the bytes the call `r` left are its own: those its input gives, and for a
+/// patch, not ones that stood there before it nor in a file it gave up to a later patch.
+fn gave(r: &Rec) -> bool {
+    let untouched = r.tool() == apply_patch::TOOL
+        && (!r.b("writes") || r.b("given_up") || r.v["before"] == r.v["after"]);
+    r.b("matches") && !untouched
 }
 
 /// Issue 2956: whether the failed call `r`, or one that failed at `rel` before it and after `since`,
