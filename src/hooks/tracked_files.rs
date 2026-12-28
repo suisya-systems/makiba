@@ -3984,10 +3984,9 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             forbidden.push((rel.clone(), Target::E(ef.clone())));
             continue;
         }
-        // Nor does a failed call take away the refusal of this one or of a failed one before it, for
-        // bytes that were not its own with a Bash call in its span. An earlier call's own come back.
-        let since = earlier.as_ref().and_then(|(o, _)| o.posted_order());
-        if last_failed.is_some_and(|r| failed_on_others(&batch, r, since, rel)) {
+        // So is this one, for bytes that were not its own with a Bash call in its span. An earlier
+        // call's own come back.
+        if last_failed.is_some_and(|r| !r.b("matches") && r.b("bash_seen")) {
             forbidden.push((rel.clone(), Target::E(back.clone())));
             continue;
         }
@@ -4463,17 +4462,6 @@ fn gave(r: &Rec) -> bool {
     let untouched = r.tool() == apply_patch::TOOL
         && (!r.b("writes") || r.b("given_up") || r.v["before"] == r.v["after"]);
     r.b("matches") && !untouched
-}
-
-/// Issue 2956: whether the failed call `r`, or one that failed at `rel` before it and after `since`,
-/// left bytes that were not its own with a Bash call in its span.
-fn failed_on_others(batch: &[&Rec], r: &Rec, since: Option<(u64, u64)>, rel: &str) -> bool {
-    batch
-        .iter()
-        .filter(|o| o.is_file_tool() && o.s("file") == rel && o.b("failed") && !o.b("placed_over"))
-        .filter(|o| o.posted_order().is_some() && o.posted_order() <= r.posted_order())
-        .filter(|o| o.posted_order() > since)
-        .any(|o| !o.b("matches") && o.b("bash_seen"))
 }
 
 /// Issue 2956: the last file-tool call of the batch that ended before the failed call `r`, and did

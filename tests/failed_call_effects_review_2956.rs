@@ -1,6 +1,6 @@
 //! Issue 2956, from its diff reviews: what an earlier call leaves, or is refused for, stays also
-//! where a command makes the file again, and where two calls in a row failed; and a command's staged
-//! write beside them stops the run.
+//! where a command makes the file again, or two calls in a row fail; and a command's staged write
+//! beside them stops the run.
 //!
 //! The harness is a small copy of tests/failed_call_effects_2956.rs's.
 
@@ -261,29 +261,34 @@ fn a_file_made_again_as_it_was_costs_an_earlier_call_nothing() {
     });
 }
 
-/// A failed call that is refused for the bytes a command left in its span is refused also where
-/// another failed call after it found the file as it was before both; a staged write of the command
-/// stops the run.
+/// Two failed calls that found an earlier call's bytes, the first with a Bash call in its span, cost
+/// it nothing where a command writes over them, also with a patch between that left them as they were.
 #[test]
-fn a_failed_calls_refusal_stays_after_another_failed_call() {
-    each_tool(|n, staged| {
+fn two_failed_calls_cost_an_earlier_call_nothing() {
+    each_tool(|n, patched| {
         let r = Run::new();
         let (tool, input) = &r.asking()[n];
-        let case = format!("{tool}, staged: {staged}");
-        r.pre("Bash", &look(), "toolu_bash");
-        r.fails(tool, input, "toolu_first", Some("command\n"));
-        if staged {
-            git(&r.tree, &["add", "a.txt"]);
+        let case = format!("{tool}, a patch between: {patched}");
+        let own = "own\n";
+        r.writes("a.txt", own, "toolu_first");
+        if patched {
+            let same = "*** Begin Patch\n*** Add File: a.txt\n+own\n*** End Patch";
+            let same = json!({"command": same});
+            r.pre(PATCH, &same, "toolu_patch");
+            r.hook("PostToolUse", PATCH, &same, "toolu_patch");
         }
-        r.put(Some(START));
+        r.pre("Bash", &look(), "toolu_bash");
+        r.fails(tool, input, "toolu_file", Some(own));
         r.passes("PostToolUse", "Bash", &look(), "toolu_bash");
-        r.fails(tool, input, "toolu_file", Some(START));
-        r.refuses(staged, &case);
+        r.fails(tool, input, "toolu_later", Some(own));
+        r.command("command\n", "toolu_next");
+        r.refuses(false, &case);
+        assert_eq!(r.read().as_deref(), Some(own), "{case}");
     });
 }
 
-/// So is an earlier call that succeeded and is refused for the bytes a command left in its span, and
-/// the command's staged write stops the run there too.
+/// An earlier call that is refused for the bytes a command left in its span is refused still after a
+/// failed call, and the command's staged write stops the run there too.
 #[test]
 fn a_staged_write_beside_an_earlier_call_stops_the_run_after_a_failed_call() {
     each_tool(|n, staged| {
