@@ -154,6 +154,23 @@ impl Run {
         assert_eq!(!stops(&self.dir).is_empty(), staged, "{case}: {err}");
     }
 
+    /// A patch whose end is not seen gives a.txt up to a later one, which fails; a command writes
+    /// `asked`, what the first asks for, and the first's end comes late.
+    fn gives_up(&self, patch: &Value, asked: &str) {
+        self.pre(PATCH, patch, "toolu_first");
+        let file = self.dir.join("inflight/toolu_first.0.json");
+        let record =
+            || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+        let mut stale = record();
+        stale["stale"] = json!(true);
+        std::fs::write(&file, stale.to_string()).unwrap();
+        self.pre(PATCH, patch, "toolu_later");
+        assert_eq!(record()["given_up"], json!(true));
+        self.passes("PostToolUseFailure", PATCH, patch, "toolu_later");
+        self.command(asked, "toolu_bash");
+        self.hook("PostToolUse", PATCH, patch, "toolu_first");
+    }
+
     /// Makes the one record of a background command two days older.
     fn age_background(&self) {
         let mut files = std::fs::read_dir(self.dir.join("background")).unwrap();
@@ -373,20 +390,36 @@ fn the_bytes_of_an_earlier_patch_that_gave_the_file_up_are_not_put_back() {
         let case = format!("{tool}, the same bytes again: {again}");
         let (_, patch) = &asking[0];
         let asked = "one\nTWO\n";
-        r.pre(PATCH, patch, "toolu_first");
-        let file = r.dir.join("inflight/toolu_first.0.json");
-        let record =
-            || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
-        let mut stale = record();
-        stale["stale"] = json!(true);
-        std::fs::write(&file, stale.to_string()).unwrap();
-        r.pre(PATCH, patch, "toolu_later");
-        assert_eq!(record()["given_up"], json!(true), "{case}");
-        r.passes("PostToolUseFailure", PATCH, patch, "toolu_later");
-        r.command(asked, "toolu_bash");
-        r.hook("PostToolUse", PATCH, patch, "toolu_first");
+        r.gives_up(patch, asked);
         r.fails(tool, input, "toolu_file", None);
         r.command(if again { asked } else { "other\n" }, "toolu_next");
+        r.refuses(false, &case);
+        assert_eq!(r.read().as_deref(), Some(START), "{case}");
+    });
+}
+
+/// Nor are they where the failed call found them with a Bash call in its own span, which refuses it.
+#[test]
+fn a_commands_bytes_a_refused_failed_call_found_are_not_put_back() {
+    each_tool(|n, given_up| {
+        let r = Run::new();
+        let (tool, input) = &r.asking()[n];
+        let case = format!("{tool}, the earlier patch gave the file up: {given_up}");
+        if given_up {
+            let body = "*** Begin Patch\n*** Update File: a.txt\n@@\n-two\n+THREE\n*** End Patch";
+            r.gives_up(&json!({"command": body}), "one\nTHREE\n");
+        } else {
+            r.command("command\n", "toolu_bash");
+            let same = "*** Begin Patch\n*** Add File: a.txt\n+command\n*** End Patch";
+            let same = json!({"command": same});
+            r.pre(PATCH, &same, "toolu_first");
+            r.hook("PostToolUse", PATCH, &same, "toolu_first");
+        }
+        let found = r.read();
+        r.pre("Bash", &look(), "toolu_next");
+        r.fails(tool, input, "toolu_file", found.as_deref());
+        r.put(Some("other\n"));
+        r.passes("PostToolUse", "Bash", &look(), "toolu_next");
         r.refuses(false, &case);
         assert_eq!(r.read().as_deref(), Some(START), "{case}");
     });

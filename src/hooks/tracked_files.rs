@@ -3975,14 +3975,10 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         let earlier = last_failed.and_then(|r| left_before(&batch, r, rel, ef));
         let stood = earlier.as_ref().and_then(|(_, left)| left.as_ref());
         let stood = stood.unwrap_or(ef);
-        // What a refusal puts back: an earlier call's bytes only where they were its own, or where
-        // the failed call found them, whose bytes are put back in any case; else E's. Others may be
-        // a command's, also of one its record does not tell of.
+        // What a refusal puts back: an earlier call's bytes only where they were its own, else E's.
+        // Others may be a command's, also of one its record does not tell of.
         let own = earlier.as_ref().is_some_and(|(o, _)| gave(o));
-        let found = last_failed.is_some_and(|r| {
-            r.v["after"].is_string() && r.v["after"].as_str() == stood.raw.as_deref()
-        });
-        let back = if own || found { stood } else { ef };
+        let back = if own { stood } else { ef };
         // An earlier call that is refused whatever stands there now is refused still.
         if matches!(earlier, Some((_, None))) {
             forbidden.push((rel.clone(), Target::E(ef.clone())));
@@ -3995,6 +3991,12 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             forbidden.push((rel.clone(), Target::E(back.clone())));
             continue;
         }
+        // So do those a failed call that is not refused for them found unchanged: it brings back
+        // what it found with no earlier call too.
+        let found = last_failed.is_some_and(|r| {
+            r.v["after"].is_string() && r.v["after"].as_str() == stood.raw.as_deref()
+        });
+        let back = if found { stood } else { back };
         // What a failed call found at its end keeps nothing there: judged below, as with no call.
         let by_failed = last_failed.is_some_and(|r| {
             matches!(cf.kind, Kind::File | Kind::Exec) && cf.raw.as_deref() == r.v["after"].as_str()
