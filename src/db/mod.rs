@@ -18,6 +18,7 @@ use std::time::Duration;
 use rusqlite::Connection;
 use serde_json::Value;
 
+pub(crate) mod kept;
 pub mod queries;
 pub mod writer;
 

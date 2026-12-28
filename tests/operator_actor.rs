@@ -300,6 +300,12 @@ fn the_operators_answers_are_recorded_as_the_operators() {
 
     assert!(c.design_waits(), "no design entry is answered yet");
     let design = c.question("Is this design approved?", json!({"kind": "design"}));
+    c.conn()
+        .execute(
+            "UPDATE pending SET status = 'escalated' WHERE id = ?1",
+            [design],
+        )
+        .unwrap();
     let o = c.makiba(true, &["answer", &design.to_string(), "yes"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     assert_eq!(

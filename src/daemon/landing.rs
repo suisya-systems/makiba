@@ -346,9 +346,8 @@ impl Drop for Landing {
     }
 }
 
-/// The scans due, one per project, read from the ledger.
-fn due(w: &StateWriter) -> Result<Vec<Due>> {
-    let c = w.conn();
+/// The projects whose newest merge is not scanned, with that merge alone (`due` reads the rest).
+fn newest_unscanned(c: &rusqlite::Connection) -> Result<Vec<Due>> {
     let mut q = c.prepare(
         "SELECT p.id, p.slug, coalesce(p.default_branch, 'main'), e.id, r.task_id,
                 json_extract(e.payload_json, '$.repo'), json_extract(e.payload_json, '$.pr'),
@@ -364,7 +363,7 @@ fn due(w: &StateWriter) -> Result<Vec<Due>> {
                              AND json_extract(s.payload_json, '$.landed_event') >= e.id)
          ORDER BY e.id",
     )?;
-    let rows: Vec<Due> = q
+    let rows = q
         .query_map([], |r| {
             Ok(Due {
                 project: r.get(0)?,
@@ -382,6 +381,15 @@ fn due(w: &StateWriter) -> Result<Vec<Due>> {
             })
         })?
         .collect::<std::result::Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// The scans due, one per project, read from the ledger. Whether a merge is recent is the clock's
+/// to say, so what is read of a merge not scanned is read each time; that there is none is kept
+/// until the ledger changes (Issue 2562).
+fn due(w: &StateWriter) -> Result<Vec<Due>> {
+    let c = w.conn();
+    let rows = w.kept("landing: newest unscanned", || newest_unscanned(c))?;
     let mut out = Vec::new();
     for mut d in rows {
         d.prev = c

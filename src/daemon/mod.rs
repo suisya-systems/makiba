@@ -232,7 +232,18 @@ pub fn main() -> ExitCode {
     let hub = crate::channel::Hub::new(move |token| door::agent_of(&db, token))
         .with_beat(move || crate::status_local::heartbeat_age_at(&beat_db));
     let delivery = Delivery::new(Box::new(hub.clone())).with_seen(secretary_seen(&dir));
-    match serve(&dir, &|| connect_base(&dir), delivery, Some((door, hub))) {
+    let mut lock = None;
+    let served = serve(
+        &dir,
+        &|| connect_base(&dir),
+        delivery,
+        Some((door, hub)),
+        &mut lock,
+    );
+    // Issue 2954: the lock is this process's until it has ended (or `restart` execs: the file is
+    // close-on-exec), so a second `down` waits for it.
+    std::mem::forget(lock);
+    match served {
         Ok(Stopped::Signal) => ExitCode::SUCCESS,
         Ok(Stopped::Restart) => restart_exec(),
         Err(e) => {
@@ -401,7 +412,7 @@ pub fn run_with(
     connect: &dyn Fn() -> Box<dyn Base>,
     delivery: Delivery,
 ) -> Result<(), String> {
-    serve(dir, connect, delivery, None).map(|_| ())
+    serve(dir, connect, delivery, None, &mut None).map(|_| ())
 }
 
 /// As `run`, until `stop` is set as well as on a signal (a daemon in a test's own process).
@@ -411,7 +422,7 @@ pub fn run_until(
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let delivery = Delivery::new(Box::new(delivery::NoChannel));
-    serve_until(dir, connect, delivery, None, stop).map(|_| ())
+    serve_until(dir, connect, delivery, None, stop, &mut None).map(|_| ())
 }
 
 /// As `run_with`, and with `door`, the door opened once the base has answered.
@@ -420,6 +431,7 @@ fn serve(
     connect: &dyn Fn() -> Box<dyn Base>,
     delivery: Delivery,
     door: Option<(door::Config, crate::channel::Hub)>,
+    held: &mut Option<File>,
 ) -> Result<Stopped, String> {
     serve_until(
         dir,
@@ -427,6 +439,7 @@ fn serve(
         delivery,
         door,
         Arc::new(AtomicBool::new(false)),
+        held,
     )
 }
 
@@ -468,11 +481,13 @@ fn serve_until(
     mut delivery: Delivery,
     door: Option<(door::Config, crate::channel::Hub)>,
     stop: Arc<AtomicBool>,
+    held: &mut Option<File>,
 ) -> Result<Stopped, String> {
     // Issue 352: the path this process was started from, recorded before any launch can ask.
     exe::started_path();
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let lock = take_lock(dir)?;
+    // The caller's, so that it decides when the lock is let go (Issue 2954).
+    let lock = held.insert(take_lock(dir)?);
     crash::arm(dir);
     for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         signal_hook::flag::register(sig, Arc::clone(&stop)).map_err(|e| e.to_string())?;
@@ -1123,7 +1138,7 @@ fn serve_until(
         }
         // A refused heartbeat is said and tried again on the next tick: a lock must not end the watch.
         if Instant::now() >= next_beat {
-            clock.time("heartbeat", || match beat(&w) {
+            clock.time("heartbeat", || match w.unmarked(|| beat(&w)) {
                 Ok(()) => next_beat = Instant::now() + HEARTBEAT,
                 Err(e) => eprintln!("makibad: cannot write the heartbeat: {e}"),
             });
@@ -1144,10 +1159,10 @@ fn serve_until(
         }
     }
     monitor.stop(&w, started_recorded);
-    // A stop: end the pollers (their `gh` children too), say so, release the lock, leave no pid behind.
+    // A stop: end the pollers (their `gh` children too), say so, leave no pid behind.
     person_call.stop(&w);
     drop(prwatch);
-    // Issue 1786: its GitHub calls end before the lock is let go.
+    // Issue 1786: its GitHub calls end before the stop is recorded.
     drop(approved_steps);
     drop(snapshots);
     drop(attachments);
@@ -1174,7 +1189,6 @@ fn serve_until(
         restart_failed(&w).map_err(|e| e.to_string())?;
     }
     lock.set_len(0).map_err(|e| e.to_string())?;
-    drop(lock);
     Ok(if restart {
         Stopped::Restart
     } else {

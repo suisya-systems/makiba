@@ -36,6 +36,8 @@ pub struct StateWriter {
     hold_log: Box<dyn Fn(&str) + Send>,
     /// The path `open` was given; `None` for a handle made from a connection.
     opened: Option<PathBuf>,
+    /// Results of reads, good until the ledger changes (Issue 2562).
+    kept: super::kept::Kept,
 }
 
 struct Hold {
@@ -213,7 +215,35 @@ impl StateWriter {
             timing: Cell::new(false),
             hold_log: Box::new(|line| eprintln!("{line}")),
             opened: None,
+            kept: Default::default(),
         })
+    }
+
+    /// `read`'s result, kept under `key` until the ledger changes (`src/db/kept.rs`, Issue 2562).
+    /// `read` reads the ledger alone, never the clock, a file or a value read earlier; `key` names
+    /// the read and every argument it takes.
+    pub(crate) fn kept<T, E>(
+        &self,
+        key: impl Into<String>,
+        read: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E>
+    where
+        T: Clone + Send + 'static,
+        E: From<rusqlite::Error>,
+    {
+        self.kept.get(&self.conn, key.into(), read)
+    }
+
+    /// Run the write `f` so that it ends no kept result. For the heartbeat alone: it changes
+    /// `dispatcher`, which no kept read reads (`tests/idle_cost_2562.rs` holds that).
+    pub(crate) fn unmarked<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.kept.unmarked(&self.conn, f)
+    }
+
+    /// How many results are kept.
+    #[cfg(test)]
+    pub(super) fn kept_results(&self) -> usize {
+        self.kept.len()
     }
 
     /// The same handle, logging its slow holds to `log` instead of stderr (a test reads them).

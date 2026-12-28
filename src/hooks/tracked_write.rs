@@ -170,7 +170,15 @@ pub fn check(payload: &Value) -> Result<(), Refusal> {
         }));
     }
     let start = Some(vec![ctx.cwd.clone()]);
-    ctx.line(&command, 0, start.as_ref())
+    ctx.line(&command, 0, start.as_ref()).map_err(|mut r| {
+        // Issue 2877: the refused command may be a script's edit of a kept note.
+        if r.line == LINE && !ctx.keep_missing {
+            r.reason.push_str(&format!(
+                "; a note under {KEEP}/ is written with the Edit or Write tool"
+            ));
+        }
+        r
+    })
 }
 
 /// The names of the hook's own environment, which the Bash call inherits.

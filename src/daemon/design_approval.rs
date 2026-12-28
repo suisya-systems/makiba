@@ -1052,7 +1052,7 @@ fn hold_words(task: &str, held: &[String], unreadable: Option<&str>) -> String {
 }
 
 /// Whether `task` was dispatched `design_first` (Issue 337).
-fn design_first(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+pub(super) fn design_first(c: &Connection, task: &str) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT EXISTS (SELECT 1 FROM events e JOIN runs r ON r.id = e.run_id
                         WHERE r.task_id = ?1 AND e.kind = 'delegate_sent'
