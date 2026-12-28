@@ -1462,6 +1462,19 @@ pub(super) fn starved_now(c: &Connection) -> rusqlite::Result<Vec<String>> {
         .unwrap_or_default())
 }
 
+/// Whether the entry that asks the person about project `slug` itself (`STARVED_LINE`) has no
+/// answer yet.
+pub(super) fn project_question(c: &Connection, slug: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pending
+           WHERE run_id IS NULL AND status IN ('open', 'escalated', 'set_aside')
+             AND json_extract(context_json, '$.stop_line') = ?1
+             AND json_extract(context_json, '$.project') = ?2)",
+        rusqlite::params![STARVED_LINE, slug],
+        |r| r.get(0),
+    )
+}
+
 /// Whether the newest scan after event `since` that could tell of project `slug` itself, and did
 /// not keep its state from an older one (`starved_kept`), found it starved.
 pub(super) fn starved_since(c: &Connection, slug: &str, since: i64) -> rusqlite::Result<bool> {
@@ -2153,44 +2166,49 @@ fn notice(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::owner_repo_from_url as f;
+
+    /// A scan of project `p` with what it records of starvation: starved, or its repository was
+    /// not read. The scan's event id.
+    pub(in crate::daemon) fn starved_scan(w: &crate::db::writer::StateWriter, unread: bool) -> i64 {
+        let o = super::Outcome {
+            scan: Ok(serde_json::json!({})),
+            repos: vec!["o/p".into()],
+            norepo: Vec::new(),
+            projects: vec![("p".into(), "o/p".into())],
+            every: serde_json::Value::Null,
+            built: Vec::new(),
+            issues: Vec::new(),
+            unread: unread.then(|| "o/p".to_string()).into_iter().collect(),
+            starved: (!unread)
+                .then(|| super::Starved {
+                    repo: "o/p".into(),
+                    open: 1,
+                    by_reason: [1, 0, 0, 0],
+                    open_set: vec!["1 backlog".into()],
+                })
+                .into_iter()
+                .collect(),
+        };
+        let (starved, kept) = super::starvation(w, &o).unwrap().unwrap();
+        let found = serde_json::json!({"starved": starved, "starved_kept": kept,
+                                       "through_close_id": 1_000_000});
+        w.append_event(&crate::db::writer::NewEvent {
+            kind: "work_discovery_scanned",
+            actor: Some("makibad"),
+            payload: Some(&found),
+            ..Default::default()
+        })
+        .unwrap()
+    }
 
     /// Issue 2933: a project starved once and not read since stays starved, but no scan of it says
     /// so any more.
     #[test]
     fn a_scan_that_did_not_read_a_project_says_nothing_new_of_it() {
         let (_dir, w) = crate::daemon::belt::tests::org();
-        let scan = |unread: bool| {
-            let o = super::Outcome {
-                scan: Ok(serde_json::json!({})),
-                repos: vec!["o/p".into()],
-                norepo: Vec::new(),
-                projects: vec![("p".into(), "o/p".into())],
-                every: serde_json::Value::Null,
-                built: Vec::new(),
-                issues: Vec::new(),
-                unread: unread.then(|| "o/p".to_string()).into_iter().collect(),
-                starved: (!unread)
-                    .then(|| super::Starved {
-                        repo: "o/p".into(),
-                        open: 1,
-                        by_reason: [1, 0, 0, 0],
-                        open_set: vec!["1 backlog".into()],
-                    })
-                    .into_iter()
-                    .collect(),
-            };
-            let (starved, kept) = super::starvation(&w, &o).unwrap().unwrap();
-            let found = serde_json::json!({"starved": starved, "starved_kept": kept});
-            w.append_event(&crate::db::writer::NewEvent {
-                kind: "work_discovery_scanned",
-                actor: Some("makibad"),
-                payload: Some(&found),
-                ..Default::default()
-            })
-            .unwrap()
-        };
+        let scan = |unread| starved_scan(&w, unread);
         let since = |event| super::starved_since(w.conn(), "p", event).unwrap();
         let first = scan(false);
         assert!(since(0));

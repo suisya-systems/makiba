@@ -312,7 +312,11 @@ fn one(
 ) -> Result<()> {
     let c = w.conn();
     let since = now["since"].as_str().unwrap_or_default().to_string();
-    let counting = !waits(w, id, slug)? && !taken_by_hand(c, id, slug, &since)?;
+    let ready = waits(w, id, slug)?;
+    if ready {
+        take_back(w, id)?;
+    }
+    let counting = !ready && !taken_by_hand(c, id, slug, &since)?;
     let was = now["counting"] == true;
     let counted = now["counted_ms"].as_i64().unwrap_or(0) + if was { age.max(0) } else { 0 };
     now["counted_ms"] = json!(counted);
@@ -321,7 +325,8 @@ fn one(
         event(w, "range_idle", "makibad", None, now)?;
         return Ok(());
     }
-    if !counting || counted < limit(c, IDLE_SECRETARY_KEY, IDLE_SECRETARY_DEFAULT)? {
+    let first = || limit(c, IDLE_SECRETARY_KEY, IDLE_SECRETARY_DEFAULT);
+    if !counting || (now["told_ms"].is_null() && counted < first()?) {
         return Ok(());
     }
     // Only by a read of the makibad that runs now: what stood before a stop may start at once.
@@ -462,8 +467,9 @@ fn one(
 /// Whether the person is to be asked about range `id` of project `slug`, which stands still for
 /// the kinds `current`: `past` the time of the question (milliseconds, negative before it), for a
 /// kind they were not asked about yet, and while the project's own question does not ask already.
-/// Whether it does, the triage scan says: a current one for `SCAN_WAIT_MS`; after that the newest
-/// that read the project itself, when it was made in this standstill.
+/// It does while its entry has no answer, and as long as the triage scan finds the project starved:
+/// a current one for `SCAN_WAIT_MS`; after that the newest that read the project itself, when it
+/// was made in this standstill.
 fn person_due(
     c: &Connection,
     id: i64,
@@ -478,7 +484,10 @@ fn person_due(
     if current.is_subset(&asked(c, id, began)?) {
         return Ok(false);
     }
-    use crate::daemon::triage::{scan_is_current, starved_now, starved_since};
+    use crate::daemon::triage::{project_question, scan_is_current, starved_now, starved_since};
+    if project_question(c, slug)? {
+        return Ok(false);
+    }
     Ok(match past < SCAN_WAIT_MS {
         true => scan_is_current(c)? && !starved_now(c)?.iter().any(|s| s == slug),
         false => !starved_since(c, slug, began.1)?,
@@ -507,6 +516,24 @@ fn withdraw(w: &StateWriter, id: i64) -> Result<()> {
         )?;
     }
     not_given(w, id, "$.asked_message")
+}
+
+/// `withdraw` in a standstill that is not over: an Issue can start and waits only for a place, so
+/// the reasons on the entry are gone. It no longer counts as asked (`asked`): when the range
+/// stands still again before a start, the person is asked again.
+fn take_back(w: &StateWriter, id: i64) -> Result<()> {
+    let entries = unanswered(w.conn(), id)?;
+    for entry in &entries {
+        w.conn().execute(
+            "UPDATE pending SET context_json = json_set(context_json, '$.idle.kinds', json('[]'))
+             WHERE id = ?1",
+            [entry],
+        )?;
+    }
+    match entries.is_empty() {
+        true => Ok(()),
+        false => withdraw(w, id),
+    }
 }
 
 /// The notice the newest `range_idle` of range `id` names at `path` is given to no secretary that
@@ -564,6 +591,7 @@ mod tests {
     use super::*;
     use crate::daemon::belt::lane::{LANE_DESIGNS_MAX, designs_open};
     use crate::daemon::belt::tests::{active_range, org, run_of};
+    use crate::daemon::triage::tests::starved_scan;
 
     const LATER: &str = "lane (backlog)";
     const YOURS: &str = "lane (ask: stop line irreversible)";
@@ -677,7 +705,10 @@ mod tests {
         fn cards(&self) -> Vec<(String, Value)> {
             self.w
                 .conn()
-                .prepare("SELECT status, json_extract(context_json, '$.idle.kinds') FROM pending ORDER BY id")
+                .prepare(
+                    "SELECT status, json_extract(context_json, '$.idle.kinds') FROM pending
+                     WHERE json_extract(context_json, '$.stop_line') = 'idle' ORDER BY id",
+                )
                 .unwrap()
                 .query_map([], |r| {
                     let kinds: String = r.get(1)?;
@@ -759,9 +790,90 @@ mod tests {
         l.later(181);
         let notices = "SELECT count(*) FROM messages WHERE instr(body, 'stands still') > 0";
         assert_eq!((l.number(notices), l.cards().len()), (1, 0));
-        l.through = 1_000_000;
+        l.through = l.number("SELECT max(id) FROM events");
         l.read(&[(1, LATER)]);
         assert_eq!((l.number(notices), l.cards().len()), (1, 1));
+
+        // The same with the card there: it stays as it is, an answer in the gap is for what it
+        // says, and what the next read finds beside that is asked about.
+        let set = json!({"key": "issue_authors", "project": "p", "value": "y"});
+        event(&l.w, "config_set", "person", None, set).unwrap();
+        l.later(1);
+        assert_eq!(l.cards(), [card("escalated", &["lane (backlog"])]);
+        l.answer_no();
+        l.through = l.number("SELECT max(id) FROM events");
+        l.read(&[(1, LATER), (2, YOURS)]);
+        assert_eq!(l.number(notices), 2);
+        l.scanned(&[]);
+        l.later(181);
+        assert_eq!(
+            l.cards(),
+            [
+                card("answered", &["lane (backlog"]),
+                card("escalated", &BOTH)
+            ]
+        );
+    }
+
+    /// The project's own question is still open from an earlier standstill, and no scan reads the
+    /// project since: the range's question does not come beside it, but after its answer.
+    #[test]
+    fn an_open_question_about_the_project_is_the_only_one() {
+        let mut l = Lane::new();
+        starved_scan(&l.w, false);
+        let resumed = json!({"range_id": l.id});
+        event(&l.w, "range_resumed", "person", None, resumed).unwrap();
+        l.read(&[(1, LATER)]);
+        l.later(61);
+        starved_scan(&l.w, true);
+        l.later(1000);
+        assert!(l.cards().is_empty(), "{:?}", l.cards());
+        l.answer_no();
+        l.later(1);
+        assert_eq!(l.cards().len(), 1);
+    }
+
+    /// The first time is for the first telling only: a longer one set after it keeps neither the
+    /// question nor its card's reasons back.
+    #[test]
+    fn a_longer_first_time_set_later_holds_nothing_back() {
+        let mut l = Lane::new();
+        l.read(&[(1, LATER)]);
+        l.later(61);
+        let set = json!({"key": IDLE_SECRETARY_KEY, "project": "", "value": "9000"});
+        event(&l.w, "config_set", "person", None, set).unwrap();
+        l.scanned(&[]);
+        l.later(181);
+        assert_eq!(l.cards(), [card("escalated", &["lane (backlog"])]);
+        l.read(&[(1, LATER), (2, YOURS)]);
+        assert_eq!(l.cards(), [card("escalated", &BOTH)]);
+    }
+
+    /// An Issue can start and waits only for a place: the question goes, since its reasons are
+    /// gone. When the range stands still again before any start, it is asked again.
+    #[test]
+    fn a_range_that_can_start_takes_its_question_back() {
+        let mut l = Lane::new();
+        l.read(&[(1, LATER)]);
+        l.later(61);
+        l.scanned(&[]);
+        l.later(181);
+        assert_eq!(l.cards(), [card("escalated", &["lane (backlog"])]);
+        let read = l.reads();
+        l.candidate(read, 1, "Do it.", None);
+        l.look();
+        assert_eq!(l.cards(), [card("withdrawn", &[])]);
+        l.later(1000);
+        l.read(&[(1, LATER)]);
+        l.scanned(&[]);
+        l.later(1);
+        assert_eq!(
+            l.cards(),
+            [
+                card("withdrawn", &[]),
+                card("escalated", &["lane (backlog"])
+            ]
+        );
     }
 
     /// The person is asked for what stands now: a reason told to the secretary that is gone when
