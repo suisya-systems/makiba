@@ -154,6 +154,16 @@ impl Run {
         assert_eq!(!stops(&self.dir).is_empty(), staged, "{case}: {err}");
     }
 
+    /// Makes the one record of a background command two days older.
+    fn age_background(&self) {
+        let mut files = std::fs::read_dir(self.dir.join("background")).unwrap();
+        let file = files.next().unwrap().unwrap().path();
+        assert!(files.next().is_none());
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        v["at_ms"] = json!(v["at_ms"].as_u64().unwrap() - 2 * 86_400_000);
+        std::fs::write(&file, v.to_string()).unwrap();
+    }
+
     /// A whole Write of `rel` that succeeds.
     fn writes(&self, rel: &str, content: &str, id: &str) {
         let input = self.write(rel, content);
@@ -305,25 +315,32 @@ fn a_file_made_again_as_an_earlier_call_left_it_hides_no_staged_write() {
 /// commit's are, where a failed call found no file and the command then wrote them again.
 #[test]
 fn an_open_commands_bytes_at_an_earlier_calls_end_are_not_put_back() {
-    each_tool(|n, again| {
+    let case = |n: usize, again: bool, old: bool| {
         let r = Run::new();
-        let (tool, input) = &r.asking()[n];
-        let case = format!("{tool}, the same bytes again: {again}");
+        let asking = r.asking();
+        let (tool, input) = &asking[n];
+        let case = format!("{tool}, the same bytes again: {again}, a command of days ago: {old}");
         let away = json!({"command": "true", "run_in_background": true});
         r.pre("Bash", &away, "toolu_bash");
         let mut end = r.payload("PostToolUse", "Bash", &away, "toolu_bash");
         end["tool_response"] = json!({"backgroundTaskId": "b1"});
         let (code, err) = r.answer(&end);
         assert_eq!(code, 0, "{case}: {err}");
-        let first = r.write("a.txt", "first\n");
-        r.pre("Write", &first, "toolu_first");
+        // A patch does not look at a command that began more than a day ago.
+        let (kind, first) = &asking[usize::from(!old)];
+        if old {
+            r.age_background();
+        }
+        r.pre(kind, first, "toolu_first");
         r.put(Some("command\n"));
-        r.hook("PostToolUse", "Write", &first, "toolu_first");
+        r.hook("PostToolUse", kind, first, "toolu_first");
         r.fails(tool, input, "toolu_file", None);
         r.put(Some(if again { "command\n" } else { "other\n" }));
         r.refuses(false, &case);
         assert_eq!(r.read().as_deref(), Some(START), "{case}");
-    });
+    };
+    each_tool(|n, again| case(n, again, false));
+    each_tool(|n, again| case(n, again, true));
 }
 
 /// A new file an earlier call made is watched from the next batch on, also where a failed call then

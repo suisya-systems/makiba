@@ -3975,12 +3975,10 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         let earlier = last_failed.and_then(|r| left_before(&batch, r, rel, ef));
         let stood = earlier.as_ref().and_then(|(_, left)| left.as_ref());
         let stood = stood.unwrap_or(ef);
-        // What a refusal puts back: E's too where the earlier call's bytes were not its own, and a
-        // command or another call open beside it may have written them.
-        let others = earlier
-            .as_ref()
-            .is_some_and(|(o, _)| !o.b("matches") && (o.b("bash_open") || o.b("beside")));
-        let back = if others { ef } else { stood };
+        // What a refusal puts back: an earlier call's bytes only where they were its own, else E's.
+        // Others may be a command's, also of one its record does not tell of.
+        let own = earlier.as_ref().is_some_and(|(o, _)| o.b("matches"));
+        let back = if own { stood } else { ef };
         // An earlier call that is refused whatever stands there now is refused still.
         if matches!(earlier, Some((_, None))) {
             forbidden.push((rel.clone(), Target::E(ef.clone())));
@@ -3990,8 +3988,6 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         // bytes that were not its own with a Bash call in its span. An earlier call's own come back.
         let since = earlier.as_ref().and_then(|(o, _)| o.posted_order());
         if last_failed.is_some_and(|r| failed_on_others(&batch, r, since, rel)) {
-            let own = earlier.as_ref().is_some_and(|(o, _)| o.b("matches"));
-            let back = if own { stood } else { ef };
             forbidden.push((rel.clone(), Target::E(back.clone())));
             continue;
         }
