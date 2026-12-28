@@ -504,9 +504,10 @@ impl<'a> Deps<'a> {
             return Ok(true);
         }
         let awaited = self.awaited.borrow();
+        // Refs that are no list are asked singly: the watch's SQL reads them its own way.
         let newly = !awaited.is_empty()
             && (awaited.contains(&r.task)
-                || serde_json::from_str::<Vec<Value>>(&r.refs).is_ok_and(|refs| {
+                || serde_json::from_str::<Vec<Value>>(&r.refs).map_or(true, |refs| {
                     refs.iter()
                         .filter_map(Value::as_str)
                         .any(|x| awaited.contains(x))

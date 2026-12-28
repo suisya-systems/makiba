@@ -182,11 +182,11 @@ impl Ledger {
     }
 }
 
-/// Range 1 with three candidates, candidate `n` of Issue `900 + n` waiting for Issue `500 + n`,
+/// Range 1 with six candidates, candidate `n` of Issue `900 + n` waiting for Issue `500 + n`,
 /// which the open run `n` names.
-fn three_held(c: &Connection) {
+fn six_held(c: &Connection) {
     range(c, 1);
-    for n in 1..=3 {
+    for n in 1..=6 {
         run_with_pr(c, n, &format!("o{n}"), "review", naming(500 + n));
         let body = format!("Depends on #{}", 500 + n);
         candidate(c, 1, n, 900 + n, &body);
@@ -200,60 +200,127 @@ fn three_held(c: &Connection) {
     .unwrap();
 }
 
-#[test]
-fn the_very_next_pass_acts_on_each_change() {
-    for own in [false, true] {
-        let mut kept = ledger(three_held);
-        let mut fresh = ledger(three_held);
+/// Two ledgers built alike. The first's belt keeps what it read; the second is written by a
+/// third connection before every pass, so that its belt reads everything again.
+struct Pair {
+    kept: Ledger,
+    fresh: Ledger,
+    own: bool,
+}
+
+impl Pair {
+    fn new(own: bool, build: impl Fn(&Connection)) -> Pair {
+        let kept = ledger(&build);
+        let fresh = ledger(&build);
         fresh
             .w
             .conn()
             .execute_batch("CREATE TABLE poke (n INTEGER); INSERT INTO poke VALUES (0);")
             .unwrap();
-        let mut after = |change: &dyn Fn(&Connection), expected: &[&str], what: &str| {
-            for l in [&kept, &fresh] {
-                if own {
-                    change(l.w.conn());
-                } else {
-                    change(&Connection::open(&l.db).unwrap());
-                }
+        Pair { kept, fresh, own }
+    }
+
+    /// Change both, pass each once, and both dispatched `expected`.
+    fn after(&mut self, change: impl Fn(&Connection), expected: &[&str], what: &str) {
+        for l in [&self.kept, &self.fresh] {
+            if self.own {
+                change(l.w.conn());
+            } else {
+                change(&Connection::open(&l.db).unwrap());
             }
-            Connection::open(&fresh.db)
-                .unwrap()
-                .execute("UPDATE poke SET n = n + 1", [])
-                .unwrap();
-            fresh.belt.pass(&fresh.w).unwrap();
-            kept.belt.pass(&kept.w).unwrap();
-            assert_eq!(fresh.dispatched(), expected, "fresh, after {what}");
-            assert_eq!(kept.dispatched(), expected, "kept, after {what}");
-        };
-        after(&|_| {}, &[], "the start");
-        after(
-            &|c| merged_of(c, 1, 1, "c1"),
+        }
+        Connection::open(&self.fresh.db)
+            .unwrap()
+            .execute("UPDATE poke SET n = n + 1", [])
+            .unwrap();
+        self.fresh.belt.pass(&self.fresh.w).unwrap();
+        self.kept.belt.pass(&self.kept.w).unwrap();
+        assert_eq!(self.fresh.dispatched(), expected, "fresh, after {what}");
+        assert_eq!(self.kept.dispatched(), expected, "kept, after {what}");
+    }
+}
+
+#[test]
+fn a_design_only_dispatch_holds_in_the_same_pass_as_with_nothing_kept() {
+    for refs in [json!([7, "p#701"]), json!("p#701")] {
+        let mut p = Pair::new(false, |c| {
+            designs(c, 0, 1);
+            run_with_pr(c, 40_000, "one-off", "completed", refs.clone());
+            candidate(c, 2, 9, 999, "Depends on #701");
+            land(c, 30_001);
+        });
+        // The design, and the candidate of range 2 whose open dependency holds it, as the others.
+        p.after(|_| {}, &["r1-701", "r1-801"], "the first pass");
+    }
+}
+
+#[test]
+fn the_very_next_pass_acts_on_each_change() {
+    for own in [false, true] {
+        let mut p = Pair::new(own, six_held);
+        p.after(|_| {}, &[], "the start");
+        p.after(
+            |c| merged_of(c, 1, 1, "c1"),
             &[],
             "a merge not in the clone",
         );
-        after(
-            &|c| {
+        p.after(
+            |c| {
                 event(c, Some(1), "landed_in_clone", json!({"merge_commit": "c1"}));
             },
             &["r1-901"],
             "a landing",
         );
-        after(
-            &|c| {
+        p.after(
+            |c| {
                 event(c, Some(2), "pr_closed", json!({"repo": "o/p", "pr": 2}));
             },
             &["r1-901", "r1-902"],
             "a close without a merge",
         );
-        after(
-            &|c| {
+        p.after(
+            |c| {
                 c.execute("UPDATE runs SET status = 'abandoned' WHERE id = 3", [])
                     .unwrap();
             },
             &["r1-901", "r1-902", "r1-903"],
             "an abandoned run",
+        );
+        let three = ["r1-901", "r1-902", "r1-903"];
+        p.after(
+            |c| run_with_pr(c, 30_004, "second", "review", naming(504)),
+            &three,
+            "a second run that names the dependency",
+        );
+        p.after(|c| land(c, 4), &three, "the first one's landing");
+        let four = ["r1-901", "r1-902", "r1-903", "r1-904"];
+        p.after(|c| land(c, 30_004), &four, "the second one's landing");
+        p.after(
+            |c| {
+                for kind in ["pr_closed", "pr_reopened"] {
+                    event(c, Some(5), kind, json!({"repo": "o/p", "pr": 5}));
+                }
+            },
+            &four,
+            "a reopened pull request",
+        );
+        p.after(
+            |c| {
+                event(
+                    c,
+                    None,
+                    "belt_skipped",
+                    json!({"range_id": 1, "issue": 906}),
+                );
+                land(c, 6);
+            },
+            &four,
+            "a skipped candidate",
+        );
+        p.after(
+            |c| candidate(c, 1, 7, 907, "Depends on #501"),
+            &["r1-901", "r1-902", "r1-903", "r1-904", "r1-907"],
+            "an admitted candidate",
         );
     }
 }
@@ -314,26 +381,5 @@ fn design_only_dispatches_do_not_read_the_merges_again() {
     assert!(
         long - short < short / 4 + 200,
         "four more design-only dispatches cost {short} steps, on twice the merges {long}"
-    );
-}
-
-#[test]
-fn a_run_with_more_than_strings_among_its_issues_is_followed_after_a_design_only_dispatch() {
-    let mut l = ledger(|c| {
-        designs(c, 0, 1);
-        // A one-off for the waited Issue, finished long ago with its pull request open.
-        run_with_pr(c, 40_000, "one-off", "completed", json!([7, "p#701"]));
-        candidate(c, 2, 9, 999, "Depends on #701");
-        land(c, 30_001);
-    });
-    l.belt.pass(&l.w).unwrap();
-    let dispatched = l.dispatched();
-    assert!(
-        dispatched.iter().any(|t| t == "r1-801"),
-        "the design: {dispatched:?}"
-    );
-    assert!(
-        !dispatched.iter().any(|t| t == "r2-999"),
-        "held for the one-off: {dispatched:?}"
     );
 }
