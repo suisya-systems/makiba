@@ -64,11 +64,18 @@ impl Run {
         r
     }
 
-    fn hook(&self, event: &str, tool: &str, input: &Value, id: &str) -> (i32, String) {
-        let payload = json!({
+    fn payload(&self, event: &str, tool: &str, input: &Value, id: &str) -> Value {
+        json!({
             "hook_event_name": event, "tool_name": tool, "tool_input": input,
             "tool_use_id": id, "cwd": self.tree, "session_id": "s",
-        });
+        })
+    }
+
+    fn hook(&self, event: &str, tool: &str, input: &Value, id: &str) -> (i32, String) {
+        self.answer(&self.payload(event, tool, input, id))
+    }
+
+    fn answer(&self, payload: &Value) -> (i32, String) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_makiba"))
             .args(["hook", "tracked-files"])
             .env("MAKIBA_TRACKED_DIR", &self.dir)
@@ -291,6 +298,31 @@ fn a_file_made_again_as_an_earlier_call_left_it_hides_no_staged_write() {
         r.passes("PostToolUse", "Bash", &look(), "toolu_bash");
         r.refuses(staged, &case);
         assert_eq!(r.read().as_deref(), Some(own), "{case}");
+    });
+}
+
+/// Bytes a command open in the background left in place of an earlier call's are not put back: the
+/// commit's are, where a failed call found no file and the command then wrote them again.
+#[test]
+fn an_open_commands_bytes_at_an_earlier_calls_end_are_not_put_back() {
+    each_tool(|n, again| {
+        let r = Run::new();
+        let (tool, input) = &r.asking()[n];
+        let case = format!("{tool}, the same bytes again: {again}");
+        let away = json!({"command": "true", "run_in_background": true});
+        r.pre("Bash", &away, "toolu_bash");
+        let mut end = r.payload("PostToolUse", "Bash", &away, "toolu_bash");
+        end["tool_response"] = json!({"backgroundTaskId": "b1"});
+        let (code, err) = r.answer(&end);
+        assert_eq!(code, 0, "{case}: {err}");
+        let first = r.write("a.txt", "first\n");
+        r.pre("Write", &first, "toolu_first");
+        r.put(Some("command\n"));
+        r.hook("PostToolUse", "Write", &first, "toolu_first");
+        r.fails(tool, input, "toolu_file", None);
+        r.put(Some(if again { "command\n" } else { "other\n" }));
+        r.refuses(false, &case);
+        assert_eq!(r.read().as_deref(), Some(START), "{case}");
     });
 }
 

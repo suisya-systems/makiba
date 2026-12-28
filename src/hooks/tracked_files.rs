@@ -3975,6 +3975,12 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         let earlier = last_failed.and_then(|r| left_before(&batch, r, rel, ef));
         let stood = earlier.as_ref().and_then(|(_, left)| left.as_ref());
         let stood = stood.unwrap_or(ef);
+        // What a refusal puts back: E's too where the earlier call's bytes were not its own, and a
+        // command or another call open beside it may have written them.
+        let others = earlier
+            .as_ref()
+            .is_some_and(|(o, _)| !o.b("matches") && (o.b("bash_open") || o.b("beside")));
+        let back = if others { ef } else { stood };
         // An earlier call that is refused whatever stands there now is refused still.
         if matches!(earlier, Some((_, None))) {
             forbidden.push((rel.clone(), Target::E(ef.clone())));
@@ -4010,12 +4016,12 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
                 {
                     continue;
                 }
-                Some(_) if last_failed.is_some() => Target::E(stood.clone()),
+                Some(_) if last_failed.is_some() => Target::E(back.clone()),
                 Some(after) => Target::After(after.to_string(), Kind::from(r.s("after_kind"))),
                 // Issue 2956: an earlier call's bytes made again are refused all the same, so that
                 // the index is looked at too.
-                None if cf.same(ef) && cf.same(stood) => continue,
-                None => Target::E(stood.clone()),
+                None if cf.same(ef) && cf.same(back) => continue,
+                None => Target::E(back.clone()),
             };
             // Issue 2200: git-only steps after the file tool's call that alone carried the path
             // to what it is now; the last that changed it is asked as in a batch of its own.
@@ -4067,7 +4073,7 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             }
         }
         if !accepted {
-            forbidden.push((rel.clone(), Target::E(stood.clone())));
+            forbidden.push((rel.clone(), Target::E(back.clone())));
         }
     }
     // Issue 2364: a file new since E that no file-tool call of the batch wrote is kept only when a
