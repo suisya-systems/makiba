@@ -325,17 +325,17 @@ fn one(
         return Ok(());
     }
     // Only by a read of the makibad that runs now: what stood before a stop may start at once.
-    let read: Option<i64> = c
+    let read: Option<(i64, bool)> = c
         .query_row(
-            "SELECT id FROM events WHERE kind = 'range_read'
-               AND json_extract(payload_json, '$.range_id') = ?1
+            "SELECT id, coalesce(json_extract(payload_json, '$.complete'), 0) = 1 FROM events
+             WHERE kind = 'range_read' AND json_extract(payload_json, '$.range_id') = ?1
                AND id > (SELECT coalesce(max(id), 0) FROM events WHERE kind = 'dispatcher_started')
              ORDER BY id DESC LIMIT 1",
             [id],
-            |r| r.get(0),
+            |r| r.try_into(),
         )
         .optional()?;
-    let Some(read) = read else {
+    let Some((read, complete)) = read else {
         return Ok(());
     };
     // A skip takes an Issue out of the range with no read after it.
@@ -354,6 +354,11 @@ fn one(
         && *at == newest
         && !person_due(c, id, slug, kinds, past)?
     {
+        return Ok(());
+    }
+    // A complete read of this standstill that the fill no longer takes was held back since
+    // (`issue_authors::HOLDS`), and the next one is due at once: it says why, not this gap.
+    if complete && read > began(c, id)?.1 && fresh_read(w, id)?.is_none() {
         return Ok(());
     }
     let why = reasons(w, id)?;
@@ -418,15 +423,16 @@ fn one(
     }
     // The question before this one is answered: its notice says nothing that is still to be done.
     not_given(w, id, "$.asked_message")?;
-    let kinds: Vec<&str> = current.iter().map(String::as_str).collect();
-    stop(
+    // `person_due` alone judges whether this was asked: the key is one no entry has, since `stop`
+    // writes an event with each.
+    let newest: i64 = c.query_row("SELECT max(id) FROM events", [], |r| r.get(0))?;
+    let (_, asked_now) = stop(
         w,
         &Stop {
             range: id,
             task: None,
             line: "idle",
-            // With the kinds: two questions may follow one notice, each of other reasons.
-            key: format!("idle:{id}:{}:{}", now["message"], kinds.join(",")),
+            key: format!("idle:{id}:{newest}"),
             question,
             background: format!(
                 "The range is active and has been idle for {}. The secretary was told {} before this was asked, and nothing had started since.",
@@ -442,6 +448,9 @@ fn one(
             more: json!({"project": slug, "idle": idle}),
         },
     )?;
+    if !asked_now {
+        return Ok(());
+    }
     // The notice `stop` wrote just now, in this transaction.
     now["asked_message"] = c
         .query_row("SELECT max(id) FROM messages", [], |r| r.get::<_, i64>(0))?
@@ -454,7 +463,7 @@ fn one(
 /// the kinds `current`: `past` the time of the question (milliseconds, negative before it), for a
 /// kind they were not asked about yet, and while the project's own question does not ask already.
 /// Whether it does, the triage scan says: a current one for `SCAN_WAIT_MS`; after that the newest
-/// that could tell, when it was made in this standstill.
+/// that read the project itself, when it was made in this standstill.
 fn person_due(
     c: &Connection,
     id: i64,
@@ -469,11 +478,10 @@ fn person_due(
     if current.is_subset(&asked(c, id, began)?) {
         return Ok(false);
     }
-    let (scan, starved) = crate::daemon::triage::starved_now(c)?;
-    let project = starved.iter().any(|s| s == slug);
+    use crate::daemon::triage::{scan_is_current, starved_now, starved_since};
     Ok(match past < SCAN_WAIT_MS {
-        true => !project && crate::daemon::triage::scan_is_current(c)?,
-        false => !(project && scan > began.1),
+        true => scan_is_current(c)? && !starved_now(c)?.iter().any(|s| s == slug),
+        false => !starved_since(c, slug, began.1)?,
     })
 }
 
@@ -567,6 +575,8 @@ mod tests {
         w: StateWriter,
         id: i64,
         looked: Looked,
+        /// The event a read is through.
+        through: i64,
     }
 
     impl Lane {
@@ -578,6 +588,7 @@ mod tests {
                 w,
                 id,
                 looked: Looked::default(),
+                through: 1_000_000,
             };
             let (w, triage) = (&lane.w, json!({"range_id": id, "lane": "triage"}));
             event(w, "range_proposed", "person", None, triage).unwrap();
@@ -608,7 +619,7 @@ mod tests {
                 .execute("DELETE FROM range_candidates", [])
                 .unwrap();
             let read = json!({"range_id": self.id, "complete": true, "activation": activation,
-                              "through": 1_000_000, "authors": true, "repo": "o/p"});
+                              "through": self.through, "authors": true, "repo": "o/p"});
             event(&self.w, "range_read", "makibad", None, read).unwrap()
         }
 
@@ -686,7 +697,8 @@ mod tests {
     /// coming, one of an earlier standstill holds the range's question back no more.
     #[test]
     fn a_starved_scan_of_an_earlier_standstill_holds_nothing_back() {
-        for (before, asked) in [(true, 1), (false, 0)] {
+        // Then no scan at all, or only ones that could not read the project and keep its state.
+        for (before, kept, asked) in [(true, false, 1), (true, true, 1), (false, true, 0)] {
             let mut l = Lane::new();
             l.scanned(&["p"]);
             if before {
@@ -697,10 +709,59 @@ mod tests {
             l.later(181);
             assert!(l.cards().is_empty(), "a scan may still come");
             event(&l.w, "dispatcher_started", "makibad", None, json!({})).unwrap();
+            if kept {
+                let scan = json!({"starved": ["p"], "starved_kept": ["p"],
+                                  "through_close_id": 1_000_000});
+                event(&l.w, "work_discovery_scanned", "makibad", None, scan).unwrap();
+            }
             l.read(&[(1, LATER)]);
+            assert!(l.cards().is_empty(), "no scan says that it is not");
             l.later(1000);
-            assert_eq!(l.cards().len(), asked, "a scan before the start: {before}");
+            assert_eq!(l.cards().len(), asked, "before {before}, kept {kept}");
         }
+    }
+
+    /// A card that shrank before its answer does not stand for the reasons it began with.
+    #[test]
+    fn the_reasons_a_card_began_with_are_asked_again_when_they_are_back() {
+        let mut l = Lane::new();
+        l.read(&[(1, LATER), (2, YOURS)]);
+        l.later(61);
+        l.scanned(&[]);
+        l.later(181);
+        assert_eq!(l.cards(), [card("escalated", &BOTH)]);
+        l.read(&[(1, LATER)]);
+        l.answer_no();
+        l.read(&[(1, LATER), (2, YOURS)]);
+        l.scanned(&[]);
+        l.later(1);
+        l.later(1000);
+        assert_eq!(
+            l.cards(),
+            [
+                card("answered", &["lane (backlog"]),
+                card("escalated", &BOTH)
+            ]
+        );
+    }
+
+    /// The person changes whose Issues are taken: until the read this asks for, which is due at
+    /// once, nobody is told that the range was not read.
+    #[test]
+    fn a_read_held_back_is_waited_for() {
+        let mut l = Lane::new();
+        l.through = 0;
+        l.read(&[(1, LATER)]);
+        l.later(61);
+        l.scanned(&[]);
+        let set = json!({"key": "issue_authors", "project": "p", "value": "x"});
+        event(&l.w, "config_set", "person", None, set).unwrap();
+        l.later(181);
+        let notices = "SELECT count(*) FROM messages WHERE instr(body, 'stands still') > 0";
+        assert_eq!((l.number(notices), l.cards().len()), (1, 0));
+        l.through = 1_000_000;
+        l.read(&[(1, LATER)]);
+        assert_eq!((l.number(notices), l.cards().len()), (1, 1));
     }
 
     /// The person is asked for what stands now: a reason told to the secretary that is gone when
@@ -798,10 +859,15 @@ mod tests {
     }
 
     /// While three designs wait for the person, only a candidate that waits for its own place
-    /// among them holds the time; one that waits for a merge to be in the clone does not.
+    /// among them holds the time; one that waits for a merge to be in the clone does not, whether
+    /// or not it would wait for a place too.
     #[test]
     fn a_wait_for_a_merge_is_a_standstill_whatever_designs_are_open() {
-        for (body, told) in [("Depends on #7", 1), ("Stop line: decision", 0)] {
+        for (body, told) in [
+            ("Depends on #7", 1),
+            ("Stop line: decision\n\nDepends on #7", 1),
+            ("Stop line: decision", 0),
+        ] {
             let mut l = Lane::new();
             let other: i64 = {
                 l.w.conn()

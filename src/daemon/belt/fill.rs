@@ -450,8 +450,8 @@ pub(super) fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>
     Ok((next, held.any))
 }
 
-/// What `pick_only` passed over that is ready but for a hold: any (`pick`), and one that starts
-/// with its design while the lane's places for designs are full (Issue 2932).
+/// What `pick_only` passed over for a hold: any (`pick`), and one that only the lane's full places
+/// for designs keep from starting (Issue 2932).
 #[derive(Default)]
 pub(super) struct Held {
     any: bool,
@@ -518,11 +518,8 @@ pub(super) fn pick_only(
     // Issue 2932: a lane at its limit of designs passes over the next Issue that starts with one.
     let designs_full = is_lane(w.conn(), id)? && designs_open(w.conn(), id)? >= LANE_DESIGNS_MAX;
     for (issue, title, body, comments, waits, follow_up, named_all) in rows {
-        if designs_full && starts_design_first(&body) {
-            held.any = true;
-            held.by_designs = true;
-            continue;
-        }
+        let no_place = designs_full && starts_design_first(&body);
+        held.any |= no_place;
         // Issue 2884: it came from a request the approval did not show; the next read says so.
         if hold.as_ref().is_some_and(|h| h.holds(issue)) {
             held.any = true;
@@ -560,6 +557,10 @@ pub(super) fn pick_only(
                 Some((issues, tasks))
             }
         };
+        if no_place {
+            held.by_designs = true;
+            continue;
+        }
         return Ok((
             Some(Next {
                 issue,

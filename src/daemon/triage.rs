@@ -1445,41 +1445,61 @@ pub(super) fn scan_is_current(c: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
-/// The newest scan that could tell which projects are starved, by its event, and those projects.
-pub(super) fn starved_now(c: &Connection) -> rusqlite::Result<(i64, Vec<String>)> {
-    let newest: Option<(i64, String)> = c
+/// The projects starved at the newest scan that could tell.
+pub(super) fn starved_now(c: &Connection) -> rusqlite::Result<Vec<String>> {
+    let newest: Option<String> = c
         .query_row(
-            "SELECT id, json_extract(payload_json, '$.starved') FROM events
+            "SELECT json_extract(payload_json, '$.starved') FROM events
              WHERE kind = 'work_discovery_scanned'
                AND json_type(payload_json, '$.starved') = 'array'
              ORDER BY id DESC LIMIT 1",
             [],
-            |r| r.try_into(),
+            |r| r.get(0),
         )
         .optional()?;
     Ok(newest
-        .and_then(|(id, b)| Some((id, serde_json::from_str(&b).ok()?)))
+        .and_then(|b| serde_json::from_str(&b).ok())
         .unwrap_or_default())
+}
+
+/// Whether the newest scan after event `since` that could tell of project `slug` itself, and did
+/// not keep its state from an older one (`starved_kept`), found it starved.
+pub(super) fn starved_since(c: &Connection, slug: &str, since: i64) -> rusqlite::Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM json_each(s.payload_json, '$.starved') p WHERE p.value = ?1)
+         FROM events s
+         WHERE s.kind = 'work_discovery_scanned' AND s.id > ?2
+           AND json_type(s.payload_json, '$.starved') = 'array'
+           AND NOT EXISTS (SELECT 1 FROM json_each(s.payload_json, '$.starved_kept') k
+                           WHERE k.value = ?1)
+         ORDER BY s.id DESC LIMIT 1",
+        rusqlite::params![slug, since],
+        |r| r.get(0),
+    )
+    .optional()?
+    .unwrap_or(false))
 }
 
 /// The projects starved now, as the scan event records them, with the entries this scan raises
 /// and withdraws (Issue 2399). A project is starved when its repository is, and no run of it is
 /// open. It is told when it was not starved at the newest scan that could tell; a project whose
-/// repository could not be read whole keeps its state from that scan. `None` for a failed scan.
-fn starvation(w: &StateWriter, o: &Outcome) -> Result<Option<Vec<String>>> {
+/// repository could not be read whole keeps its state from that scan, and those of the starved
+/// ones that did are the second list. `None` for a failed scan.
+fn starvation(w: &StateWriter, o: &Outcome) -> Result<Option<(Vec<String>, Vec<String>)>> {
     if o.scan.is_err() {
         return Ok(None);
     }
-    let (_, before) = starved_now(w.conn())?;
+    let before = starved_now(w.conn())?;
     let mut open_run = w.conn().prepare(
         "SELECT EXISTS (SELECT 1 FROM runs r JOIN projects p ON p.id = r.project_id
                         WHERE p.slug = ?1 AND r.status NOT IN ('completed', 'failed', 'abandoned'))",
     )?;
-    let mut now = Vec::new();
+    let (mut now, mut kept) = (Vec::new(), Vec::new());
     for (slug, repo) in &o.projects {
         if o.unread.contains(repo) {
             if before.contains(slug) {
                 now.push(slug.clone());
+                kept.push(slug.clone());
             }
             continue;
         }
@@ -1517,7 +1537,7 @@ fn starvation(w: &StateWriter, o: &Outcome) -> Result<Option<Vec<String>>> {
     }
     now.sort();
     now.dedup();
-    Ok(Some(now))
+    Ok(Some((now, kept)))
 }
 
 /// The open Issues (as JSON text) the newest entry of `slug` was answered no on (Issue 2445), or
@@ -1656,8 +1676,9 @@ fn record(
         payload["backlog_refs"] = json!(backlog.map(|i| &i.reference).collect::<Vec<_>>());
         payload["project_repos"] = json!(o.projects);
         // Written with the entries it raises, so a restart tells nothing twice (Issue 2399).
-        if let Some(starved) = starvation(w, o)? {
+        if let Some((starved, kept)) = starvation(w, o)? {
             payload["starved"] = json!(starved);
+            payload["starved_kept"] = json!(kept);
         }
         write_event(w, "work_discovery_scanned", "makibad", None, &payload)?;
         if notify && let Ok(scan) = &o.scan {
@@ -2134,6 +2155,51 @@ fn notice(
 #[cfg(test)]
 mod tests {
     use super::owner_repo_from_url as f;
+
+    /// Issue 2933: a project starved once and not read since stays starved, but no scan of it says
+    /// so any more.
+    #[test]
+    fn a_scan_that_did_not_read_a_project_says_nothing_new_of_it() {
+        let (_dir, w) = crate::daemon::belt::tests::org();
+        let scan = |unread: bool| {
+            let o = super::Outcome {
+                scan: Ok(serde_json::json!({})),
+                repos: vec!["o/p".into()],
+                norepo: Vec::new(),
+                projects: vec![("p".into(), "o/p".into())],
+                every: serde_json::Value::Null,
+                built: Vec::new(),
+                issues: Vec::new(),
+                unread: unread.then(|| "o/p".to_string()).into_iter().collect(),
+                starved: (!unread)
+                    .then(|| super::Starved {
+                        repo: "o/p".into(),
+                        open: 1,
+                        by_reason: [1, 0, 0, 0],
+                        open_set: vec!["1 backlog".into()],
+                    })
+                    .into_iter()
+                    .collect(),
+            };
+            let (starved, kept) = super::starvation(&w, &o).unwrap().unwrap();
+            let found = serde_json::json!({"starved": starved, "starved_kept": kept});
+            w.append_event(&crate::db::writer::NewEvent {
+                kind: "work_discovery_scanned",
+                actor: Some("makibad"),
+                payload: Some(&found),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let since = |event| super::starved_since(w.conn(), "p", event).unwrap();
+        let first = scan(false);
+        assert!(since(0));
+        scan(true);
+        scan(true);
+        assert_eq!(super::starved_now(w.conn()).unwrap(), ["p"]);
+        assert!(since(0), "the first scan still says so");
+        assert!(!since(first), "none after it does");
+    }
 
     /// Issue 317: a `git` that does not answer is ended at the timeout, and the answer is none.
     #[test]
