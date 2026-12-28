@@ -662,7 +662,7 @@ fn ci_due_in(
         || f.act
         || door::act_awaiting(c, &f.repo, pr)?.is_some()
         || standing_hold(c, &f.task, &f.repo, pr, head)?.is_some()
-        || answer_waits(c, &f.repo, pr)?.is_some()
+        || answer_waits_in(c, follows, &f.repo, pr)?.is_some()
         || super::prwatch::update_running(c, &f.task)?.is_some()
     {
         return Ok(None);
@@ -978,7 +978,18 @@ pub(super) fn answer_wait(c: &Connection, task: &str, head: &str) -> Result<Opti
 /// Issue 2476: the question that keeps `repo#pr` from landing, on any run that follows it, at
 /// that run's newest head (as `door::hold_stands` reads a hold); the first found.
 pub(crate) fn answer_waits(c: &Connection, repo: &str, pr: i64) -> Result<Option<AnswerWait>> {
-    for f in super::prwatch::followed(c, None)? {
+    answer_waits_in(c, &super::prwatch::followed(c, None)?, repo, pr)
+}
+
+/// `answer_waits` among the followed pull requests `follows`, as `prwatch::followed` read them:
+/// one judgement reads them once (Issue 2962).
+fn answer_waits_in(
+    c: &Connection,
+    follows: &[super::prwatch::Followed],
+    repo: &str,
+    pr: i64,
+) -> Result<Option<AnswerWait>> {
+    for f in follows {
         if f.pr != pr || !f.repo.eq_ignore_ascii_case(repo) {
             continue;
         }
@@ -1259,7 +1270,7 @@ fn judge_in(
         || door::act_awaiting(c, &f.repo, pr)?.is_some()
         || standing_hold(c, &f.task, &f.repo, pr, head)?.is_some()
         // Issue 2476: nor while a question of a task that follows it waits for the person.
-        || answer_waits(c, &f.repo, pr)?.is_some()
+        || answer_waits_in(c, follows, &f.repo, pr)?.is_some()
         // Issue 893: a head under a running update is not ready for the queue (the door's
         // `merge_check`), so it does not wait: the pass starts no request the door would refuse.
         || super::prwatch::update_running(c, &f.task)?.is_some()
@@ -1369,7 +1380,7 @@ fn failed_waiting_in(
         || f.act
         || door::act_awaiting(c, &f.repo, pr)?.is_some()
         || standing_hold(c, &f.task, &f.repo, pr, head)?.is_some()
-        || answer_waits(c, &f.repo, pr)?.is_some()
+        || answer_waits_in(c, follows, &f.repo, pr)?.is_some()
         || super::prwatch::update_running(c, &f.task)?.is_some()
         || requested(c, &f.repo, pr, head)?
     {
@@ -1686,8 +1697,7 @@ impl AutoMerge {
             .as_ref()
             .map(|f| f())
             .unwrap_or_else(|| "now".to_owned());
-        let follows = super::prwatch::followed(w.conn(), None)?;
-        for f in &follows {
+        for f in &super::prwatch::followed_kept(w)? {
             if f.closed {
                 continue;
             }
@@ -1699,7 +1709,24 @@ impl AutoMerge {
                 continue;
             }
             let of = (f.repo.as_str(), f.pr, head.as_str());
-            let waiting = match judge_in(w.conn(), &follows, of, None, None, None)? {
+            // Judged again when the followed pull requests change meanwhile (Issue 2962).
+            let (_, (judged, due, failed)) =
+                super::prwatch::of_followed(w, w.now_ms(), |follows| {
+                    let c = w.conn();
+                    let judged = judge_in(c, follows, of, None, None, None)?;
+                    if !matches!(judged, Judged::No) {
+                        return Ok((judged, None, None));
+                    }
+                    // Issue 2657: first of these, so that a head whose runs are still open is read
+                    // before it is asked for.
+                    let due = ci_due_in(c, follows, of, None)?;
+                    let failed = match due {
+                        Some(_) => None,
+                        None => failed_waiting_in(c, follows, &f.repo, f.pr, &head)?,
+                    };
+                    Ok((judged, due, failed))
+                })?;
+            let waiting = match judged {
                 Judged::Waits(wt) => Some(wt),
                 Judged::Spent { task, again } => {
                     spent(w, &task, &f.repo, f.pr, &head, &again)?;
@@ -1710,19 +1737,11 @@ impl AutoMerge {
             // Issue 1784: a head whose CI failed in `acceptance` alone, by construction, is asked
             // for at once, with no set time.
             let approvable = waiting.is_none();
-            // Issue 2657: first of these, so that a head whose runs are still open is read before
-            // it is asked for.
-            if waiting.is_none()
-                && let Some(due) = ci_due_in(w.conn(), &follows, of, None)?
-            {
+            if let Some(due) = due {
                 self.ask_after_ci(w, key, (&f.repo, f.pr, &head), due)?;
                 continue;
             }
-            let found = match waiting {
-                Some(wt) => Some(wt),
-                None => failed_waiting_in(w.conn(), &follows, &f.repo, f.pr, &head)?,
-            };
-            let Some(wt) = found else {
+            let Some(wt) = waiting.or(failed) else {
                 continue;
             };
             // Issue 1867: here and not in `judge_in`, so the head still counts as one makibad
@@ -1793,7 +1812,7 @@ impl AutoMerge {
                 {
                     continue;
                 }
-                let Some(of) = super::prwatch::reading_of(w.conn(), &self.repos, &wt.task)? else {
+                let Some(of) = super::prwatch::reading_of(w, &self.repos, &wt.task)? else {
                     continue;
                 };
                 read = Some(of);
@@ -1906,18 +1925,19 @@ fn spent(
 /// stored arguments and answer, whatever the head's state is now. The recorded ones are read once
 /// for all requests, not searched again for each there ever was (Issue 2782).
 fn record(w: &StateWriter) -> Result<()> {
-    let rows: Vec<(i64, String, String)> = w
-        .conn()
-        .prepare(
-            "SELECT c.id, c.args_json, coalesce(c.result_json, '{}') FROM commands c
-             WHERE c.actor = 'makibad' AND c.verb = 'merge' AND c.idem LIKE ?1 || '%'
-               AND c.id NOT IN (SELECT json_extract(e.payload_json, '$.command') FROM events e
-                                WHERE e.kind = 'merge_auto_requested'
-                                  AND json_extract(e.payload_json, '$.command') IS NOT NULL)
-             ORDER BY c.id",
-        )?
-        .query_map([IDEM_PREFIX], |q| q.try_into())?
-        .collect::<rusqlite::Result<_>>()?;
+    let rows = w.kept("auto_merge: requests not recorded", || {
+        w.conn()
+            .prepare(
+                "SELECT c.id, c.args_json, coalesce(c.result_json, '{}') FROM commands c
+                 WHERE c.actor = 'makibad' AND c.verb = 'merge' AND c.idem LIKE ?1 || '%'
+                   AND c.id NOT IN (SELECT json_extract(e.payload_json, '$.command') FROM events e
+                                    WHERE e.kind = 'merge_auto_requested'
+                                      AND json_extract(e.payload_json, '$.command') IS NOT NULL)
+                 ORDER BY c.id",
+            )?
+            .query_map([IDEM_PREFIX], |q| q.try_into())?
+            .collect::<rusqlite::Result<Vec<(i64, String, String)>>>()
+    })?;
     for (command, args, result) in rows {
         let args: Value = serde_json::from_str(&args).unwrap_or_default();
         let line: Value = serde_json::from_str(&result).unwrap_or_default();
