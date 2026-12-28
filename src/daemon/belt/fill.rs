@@ -506,8 +506,11 @@ impl<'a> Deps<'a> {
         let awaited = self.awaited.borrow();
         let newly = !awaited.is_empty()
             && (awaited.contains(&r.task)
-                || serde_json::from_str::<Vec<String>>(&r.refs)
-                    .is_ok_and(|refs| refs.iter().any(|x| awaited.contains(x))));
+                || serde_json::from_str::<Vec<Value>>(&r.refs).is_ok_and(|refs| {
+                    refs.iter()
+                        .filter_map(Value::as_str)
+                        .any(|x| awaited.contains(x))
+                }));
         Ok(newly && one()?)
     }
 
