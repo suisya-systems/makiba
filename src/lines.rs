@@ -2066,6 +2066,11 @@ pub const ENTRIES: &[Entry] = &[
                 file: "tests/patch_own_bytes_review.rs",
                 func: None,
             },
+            // A file call that failed vouches for no command's write.
+            Holder::Test {
+                file: "tests/failed_call_effects_2956.rs",
+                func: None,
+            },
         ],
     },
     Entry {

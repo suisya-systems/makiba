@@ -73,6 +73,10 @@
 //! beside it is put back. What it leaves is worked out (`reversed`) only for a line that is that one
 //! step (`lone_reversal`), and only where the check knows what was there before.
 //!
+//! Issue 2956: a file-tool call that failed (`failed`, from its post-hook's event) vouches for
+//! nothing where a command may have written too: what stands at its path is judged as if the call
+//! had not been. A call that is refused at its own registration changes no earlier call's record.
+//!
 //! A Bash call that goes on in the background has a record of its own in `background/`, made at its
 //! post-hook, which stays open until the command's end is seen: at a turn's end whose list of
 //! background tasks no longer holds it (`turn_end`), or when makibad ends its terminal
@@ -2255,10 +2259,13 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
     }
     let (inflight, unread) = scan(&p.dir, INFLIGHT);
     let all = unread.is_empty();
+    // The earlier file-tool calls' records as this call changes them, written once nothing but
+    // that can refuse it (`register`).
+    let mut marks = Vec::new();
     if tool == apply_patch::TOOL {
-        let mut recs = patch_recs(p, payload, call, &name, &v, &inflight)?;
+        let mut recs = patch_recs(p, payload, call, &name, &v, &inflight, &mut marks)?;
         keep_patched(p, call, &name, &mut recs)?;
-        return register(p, &name, recs);
+        return register(p, &name, recs, &marks);
     }
     if tool == "Bash" {
         let tree = p.tree.display().to_string();
@@ -2311,7 +2318,8 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
             v["found"] = Value::Object(pending_files(p, &e.generation)?);
         }
         // [r6-1] Every file-tool call in flight has a Bash call in its span now.
-        for mut r in inflight.into_iter().filter(Rec::is_file_tool) {
+        for r in inflight.iter().filter(|r| r.is_file_tool()) {
+            let mut r = r.clone();
             r.v["bash_seen"] = json!(true);
             write_rec(&p.dir, INFLIGHT, &r)?;
         }
@@ -2333,7 +2341,8 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
         if let Some(rel) = &rel {
             let mut touches = vec![rel.clone()];
             touches.extend(inode_of(p, rel));
-            v["beside"] = json!(note_beside(p, &touches, &inflight)? || !all);
+            marks = note_beside(p, &touches, &inflight);
+            v["beside"] = json!(!marks.is_empty() || !all);
             // Issue 2824: the calls whose end was not seen that keep bytes other than this call's
             // own from being certified, for `open_words`. Not one of this call's id, whose record
             // `register` replaces (Issue 2811).
@@ -2370,26 +2379,28 @@ fn pre(p: &Places, payload: &Value, call: &str) -> Result<(), Fail> {
         name: name.clone(),
         v,
     };
-    register(p, &name, vec![rec])
+    register(p, &name, vec![rec], &marks)
 }
 
-/// Issue 2536: whether a file-tool call of `inflight`, registered before the one asking, is on the
-/// file `touches` names; each such call is marked `beside`, on every record it has, so that neither
-/// certifies bytes that are not its own input's. A stale call counts, and one marked refused too:
-/// the mark is keyed by the call's id alone and outlives its record, so it may be an earlier
-/// call's. So does one with the asking call's own id, whose record `register` then replaces.
-fn note_beside(p: &Places, touches: &[String], inflight: &[Rec]) -> Result<bool, String> {
+/// Issue 2536: the records of the file-tool calls of `inflight`, registered before the one asking,
+/// that are on the file `touches` names, each marked `beside`, on every record it has, so that
+/// neither certifies bytes that are not its own input's. A stale call counts, and one marked
+/// refused too: the mark is keyed by the call's id alone and outlives its record, so it may be an
+/// earlier call's. So does one with the asking call's own id, whose record `register` then
+/// replaces. Nothing is written here: the asking call may still be refused.
+fn note_beside(p: &Places, touches: &[String], inflight: &[Rec]) -> Vec<Rec> {
     let others: BTreeSet<&str> = inflight
         .iter()
         .filter(|r| r.is_file_tool() && r.on_file_now(p, touches))
         .map(Rec::call)
         .collect();
+    let mut marks = Vec::new();
     for r in inflight.iter().filter(|r| others.contains(r.call())) {
         let mut r = r.clone();
         r.v["beside"] = json!(true);
-        write_rec(&p.dir, INFLIGHT, &r)?;
+        marks.push(r);
     }
-    Ok(!others.is_empty())
+    marks
 }
 
 /// Issue 2806: the id of what a file tool's input says it writes and where, by which a post-hook
@@ -2431,8 +2442,13 @@ fn first_line(input: &Value) -> String {
 
 /// Writes the records of the call `call` to `inflight/`, all with the next place in the order.
 /// Issue 2517: they replace every record there of an earlier call of that id, so that none of an
-/// earlier patch's paths is left for the call's post-hook to find.
-fn register(p: &Places, call: &str, recs: Vec<Rec>) -> Result<(), Fail> {
+/// earlier patch's paths is left for the call's post-hook to find. Before them go `marks`, the
+/// records of earlier calls as this one changes them: nothing refuses the call after this but a
+/// stop of the run, past which no record in flight grants its call anything.
+fn register(p: &Places, call: &str, recs: Vec<Rec>, marks: &[Rec]) -> Result<(), Fail> {
+    for r in marks {
+        write_rec(&p.dir, INFLIGHT, r)?;
+    }
     let seq = next_seq(&p.dir);
     for old in read_recs(&p.dir, INFLIGHT) {
         if old.call() == call && !recs.iter().any(|r| r.name == old.name) {
@@ -2489,7 +2505,8 @@ fn keep_patched(p: &Places, call: &str, name: &str, recs: &mut [Rec]) -> Result<
 /// Issue 2517: the records of the `apply_patch` call `name`, one per path its patch changes, from
 /// the fields `base` every record has. A patch that is not in the accepted form, or that names a
 /// path outside the worktree or one that another call in flight changes, is refused. The commands
-/// open in the background are noted, so that the agent can be told of them.
+/// open in the background are noted, so that the agent can be told of them. `marks` gets the records
+/// of the earlier calls on its files as the patch changes them once it is registered.
 fn patch_recs(
     p: &Places,
     payload: &Value,
@@ -2497,6 +2514,7 @@ fn patch_recs(
     name: &str,
     base: &Value,
     inflight: &[Rec],
+    marks: &mut Vec<Rec>,
 ) -> Result<Vec<Rec>, Fail> {
     let targets = apply_patch::targets(payload).map_err(|why| {
         Fail::Refuse(refusal(
@@ -2597,17 +2615,18 @@ fn patch_recs(
         .filter(|r| r.tool() != apply_patch::TOOL)
         .cloned()
         .collect();
-    let beside = note_beside(p, &touched, &others)?;
+    *marks = note_beside(p, &touched, &others);
     for r in &mut out {
-        r.v["beside"] = json!(beside);
+        r.v["beside"] = json!(!marks.is_empty());
     }
-    // The whole call: what it wrote elsewhere may start from the file it gave up.
+    // The whole call: what it wrote elsewhere may start from the file it gave up. After the marks
+    // above, which hold less of a call that is in both.
     for r in inflight.iter().filter(|r| given_up.contains(&r.call())) {
         let mut v = r.v.clone();
         v["given_up"] = json!(true);
         v["beside"] = json!(true);
         let name = r.name.clone();
-        write_rec(&p.dir, INFLIGHT, &Rec { name, v })?;
+        marks.push(Rec { name, v });
     }
     Ok(out)
 }
@@ -3301,7 +3320,7 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
         told.map(Rec::shown).collect()
     };
     let (late, beside) = (shown(unsaid), shown(beside_open));
-    // A patch's file that was not put back in this answer is told of beside one that was.
+    // A call's own file that was not put back in this answer is told of beside one that was.
     let is_patch = tool == apply_patch::TOOL;
     let stands = |r: &&Rec| {
         let now = regular_bytes(p, r.s("file")).ok().flatten();
@@ -3309,13 +3328,13 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
     };
     let other: Vec<String> = match &verdict {
         Ok(()) => shown(unlike),
-        Err(_) if is_patch && succeeded => {
+        Err(_) if succeeded => {
             let told = recs.iter().filter(|r| unlike(r)).filter(stands);
             told.map(Rec::shown).collect()
         }
         Err(_) => Vec::new(),
     };
-    let named = is_patch && late.is_empty();
+    let named = late.is_empty();
     let (names, words) = if !late.is_empty() {
         let words = late_words(&late, tool == apply_patch::TOOL);
         (late, words)
@@ -3342,7 +3361,7 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
     } else {
         return verdict;
     };
-    // The refusal of what was put back names no file of the patch.
+    // The refusal of what was put back does not say which file is the call's own.
     let words = if named && verdict.is_err() {
         let names = names.join("; ");
         format!(". Nothing is certified as this call's at {names}{words}")
@@ -3465,6 +3484,8 @@ fn note_after(
         && let Some(rel) = rec.v["file"].as_str().map(str::to_string)
     {
         {
+            // Named for the failure: a record that does not say, one of `place` too, did not fail.
+            rec.v["failed"] = json!(!succeeded);
             rec.v["other"] = json!(rec.s("input") != input_id(p, payload));
             let now = regular_bytes(p, &rel)?;
             // Issue 2824: nothing is the call's own where `place` put approved bytes since it began.
@@ -3889,7 +3910,17 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     }
     // Issue 2343: a new file a file tool wrote is taken into the next E, so that a later Bash
     // change of it is judged as one of a tracked file; it is judged only from the next batch on.
-    let mut added = added_paths(p, e, &last);
+    // Issue 2956: also where a failed call found no file after an earlier call wrote it.
+    let mut wrote = last.clone();
+    for (rel, r) in &mut wrote {
+        if r.b("failed")
+            && !r.v["after"].is_string()
+            && let Some((earlier, _)) = left_before(&batch, r, rel, &Info::absent())
+        {
+            *r = earlier;
+        }
+    }
+    let mut added = added_paths(p, e, &wrote);
     let mut e_paths: Vec<String> = e.files.keys().cloned().collect();
     e_paths.extend(added.iter().filter(|a| !e.files.contains_key(*a)).cloned());
     let mut c = State::take(p, Some(e), &e.generation, &e_paths)?;
@@ -3915,6 +3946,17 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         .copied()
         .chain(running)
         .collect();
+    // Issue 2956: a file-tool call that failed vouches for nothing where a command may have written
+    // too: what stands at its path is judged as if the call had not been. With none near, it is
+    // what the call left before it failed, and stays, with no certificate.
+    // A record that cannot be read may be a command's, and the mark of a refused command may be of
+    // an earlier call of its id.
+    let all_read = all_done && all_in_flight && all_background;
+    let in_flight_bash = in_flight.iter().any(|r| r.tool() == "Bash");
+    let command_near =
+        in_flight_bash || !bash_recs.is_empty() || !background.is_empty() || !all_read;
+    // The call's own record may say so too.
+    let failed = |r: &Rec| r.b("failed") && (command_near || r.b("bash_seen") || r.b("bash_open"));
     // Issue 2878: E is what a git step found only when no other git step may have run since E.
     let only_step = bash_recs.iter().filter(|r| r.b("git_only")).count() == 1;
     // Issue 2878: whether a step that applies a kept patch may have run, stale ones too. Beside it no
@@ -3927,7 +3969,38 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     let mut forbidden: Vec<(String, Target)> = Vec::new();
     for (rel, ef) in &e.files {
         let cf = c.files.get(rel).cloned().unwrap_or_else(Info::absent);
-        if let Some(r) = last.get(rel) {
+        // What stood there before the last call, where that one failed: what an earlier call left,
+        // else E's.
+        let last_failed = last.get(rel).filter(|r| failed(r));
+        let earlier = last_failed.and_then(|r| left_before(&batch, r, rel, ef));
+        let stood = earlier.as_ref().and_then(|(_, left)| left.as_ref());
+        let stood = stood.unwrap_or(ef);
+        // What a refusal puts back: an earlier call's bytes only where they were its own, else E's.
+        // Others may be a command's, also of one its record does not tell of.
+        let own = earlier.as_ref().is_some_and(|(o, _)| gave(o));
+        let back = if own { stood } else { ef };
+        // An earlier call that is refused whatever stands there now is refused still.
+        if matches!(earlier, Some((_, None))) {
+            forbidden.push((rel.clone(), Target::E(ef.clone())));
+            continue;
+        }
+        // So is this one, for bytes that were not its own with a Bash call in its span. An earlier
+        // call's own come back.
+        if last_failed.is_some_and(|r| !r.b("matches") && r.b("bash_seen")) {
+            forbidden.push((rel.clone(), Target::E(back.clone())));
+            continue;
+        }
+        // So do those a failed call that is not refused for them found unchanged: it brings back
+        // what it found with no earlier call too.
+        let found = last_failed.is_some_and(|r| {
+            r.v["after"].is_string() && r.v["after"].as_str() == stood.raw.as_deref()
+        });
+        let back = if found { stood } else { back };
+        // What a failed call found at its end keeps nothing there: judged below, as with no call.
+        let by_failed = last_failed.is_some_and(|r| {
+            matches!(cf.kind, Kind::File | Kind::Exec) && cf.raw.as_deref() == r.v["after"].as_str()
+        });
+        if let Some(r) = last.get(rel).filter(|_| !by_failed) {
             // [r6-1] Bytes other than the input's, with a Bash call in the call's span.
             if !r.b("matches") && r.b("bash_seen") {
                 forbidden.push((rel.clone(), Target::E(ef.clone())));
@@ -3944,9 +4017,12 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
                 {
                     continue;
                 }
+                Some(_) if last_failed.is_some() => Target::E(back.clone()),
                 Some(after) => Target::After(after.to_string(), Kind::from(r.s("after_kind"))),
-                None if cf.same(ef) => continue,
-                None => Target::E(ef.clone()),
+                // Issue 2956: an earlier call's bytes made again are refused all the same, so that
+                // the index is looked at too.
+                None if cf.same(ef) && cf.same(back) => continue,
+                None => Target::E(back.clone()),
             };
             // Issue 2200: git-only steps after the file tool's call that alone carried the path
             // to what it is now; the last that changed it is asked as in a batch of its own.
@@ -3961,20 +4037,35 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             };
             if !accepted {
                 forbidden.push((rel.clone(), target));
+                continue;
             }
-            continue;
+            // Issue 2956: a chain that starts from what a failed call found is not enough.
+            if last_failed.is_none() {
+                continue;
+            }
         }
-        if cf.same(ef) || cf.kind == Kind::Absent {
+        if cf.same(stood) || cf.kind == Kind::Absent {
             continue;
         }
         let exec_only = matches!(cf.kind, Kind::File | Kind::Exec)
-            && matches!(ef.kind, Kind::File | Kind::Exec)
-            && cf.raw == ef.raw;
+            && matches!(stood.kind, Kind::File | Kind::Exec)
+            && cf.raw == stood.raw;
         if exec_only {
             continue;
         }
-        let mut accepted = false;
-        for r in &git_recs {
+        let chain = earlier
+            .as_ref()
+            .and_then(|(o, _)| git_chain(o, &git_recs_flat, &bash_recs, rel, &cf));
+        let mut accepted = match chain {
+            Some((g, found, left)) => {
+                let head = &mut head_tree;
+                let found = Some(&found);
+                git_accepts(p, &root, g, rel, found, &left, &c, head, &certs, patching)?
+            }
+            None => false,
+        };
+        // After an earlier call only that chain counts, as it does with no failed call.
+        for r in git_recs.iter().filter(|_| earlier.is_none()) {
             let before = only_step.then_some(ef);
             let head = &mut head_tree;
             if git_accepts(p, &root, r, rel, before, &cf, &c, head, &certs, patching)? {
@@ -3983,12 +4074,19 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             }
         }
         if !accepted {
-            forbidden.push((rel.clone(), Target::E(ef.clone())));
+            forbidden.push((rel.clone(), Target::E(back.clone())));
         }
     }
     // Issue 2364: a file new since E that no file-tool call of the batch wrote is kept only when a
     // git step of the batch accepts it, and then held as a file tool's new file is; otherwise it
-    // is removed.
+    // is removed. Issue 2956: nor is one a file tool's where every call on it failed.
+    let by_call: BTreeSet<&str> = batch
+        .iter()
+        .filter(|r| r.is_file_tool() && r.posted_order().is_some() && !failed(r))
+        .map(|r| r.s("file"))
+        .collect();
+    let mut written = last.clone();
+    written.retain(|rel, _| by_call.contains(rel.as_str()));
     let mut made: Vec<String> = Vec::new();
     let mut kept_new: Vec<String> = Vec::new();
     // A path under a folder git ignored whole at E is older than the batch unless a Bash call
@@ -4088,7 +4186,7 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         .map(|n| String::from_utf8_lossy(n).into_owned())
         .filter(|rel| whole(rel))
         .collect();
-    for (rel, ignored_folder) in new_paths(e, &c, &last) {
+    for (rel, ignored_folder) in new_paths(e, &c, &written) {
         if untold.contains(&rel) {
             continue;
         }
@@ -4356,6 +4454,43 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         }
     }
     Err(Fail::Refuse(refusal(&matched, why)))
+}
+
+/// Issue 2956: whether the bytes the call `r` left are its own: those its input gives, and for a
+/// patch, not ones that stood there before it nor in a file it gave up to a later patch.
+fn gave(r: &Rec) -> bool {
+    let untouched = r.tool() == apply_patch::TOOL
+        && (!r.b("writes") || r.b("given_up") || r.v["before"] == r.v["after"]);
+    r.b("matches") && !untouched
+}
+
+/// Issue 2956: the last file-tool call of the batch that ended before the failed call `r`, and did
+/// not fail, with what is to stand at `rel` after it: what it left, or `ef`, E's, where it left no
+/// file, as with no failed call; `None` where a command in its span may have written what it left,
+/// which is put back to the state E with no failed call too.
+fn left_before<'a>(
+    batch: &[&'a Rec],
+    r: &Rec,
+    rel: &str,
+    ef: &Info,
+) -> Option<(&'a Rec, Option<Info>)> {
+    let earlier: &Rec = batch
+        .iter()
+        .filter(|o| o.is_file_tool() && o.s("file") == rel && !o.b("failed") && !o.b("placed_over"))
+        .filter(|o| o.posted_order().is_some() && o.posted_order() < r.posted_order())
+        .max_by_key(|o| o.posted_order())?;
+    if !earlier.b("matches") && earlier.b("bash_seen") {
+        return Some((earlier, None));
+    }
+    let left = match earlier.v["after"].as_str() {
+        Some(after) => Info {
+            kind: Kind::from(earlier.s("after_kind")),
+            raw: Some(after.to_string()),
+            tuple: None,
+        },
+        None => ef.clone(),
+    };
+    Some((earlier, Some(left)))
 }
 
 /// Issue 2846: whether nothing came into git between `e` and `c`: no index entry that `e` did not
