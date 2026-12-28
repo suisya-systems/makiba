@@ -446,7 +446,16 @@ pub(super) fn next_candidate(w: &StateWriter, id: i64, slug: &str) -> Result<Opt
 /// hold (Issue 490), for the request it came from (Issue 2884) or for the designs that wait for the
 /// person's yes (Issue 2932): such a range is not used up.
 pub(super) fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>, bool)> {
-    pick_only(w, id, slug, None)
+    let (next, held) = pick_only(w, id, slug, None)?;
+    Ok((next, held.any))
+}
+
+/// What `pick_only` passed over that is ready but for a hold: any (`pick`), and one that starts
+/// with its design while the lane's places for designs are full (Issue 2932).
+#[derive(Default)]
+pub(super) struct Held {
+    any: bool,
+    pub(super) by_designs: bool,
 }
 
 /// `pick`, of the one Issue `only` when it is given (Issue 2496): whether the range would take that
@@ -456,8 +465,8 @@ pub(super) fn pick_only(
     id: i64,
     slug: &str,
     only: Option<i64>,
-) -> Result<(Option<Next>, bool)> {
-    let mut held = false;
+) -> Result<(Option<Next>, Held)> {
+    let mut held = Held::default();
     let repo = read_repo(w.conn(), id)?;
     let sql = format!(
         "{CHAIN} SELECT c.issue, c.title, c.body, c.comments_json, c.waits_json,
@@ -510,12 +519,13 @@ pub(super) fn pick_only(
     let designs_full = is_lane(w.conn(), id)? && designs_open(w.conn(), id)? >= LANE_DESIGNS_MAX;
     for (issue, title, body, comments, waits, follow_up, named_all) in rows {
         if designs_full && starts_design_first(&body) {
-            held = true;
+            held.any = true;
+            held.by_designs = true;
             continue;
         }
         // Issue 2884: it came from a request the approval did not show; the next read says so.
         if hold.as_ref().is_some_and(|h| h.holds(issue)) {
-            held = true;
+            held.any = true;
             continue;
         }
         // Issue 2454: the text the read kept for this candidate, by its number.
@@ -529,7 +539,7 @@ pub(super) fn pick_only(
                 match landings(w.conn(), slug, repo.as_deref(), &body)? {
                     Some(l) => landed = l,
                     None => {
-                        held = true;
+                        held.any = true;
                         continue;
                     }
                 }

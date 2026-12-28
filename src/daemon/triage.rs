@@ -1445,20 +1445,20 @@ pub(super) fn scan_is_current(c: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
-/// The projects starved at the newest scan that could tell.
-pub(super) fn starved_now(c: &Connection) -> rusqlite::Result<Vec<String>> {
-    let newest: Option<String> = c
+/// The newest scan that could tell which projects are starved, by its event, and those projects.
+pub(super) fn starved_now(c: &Connection) -> rusqlite::Result<(i64, Vec<String>)> {
+    let newest: Option<(i64, String)> = c
         .query_row(
-            "SELECT json_extract(payload_json, '$.starved') FROM events
+            "SELECT id, json_extract(payload_json, '$.starved') FROM events
              WHERE kind = 'work_discovery_scanned'
                AND json_type(payload_json, '$.starved') = 'array'
              ORDER BY id DESC LIMIT 1",
             [],
-            |r| r.get(0),
+            |r| r.try_into(),
         )
         .optional()?;
     Ok(newest
-        .and_then(|b| serde_json::from_str(&b).ok())
+        .and_then(|(id, b)| Some((id, serde_json::from_str(&b).ok()?)))
         .unwrap_or_default())
 }
 
@@ -1470,7 +1470,7 @@ fn starvation(w: &StateWriter, o: &Outcome) -> Result<Option<Vec<String>>> {
     if o.scan.is_err() {
         return Ok(None);
     }
-    let before = starved_now(w.conn())?;
+    let (_, before) = starved_now(w.conn())?;
     let mut open_run = w.conn().prepare(
         "SELECT EXISTS (SELECT 1 FROM runs r JOIN projects p ON p.id = r.project_id
                         WHERE p.slug = ?1 AND r.status NOT IN ('completed', 'failed', 'abandoned'))",

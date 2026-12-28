@@ -3,11 +3,12 @@
 //!
 //! The record is `range_idle`, written by this pass alone; the newest one of a range holds the
 //! whole state: `since` (when this pass first saw the standstill), `counting` (false while the
-//! time does not count), `counted_ms` (the time counted up to the event), `told` and `asked` (the
-//! kinds of reasons the secretary was told and the person was asked about), `told_ms` (what was
-//! counted when the secretary was last told), `message` (that notice) and `asked_message` (the
-//! notice of the person's entry). A standstill is over once the range is approved, resumed or
-//! starts a task after the event: nothing is written for its end, so a restart reads the same.
+//! time does not count), `counted_ms` (the time counted up to the event), `told` (the kinds of
+//! reasons the secretary was told), `told_ms` (what was counted when the secretary was last told),
+//! `message` (that notice) and `asked_message` (the notice of the person's newest entry). What the
+//! person was asked stands on their entries alone (`asked`). A standstill is over once the range
+//! is approved, resumed or starts a task after the event: nothing is written for its end, so a
+//! restart reads the same.
 
 use crate::db::Result;
 use crate::db::writer::StateWriter;
@@ -16,8 +17,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use crate::daemon::belt::fill::{fresh_read, open_runs, pick};
-use crate::daemon::belt::lane::{LANE_DESIGNS_MAX, designs_open, is_lane};
+use crate::daemon::belt::fill::{fresh_read, open_runs, pick_only};
 use crate::daemon::belt::surface::{kept_out, one_range};
 use crate::daemon::belt::{Stop, event, stop};
 use crate::daemon::settings::{IDLE_PERSON_KEY, IDLE_SECRETARY_KEY};
@@ -96,22 +96,41 @@ fn standing(c: &Connection, id: i64) -> Result<Option<(Value, i64)>> {
     Ok(row.map(|(p, ms)| (serde_json::from_str(&p).unwrap_or_default(), ms as i64)))
 }
 
-/// The kinds of reasons on the cards the person answered for range `id` since it last started a
-/// task: a hold and a resume between do not ask about them again.
-fn answered(c: &Connection, id: i64) -> Result<BTreeSet<String>> {
+/// The newest start of a task of range `id`, and the event its standstill began after: that start
+/// or a newer approval or resume. The starts are read from the newest back, not all of them.
+fn began(c: &Connection, id: i64) -> rusqlite::Result<(i64, i64)> {
+    let started: i64 = c
+        .query_row(
+            "SELECT id FROM events WHERE kind = 'belt_dispatched'
+               AND json_extract(payload_json, '$.range_id') = ?1 ORDER BY id DESC LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let active: i64 = c.query_row(
+        "SELECT coalesce(max(id), 0) FROM events WHERE kind IN ('range_approved', 'range_resumed')
+           AND json_extract(payload_json, '$.range_id') = ?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    Ok((started, started.max(active)))
+}
+
+/// The kinds of reasons the person was asked about for range `id`, as its cards say them now:
+/// those since it last `started` a task, so that a hold and a resume between do not ask again, but
+/// of the withdrawn ones only those of the standstill that `began` after that event.
+fn asked(c: &Connection, id: i64, (started, began): (i64, i64)) -> Result<BTreeSet<String>> {
     let cards: Vec<String> = c
         .prepare(
-            "SELECT json_extract(p.context_json, '$.idle') FROM pending p
-             WHERE p.status = 'answered' AND json_valid(p.context_json)
+            "SELECT json_extract(p.context_json, '$.idle') FROM events s
+             JOIN pending p ON p.id = json_extract(s.payload_json, '$.pending_id')
+             WHERE s.kind = 'belt_stopped' AND json_extract(s.payload_json, '$.range_id') = ?2
+               AND s.id > ?3 AND json_valid(p.context_json)
                AND json_extract(p.context_json, '$.stop_line') = ?1
-               AND json_extract(p.context_json, '$.range_id') = ?2
-               AND p.id > (SELECT coalesce(max(json_extract(s.payload_json, '$.pending_id')), 0)
-                           FROM events s WHERE s.kind = 'belt_stopped' AND s.id <
-                             (SELECT coalesce(max(b.id), 0) FROM events b
-                              WHERE b.kind = 'belt_dispatched'
-                                AND json_extract(b.payload_json, '$.range_id') = ?2))",
+               AND (p.status != 'withdrawn' OR s.id > ?4)",
         )?
-        .query_map(params![LINE, id], |r| r.get(0))?
+        .query_map(params![LINE, id, started, began], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(cards
         .iter()
@@ -130,11 +149,11 @@ fn texts(v: &Value) -> BTreeSet<String> {
 
 /// Whether range `id` waits only for what is not a standstill: a free place for a candidate the
 /// fill would take now, or, in a lane, the person's yes to the designs that are on their screen
-/// already (Issue 2932). Without a fresh read the fill takes nothing, whatever candidates an older
-/// read left.
+/// already (Issue 2932), for a candidate that starts with its own. Without a fresh read the fill
+/// takes nothing, whatever candidates an older read left.
 fn waits(w: &StateWriter, id: i64, slug: &str) -> Result<bool> {
-    // `pick` gives nothing and holds nothing without an admitted candidate; asked first, since it
-    // counts the lane's designs too.
+    // `pick_only` gives nothing and holds nothing without an admitted candidate; asked first, since
+    // it counts the lane's designs too.
     let some: bool = w.conn().query_row(
         "SELECT EXISTS (SELECT 1 FROM range_candidates WHERE range_id = ?1 AND admitted = 1)",
         [id],
@@ -143,12 +162,8 @@ fn waits(w: &StateWriter, id: i64, slug: &str) -> Result<bool> {
     if !some || fresh_read(w, id)?.is_none() {
         return Ok(false);
     }
-    Ok(match pick(w, id, slug)? {
-        (Some(_), _) => true,
-        (None, held) => {
-            held && is_lane(w.conn(), id)? && designs_open(w.conn(), id)? >= LANE_DESIGNS_MAX
-        }
-    })
+    let (next, held) = pick_only(w, id, slug, None)?;
+    Ok(next.is_some() || held.by_designs)
 }
 
 /// Whether a task dispatched by hand after the standstill began has one of the range's Issues. The
@@ -223,9 +238,9 @@ fn length(ms: i64) -> String {
 pub(super) struct Looked {
     /// The newest event then, and when that was.
     at: Option<(i64, Instant)>,
-    /// Per idle range, the read its reasons were last compared at: they are built again only after
-    /// another read.
-    reads: BTreeMap<i64, i64>,
+    /// Per idle range, the newest read or skip its reasons were last built at, and their kinds then:
+    /// they are built again only after another.
+    built: BTreeMap<i64, (i64, BTreeSet<String>)>,
 }
 
 /// With no new event the ranges are looked at again only after this: then only the time may have
@@ -246,9 +261,9 @@ pub(super) fn pass(w: &StateWriter, before: &Looked) -> Result<Looked> {
     }
     let mut seen = Looked {
         at: Some((newest, Instant::now())),
-        reads: before.reads.clone(),
+        built: before.built.clone(),
     };
-    let looked = &mut seen.reads;
+    let built = &mut seen.built;
     let ranges: Vec<(i64, String)> = w
         .conn()
         .prepare(
@@ -257,14 +272,14 @@ pub(super) fn pass(w: &StateWriter, before: &Looked) -> Result<Looked> {
         )?
         .query_map([], |r| r.try_into())?
         .collect::<rusqlite::Result<_>>()?;
-    looked.retain(|id, _| ranges.iter().any(|(r, _)| r == id));
+    built.retain(|id, _| ranges.iter().any(|(r, _)| r == id));
     for (id, slug) in ranges {
         if open_runs(w, id)? > 0 {
-            looked.remove(&id);
+            built.remove(&id);
             continue;
         }
         match standing(w.conn(), id)? {
-            Some((now, age)) => one(w, id, &slug, now, age, looked)?,
+            Some((now, age)) => one(w, id, &slug, now, age, built)?,
             None if !waits(w, id, &slug)? => {
                 let since: String =
                     w.conn()
@@ -277,8 +292,7 @@ pub(super) fn pass(w: &StateWriter, before: &Looked) -> Result<Looked> {
                     "makibad",
                     None,
                     json!({"range_id": id, "since": since, "counting": true, "counted_ms": 0,
-                           "told": [], "asked": answered(w.conn(), id)?, "told_ms": null,
-                           "message": null, "asked_message": null}),
+                           "told": [], "told_ms": null, "message": null, "asked_message": null}),
                 )?;
             }
             None => {}
@@ -294,7 +308,7 @@ fn one(
     slug: &str,
     mut now: Value,
     age: i64,
-    looked: &mut BTreeMap<i64, i64>,
+    built: &mut BTreeMap<i64, (i64, BTreeSet<String>)>,
 ) -> Result<()> {
     let c = w.conn();
     let since = now["since"].as_str().unwrap_or_default().to_string();
@@ -324,23 +338,27 @@ fn one(
     let Some(read) = read else {
         return Ok(());
     };
-    let (told, mut asked) = (texts(&now["told"]), texts(&now["asked"]));
+    // A skip takes an Issue out of the range with no read after it.
+    let skip: i64 = c.query_row(
+        "SELECT coalesce(max(id), 0) FROM events WHERE kind = 'belt_skipped'
+           AND json_extract(payload_json, '$.range_id') = ?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    let newest = read.max(skip);
+    let told = texts(&now["told"]);
     let second = limit(c, IDLE_PERSON_KEY, IDLE_PERSON_DEFAULT)?;
     let told_ms = now["told_ms"].as_i64().unwrap_or(counted);
-    let due = told_ms.saturating_add(second);
-    let person_due = !told.is_subset(&asked)
-        && counted >= due
-        && (counted >= due.saturating_add(SCAN_WAIT_MS)
-            || crate::daemon::triage::scan_is_current(c)?)
-        && !crate::daemon::triage::starved_now(c)?
-            .iter()
-            .any(|s| s == slug);
-    if !person_due && looked.get(&id) == Some(&read) {
+    let past = counted - told_ms.saturating_add(second);
+    if let Some((at, kinds)) = built.get(&id)
+        && *at == newest
+        && !person_due(c, id, slug, kinds, past)?
+    {
         return Ok(());
     }
     let why = reasons(w, id)?;
-    looked.insert(id, read);
     let current: BTreeSet<String> = why.iter().map(|(w, _)| kind_of(w).0.into()).collect();
+    built.insert(id, (newest, current.clone()));
     let at = since
         .get(..16)
         .map_or(since.clone(), |s| format!("{} UTC", s.replace('T', " ")));
@@ -371,7 +389,6 @@ fn one(
     // An entry not answered yet says the reasons as they are now, a new one too: the person is
     // told nothing of that, and is not asked a second time beside it.
     for entry in unanswered(c, id)? {
-        asked.extend(current.iter().cloned());
         c.execute(
             "UPDATE pending SET question = ?2, context_json = json_set(context_json, '$.idle', json(?3))
              WHERE id = ?1 AND question != ?2",
@@ -391,22 +408,25 @@ fn one(
             ),
         )?;
         now["told"] = json!(told.union(&current).collect::<Vec<_>>());
-        now["asked"] = json!(asked);
         now["told_ms"] = json!(counted);
         now["message"] = json!(message);
         event(w, "range_idle", "makibad", None, now)?;
         return Ok(());
     }
-    if !person_due {
+    if !person_due(c, id, slug, &current, past)? {
         return Ok(());
     }
+    // The question before this one is answered: its notice says nothing that is still to be done.
+    not_given(w, id, "$.asked_message")?;
+    let kinds: Vec<&str> = current.iter().map(String::as_str).collect();
     stop(
         w,
         &Stop {
             range: id,
             task: None,
             line: "idle",
-            key: format!("idle:{id}:{}", now["message"]),
+            // With the kinds: two questions may follow one notice, each of other reasons.
+            key: format!("idle:{id}:{}:{}", now["message"], kinds.join(",")),
             question,
             background: format!(
                 "The range is active and has been idle for {}. The secretary was told {} before this was asked, and nothing had started since.",
@@ -422,13 +442,39 @@ fn one(
             more: json!({"project": slug, "idle": idle}),
         },
     )?;
-    now["asked"] = json!(told.union(&asked).collect::<Vec<_>>());
     // The notice `stop` wrote just now, in this transaction.
     now["asked_message"] = c
         .query_row("SELECT max(id) FROM messages", [], |r| r.get::<_, i64>(0))?
         .into();
     event(w, "range_idle", "makibad", None, now)?;
     Ok(())
+}
+
+/// Whether the person is to be asked about range `id` of project `slug`, which stands still for
+/// the kinds `current`: `past` the time of the question (milliseconds, negative before it), for a
+/// kind they were not asked about yet, and while the project's own question does not ask already.
+/// Whether it does, the triage scan says: a current one for `SCAN_WAIT_MS`; after that the newest
+/// that could tell, when it was made in this standstill.
+fn person_due(
+    c: &Connection,
+    id: i64,
+    slug: &str,
+    current: &BTreeSet<String>,
+    past: i64,
+) -> Result<bool> {
+    if past < 0 {
+        return Ok(false);
+    }
+    let began = began(c, id)?;
+    if current.is_subset(&asked(c, id, began)?) {
+        return Ok(false);
+    }
+    let (scan, starved) = crate::daemon::triage::starved_now(c)?;
+    let project = starved.iter().any(|s| s == slug);
+    Ok(match past < SCAN_WAIT_MS {
+        true => !project && crate::daemon::triage::scan_is_current(c)?,
+        false => !(project && scan > began.1),
+    })
 }
 
 /// The entries of this line that range `id` asked and that are not answered.
@@ -503,4 +549,298 @@ pub(in crate::daemon) fn project_asked(w: &StateWriter, slug: &str) -> Result<()
         withdraw(w, id)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::belt::lane::{LANE_DESIGNS_MAX, designs_open};
+    use crate::daemon::belt::tests::{active_range, org, run_of};
+
+    const LATER: &str = "lane (backlog)";
+    const YOURS: &str = "lane (ask: stop line irreversible)";
+    const BOTH: [&str; 2] = ["lane (ask", "lane (backlog"];
+
+    /// An active triage lane of project `p` and the look of the makibad that runs.
+    struct Lane {
+        _dir: tempfile::TempDir,
+        w: StateWriter,
+        id: i64,
+        looked: Looked,
+    }
+
+    impl Lane {
+        fn new() -> Lane {
+            let (_dir, w) = org();
+            let id = active_range(&w, None);
+            let lane = Lane {
+                _dir,
+                w,
+                id,
+                looked: Looked::default(),
+            };
+            let (w, triage) = (&lane.w, json!({"range_id": id, "lane": "triage"}));
+            event(w, "range_proposed", "person", None, triage).unwrap();
+            event(w, "dispatcher_started", "makibad", None, json!({})).unwrap();
+            event(w, "range_approved", "person", None, json!({"range_id": id})).unwrap();
+            lane
+        }
+
+        fn number(&self, sql: &str) -> i64 {
+            self.w.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+        }
+
+        /// A read that leaves each Issue out for its reason, then a look.
+        fn read(&mut self, left_out: &[(i64, &str)]) {
+            let read = self.reads();
+            for (issue, why) in left_out {
+                self.candidate(read, *issue, "Do it.", Some(why));
+            }
+            self.look();
+        }
+
+        fn reads(&self) -> i64 {
+            let activation = self.number(
+                "SELECT max(id) FROM events WHERE kind IN ('range_approved', 'range_resumed')",
+            );
+            self.w
+                .conn()
+                .execute("DELETE FROM range_candidates", [])
+                .unwrap();
+            let read = json!({"range_id": self.id, "complete": true, "activation": activation,
+                              "through": 1_000_000, "authors": true, "repo": "o/p"});
+            event(&self.w, "range_read", "makibad", None, read).unwrap()
+        }
+
+        fn candidate(&self, read: i64, issue: i64, body: &str, why: Option<&str>) {
+            self.w
+                .conn()
+                .execute(
+                    "INSERT INTO range_candidates (range_id, read_id, position, issue, title,
+                       body, admitted, left_out_why) VALUES (?1, ?2, ?3, ?3, 'T', ?4, ?5, ?6)",
+                    params![self.id, read, issue, body, why.is_none(), why],
+                )
+                .unwrap();
+        }
+
+        fn look(&mut self) {
+            self.looked = self.w.transaction(|w| pass(w, &self.looked)).unwrap();
+        }
+
+        /// `minutes` pass, and something is recorded, so that the next look is no quiet one.
+        fn later(&mut self, minutes: i64) {
+            self.w
+                .conn()
+                .execute(
+                    "UPDATE events SET occurred_at =
+                       strftime('%Y-%m-%dT%H:%M:%fZ', occurred_at, ?1)",
+                    [format!("-{minutes} minutes")],
+                )
+                .unwrap();
+            event(&self.w, "terminal_status", "makibad", None, json!({})).unwrap();
+            self.look();
+        }
+
+        fn scanned(&self, starved: &[&str]) {
+            let scan = json!({"starved": starved, "through_close_id": 1_000_000});
+            event(&self.w, "work_discovery_scanned", "makibad", None, scan).unwrap();
+        }
+
+        /// A task of the lane started, and it is over.
+        fn started(&self) {
+            let task = json!({"range_id": self.id, "issue": 9, "task_id": "r"});
+            event(&self.w, "belt_dispatched", "makibad", None, task).unwrap();
+        }
+
+        fn answer_no(&self) {
+            self.w
+                .conn()
+                .execute(
+                    "UPDATE pending SET status = 'answered', answer = 'no' WHERE status = 'escalated'",
+                    [],
+                )
+                .unwrap();
+        }
+
+        /// The kinds on each card, with its status.
+        fn cards(&self) -> Vec<(String, Value)> {
+            self.w
+                .conn()
+                .prepare("SELECT status, json_extract(context_json, '$.idle.kinds') FROM pending ORDER BY id")
+                .unwrap()
+                .query_map([], |r| {
+                    let kinds: String = r.get(1)?;
+                    Ok((r.get(0)?, serde_json::from_str(&kinds).unwrap()))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        }
+    }
+
+    fn card(status: &str, kinds: &[&str]) -> (String, Value) {
+        (status.into(), json!(kinds))
+    }
+
+    /// The project's own question speaks for the standstill it was asked in: once the scans stop
+    /// coming, one of an earlier standstill holds the range's question back no more.
+    #[test]
+    fn a_starved_scan_of_an_earlier_standstill_holds_nothing_back() {
+        for (before, asked) in [(true, 1), (false, 0)] {
+            let mut l = Lane::new();
+            l.scanned(&["p"]);
+            if before {
+                l.started();
+            }
+            l.read(&[(1, LATER)]);
+            l.later(61);
+            l.later(181);
+            assert!(l.cards().is_empty(), "a scan may still come");
+            event(&l.w, "dispatcher_started", "makibad", None, json!({})).unwrap();
+            l.read(&[(1, LATER)]);
+            l.later(1000);
+            assert_eq!(l.cards().len(), asked, "a scan before the start: {before}");
+        }
+    }
+
+    /// The person is asked for what stands now: a reason told to the secretary that is gone when
+    /// the question is due neither asks nor counts as asked.
+    #[test]
+    fn a_reason_gone_before_the_question_is_not_asked_and_can_be_later() {
+        let mut l = Lane::new();
+        l.read(&[(1, LATER)]);
+        l.later(61);
+        l.scanned(&[]);
+        l.later(181);
+        assert_eq!(l.cards(), [card("escalated", &["lane (backlog"])]);
+        l.answer_no();
+        let resumed = json!({"range_id": l.id});
+        event(&l.w, "range_resumed", "person", None, resumed).unwrap();
+        l.read(&[(1, LATER), (2, YOURS)]);
+        l.later(61);
+        l.read(&[(1, LATER)]);
+        l.scanned(&[]);
+        l.later(1000);
+        assert_eq!(l.cards().len(), 1, "answered already: {:?}", l.cards());
+        l.read(&[(1, LATER), (2, YOURS)]);
+        l.scanned(&[]);
+        l.later(1);
+        assert_eq!(l.cards().len(), 2, "{:?}", l.cards());
+    }
+
+    /// A reason that came onto a card and left it before the answer was not answered.
+    #[test]
+    fn a_reason_that_left_the_card_before_the_answer_is_asked_when_it_is_back() {
+        let mut l = Lane::new();
+        l.read(&[(1, LATER)]);
+        l.later(61);
+        l.scanned(&[]);
+        l.later(181);
+        l.read(&[(1, LATER), (2, YOURS)]);
+        assert_eq!(l.cards(), [card("escalated", &BOTH)]);
+        l.read(&[(1, LATER)]);
+        assert_eq!(l.cards(), [card("escalated", &["lane (backlog"])]);
+        l.answer_no();
+        l.scanned(&[]);
+        l.later(1000);
+        assert_eq!(l.cards().len(), 1);
+        l.read(&[(1, LATER), (2, YOURS)]);
+        l.scanned(&[]);
+        l.later(1);
+        assert_eq!(
+            l.cards(),
+            [
+                card("answered", &["lane (backlog"]),
+                card("escalated", &BOTH)
+            ]
+        );
+        l.later(1000);
+        assert_eq!(l.cards().len(), 2, "once");
+    }
+
+    /// Two questions of one standstill whose secretary took neither notice: only the newer one's
+    /// is still to be given, and none after a start.
+    #[test]
+    fn an_older_question_s_notice_is_taken_back_by_the_newer_one() {
+        let to_give = "SELECT count(*) FROM event_deliveries d
+             JOIN messages m ON m.event_id = d.source_event_id
+             WHERE d.status = 'pending' AND instr(m.body, 'line idle') > 0";
+        let mut l = Lane::new();
+        l.read(&[(1, LATER)]);
+        l.later(61);
+        l.scanned(&[]);
+        l.later(181);
+        l.answer_no();
+        l.read(&[(1, LATER), (2, YOURS)]);
+        l.scanned(&[]);
+        l.later(181);
+        assert_eq!(l.cards().len(), 2, "{:?}", l.cards());
+        assert_eq!(l.number(to_give), 1, "only the newer");
+        l.started();
+        settle(&l.w, l.id).unwrap();
+        assert_eq!(l.number(to_give), 0);
+    }
+
+    /// A skip takes an Issue out of the range at once, with no read after it: its reason leaves
+    /// the card before the person can answer it.
+    #[test]
+    fn a_skip_takes_its_reason_off_the_card() {
+        let mut l = Lane::new();
+        l.read(&[(1, LATER), (2, YOURS)]);
+        l.later(61);
+        l.scanned(&[]);
+        l.later(181);
+        assert_eq!(l.cards(), [card("escalated", &BOTH)]);
+        let skip = json!({"range_id": l.id, "issue": 2, "reason": "not now"});
+        event(&l.w, "belt_skipped", "secretary", None, skip).unwrap();
+        l.look();
+        assert_eq!(l.cards(), [card("escalated", &["lane (backlog"])]);
+    }
+
+    /// While three designs wait for the person, only a candidate that waits for its own place
+    /// among them holds the time; one that waits for a merge to be in the clone does not.
+    #[test]
+    fn a_wait_for_a_merge_is_a_standstill_whatever_designs_are_open() {
+        for (body, told) in [("Depends on #7", 1), ("Stop line: decision", 0)] {
+            let mut l = Lane::new();
+            let other: i64 = {
+                l.w.conn()
+                    .execute(
+                        "INSERT INTO ranges (project_id, issues_json, at_once, budget_tasks,
+                           brief_head, proposed_by, status, ended_reason)
+                         SELECT project_id, '[]', 1, 9, 'h', 'person', 'ended', 'person'
+                         FROM ranges WHERE id = ?1",
+                        [l.id],
+                    )
+                    .unwrap();
+                l.w.conn().last_insert_rowid()
+            };
+            for task in ["d1", "d2", "d3"] {
+                run_of(&l.w, other, task);
+                let mark = json!({"stop_line": "decision"});
+                event(&l.w, "delegate_sent", "makibad", Some(task), mark).unwrap();
+            }
+            l.w.upsert_run(&crate::db::writer::RunUpsert {
+                task_id: "dep",
+                project_slug: "p",
+                title: Some("T"),
+                status: Some("completed"),
+                issue_refs: Some(&["p#7"]),
+                ..Default::default()
+            })
+            .unwrap();
+            for kind in ["pr_opened", "pr_merged"] {
+                let pr = json!({"repo": "o/p", "pr": 7, "task_id": "dep"});
+                event(&l.w, kind, "makibad", Some("dep"), pr).unwrap();
+            }
+            let read = l.reads();
+            l.candidate(read, 2, body, None);
+            assert_eq!(designs_open(l.w.conn(), l.id).unwrap(), LANE_DESIGNS_MAX);
+            l.look();
+            l.later(61);
+            let notices =
+                l.number("SELECT count(*) FROM messages WHERE instr(body, 'stands still') > 0");
+            assert_eq!(notices, told, "{body}");
+        }
+    }
 }
