@@ -190,6 +190,13 @@ fn kept_merge(w: &StateWriter, project: i64) -> rusqlite::Result<Option<Merge>> 
     })
 }
 
+/// `setting`, kept likewise. For a project without one it reads those of every project and key.
+fn kept_setting(w: &StateWriter, slug: &str) -> rusqlite::Result<Option<String>> {
+    w.kept(format!("deps_fetch: setting {slug}"), || {
+        setting(w.conn(), slug)
+    })
+}
+
 /// `newest`, kept likewise.
 fn kept_newest(w: &StateWriter, project: i64) -> rusqlite::Result<Option<Record>> {
     w.kept(format!("deps_fetch: newest record {project}"), || {
@@ -198,20 +205,19 @@ fn kept_newest(w: &StateWriter, project: i64) -> rusqlite::Result<Option<Record>
 }
 
 /// Read what `sweep` asks of each project's history before its transaction, in which nothing read
-/// is kept (Issue 2562), and only what `sweep` asks: of a project that is `off` its newest record,
-/// of another its newest landing and, when it has one, the newest that is scanned. An error is
-/// dropped here, and `sweep`'s own read gives it.
+/// is kept (Issue 2562), and only what `sweep` asks: its setting; of a project that is `off` its
+/// newest record, of another its newest landing and, when it has one, the newest that is scanned.
+/// An error is dropped here, and `sweep`'s own read gives it.
 fn read_ahead(w: &StateWriter) {
-    let c = w.conn();
     let of = |project: i64, slug: &str| -> rusqlite::Result<()> {
-        if setting(c, slug)?.as_deref() == Some(OFF) {
+        if kept_setting(w, slug)?.as_deref() == Some(OFF) {
             kept_newest(w, project)?;
         } else if kept_merge(w, project)?.is_some() {
             kept_scanned(w, project)?;
         }
         Ok(())
     };
-    for (project, slug) in projects(c).unwrap_or_default() {
+    for (project, slug) in projects(w.conn()).unwrap_or_default() {
         let _ = of(project, &slug);
     }
 }
@@ -875,7 +881,7 @@ fn record(w: &StateWriter, d: &Due, found: Option<&Found>) -> Result<()> {
 /// a landing not scanned after `hold_tell` is told once.
 fn sweep(w: &StateWriter, repos: &Path, hold_tell: Duration) -> Result<()> {
     for (project, slug) in projects(w.conn())? {
-        let off = setting(w.conn(), &slug)?.as_deref() == Some(OFF);
+        let off = kept_setting(w, &slug)?.as_deref() == Some(OFF);
         if off {
             let last = kept_newest(w, project)?;
             // `off` over a failure, at the newest scan (a later one than the failed check's
@@ -952,8 +958,8 @@ mod tests {
     use super::*;
     use crate::db::writer::RunUpsert;
 
-    /// A landing of `slug` recorded and scanned at `tip` from `from`.
-    fn scanned(w: &StateWriter, slug: &str, task: &str, from: &str, tip: &str) {
+    /// A landing of `slug` recorded and scanned at `tip` from `from`: the landing's event.
+    fn scanned(w: &StateWriter, slug: &str, task: &str, from: &str, tip: &str) -> i64 {
         w.upsert_run(&RunUpsert {
             task_id: task,
             project_slug: slug,
@@ -978,6 +984,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+        landed
     }
 
     fn set(w: &StateWriter, slug: &str, value: &str) {
@@ -1023,9 +1030,9 @@ mod tests {
     }
 
     /// Issue 2562: with a project without a landing and one that is off beside it, what a pass
-    /// costs while nothing changes does not grow with the landings and checks of a third.
+    /// costs while nothing changes does not grow with the landings, checks and settings of a third.
     #[test]
-    fn a_warm_pass_costs_the_same_on_twice_the_landings_of_another_project() {
+    fn a_warm_pass_costs_the_same_on_twice_the_history_of_another_project() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicU64, Ordering};
         let steps = |landings: usize| {
@@ -1042,20 +1049,22 @@ mod tests {
             }
             set(&w, "off", OFF);
             for i in 0..landings {
-                scanned(&w, "p", &format!("t{i}"), "a", "a");
+                let landed = scanned(&w, "p", &format!("t{i}"), "a", "a");
                 w.append_event(&NewEvent {
                     kind: "deps_checked",
                     actor: Some("makibad"),
                     project_slug: Some("p"),
-                    payload: Some(&json!({"landed_event": i, "outcome": "none"})),
+                    payload: Some(&json!({"landed_event": landed, "outcome": "none"})),
                     ..Default::default()
                 })
                 .unwrap();
+                set(&w, "p", "cargo fetch");
             }
+            // Every scan is checked, so no pass starts a check.
             let mut pass = DepsFetch::new(dir.path().join("repos"), dir.path().join("work"));
-            // Until the newest landing is checked and nothing more is written.
-            for _ in 0..3 {
+            for _ in 0..2 {
                 pass.pass(&w).unwrap();
+                assert!(pass.job.is_none());
             }
             let count = Arc::new(AtomicU64::new(0));
             let of = count.clone();
@@ -1069,6 +1078,7 @@ mod tests {
                 )
                 .unwrap();
             pass.pass(&w).unwrap();
+            assert!(pass.job.is_none());
             count.load(Ordering::Relaxed)
         };
         assert_eq!(steps(20), steps(40));
