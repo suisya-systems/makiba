@@ -177,8 +177,9 @@ pub(crate) mod tests {
 
     /// For the module tests of a pass that `tests/idle_cost_2562.rs` cannot reach: `pass` is run
     /// twice on a ledger with 50 verified launches and twice on one with 100, each on a handle that
-    /// has kept nothing. Cold, the longer one costs more steps of SQLite's virtual machine; warm,
-    /// the same; and `dispatcher`, which the heartbeat writes, is not read.
+    /// has kept nothing. Cold and warm, the longer one costs the same steps of SQLite's virtual
+    /// machine; the launches are read cold and not warm; and `dispatcher`, which the heartbeat
+    /// writes, is not read.
     pub(crate) fn reads_launches_once(mut pass: impl FnMut(&StateWriter)) {
         let mut steps = |launches: i64| {
             let dir = tempfile::tempdir().unwrap();
@@ -192,8 +193,8 @@ pub(crate) mod tests {
                     [launches],
                 )
                 .unwrap();
-            let (count, beats) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-            let (of, on) = (count.clone(), beats.clone());
+            let count = Arc::new(AtomicU64::new(0));
+            let of = count.clone();
             w.conn_mut()
                 .progress_handler(
                     1,
@@ -203,24 +204,39 @@ pub(crate) mod tests {
                     }),
                 )
                 .unwrap();
-            w.conn_mut()
-                .authorizer(Some(move |c: AuthContext<'_>| {
-                    if let AuthAction::Read { table_name, .. } = c.action
-                        && table_name == "dispatcher"
-                    {
-                        on.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Authorization::Allow
-                }))
-                .unwrap();
-            pass(&w);
-            let cold = count.swap(0, Ordering::Relaxed);
-            pass(&w);
-            assert_eq!(beats.load(Ordering::Relaxed), 0, "dispatcher is read");
-            (cold, count.load(Ordering::Relaxed))
+            // The steps of one call, and whether it reads the launches. A new authorizer makes
+            // SQLite compile every statement again before it first runs, a cached one too, so a
+            // call that reads a table is seen.
+            let mut call = || {
+                let (beats, launches) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+                let (on, seen) = (beats.clone(), launches.clone());
+                w.conn_mut()
+                    .authorizer(Some(move |c: AuthContext<'_>| {
+                        if let AuthAction::Read { table_name, .. } = c.action {
+                            match table_name {
+                                "dispatcher" => on.fetch_add(1, Ordering::Relaxed),
+                                "run_launch" => seen.fetch_add(1, Ordering::Relaxed),
+                                _ => 0,
+                            };
+                        }
+                        Authorization::Allow
+                    }))
+                    .unwrap();
+                count.store(0, Ordering::Relaxed);
+                pass(&w);
+                assert_eq!(beats.load(Ordering::Relaxed), 0, "dispatcher is read");
+                (
+                    count.load(Ordering::Relaxed),
+                    launches.load(Ordering::Relaxed) > 0,
+                )
+            };
+            let ((cold, first), (warm, second)) = (call(), call());
+            assert!(first, "the launches are not read");
+            assert!(!second, "the launches are read again");
+            (cold, warm)
         };
         let ((cold, warm), (cold_long, warm_long)) = (steps(50), steps(100));
-        assert!(cold_long > cold, "cold: {cold} and {cold_long} steps");
+        assert_eq!(cold, cold_long, "cold");
         assert_eq!(warm, warm_long, "warm");
     }
 

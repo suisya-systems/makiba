@@ -829,11 +829,14 @@ pub(crate) const OPEN_QUESTIONS: &str = "FROM runs r
                                         AND julianday(p.created_at)
                                             >= julianday(e.occurred_at))))";
 
-/// A secretary launch neither `verified` nor `failed`.
+/// A secretary launch neither `verified` nor `failed`. The other stages are named, since a
+/// `NOT IN` reads every launch there was on each tick (Issue 2963).
 fn in_flight(w: &StateWriter) -> Result<bool> {
     Ok(w.conn().query_row(
         "SELECT EXISTS (SELECT 1 FROM run_launch
-                        WHERE role = 'secretary' AND stage NOT IN ('verified', 'failed'))",
+                        WHERE role = 'secretary'
+                          AND stage IN ('planned', 'worktree_ready', 'settings_ready', 'launched',
+                                        'dialog_passed'))",
         [],
         |r| r.get(0),
     )?)
