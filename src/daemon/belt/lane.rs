@@ -54,6 +54,25 @@ pub(super) fn lane_count_in(c: &Connection, project_id: i64) -> rusqlite::Result
     c.query_row(&lane_count_sql(), [project_id], |r| r.get(0))
 }
 
+/// Issue 2932: how many tasks that a project's lanes started from an Issue with the stop line
+/// `decision` may be without the person's yes to their design at a time.
+pub const LANE_DESIGNS_MAX: i64 = 3;
+
+/// The tasks `LANE_DESIGNS_MAX` limits, of the project of range `id`: of every lane of it, ended
+/// ones included, being written or waiting for the answer. A failed launch keeps its place, since
+/// it may be launched again.
+pub(super) fn designs_open(c: &Connection, id: i64) -> rusqlite::Result<i64> {
+    c.query_row(
+        &format!(
+            "SELECT count(*) FROM runs r JOIN ranges lg ON lg.id = r.range_id
+             WHERE lg.project_id = (SELECT project_id FROM ranges WHERE id = ?1) AND {}",
+            crate::daemon::design_approval::undecided_sql("r")
+        ),
+        [id],
+        |r| r.get(0),
+    )
+}
+
 // ---- the triage lane the person's setting keeps (Issue 2151) --------------------------------
 
 /// The `budget_tasks` of each lane the setting `triage_lane` starts: when they are spent, the lane

@@ -292,6 +292,8 @@ shared.ask_for	{x} 向け
 shared.heading	{repo}（{x} と共有）
 stage.checks_failed	CI 失敗
 stage.design_only	先に設計を作成中
+stage.design_first	設計から始まり、あなたの承認後に実装します
+stage.designs_open	{n} 件の設計が作成中またはあなたの承認待ちのため、待機しています
 stage.starting	起動中
 stage.waits_landing	#{n} のマージ待ち
 turn.waiting	ビルド / テストの順番待ち {age}（実行中: {tasks}）
@@ -643,10 +645,10 @@ setting.repository_mode.does	makiba がこのリポジトリの設定の変更�
 setting.repository_mode.adapt	リポジトリを合わせる
 setting.repository_mode.limits	今の制約の中で作業する
 setting.triage_lane	トリアージ枠
-setting.triage_lane.does	もう 1 人のワーカーが、このプロジェクトのゴールに役立つ Issue にゴールの順で取り組みます。先にあなたに確認しません。
+setting.triage_lane.does	もう 1 人のワーカーが、このプロジェクトのゴールに役立つ Issue にゴールの順で取り組みます。先にあなたに確認しません。あなたの判断が必要な Issue では設計だけを先に書き、あなたが承認してから実装します。
 setting.triage_lane.on	オン
 setting.triage_lane.off	オフ
-setting.triage_lane.on.confirm	このプロジェクトのゴールに役立つ Issue の作業が、あなたへの確認なしに自動で始まります（5 タスクずつ）。オフにするまで続きます。
+setting.triage_lane.on.confirm	このプロジェクトのゴールに役立つ Issue の作業が、あなたへの確認なしに自動で始まります（5 タスクずつ）。オフにするまで続きます。あなたの判断が必要な Issue は設計から始まり、あなたが承認してから実装します。承認前の設計は同時に 3 件までです。
 setting.artifact_language	プルリクエストと Issue の言語
 setting.artifact_language.does	このプロジェクトのプルリクエスト、Issue、コミットメッセージをこの言語で書きます。
 setting.allowed_repo_owners	窓口がリポジトリを追加してよい GitHub の所有者

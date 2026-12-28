@@ -1047,8 +1047,16 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         id: L_K13,
         // Issue 2812: the commit hook is an early stop for the second sentence, not its holder.
-        statement: "No commit is made, and no declared test is pushed, before the design of a design-first task is approved. No declared test is pushed before that of a task whose kept change touches the hold list. No commit that touches the hold list is pushed before that of its task, unless it changes makiba's lists alone, which the merge gate puts to the person.",
+        statement: "No commit is made, and no declared test is pushed, before the design of a design-first task is approved. No declared test is pushed before that of a task whose kept change touches the hold list. No commit that touches the hold list is pushed before that of its task, unless it changes makiba's lists alone, which the merge gate puts to the person. Nothing of a task that a triage lane started from an Issue with the stop line decision is pushed before the person's own yes to its design.",
         holders: &[
+            Holder::Test {
+                file: "tests/lane_decision_2932.rs",
+                func: Some("nothing_of_it_is_pushed_before_the_persons_yes"),
+            },
+            Holder::Test {
+                file: "tests/lane_decision_2932.rs",
+                func: Some("only_the_persons_own_yes_opens_it"),
+            },
             Holder::Test {
                 file: "tests/design_first_push.rs",
                 func: Some(
@@ -2047,6 +2055,15 @@ pub const ENTRIES: &[Entry] = &[
             // A Write's or an Edit's certificate is for the bytes its input gives.
             Holder::Test {
                 file: "tests/file_tool_own_bytes.rs",
+                func: None,
+            },
+            // So is a patch's, for the bytes its lines give.
+            Holder::Test {
+                file: "tests/patch_own_bytes.rs",
+                func: None,
+            },
+            Holder::Test {
+                file: "tests/patch_own_bytes_review.rs",
                 func: None,
             },
         ],

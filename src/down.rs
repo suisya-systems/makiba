@@ -148,7 +148,9 @@ pub fn run(dir: &Path, base: &dyn Base, opts: Options) -> std::result::Result<Su
     Ok(Summary { suspended, ended })
 }
 
-/// SIGTERM to the `makibad` holding the lock of `dir`, and wait until it has let the lock go.
+/// SIGTERM to the `makibad` holding the lock of `dir`, and wait until its process has ended and
+/// the lock is free. The lock alone is not enough (Issue 2928): `makibad` lets it go before it
+/// drops what else it holds, its door's port among it.
 pub(crate) fn stop_daemon(dir: &Path) -> std::result::Result<bool, String> {
     let running = |d: &Path| crate::up::daemon_running(d).map_err(|(_, e)| e);
     if !running(dir)? {
@@ -157,17 +159,229 @@ pub(crate) fn stop_daemon(dir: &Path) -> std::result::Result<bool, String> {
     let pid: i32 = std::fs::read_to_string(dir.join("makibad.lock"))
         .ok()
         .and_then(|p| p.trim().parse().ok())
+        .filter(|p| *p > 0)
         .ok_or("makibad holds its lock but its pid is not in the lock file")?;
-    // SAFETY: a plain kill(2) of the pid makibad wrote into its own lock file.
-    unsafe { libc::kill(pid, libc::SIGTERM) };
     let until = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < until {
-        if !running(dir)? {
-            return Ok(true);
+    let late = || format!("makibad (pid {pid}) is still running after 20 s");
+    // Opened before the signal, so that the wait is for the process that has the pid now and not
+    // for a later one that is given the same number.
+    let process = exit::Watch::open(pid)
+        .map_err(|e| format!("cannot watch makibad (pid {pid}) for its end: {e}"))?;
+    // No process of that pid, or the lock let go meanwhile: nothing to signal.
+    if let Some(process) = process {
+        if running(dir)? {
+            // SAFETY: a plain kill(2) of the pid makibad wrote into its own lock file.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+        if !process
+            .ended_by(until)
+            .map_err(|e| format!("cannot wait for makibad (pid {pid}) to end: {e}"))?
+        {
+            return Err(late());
+        }
+    }
+    while running(dir)? {
+        if Instant::now() >= until {
+            return Err(late());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Err(format!("makibad (pid {pid}) is still running after 20 s"))
+    Ok(true)
+}
+
+/// The end of a process that is not this one's child: its start time in `/proc` on Linux (which
+/// asks nothing of the kernel's version), a kqueue's `NOTE_EXIT` elsewhere. Either tells the process
+/// itself from a later one given its number, and counts one that has ended and that its parent has
+/// not yet reaped as ended.
+mod exit {
+    pub(super) use system::Watch;
+
+    /// What `/proc/<pid>/stat` says of a process.
+    #[cfg(any(target_os = "linux", test))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct Stat {
+        state: u8,
+        threads: u64,
+        /// In clock ticks since the boot.
+        began: u64,
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    impl Stat {
+        /// The command name is in parentheses, unquoted, and may hold spaces and parentheses:
+        /// the fields are counted from the last `)`.
+        pub(super) fn parse(text: &[u8]) -> Option<Stat> {
+            let after = text.iter().rposition(|b| *b == b')')? + 1;
+            let mut fields = std::str::from_utf8(&text[after..]).ok()?.split_whitespace();
+            // Fields 3, 20 and 22 of proc(5).
+            let state = *fields.next()?.as_bytes().first()?;
+            let threads = fields.nth(16)?.parse().ok()?;
+            let began = fields.nth(1)?.parse().ok()?;
+            Some(Stat {
+                state,
+                threads,
+                began,
+            })
+        }
+
+        /// Whether the process that began at `began` has ended, when its pid now shows `self`.
+        /// A main thread that is a zombie while other threads are still ending has its
+        /// descriptors open yet.
+        pub(super) fn ended(self, began: u64) -> bool {
+            self.began != began || (matches!(self.state, b'Z' | b'X') && self.threads <= 1)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod system {
+        use super::Stat;
+        use std::io;
+        use std::time::{Duration, Instant};
+
+        pub(in super::super) struct Watch {
+            pid: i32,
+            began: u64,
+        }
+
+        /// `None` when there is no process `pid`.
+        fn stat(pid: i32) -> io::Result<Option<Stat>> {
+            match std::fs::read(format!("/proc/{pid}/stat")) {
+                Ok(text) => Stat::parse(&text)
+                    .map(Some)
+                    .ok_or_else(|| io::Error::other("its /proc stat cannot be read")),
+                // ESRCH: it ended between the open and the read.
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        || e.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    Ok(None)
+                }
+                Err(e) => Err(e),
+            }
+        }
+
+        impl Watch {
+            pub(in super::super) fn open(pid: i32) -> io::Result<Option<Watch>> {
+                Ok(stat(pid)?.map(|s| Watch {
+                    pid,
+                    began: s.began,
+                }))
+            }
+
+            pub(in super::super) fn ended_by(&self, until: Instant) -> io::Result<bool> {
+                loop {
+                    if stat(self.pid)?.is_none_or(|s| s.ended(self.began)) {
+                        return Ok(true);
+                    }
+                    if Instant::now() >= until {
+                        return Ok(false);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    mod system {
+        use std::io;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::time::Instant;
+
+        pub(in super::super) struct Watch(OwnedFd);
+
+        /// `None` for a call that failed because there is no such process.
+        fn gone_or_error<T>() -> io::Result<Option<T>> {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(None);
+            }
+            Err(e)
+        }
+
+        impl Watch {
+            pub(in super::super) fn open(pid: i32) -> io::Result<Option<Watch>> {
+                // SAFETY: kqueue(2) takes nothing and returns a new descriptor or -1.
+                let fd = unsafe { libc::kqueue() };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: a new descriptor that nothing else owns.
+                let queue = unsafe { OwnedFd::from_raw_fd(fd) };
+                // SAFETY: a zeroed kevent is a valid value; the fields that matter are set below.
+                let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+                change.ident = pid as libc::uintptr_t;
+                change.filter = libc::EVFILT_PROC;
+                change.flags = libc::EV_ADD;
+                change.fflags = libc::NOTE_EXIT;
+                // SAFETY: one change, no events asked for and no timeout.
+                let n = unsafe {
+                    libc::kevent(fd, &change, 1, std::ptr::null_mut(), 0, std::ptr::null())
+                };
+                if n < 0 {
+                    return gone_or_error();
+                }
+                Ok(Some(Watch(queue)))
+            }
+
+            pub(in super::super) fn ended_by(&self, until: Instant) -> io::Result<bool> {
+                // SAFETY: a zeroed kevent is a valid value for the kernel to write over.
+                let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+                loop {
+                    let left = until.saturating_duration_since(Instant::now());
+                    let timeout = libc::timespec {
+                        tv_sec: left.as_secs() as libc::time_t,
+                        tv_nsec: left.subsec_nanos() as _,
+                    };
+                    // SAFETY: no changes, room for one event, and a timeout of this frame.
+                    let n = unsafe {
+                        libc::kevent(
+                            self.0.as_raw_fd(),
+                            std::ptr::null(),
+                            0,
+                            &mut event,
+                            1,
+                            &timeout,
+                        )
+                    };
+                    if n >= 0 {
+                        return Ok(n > 0);
+                    }
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::Stat;
+
+        /// A command name may look like the fields after it; a zombie main thread with other
+        /// threads left has not ended; another start time is another process.
+        #[test]
+        fn stat_tells_an_end_from_a_process_still_ending() {
+            let line = |state: &str, threads: u32, began: u32| {
+                format!(
+                    "42 (a) Z 1 ) {state} 1 42 42 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 {threads} 0 \
+                     {began} 100 5\n"
+                )
+            };
+            let ended = |state, threads, began| {
+                Stat::parse(line(state, threads, began).as_bytes())
+                    .unwrap()
+                    .ended(7)
+            };
+            assert!(!ended("S", 1, 7));
+            assert!(!ended("Z", 3, 7));
+            assert!(ended("Z", 1, 7));
+            assert!(ended("X", 0, 7));
+            assert!(ended("S", 1, 8));
+        }
+    }
 }
 
 /// `makiba down [--secretary] [--stop-base]`.

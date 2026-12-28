@@ -2569,6 +2569,8 @@ fn own_detail(c: &Ctx, item: &Value, repo: Option<&str>) -> Value {
             "no_pr" => Some(c.w.get("stage.no_pr")),
             "launching" => Some(c.w.get("stage.starting")),
             "design_only" => Some(c.w.get("stage.design_only")),
+            // Issue 2932: started by a lane with its design, before the person's yes to it.
+            "at_work" if item["design_first"] == true => Some(c.w.get("stage.design_only")),
             s => waits(s, "waits_landing", "stage.waits_landing"),
         };
         if let Some(w) = words {
@@ -2580,7 +2582,7 @@ fn own_detail(c: &Ctx, item: &Value, repo: Option<&str>) -> Value {
             return json!(stage);
         }
     }
-    match str_of(&item["why"]) {
+    let why = match str_of(&item["why"]) {
         // Each count a free slot needs below its limit (Issue 613) waits for a free place.
         Some("no_slot" | "at_once" | "max_concurrent_workers") => {
             json!(c.w.get("stage.free_place"))
@@ -2588,9 +2590,19 @@ fn own_detail(c: &Ctx, item: &Value, repo: Option<&str>) -> Value {
         Some("budget") => json!(c.w.get("stage.budget")),
         Some(w) => waits(w, "waits_for", "stage.waits_for")
             .or_else(|| waits(w, "waits_landing", "stage.waits_landing"))
+            // Issue 2932: the lane's limit of designs without the person's yes.
+            .or_else(|| {
+                let open = w.strip_prefix("designs_open ")?.parse::<i64>().ok()?;
+                Some(c.w.fill("stage.designs_open", &[n(open)]))
+            })
             .map_or_else(|| json!(w), |s| json!(s)),
         None => Value::Null,
+    };
+    // Issue 2932: not started yet, and a lane starts it with its design.
+    if task.is_none() && item["design_first"] == true {
+        return joined(&[why, json!(c.w.get("stage.design_first"))]);
     }
+    why
 }
 
 fn ranges(c: &Ctx) -> (Value, Value, Value) {
@@ -2842,6 +2854,10 @@ fn ranges(c: &Ctx) -> (Value, Value, Value) {
                         Some(_) => vec![k["title"].clone(), waits],
                         None => vec![waits],
                     };
+                    // Issue 2932: a lane starts it with its design.
+                    if k["design_first"] == true {
+                        parts.push(json!(c.w.get("stage.design_first")));
+                    }
                     parts.extend(held_questions(k));
                     parts.extend(from_requests(c, k));
                     let detail = joined(&parts);
