@@ -149,19 +149,29 @@ pub fn run(dir: &Path, base: &dyn Base, opts: Options) -> std::result::Result<Su
 }
 
 /// SIGTERM to the `makibad` holding the lock of `dir`, and wait until its process has ended and
-/// the lock is free. The lock alone is not enough (Issue 2928): `makibad` lets it go before it
-/// drops what else it holds, its door's port among it.
+/// the lock is free. The lock alone is not enough (Issue 2928): a `makibad` of an earlier build
+/// lets it go before it drops what else it holds, its door's port among it. A lock held with no
+/// pid in the file is a `makibad` in the last part of its ending (Issue 2954), or one just
+/// starting: there is no one to signal, and the lock is waited for.
 pub(crate) fn stop_daemon(dir: &Path) -> std::result::Result<bool, String> {
     let running = |d: &Path| crate::up::daemon_running(d).map_err(|(_, e)| e);
     if !running(dir)? {
         return Ok(false);
     }
-    let pid: i32 = std::fs::read_to_string(dir.join("makibad.lock"))
+    let pid: Option<i32> = std::fs::read_to_string(dir.join("makibad.lock"))
         .ok()
         .and_then(|p| p.trim().parse().ok())
-        .filter(|p| *p > 0)
-        .ok_or("makibad holds its lock but its pid is not in the lock file")?;
+        .filter(|p| *p > 0);
     let until = Instant::now() + Duration::from_secs(20);
+    let Some(pid) = pid else {
+        while running(dir)? {
+            if Instant::now() >= until {
+                return Err("makibad holds its lock but its pid is not in the lock file".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        return Ok(true);
+    };
     let late = || format!("makibad (pid {pid}) is still running after 20 s");
     // Opened before the signal, so that the wait is for the process that has the pid now and not
     // for a later one that is given the same number.
