@@ -172,9 +172,10 @@ impl TrackedFiles {
         self.answers(w)
     }
 
-    /// Acts on each answer of the person to a stop that has no `tracked_write_answered` yet.
-    fn answers(&self, w: &StateWriter) -> Result<()> {
-        let rows: Vec<(i64, String, String, String)> = w
+    /// The answers of the person to a stop that have no `tracked_write_answered` yet: the entry,
+    /// its task, the answer and the stop.
+    fn unmarked_answers(w: &StateWriter) -> Result<Vec<(i64, String, String, String)>> {
+        let rows = w
             .conn()
             .prepare(
                 "SELECT p.id, r.task_id, p.answer, json_extract(p.context_json, '$.stop_id')
@@ -189,6 +190,12 @@ impl TrackedFiles {
             )?
             .query_map(params![LINE, crate::spec::AGENT_PERSON], |r| r.try_into())?
             .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Acts on each of `unmarked_answers`, which are kept until the ledger changes (Issue 2562).
+    fn answers(&self, w: &StateWriter) -> Result<()> {
+        let rows = w.kept("tracked_files: answers", || Self::unmarked_answers(w))?;
         for (id, task, answer, stop) in rows {
             if !plain(&task) || !plain(&stop) {
                 continue;

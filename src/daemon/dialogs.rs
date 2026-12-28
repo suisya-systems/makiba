@@ -223,6 +223,7 @@ fn settled_form(screen: &[String]) -> Vec<String> {
     rows
 }
 
+#[derive(Clone)]
 struct Row {
     id: i64,
     /// `None` for a launch without a run (Issue 166); `name` is then its role.
@@ -276,15 +277,15 @@ impl Dialogs {
         }
     }
 
-    /// One pass over the launches at `launched`.
-    pub fn pass(&mut self, w: &StateWriter, base: &dyn Base) -> Result<()> {
-        let rows: Vec<Row> = {
-            let mut st = w.conn().prepare(
-                "SELECT l.id, r.task_id, COALESCE(r.task_id, l.role), l.spawn_id, l.agent
-                 FROM run_launch l LEFT JOIN runs r ON r.id = l.run_id
-                 WHERE l.stage = 'launched' ORDER BY l.id",
-            )?;
-            st.query_map([], |r| {
+    /// The launches at `launched`.
+    fn launched(w: &StateWriter) -> Result<Vec<Row>> {
+        let mut st = w.conn().prepare(
+            "SELECT l.id, r.task_id, COALESCE(r.task_id, l.role), l.spawn_id, l.agent
+             FROM run_launch l LEFT JOIN runs r ON r.id = l.run_id
+             WHERE l.stage = 'launched' ORDER BY l.id",
+        )?;
+        let rows = st
+            .query_map([], |r| {
                 Ok(Row {
                     id: r.get(0)?,
                     task: r.get(1)?,
@@ -293,8 +294,14 @@ impl Dialogs {
                     agent: r.get(4)?,
                 })
             })?
-            .collect::<std::result::Result<_, _>>()?
-        };
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// One pass over the launches at `launched`.
+    pub fn pass(&mut self, w: &StateWriter, base: &dyn Base) -> Result<()> {
+        // Kept until the ledger changes (Issue 2562).
+        let rows = w.kept("dialogs: launches", || Self::launched(w))?;
         self.seen
             .retain(|spawn, _| rows.iter().any(|r| &r.spawn == spawn));
         // The keys count while verification may still look at the launch.
@@ -476,6 +483,12 @@ mod tests {
 
     fn key(dialog: &'static str, key: &'static str) -> Decision {
         Decision::Key { dialog, key }
+    }
+
+    #[test]
+    fn a_pass_does_not_read_unchanged_launches_again() {
+        let (mut dialogs, base) = (Dialogs::new(), crate::base::stub::Stub::new());
+        crate::db::kept::tests::reads_launches_once(|w| dialogs.pass(w, &base).unwrap());
     }
 
     #[test]

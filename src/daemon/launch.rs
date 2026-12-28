@@ -255,6 +255,7 @@ enum Outcome {
     Several(String),
 }
 
+#[derive(Clone)]
 struct Row {
     id: i64,
     /// `None` for a launch without a run (Issue 166), and `task` with it.
@@ -407,22 +408,22 @@ impl Launch {
         }
     }
 
-    /// One pass: launches every launch at `settings_ready`. Returns the task ids launched.
-    pub fn pass(&self, w: &StateWriter, base: &dyn Base) -> Result<Vec<String>> {
-        let rows: Vec<Row> = {
-            let mut st = w.conn().prepare(
-                "SELECT l.id, r.id, r.task_id, l.role, l.spawn_id, l.agent, l.model, l.brief,
-                        l.worktree, l.conversation_id,
-                        EXISTS (SELECT 1 FROM run_launch e WHERE e.run_id = l.run_id AND e.id < l.id),
-                        p.slug,
-                        EXISTS (SELECT 1 FROM events u WHERE u.kind = 'run_unparked'
-                                AND u.run_id = l.run_id
-                                AND json_extract(u.payload_json, '$.spawn_id') = l.spawn_id)
-                 FROM run_launch l LEFT JOIN runs r ON r.id = l.run_id
-                 LEFT JOIN projects p ON p.id = r.project_id
-                 WHERE l.stage = 'settings_ready' ORDER BY l.id",
-            )?;
-            st.query_map([], |r| {
+    /// The launches at `settings_ready`.
+    fn prepared(w: &StateWriter) -> Result<Vec<Row>> {
+        let mut st = w.conn().prepare(
+            "SELECT l.id, r.id, r.task_id, l.role, l.spawn_id, l.agent, l.model, l.brief,
+                    l.worktree, l.conversation_id,
+                    EXISTS (SELECT 1 FROM run_launch e WHERE e.run_id = l.run_id AND e.id < l.id),
+                    p.slug,
+                    EXISTS (SELECT 1 FROM events u WHERE u.kind = 'run_unparked'
+                            AND u.run_id = l.run_id
+                            AND json_extract(u.payload_json, '$.spawn_id') = l.spawn_id)
+             FROM run_launch l LEFT JOIN runs r ON r.id = l.run_id
+             LEFT JOIN projects p ON p.id = r.project_id
+             WHERE l.stage = 'settings_ready' ORDER BY l.id",
+        )?;
+        let rows = st
+            .query_map([], |r| {
                 Ok(Row {
                     id: r.get(0)?,
                     run_id: r.get(1)?,
@@ -439,8 +440,14 @@ impl Launch {
                     unpark: r.get(12)?,
                 })
             })?
-            .collect::<std::result::Result<_, _>>()?
-        };
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// One pass: launches every launch at `settings_ready`. Returns the task ids launched.
+    pub fn pass(&self, w: &StateWriter, base: &dyn Base) -> Result<Vec<String>> {
+        // Kept until the ledger changes (Issue 2562).
+        let rows = w.kept("launch: launches", || Self::prepared(w))?;
         // A launch this process started and has not recorded, failed meanwhile by somebody else
         // (Issue 163): its terminal is ended once the base can list.
         let gone: Vec<String> = self

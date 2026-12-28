@@ -1138,7 +1138,7 @@ fn serve_until(
         }
         // A refused heartbeat is said and tried again on the next tick: a lock must not end the watch.
         if Instant::now() >= next_beat {
-            clock.time("heartbeat", || match beat(&w) {
+            clock.time("heartbeat", || match w.unmarked(|| beat(&w)) {
                 Ok(()) => next_beat = Instant::now() + HEARTBEAT,
                 Err(e) => eprintln!("makibad: cannot write the heartbeat: {e}"),
             });

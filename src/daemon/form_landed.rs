@@ -22,6 +22,12 @@ struct Due {
     merged: String,
 }
 
+/// Whether no landing record is due, kept until the ledger changes. Only this answer is: a due row
+/// may hold a date in local time.
+fn none_due(w: &StateWriter) -> Result<bool> {
+    w.kept("form_landed: none due", || Ok(due(w)?.is_empty()))
+}
+
 /// The runs whose landing record is not saved yet.
 fn due(w: &StateWriter) -> Result<Vec<Due>> {
     let mut st = w.conn().prepare(
@@ -79,6 +85,9 @@ fn text(d: &Due) -> String {
 /// One pass: save the landing record of each due run. A record that cannot be saved is tried
 /// again at the next tick.
 pub fn pass(w: &StateWriter) -> Result<()> {
+    if none_due(w)? {
+        return Ok(());
+    }
     for d in due(w)? {
         // The save and its `raw_note_saved` event are one transaction, and the due check is read
         // again inside it.

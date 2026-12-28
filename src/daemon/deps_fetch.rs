@@ -164,24 +164,56 @@ fn newest_merge(c: &Connection, project: i64) -> rusqlite::Result<Option<(i64, S
     .optional()
 }
 
-/// Whether rule 3 holds the project: a landing recorded and not scanned. A project never scanned
-/// only when its clone is in `repos`.
+/// The project's newest landing that is scanned.
+fn newest_scanned(c: &Connection, project: i64) -> rusqlite::Result<Option<i64>> {
+    c.query_row(
+        "SELECT max(json_extract(e.payload_json, '$.landed_event')) FROM events e
+         JOIN runs r ON r.id = e.run_id WHERE e.kind = 'landing_scanned' AND r.project_id = ?1",
+        [project],
+        |r| r.get(0),
+    )
+}
+
+/// `newest_scanned`, kept until the ledger changes (Issue 2562).
+fn kept_scanned(w: &StateWriter, project: i64) -> rusqlite::Result<Option<i64>> {
+    w.kept(format!("deps_fetch: newest scanned {project}"), || {
+        newest_scanned(w.conn(), project)
+    })
+}
+
+/// Read what `sweep` asks of each project's scans before its transaction, in which nothing read is
+/// kept (Issue 2562). Of the projects `sweep` asks it for alone, those not `off` with a landing; an
+/// error is dropped here, and `sweep`'s own read gives it.
+fn read_ahead(w: &StateWriter) {
+    let c = w.conn();
+    let of = |project: i64, slug: &str| -> rusqlite::Result<()> {
+        if setting(c, slug)?.as_deref() != Some(OFF)
+            && w.kept(format!("deps_fetch: landed {project}"), || {
+                newest_merge(c, project).map(|m| m.is_some())
+            })?
+        {
+            kept_scanned(w, project)?;
+        }
+        Ok(())
+    };
+    for (project, slug) in projects(c).unwrap_or_default() {
+        let _ = of(project, &slug);
+    }
+}
+
+/// Whether rule 3 holds the project: a landing recorded and not scanned (`scanned`: the newest one
+/// that is). A project never scanned only when its clone is in `repos`.
 fn unscanned(
     c: &Connection,
     project: i64,
     slug: &str,
     repos: Option<&Path>,
+    scanned: impl FnOnce() -> rusqlite::Result<Option<i64>>,
 ) -> rusqlite::Result<Option<(String, f64)>> {
     let Some((merged, merge, age)) = newest_merge(c, project)? else {
         return Ok(None);
     };
-    let scanned: Option<i64> = c.query_row(
-        "SELECT max(json_extract(e.payload_json, '$.landed_event')) FROM events e
-         JOIN runs r ON r.id = e.run_id WHERE e.kind = 'landing_scanned' AND r.project_id = ?1",
-        [project],
-        |r| r.get(0),
-    )?;
-    let waits = match scanned {
+    let waits = match scanned()? {
         Some(s) => merged > s,
         None => repos.is_some_and(|d| d.join(slug).is_dir()),
     };
@@ -210,7 +242,8 @@ pub(super) fn held(c: &Connection, project: i64, repos: Option<&Path>) -> rusqli
     {
         return Ok(true);
     }
-    Ok(unscanned(c, project, &slug, repos)?.is_some())
+    let scanned = || newest_scanned(c, project);
+    Ok(unscanned(c, project, &slug, repos, scanned)?.is_some())
 }
 
 /// A check due: the project, its tip and the range's possible starts.
@@ -317,12 +350,14 @@ impl DepsFetch {
                 }
             }
         }
+        read_ahead(w);
         w.transaction(|w| sweep(w, &self.repos, self.hold_tell))?;
         if self.job.is_some() {
             return Ok(());
         }
         let now = Instant::now();
-        for due in due(w.conn())? {
+        // Kept until the ledger changes (Issue 2562).
+        for due in w.kept("deps_fetch: due", || due(w.conn()))? {
             // A failed check, or one that wrote nothing, waits its retry time: it does not hold
             // the one job slot from the other projects.
             if self.not_before.get(&due.project).is_some_and(|t| *t > now) {
@@ -365,6 +400,12 @@ impl Drop for DepsFetch {
             }
         }
     }
+}
+
+/// Every project: (id, slug).
+fn projects(c: &Connection) -> rusqlite::Result<Vec<(i64, String)>> {
+    let mut q = c.prepare("SELECT id, slug FROM projects ORDER BY id")?;
+    q.query_map([], |r| r.try_into())?.collect()
 }
 
 /// The projects with a scan: (id, slug).
@@ -812,14 +853,7 @@ fn record(w: &StateWriter, d: &Due, found: Option<&Found>) -> Result<()> {
 /// Each pass: the setting `off` withdraws a project's entries (and records `off` over a failure);
 /// a landing not scanned after `hold_tell` is told once.
 fn sweep(w: &StateWriter, repos: &Path, hold_tell: Duration) -> Result<()> {
-    let projects: Vec<(i64, String)> = {
-        let mut q = w
-            .conn()
-            .prepare("SELECT id, slug FROM projects ORDER BY id")?;
-        q.query_map([], |r| r.try_into())?
-            .collect::<rusqlite::Result<_>>()?
-    };
-    for (project, slug) in projects {
+    for (project, slug) in projects(w.conn())? {
         let off = setting(w.conn(), &slug)?.as_deref() == Some(OFF);
         if off {
             let last = newest(w.conn(), project)?;
@@ -851,7 +885,8 @@ fn sweep(w: &StateWriter, repos: &Path, hold_tell: Duration) -> Result<()> {
             }
             continue;
         }
-        let Some((merge, age)) = unscanned(w.conn(), project, &slug, Some(repos))? else {
+        let scanned = || kept_scanned(w, project);
+        let Some((merge, age)) = unscanned(w.conn(), project, &slug, Some(repos), scanned)? else {
             continue;
         };
         if age < hold_tell.as_secs_f64() {
@@ -921,6 +956,40 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+    }
+
+    /// Issue 2562: the read made ahead of the sweep gives no error of its own. A scan record whose
+    /// `landed_event` is no integer stops nothing while its project is off, where the sweep does
+    /// not read it; once the project is not off, the sweep's own read says it.
+    #[test]
+    fn a_scan_record_that_cannot_be_read_stops_the_pass_only_where_the_sweep_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        scanned(&w, "p", "t1", "a", "b");
+        w.append_event(&NewEvent {
+            kind: "landing_scanned",
+            actor: Some("makibad"),
+            run_task_id: Some("t1"),
+            payload: Some(&json!({"landed_event": "none"})),
+            ..Default::default()
+        })
+        .unwrap();
+        let sweep = || w.transaction(|w| sweep(w, dir.path(), HOLD_TELL));
+        let set = |value: &str| {
+            w.append_event(&NewEvent {
+                kind: "config_set",
+                actor: Some("person"),
+                payload: Some(&json!({"project": "p", "key": KEY, "value": value})),
+                ..Default::default()
+            })
+            .unwrap();
+        };
+        set(OFF);
+        read_ahead(&w);
+        sweep().unwrap();
+        set("cargo fetch");
+        read_ahead(&w);
+        assert!(sweep().is_err());
     }
 
     /// The changed lock files are read in one git call: a deleted one is left out, and a check
