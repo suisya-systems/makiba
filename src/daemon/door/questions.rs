@@ -646,6 +646,188 @@ pub(super) fn limit_alone_held(c: &Connection, id: i64, yes: bool) -> Result<(),
     })
 }
 
+/// Issue 2935 (line L-K13): a question of stop kind `design` of a task dispatched design-first, as
+/// it is stored.
+struct DesignEntry {
+    task: String,
+    status: String,
+    /// Whether the answer is kept for the person (`owner`).
+    owner: bool,
+    /// What else a yes to it would do, in the words of the refusals.
+    also: Option<&'static str>,
+}
+
+impl DesignEntry {
+    /// The entry `id`, or `None` for any other entry.
+    fn of(c: &Connection, id: i64) -> Result<Option<DesignEntry>, DoorError> {
+        let row: Option<(String, String, String, String)> = c
+            .query_row(
+                "SELECT r.task_id, p.status, p.question, p.context_json
+                 FROM pending p JOIN runs r ON r.id = p.run_id
+                 WHERE p.id = ?1 AND p.kind = 'question'
+                   AND CASE WHEN json_valid(p.context_json)
+                            THEN json_extract(p.context_json, '$.kind') = 'design' END",
+                [id],
+                |r| r.try_into(),
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some((task, status, question, context)) = row else {
+            return Ok(None);
+        };
+        if !super::design_approval::design_first(c, &task).map_err(internal)? {
+            return Ok(None);
+        }
+        let context = PendingContext::lossy(&context);
+        let v = context.value();
+        // `limit_question` and `landed_limit_question` begin alike.
+        let limit = limit_question(&task, "");
+        let also = if !v["hold"].is_null() {
+            Some("lifts a hold")
+        } else if question == abandon_question(&task) {
+            Some("ends the task")
+        } else if language_subject(&question).is_some() {
+            Some("passes the language check")
+        } else if !v["review_rounds"].is_null() {
+            Some("allows more review rounds")
+        } else if !v["accepts_limit"].is_null()
+            || question.starts_with(limit.trim_end_matches(": "))
+        {
+            Some("accepts a known limit")
+        } else if !v["asks_line"].is_null() && v["asks_line"] != "own" {
+            Some("is about another stop")
+        } else {
+            None
+        };
+        Ok(Some(DesignEntry {
+            task,
+            status,
+            owner: v["owner"] == true,
+            also,
+        }))
+    }
+}
+
+/// Issue 2935: a draft whose yes would do more than approve the design is not put to the person.
+pub(super) fn design_escalate_refusal(c: &Connection, id: i64) -> Result<(), DoorError> {
+    match DesignEntry::of(c, id)? {
+        Some(DesignEntry {
+            status,
+            also: Some(what),
+            ..
+        }) if status == "open" => Err(refuse(
+            ErrorKind::Conflict,
+            format!(
+                "pending entry {id} asks for the design and also {what}, so it is not put forward \
+                 as the design's question and stays a draft. Withdraw it and ask for the design \
+                 alone."
+            ),
+            "",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Issue 2935: why the design question `id` takes no `answer` by `actor`. It was never put to the
+/// person; or, while the design waits, a yes of `actor` would not count; or a yes would do more
+/// than approve the design. The caller has judged that the entry takes an answer at all: an
+/// answered one is here only for the person's change of their own answer.
+fn design_answer_refusal(
+    c: &Connection,
+    actor: &str,
+    id: i64,
+    answer: &str,
+) -> Result<(), DoorError> {
+    let Some(e) = DesignEntry::of(c, id)? else {
+        return Ok(());
+    };
+    let conflict = |message: String| Err(refuse(ErrorKind::Conflict, message, ""));
+    match e.status.as_str() {
+        "open" => {
+            return conflict(format!(
+                "the design question of pending entry {id} was not put to you, so it takes no \
+                 answer; nothing was recorded. The secretary must put it to you first."
+            ));
+        }
+        // A yes may always be taken back. A no becomes a yes only where the person was asked.
+        "answered" => {
+            if answer == "yes" && (e.also.is_some() || !was_escalated(c, id)?) {
+                return conflict(format!(
+                    "pending entry {id} takes no yes, so your earlier no stands; nothing was \
+                     recorded. Tell the secretary what you meant: the design is then asked in a \
+                     new question."
+                ));
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    // Issue 2932: of a task a lane started from a `decision` Issue only the person's yes counts.
+    let persons_alone = super::design_approval::decided(c, &e.task)
+        .map_err(internal)?
+        .is_some();
+    let counts = if persons_alone {
+        actor == crate::spec::AGENT_PERSON
+    } else {
+        crate::spec::approved_for_the_person(actor)
+    };
+    if !counts
+        && super::push::design_wait_with(c, &e.task, &|| Ok(None))
+            .map_err(internal)?
+            .is_some()
+    {
+        let message = if actor == crate::spec::AGENT_OPERATOR {
+            format!(
+                "the operator's answer to the design question of this task does not count; \
+                 nothing was recorded. The person answers pending entry {id}."
+            )
+        } else {
+            let who = if e.owner || persons_alone {
+                "The person"
+            } else {
+                "The person or the operator"
+            };
+            format!(
+                "the {actor}'s answer to the design question of a design-first task does not \
+                 count; nothing was recorded and pending entry {id} stays open. {who} answers it \
+                 with makiba answer {id} yes or no"
+            )
+        };
+        return Err(refuse(ErrorKind::Denied, message, ""));
+    }
+    match e.also {
+        Some(what) if answer == "yes" => {
+            let held = if what == "lifts a hold" {
+                " If the task must stay held, the secretary first records an ordinary hold, since \
+                 the withdrawal lifts this one."
+            } else {
+                ""
+            };
+            conflict(format!(
+                "pending entry {id} asks for the design and also {what}, so it takes no yes; \
+                 nothing was recorded. Tell the secretary to withdraw it and ask for the design \
+                 alone.{held}"
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether the entry `id` was put to the person by `pending escalate`. The recorded result says
+/// so, not the accepted call: one that only links an answered entry (`covers`) answers `answered`.
+fn was_escalated(c: &Connection, id: i64) -> Result<bool, DoorError> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM commands
+           WHERE verb = 'pending' AND status IN ('accepted', 'done')
+             AND json_extract(args_json, '$.action') = 'escalate'
+             AND json_extract(args_json, '$.id') = ?1
+             AND json_extract(result_json, '$.result.status') = 'escalated')",
+        [id],
+        |r| r.get(0),
+    )
+    .map_err(internal)
+}
+
 /// Issues 1835, 2868: refuses an entry holding `all` that accepts a known limit when another
 /// permission stands beside it, which makibad's words for it do not name. One that accepts a
 /// review's findings is also about no stop of makibad's, and has a reason the close can take.
@@ -1713,6 +1895,7 @@ pub(super) fn question(
     if answer == "yes" {
         limit_alone_held(w.conn(), id, true)?;
     }
+    design_answer_refusal(w.conn(), actor, id, answer)?;
     // A typed answer reaches the terminal before its transaction: typed, a change could reach the
     // worker beside an earlier answer pushed meanwhile, so a change is stored, never typed.
     if replaces.is_some() && args.get("typed") == Some(&json!(true)) {

@@ -399,14 +399,28 @@ fn a_claimed_yes_passes_no_language_check() {
 fn the_secretarys_claimed_yes_approves_no_design() {
     let c = Case::new();
     let ask = || {
-        c.entry(
+        let id = c.entry(
             "question",
             "Is this design approved?",
             json!({"kind": "design"}),
-        )
+        );
+        c.conn()
+            .execute(
+                "UPDATE pending SET status = 'escalated' WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+        id
     };
     let id = ask();
-    c.claimed(&c.secretary, "secretary", id);
+    let before = c.pairs();
+    assert_eq!(
+        kind_of(c.answer(&c.secretary, id, "yes", Some("person"))),
+        ErrorKind::Denied
+    );
+    let (status, by, _) = c.row(id);
+    assert_eq!((status.as_str(), by), ("escalated", None));
+    assert_eq!(c.pairs(), before, "a refused claim is not counted");
     assert!(c.design_waits());
     let id = ask();
     c.answer(&c.person, id, "yes", None).unwrap();

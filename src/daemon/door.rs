@@ -3516,6 +3516,7 @@ fn pending(w: &StateWriter, role: Role, args: &Value) -> Response {
             if action == "escalate" {
                 // Issue 2868: first, since the parts an add would fill in are refused for it.
                 limit_alone_held(c, id, false)?;
+                design_escalate_refusal(c, id)?;
                 missing_context(c, id)?;
                 // Issue 2418: an entry for more rounds is put to the person only with the open
                 // findings of the denial in force now.
@@ -9860,6 +9861,17 @@ fn merge_hold(
             )));
         }
         if let Some(context) = &question {
+            // Issue 2935: a yes to the design does nothing else, and this one would lift the hold.
+            if context["kind"] == "design" && design_approval::design_first(w.conn(), &task)? {
+                return Ok(Err(refuse(
+                    ErrorKind::Conflict,
+                    format!(
+                        "the design of {task}, a design-first task, is not asked through a hold, \
+                         whose yes would also lift it; nothing was recorded"
+                    ),
+                    "ask for the design with pending add and escalate",
+                )));
+            }
             let reason = reason.as_deref().unwrap_or_default();
             // A hold recorded before Issue 1556 is first held over by an ordinary hold, so that it
             // never stands under a hold for the person.
@@ -9898,8 +9910,6 @@ fn merge_hold(
                     )));
                 }
             }
-            let mut context = context.clone();
-            super::design_approval::mark_decision(w.conn(), &task, &mut context)?;
             w.conn().execute(
                 "INSERT INTO pending (run_id, kind, question, context_json)
                  VALUES ((SELECT id FROM runs WHERE task_id = ?1), 'question', ?2, ?3)",

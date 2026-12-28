@@ -296,6 +296,13 @@ pub fn run_with(
     makiba::daemon::run_with(dir, connect, delivery)
 }
 
+/// `makiba::daemon::main`, which reads its folder and its door from the environment, with the
+/// knowledge folder checked first: for a test program run again as `makibad` (Issue 2954).
+pub fn main() -> std::process::ExitCode {
+    check_env();
+    makiba::daemon::main()
+}
+
 /// `makiba::daemon::run_until` with the knowledge folder checked first.
 pub fn run_until(
     dir: &Path,
