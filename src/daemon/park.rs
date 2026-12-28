@@ -77,7 +77,18 @@ const TURN: &str = "coalesce((SELECT max(json_extract(t.payload_json, '$.turn'))
       AND json_extract(t.payload_json, '$.spawn_id') = l.spawn_id), 0)";
 
 /// Whether the run `r` with its newest launch `l` may be parked now; `?1` is the wait in
-/// milliseconds. Read by the pass and again by the update that parks.
+/// milliseconds. Read by the update that parks; the pass reads the same in its two parts.
+fn parkable() -> String {
+    format!(
+        "{} AND (julianday('now')
+                 - julianday((SELECT occurred_at FROM events WHERE id = {LAST_SEEN})))
+             * 86400000.0 >= ?1",
+        parkable_once_idle_long()
+    )
+}
+
+/// `parkable` but for how long the terminal has been idle. It reads the ledger alone, so the pass
+/// keeps what it says until the ledger changes and compares the time itself (Issue 2962).
 ///
 /// A message to its worker keeps it while it waits for delivery, and after it until the terminal
 /// is seen past it (Issue 332): for one typed at a turn of this launch, a recorded turn above
@@ -92,7 +103,7 @@ const TURN: &str = "coalesce((SELECT max(json_extract(t.payload_json, '$.turn'))
 /// (`attempt` 0) or is typed (its `Base::send` may not have returned). A pushed one the delivery
 /// pass never confirmed (a push into a terminal at work is not) holds it as a confirmed one does,
 /// until the terminal is seen past its push: nothing else would ever end its wait.
-fn parkable() -> String {
+fn parkable_once_idle_long() -> String {
     format!(
         "r.status = 'in_use'
          AND (EXISTS (SELECT 1 FROM pending p WHERE p.run_id = r.id
@@ -125,9 +136,7 @@ fn parkable() -> String {
          AND (SELECT json_extract(s.payload_json, '$.state') FROM events s
               WHERE s.run_id = r.id AND s.kind = 'terminal_status'
                 AND json_extract(s.payload_json, '$.spawn_id') = l.spawn_id
-              ORDER BY s.id DESC LIMIT 1) IN ('idle', 'done')
-         AND (julianday('now') - julianday((SELECT occurred_at FROM events WHERE id = {LAST_SEEN})))
-             * 86400000.0 >= ?1",
+              ORDER BY s.id DESC LIMIT 1) IN ('idle', 'done')",
         prefix = crate::spec::WORKER_AGENT_PREFIX,
         landing = super::belt::LANDING_WAIT,
         held = super::auto_refused::HELD,
@@ -136,7 +145,8 @@ fn parkable() -> String {
     )
 }
 
-/// A run the records say may be parked.
+/// A run the records say may be parked, once its terminal has been idle for the wait.
+#[derive(Clone)]
 struct Candidate {
     run: i64,
     task: String,
@@ -144,6 +154,8 @@ struct Candidate {
     /// The newest turn recorded for its terminal.
     turn: u64,
     idle_since: Option<String>,
+    /// `idle_since` as SQLite's `julianday`.
+    idle_at: Option<f64>,
 }
 
 /// How often the pass runs: it lists the base while a run is parked or may be.
@@ -248,22 +260,41 @@ impl Park {
         self.after.as_millis() as f64
     }
 
+    /// The runs that may be parked now.
     fn candidates(&self, w: &StateWriter) -> Result<Vec<Candidate>> {
+        let mut rows = w.kept("park: parkable once idle long", || Self::once_idle_long(w))?;
+        if rows.is_empty() {
+            return Ok(rows);
+        }
+        let now: f64 = w
+            .conn()
+            .query_row("SELECT julianday('now')", [], |r| r.get(0))?;
+        rows.retain(|c| {
+            c.idle_at
+                .is_some_and(|at| (now - at) * 86400000.0 >= self.after_ms())
+        });
+        Ok(rows)
+    }
+
+    fn once_idle_long(w: &StateWriter) -> Result<Vec<Candidate>> {
         let sql = format!(
-            "SELECT r.id, r.task_id, l.spawn_id, {TURN},
-                    (SELECT occurred_at FROM events WHERE id = {LAST_SEEN})
-             FROM runs r JOIN {NEWEST} WHERE {} ORDER BY r.id",
-            parkable()
+            "SELECT id, task_id, spawn_id, turn, since, julianday(since) FROM (
+               SELECT r.id, r.task_id, l.spawn_id, {TURN} AS turn,
+                      (SELECT occurred_at FROM events WHERE id = {LAST_SEEN}) AS since
+               FROM runs r JOIN {NEWEST} WHERE {})
+             ORDER BY id",
+            parkable_once_idle_long()
         );
         let mut st = w.conn().prepare(&sql)?;
         let rows = st
-            .query_map([self.after_ms()], |r| {
+            .query_map([], |r| {
                 Ok(Candidate {
                     run: r.get(0)?,
                     task: r.get(1)?,
                     spawn: r.get(2)?,
                     turn: r.get::<_, i64>(3)?.max(0) as u64,
                     idle_since: r.get(4)?,
+                    idle_at: r.get(5)?,
                 })
             })?
             .collect::<std::result::Result<_, _>>()?;

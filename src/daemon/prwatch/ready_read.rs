@@ -189,7 +189,8 @@ impl PrWatch {
                 self.ready_queued.push((d, peers, stamp));
             }
         }
-        let candidates = ready_candidates(w.conn(), &self.repos, None)?;
+        let all = followed_kept(w)?;
+        let candidates = ready_candidates_of(w.conn(), &self.repos, &all, all.clone())?;
         // What is kept of a head that is no longer a candidate goes with it.
         let still = |k: &(String, i64, String)| {
             candidates

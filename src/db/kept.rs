@@ -18,10 +18,18 @@
 //! What is read must be the ledger alone: a read that also depends on the clock, a file or a value
 //! read earlier must not be given here, since none of them moves the mark. Results live in the
 //! handle and end with it; nothing about them is written.
+//!
+//! A read may depend on the time in one form (`StateWriter::kept_until`, Issue 2962): the time is
+//! read once, before it, and given to all its queries, none of which reads the clock (`'now'`) for
+//! itself, and it says until when time alone changes nothing in it. Its result is good from the
+//! first time up to the second, so the clock going back before the first ends it too, and whatever
+//! the clock does while it is read changes nothing.
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::Range;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, DEFAULT_NAME, TransactionState};
 
@@ -29,13 +37,29 @@ use rusqlite::{Connection, DEFAULT_NAME, TransactionState};
 /// earlier value only by the rollback of a schema change, inside which nothing is kept.
 type Mark = (i64, i64, u64);
 
+/// The wall clock in milliseconds since 1970, as SQLite's `'now'` reads it.
+pub(crate) fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// A result, and the times it is good at while the mark stands.
+struct Entry {
+    value: Box<dyn Any + Send>,
+    good: Range<i64>,
+}
+
 /// The kept results of one connection, all read at one mark.
 #[derive(Default)]
 pub(super) struct Kept {
     at: Cell<Option<Mark>>,
-    results: RefCell<HashMap<String, Box<dyn Any + Send>>>,
+    results: RefCell<HashMap<String, Entry>>,
     /// The rows changed by `unmarked`.
     unmarked: Cell<u64>,
+    /// The time a test sets in place of the wall clock's.
+    #[cfg(test)]
+    pub(super) clock: Cell<Option<i64>>,
 }
 
 impl Kept {
@@ -45,6 +69,39 @@ impl Kept {
         c: &Connection,
         key: String,
         read: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        T: Clone + Send + 'static,
+        E: From<rusqlite::Error>,
+    {
+        self.get_good(c, 0, key, || Ok((read()?, i64::MIN..i64::MAX)))
+    }
+
+    /// As `get`, for a read of the ledger at the time `now`: it says, with its result, before
+    /// which time that stays the same (`i64::MAX`: for good).
+    pub(super) fn get_until<T, E>(
+        &self,
+        c: &Connection,
+        now: i64,
+        key: String,
+        read: impl FnOnce() -> Result<(T, i64), E>,
+    ) -> Result<T, E>
+    where
+        T: Clone + Send + 'static,
+        E: From<rusqlite::Error>,
+    {
+        self.get_good(c, now, key, || {
+            let (v, until) = read()?;
+            Ok((v, now..until))
+        })
+    }
+
+    fn get_good<T, E>(
+        &self,
+        c: &Connection,
+        now: i64,
+        key: String,
+        read: impl FnOnce() -> Result<(T, Range<i64>), E>,
     ) -> Result<T, E>
     where
         T: Clone + Send + 'static,
@@ -60,18 +117,28 @@ impl Kept {
             .results
             .borrow()
             .get(&key)
-            .and_then(|v| v.downcast_ref::<T>().cloned());
+            .filter(|r| r.good.contains(&now))
+            .and_then(|r| r.value.downcast_ref::<T>().cloned());
         if let Some(v) = hit {
             return Ok(v);
         }
-        let v = read()?;
+        let (v, good) = read()?;
         // `read` may itself have asked for a kept result, at a newer mark.
         if self.at.get() == Some(mark)
             && c.transaction_state(DEFAULT_NAME)? != TransactionState::Write
         {
-            self.results.borrow_mut().insert(key, Box::new(v.clone()));
+            let value = Box::new(v.clone());
+            self.results.borrow_mut().insert(key, Entry { value, good });
         }
         Ok(v)
+    }
+
+    pub(super) fn now(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(at) = self.clock.get() {
+            return at;
+        }
+        now_ms()
     }
 
     /// Run the write `f` without moving the mark.
@@ -317,6 +384,35 @@ pub(crate) mod tests {
         insert(&s.other);
         s.ask();
         assert_eq!(s.w.kept_results(), 1);
+    }
+
+    /// How often a read good until 200 ran when asked at `at`.
+    fn ask_at(s: &Scene, at: i64) -> u32 {
+        let before = s.reads.get();
+        s.w.kept_until(at, "until", || Result::Ok((s.count(), 200)))
+            .unwrap();
+        s.reads.get() - before
+    }
+
+    #[test]
+    fn a_result_of_the_clock_is_good_from_its_read_until_the_time_it_names() {
+        let s = Scene::new();
+        for (at, reads) in [(100, 1), (100, 0), (199, 0), (200, 1), (200, 1), (150, 1)] {
+            assert_eq!(ask_at(&s, at), reads, "at {at}");
+        }
+        assert_eq!(ask_at(&s, 149), 1, "a clock set back before the read");
+        assert_eq!(ask_at(&s, 150), 0);
+        insert(&s.other);
+        assert_eq!(ask_at(&s, 150), 1, "a commit");
+    }
+
+    #[test]
+    fn a_time_that_comes_ends_no_other_result() {
+        let s = Scene::new();
+        ask_at(&s, 100);
+        assert_eq!(s.ask(), (0, 1));
+        assert_eq!(ask_at(&s, 200), 1);
+        assert_eq!(s.ask(), (0, 0));
     }
 
     #[test]

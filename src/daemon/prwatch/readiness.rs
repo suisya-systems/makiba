@@ -80,11 +80,13 @@ pub(in crate::daemon) fn update_running(c: &Connection, task: &str) -> Result<Op
 /// Where the readiness of `task`'s head is read: the project's clone, its default branch and the
 /// run's branch; `None` while it is no candidate (Issue 1663, for makibad's own merge request).
 pub(in crate::daemon) fn reading_of(
-    c: &Connection,
+    w: &StateWriter,
     repos: &Path,
     task: &str,
 ) -> Result<Option<(PathBuf, String, String)>> {
-    Ok(ready_candidates(c, repos, Some(task))?
+    let all = followed_kept(w)?;
+    let judged = all.iter().filter(|f| f.task == task).cloned().collect();
+    Ok(ready_candidates_of(w.conn(), repos, &all, judged)?
         .into_iter()
         .next()
         .map(|c| (c.dir, c.base, c.branch)))
@@ -389,14 +391,24 @@ pub(super) fn ready_candidates(
     repos: &Path,
     task: Option<&str>,
 ) -> Result<Vec<ReadyCand>> {
-    let mut out = Vec::new();
     let all = followed(c, None)?;
-    let mut holds = HoldsRead::new();
     // With no task, the pull requests judged are all of them: the same read (Issue 1203).
     let judged = match task {
         None => all.clone(),
         Some(_) => followed(c, task)?,
     };
+    ready_candidates_of(c, repos, &all, judged)
+}
+
+/// `ready_candidates` of the followed pull requests `judged`, among all of them, `all`.
+pub(super) fn ready_candidates_of(
+    c: &Connection,
+    repos: &Path,
+    all: &[Followed],
+    judged: Vec<Followed>,
+) -> Result<Vec<ReadyCand>> {
+    let mut out = Vec::new();
+    let mut holds = HoldsRead::new();
     for f in judged {
         if f.closed {
             continue;
@@ -479,17 +491,17 @@ pub(super) fn ready_candidates(
             // again, as a first judgement.
             Some(r)
                 if r.verdict == "unknown"
-                    && unknown_released(c, r.id, &peers_of(c, &all, &mut holds, &f, None)?.0)? =>
+                    && unknown_released(c, r.id, &peers_of(c, all, &mut holds, &f, None)?.0)? =>
             {
                 (None, None, None)
             }
             Some(_) => continue,
         };
         let place = match ready_id {
-            Some(id) => Some(place_of(c, &all, &mut holds, &f, &head, id)?),
+            Some(id) => Some(place_of(c, all, &mut holds, &f, &head, id)?),
             None => None,
         };
-        let (peers, newest) = peers_of(c, &all, &mut holds, &f, place)?;
+        let (peers, newest) = peers_of(c, all, &mut holds, &f, place)?;
         let hand = super::door::hand_requested(c, &f.repo, f.pr, &head)?;
         // Issue 2689 (`overtaken`): judged again, as a first judgement.
         let ready = ready.filter(|_| hand || newest <= ready_id.map(Place::At));

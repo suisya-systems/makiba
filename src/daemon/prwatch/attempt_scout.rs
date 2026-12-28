@@ -42,17 +42,21 @@ impl Scout {
     }
 }
 
-/// The runs whose pull request is scouted: each run of `follows` (as `followed` read them), and each `failed` run
-/// closed less than a day ago (the window `followed` gives a completed run outside every range;
-/// a run whose launch or terminal was lost is `failed`, and its pull request may still be
-/// rerun). Of these, those whose current pull request has no `pr_merged` and is not read closed:
-/// `(run id, task, repo, pr)`.
-fn scouted_runs(c: &Connection, follows: &[Followed]) -> Result<Vec<(i64, String, String, i64)>> {
+/// The runs whose pull request is scouted: each run of `follows` (as `followed` read them), and
+/// each `failed` run closed less than a day before `now` (the window `followed` gives a completed
+/// run outside every range; a run whose launch or terminal was lost is `failed`, and its pull
+/// request may still be rerun). Of these, those whose current pull request has no `pr_merged` and
+/// is not read closed: `(run id, task, repo, pr)`.
+fn scouted_runs(
+    c: &Connection,
+    follows: &[Followed],
+    now: Now,
+) -> Result<Vec<(i64, String, String, i64)>> {
     let mut tasks: Vec<String> = follows.iter().map(|f| f.task.clone()).collect();
-    let mut q = c.prepare(
+    let mut q = c.prepare(&format!(
         "SELECT task_id FROM runs WHERE status = 'failed' AND completed_at IS NOT NULL
-           AND julianday('now') - julianday(completed_at) <= 1.0 ORDER BY id",
-    )?;
+           AND {now} - julianday(completed_at) <= 1.0 ORDER BY id",
+    ))?;
     let failed: Vec<String> = q
         .query_map([], |r| r.get(0))?
         .collect::<std::result::Result<_, _>>()?;
@@ -88,13 +92,32 @@ fn scouted_runs(c: &Connection, follows: &[Followed]) -> Result<Vec<(i64, String
 /// the transaction that takes one up. The row is that of the head recorded last for the pull
 /// request of a scouted run (`scouted_runs`), when that run recorded the head last (Issue 817).
 pub(super) fn scout_candidates(c: &Connection) -> Result<Vec<Candidate>> {
-    scout_candidates_of(c, &followed(c, None)?)
+    scout_candidates_of(c, &followed(c, None)?, Now::Clock)
 }
 
-/// `scout_candidates` of the followed pull requests `follows`, as `followed` read them.
-pub(super) fn scout_candidates_of(c: &Connection, follows: &[Followed]) -> Result<Vec<Candidate>> {
+/// The followed pull requests and the candidates among them, for the pass (Issue 2962): read
+/// together (`of_followed`), at one time, and kept together until the ledger changes or a day is
+/// over that may end a follow or a scouted run (`day_ends`). So no candidate is of a list from
+/// before a commit that changed it.
+pub(super) fn scouted_kept(w: &StateWriter) -> Result<(Vec<Followed>, Vec<Candidate>)> {
+    let now = w.now_ms();
+    w.kept_until(now, "prwatch: followed and scouted", || {
+        let ends = day_ends(w.conn(), now)?;
+        let both = of_followed(w, now, |follows| {
+            scout_candidates_of(w.conn(), follows, Now::At(now))
+        })?;
+        Ok((both, ends))
+    })
+}
+
+/// `scout_candidates` of the followed pull requests `follows`, as `followed` read them, at `now`.
+pub(super) fn scout_candidates_of(
+    c: &Connection,
+    follows: &[Followed],
+    now: Now,
+) -> Result<Vec<Candidate>> {
     let mut out: Vec<Candidate> = Vec::new();
-    for (run, task, f_repo, f_pr) in scouted_runs(c, follows)? {
+    for (run, task, f_repo, f_pr) in scouted_runs(c, follows, now)? {
         // The head recorded last; its row whatever the case of the repository, as `rerun`. The
         // run that recorded it is the one the head is scouted for (Issue 817), whichever run the
         // row was first made for.
@@ -305,3 +328,6 @@ pub(super) fn apply_seen(w: &StateWriter, s: &Seen) -> Result<bool> {
         Ok(true)
     })
 }
+
+#[cfg(test)]
+mod tests;

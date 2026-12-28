@@ -234,10 +234,38 @@ impl StateWriter {
         self.kept.get(&self.conn, key.into(), read)
     }
 
+    /// As `kept`, for a read that also depends on the time (Issue 2962): `now`, from `now_ms`,
+    /// which every query of `read` takes in place of `'now'`. `read` says with its result before
+    /// which time, the ledger unchanged, it would read the same again (`i64::MAX`: always). The
+    /// result is good from `now` to that time; a clock set back before `now` reads again.
+    pub(crate) fn kept_until<T, E>(
+        &self,
+        now: i64,
+        key: impl Into<String>,
+        read: impl FnOnce() -> std::result::Result<(T, i64), E>,
+    ) -> std::result::Result<T, E>
+    where
+        T: Clone + Send + 'static,
+        E: From<rusqlite::Error>,
+    {
+        self.kept.get_until(&self.conn, now, key.into(), read)
+    }
+
+    /// The wall clock for `kept_until`, in milliseconds since 1970.
+    pub(crate) fn now_ms(&self) -> i64 {
+        self.kept.now()
+    }
+
     /// Run the write `f` so that it ends no kept result. For the heartbeat alone: it changes
     /// `dispatcher`, which no kept read reads (`tests/idle_cost_2562.rs` holds that).
     pub(crate) fn unmarked<T>(&self, f: impl FnOnce() -> T) -> T {
         self.kept.unmarked(&self.conn, f)
+    }
+
+    /// Let `now_ms` give `at` in place of the wall clock.
+    #[cfg(test)]
+    pub(crate) fn set_now_ms(&self, at: i64) {
+        self.kept.clock.set(Some(at));
     }
 
     /// How many results are kept.

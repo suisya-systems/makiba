@@ -692,11 +692,14 @@ impl RequiredChecks {
                 );
             }
         }
-        let followed = super::prwatch::followed(w.conn(), None)?;
+        let followed = super::prwatch::followed_kept(w)?;
         let now = Instant::now();
         let mut due = Vec::new();
         for t in targets(w.conn())? {
-            let landed = newest_landing(w.conn(), &t.slug)?;
+            let landed = w.kept(
+                format!("required_checks: newest landing {}", t.slug),
+                || newest_landing(w.conn(), &t.slug),
+            )?;
             let limited = limits(w.conn(), &t.slug);
             let (go, at) = match self.last.get(&t.slug) {
                 None => (true, None),

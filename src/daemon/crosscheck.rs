@@ -223,7 +223,7 @@ impl Crosscheck {
             return Ok(());
         }
         self.next = now + self.every;
-        let Some(due) = due(w.conn())?
+        let Some(due) = due(w.conn(), super::prwatch::followed_kept(w)?)?
             .into_iter()
             .find(|d| self.not_before.get(&d.waits_on).is_none_or(|t| *t <= now))
         else {
@@ -515,10 +515,10 @@ fn named_text(named: &[Value]) -> String {
     parts.join("; ")
 }
 
-/// The checks due, oldest record first.
-fn due(c: &Connection) -> Result<Vec<Due>> {
+/// The checks due of the followed pull requests `follows`, oldest record first.
+fn due(c: &Connection, follows: Vec<super::prwatch::Followed>) -> Result<Vec<Due>> {
     let mut out = Vec::new();
-    for f in super::prwatch::followed(c, None)? {
+    for f in follows {
         if f.closed {
             continue;
         }

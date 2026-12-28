@@ -32,14 +32,44 @@ pub(in crate::daemon) struct Followed {
 /// `--abandon` (Issue 385: its work may still land), within a day of its close; and, whatever the
 /// run's status or age, while the pull request has a merge act awaiting its landing (Issue 434).
 ///
-/// Read without a task on every tick, several times, so that read's history is read once for all
-/// runs (`all_sql`); one task's is read through its run's own events (`one_sql`), which costs that
-/// one less (Issue 2782). This file's tests hold the two to the same rows.
+/// Read without a task after every change (`followed_kept`), so that read's history is read once
+/// for all runs (`all_sql`); one task's is read through its run's own events (`one_sql`), which
+/// costs that one less (Issue 2782). This file's tests hold the two to the same rows.
 pub(in crate::daemon) fn followed(c: &Connection, task: Option<&str>) -> Result<Vec<Followed>> {
-    let rows = match task {
-        Some(t) => candidates(c, &one_sql(), params![t])?,
-        None => candidates(c, &all_sql(), params![])?,
-    };
+    match task {
+        Some(t) => follows_of(c, candidates(c, &one_sql(), params![t])?, Now::Clock),
+        None => follows_of(c, candidates(c, &all_sql(), params![])?, Now::Clock),
+    }
+}
+
+/// `followed` of every run, at `now`.
+pub(super) fn followed_at(c: &Connection, now: Now) -> Result<Vec<Followed>> {
+    follows_of(c, candidates(c, &all_sql_at(now), params![])?, now)
+}
+
+/// The time a read is made at; as text, its `julianday` in SQL.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Now {
+    /// Each query reads the clock.
+    Clock,
+    /// Milliseconds since 1970.
+    At(i64),
+}
+
+impl std::fmt::Display for Now {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Now::Clock => write!(f, "julianday('now')"),
+            Now::At(ms) => write!(f, "(({ms} + {EPOCH_MS}) / 86400000.0)"),
+        }
+    }
+}
+
+/// The first moment of 1970 in milliseconds of `julianday`.
+const EPOCH_MS: i64 = 210_866_760_000_000;
+
+/// The pull requests followed at `now`, of the candidates `rows`.
+fn follows_of(c: &Connection, rows: Vec<Candidate>, now: Now) -> Result<Vec<Followed>> {
     let mut out = Vec::new();
     for Candidate {
         run,
@@ -56,7 +86,7 @@ pub(in crate::daemon) fn followed(c: &Connection, task: Option<&str>) -> Result<
         // whatever the run's status or age, until a day after its head is told ready again, or
         // until it lands, is closed or another attempt is made: its wait, its update and the merge
         // the ready notice invites all read the follows.
-        if plain || f.act || ((attempted || dequeued) && recovering(c, &f.repo, f.pr)?) {
+        if plain || f.act || ((attempted || dequeued) && recovering(c, &f.repo, f.pr, now)?) {
             // A pull request followed open with a stay in the queue of its own (Issue 476) is
             // read through GraphQL as an act's is; the stay never makes a pull request followed.
             if !f.act && !f.closed && open_stay(c, &f.repo, f.pr)?.is_some() {
@@ -66,6 +96,62 @@ pub(in crate::daemon) fn followed(c: &Connection, task: Option<&str>) -> Result<
         }
     }
     Ok(out)
+}
+
+/// `followed` of every run, kept until the ledger changes or a day is over that may end a follow
+/// (`day_ends`): what the passes of makibad's loop read (Issue 2962).
+pub(in crate::daemon) fn followed_kept(w: &StateWriter) -> Result<Vec<Followed>> {
+    followed_kept_at(w, w.now_ms())
+}
+
+/// `followed_kept` at `now` (`StateWriter::now_ms`).
+pub(super) fn followed_kept_at(w: &StateWriter, now: i64) -> Result<Vec<Followed>> {
+    w.kept_until(now, "prwatch: followed", || {
+        let ends = day_ends(w.conn(), now)?;
+        Ok((followed_at(w.conn(), Now::At(now))?, ends))
+    })
+}
+
+/// The pull requests followed at `now` and what `read` makes of them. `read` runs again while the
+/// list is another one after it, so nothing is made of a list from before a commit that changed
+/// it, and what is committed meanwhile is seen as soon as each of the reads sees it (Issue 2962).
+/// `read` writes nothing.
+pub(in crate::daemon) fn of_followed<T>(
+    w: &StateWriter,
+    now: i64,
+    mut read: impl FnMut(&[Followed]) -> Result<T>,
+) -> Result<(Vec<Followed>, T)> {
+    let mut follows = followed_kept_at(w, now)?;
+    loop {
+        let out = read(&follows)?;
+        let after = followed_kept_at(w, now)?;
+        if after == follows {
+            return Ok((follows, out));
+        }
+        follows = after;
+    }
+}
+
+/// A day in milliseconds: how long a run is followed or scouted after its close (`plain_sql`,
+/// `scouted_runs`) and a head told ready keeps its pull request followed (`recovering`).
+const DAY_MS: i64 = 86_400_000;
+
+/// Before which time, the ledger unchanged, no such day ends that has not at `now` (milliseconds
+/// since 1970): a day after the close of any run or the record of any `queue_readiness`, whether a
+/// follow rests on it or not; `i64::MAX` when none is to come. The day is measured in fractions of
+/// a day there, so the millisecond on each side of its end is left to a fresh read.
+pub(super) fn day_ends(c: &Connection, now: i64) -> Result<i64> {
+    let next: Option<i64> = c.query_row(
+        "SELECT min(at) FROM (
+           SELECT CAST(round(julianday(began) * 86400000.0) AS INTEGER) + ?2 AS at
+           FROM (SELECT completed_at AS began FROM runs WHERE completed_at IS NOT NULL
+                 UNION ALL
+                 SELECT occurred_at FROM events WHERE kind = 'queue_readiness'))
+         WHERE at >= ?1 - 1",
+        [now, DAY_MS - EPOCH_MS],
+        |r| r.get(0),
+    )?;
+    Ok(next.map_or(i64::MAX, |at| at - 1))
 }
 
 /// A row of `one_sql` or `all_sql`: a run whose pull request may be followed.
@@ -106,13 +192,13 @@ fn candidates(c: &Connection, sql: &str, bound: &[&dyn rusqlite::ToSql]) -> Resu
 
 /// Whether the run `r`, of the pull request `r.repo`, `r.pr`, is followed whatever was attempted;
 /// `closed` tells whether its pull request was read closed.
-fn plain_sql(closed: &str) -> String {
+fn plain_sql(closed: &str, now: Now) -> String {
     format!(
         "(r.status IN ('queued', 'in_use', 'review', 'suspended', 'parked')
           OR (r.range_id IS NOT NULL AND r.status = 'completed')
           OR (r.status != 'abandoned' AND r.task_id IN ({AWAITED}))
           OR (NOT {closed} AND r.completed_at IS NOT NULL
-              AND julianday('now') - julianday(r.completed_at) <= 1.0
+              AND {now} - julianday(r.completed_at) <= 1.0
               AND ((r.range_id IS NULL AND r.status = 'completed')
                    OR r.status = 'abandoned'))
           OR {hand_waits})",
@@ -131,6 +217,11 @@ fn plain_sql(closed: &str) -> String {
 /// The candidates of every run. The kinds read of the history are each read once, from the kind;
 /// a search per run made one call cost all runs there ever were times their events (Issue 2782).
 fn all_sql() -> String {
+    all_sql_at(Now::Clock)
+}
+
+/// `all_sql`, the days measured at `now`.
+fn all_sql_at(now: Now) -> String {
     format!(
         "WITH reg AS MATERIALIZED (
            SELECT g.run_id, max(g.id) AS id FROM events g
@@ -180,7 +271,7 @@ fn all_sql() -> String {
                              AND m.repo = lower(r.repo) AND m.pr = r.pr))
          WHERE plain OR attempted OR dequeued
          ORDER BY run",
-        plain = plain_sql("r.closed"),
+        plain = plain_sql("r.closed", now),
     )
 }
 
@@ -225,7 +316,7 @@ fn one_sql() -> String {
          ORDER BY run",
         repo = current_pr_sql("r", "repo"),
         pr = current_pr_sql("r", "pr"),
-        plain = plain_sql(&closed),
+        plain = plain_sql(&closed, Now::Clock),
         merged = of_current("e"),
         attempted = of_current("a"),
         dequeued = of_current("d"),
@@ -240,7 +331,7 @@ fn one_sql() -> String {
 /// ago (so that the secretary can still ask for the merge its ready notice invites: the `merge`
 /// verb requires the pull request to be followed). The current head: that of the newest
 /// registration of `repo#pr`, else of its newest watch.
-fn recovering(c: &Connection, repo: &str, pr: i64) -> Result<bool> {
+fn recovering(c: &Connection, repo: &str, pr: i64, now: Now) -> Result<bool> {
     let of = |t: &str| {
         format!(
             "lower(json_extract({t}.payload_json, '$.repo')) = lower(?1)
@@ -263,7 +354,7 @@ fn recovering(c: &Connection, repo: &str, pr: i64) -> Result<bool> {
                                                ORDER BY w.id DESC LIMIT 1)))
                                     ORDER BY q.id DESC LIMIT 1) n
                      WHERE json_extract(n.payload_json, '$.verdict') IN ('ready', 'unknown')
-                       AND julianday('now') - julianday(n.occurred_at) > 1.0))",
+                       AND {now} - julianday(n.occurred_at) > 1.0))",
             d = of("d"),
             e = of("e"),
             q = of("q"),
@@ -304,12 +395,7 @@ impl StatePoller {
 /// `actor` were observed on landed pull requests (claim 5, Issue 1559).
 const STATE_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){state mergedAt mergedBy{login} headRefOid mergeCommit{oid} title mergeable mergeStateStatus isDraft baseRefName isInMergeQueue mergeQueueEntry{id state position} timelineItems(last:50,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{createdAt reason actor{login}}}}}}}";
 
-/// The wall clock, in milliseconds since 1970.
-pub(super) fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
-}
+pub(super) use crate::db::kept::now_ms;
 
 /// The merge queue items of a state read, `(added, at)` (`at` in milliseconds since 1970);
 /// `None` when the read carries no timeline or an item cannot be read.
@@ -861,19 +947,45 @@ fn told_without_ci(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bo
     )?)
 }
 
-/// Issue 1806: each `failed` row whose newest watch result is a `ci_watch_failed` that ended
-/// without a result (not a merge or a close), of the head recorded last for a pull request that
-/// that is not closed or merged, finished at least `delay` ago, with tries left (`retries`), is watched
-/// again as a new activation: `watching`, with `ci_watch_retried` and `ci_watch_started`. The
-/// ledger holds the count, so the bound holds across a restart. A new head already replaced the
-/// row (`superseded`), so it is not read here.
-pub(super) fn watch_again(w: &StateWriter, delay: Duration, retries: i64) -> Result<()> {
-    if retries <= 0 {
-        return Ok(());
-    }
-    let rows: Vec<(i64, String, i64, String, String, String)> = {
-        let mut q = w.conn().prepare(
-            "SELECT p.id, p.repo, p.pr, p.head_oid, r.task_id,
+/// The head registered last for `repo#pr`, by any run.
+fn registered_head(c: &Connection, repo: &str, pr: i64) -> Result<Option<String>> {
+    Ok(c.query_row(
+        "SELECT json_extract(payload_json, '$.head_oid') FROM events
+         WHERE kind IN ('pr_opened', 'fix_pushed')
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_extract(payload_json, '$.pr') = ?2
+         ORDER BY id DESC LIMIT 1",
+        params![repo, pr],
+        |r| r.get(0),
+    )
+    .optional()?
+    .flatten())
+}
+
+/// A row `watch_again` watches again once its delay is over, while it has tries left.
+#[derive(Clone)]
+pub(super) struct Ended {
+    id: i64,
+    repo: String,
+    pr: i64,
+    head: String,
+    task: String,
+    /// When this activation of the row began and ended: another path may begin it again.
+    started_at: String,
+    finished_at: Option<String>,
+    /// `finished_at` as SQLite's `julianday`.
+    finished: Option<f64>,
+    /// How many times its head was watched again.
+    tried: i64,
+}
+
+/// The rows `watch_again` speaks of, but for its delay and its bound: ledger only, so the pass
+/// keeps them until the ledger changes and compares the time itself (Issue 2962).
+pub(super) fn ended_without_result(c: &Connection) -> Result<Vec<Ended>> {
+    let rows: Vec<(Ended, String)> = c
+        .prepare(
+            "SELECT p.id, p.repo, p.pr, p.head_oid, r.task_id, p.started_at, p.finished_at,
+                    julianday(p.finished_at),
                     (SELECT json_extract(e.payload_json, '$.reason') FROM events e
                       WHERE e.kind = 'ci_watch_failed'
                         AND lower(json_extract(e.payload_json, '$.repo')) = lower(p.repo)
@@ -885,119 +997,161 @@ pub(super) fn watch_again(w: &StateWriter, delay: Duration, retries: i64) -> Res
                AND p.id = (SELECT max(q.id) FROM pr_watches q
                            WHERE lower(q.repo) = lower(p.repo) AND q.pr = p.pr
                              AND q.head_oid = p.head_oid)
-               AND (julianday('now') - julianday(p.finished_at)) * 86400000.0 >= ?1
              ORDER BY p.id",
-        )?;
-        q.query_map([delay.as_millis() as f64], |r| {
+        )?
+        .query_map([], |r| {
             Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                Ended {
+                    id: r.get(0)?,
+                    repo: r.get(1)?,
+                    pr: r.get(2)?,
+                    head: r.get(3)?,
+                    task: r.get(4)?,
+                    started_at: r.get(5)?,
+                    finished_at: r.get(6)?,
+                    finished: r.get(7)?,
+                    tried: 0,
+                },
+                r.get::<_, Option<String>>(8)?.unwrap_or_default(),
             ))
         })?
-        .collect::<std::result::Result<_, _>>()?
-    };
-    for (id, repo, pr, head, task, reason) in rows {
-        // A pull request read closed, or merged, is not watched again (`end_merged` ends the
-        // rows of a merged one with the reason `merged`).
-        let gone: bool = w.conn().query_row(
-            "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'pr_merged'
-               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-               AND json_extract(payload_json, '$.pr') = ?2)
-             OR coalesce((SELECT kind = 'pr_closed' FROM events
-               WHERE kind IN ('pr_closed', 'pr_reopened', 'pr_opened', 'fix_pushed')
-               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-               AND json_extract(payload_json, '$.pr') = ?2
-               ORDER BY id DESC LIMIT 1), 0)",
-            params![repo, pr],
-            |r| r.get(0),
-        )?;
-        if !retryable(&reason) || gone || told_without_ci(w.conn(), &repo, pr, &head)? {
-            continue;
+        .collect::<std::result::Result<_, _>>()?;
+    let mut out = Vec::new();
+    for (mut e, reason) in rows {
+        if retryable(&reason) && still_wanted(c, &e)? {
+            e.tried = watch_events(c, "ci_watch_retried", &e.repo, e.pr, &e.head)?;
+            out.push(e);
         }
-        w.transaction(|w| {
-            let c = w.conn();
-            let current: Option<String> = c
-                .query_row(
-                    "SELECT json_extract(payload_json, '$.head_oid') FROM events
-                     WHERE kind IN ('pr_opened', 'fix_pushed')
-                       AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-                       AND json_extract(payload_json, '$.pr') = ?2
-                     ORDER BY id DESC LIMIT 1",
-                    params![repo, pr],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            let done = watch_events(c, "ci_watch_retried", &repo, pr, &head)?;
-            let old_stamp: String = c.query_row(
-                "SELECT started_at FROM pr_watches WHERE id = ?1",
-                [id],
-                |r| r.get(0),
-            )?;
-            // The rerun this activation began as, with the attempt it took up (`take_up`).
-            let rerun: Option<Value> = c
-                .query_row(
-                    "SELECT payload_json FROM events WHERE kind = 'ci_rerun'
-                       AND json_extract(payload_json, '$.watch_id') = ?1
-                       AND json_extract(payload_json, '$.started_at') = ?2
-                     ORDER BY id DESC LIMIT 1",
-                    params![id, old_stamp],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-                .and_then(|t| serde_json::from_str(&t).ok());
-            let n = if current.as_deref() == Some(head.as_str()) && done < retries {
-                c.execute(
-                    "UPDATE pr_watches SET status = 'watching', conclusion = NULL,
-                       finished_at = NULL, started_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                     WHERE id = ?1 AND status = 'failed'",
-                    [id],
-                )?
-            } else {
-                0
-            };
-            if n == 0 {
-                return Ok(());
-            }
-            let stamp: String = c.query_row(
-                "SELECT started_at FROM pr_watches WHERE id = ?1",
-                [id],
-                |r| r.get(0),
-            )?;
-            let watched = json!({"repo": repo, "pr": pr, "head_oid": head});
-            let mut retried = watched.clone();
-            retried["watch_id"] = json!(id);
-            retried["started_at"] = json!(stamp);
-            retried["attempt"] = json!(done + 1);
-            // A watch that began as a rerun stays one (`is_rerun`).
-            for (kind, payload) in [
-                ("ci_watch_retried", &retried),
-                ("ci_rerun", &retried),
-                ("ci_watch_started", &watched),
-            ] {
-                let mut rerun_payload;
-                let payload = if kind == "ci_rerun" {
-                    let Some(old) = &rerun else { continue };
-                    rerun_payload = retried.clone();
-                    for k in ["run_id", "run_attempt"] {
-                        if let Some(v) = old.get(k) {
-                            rerun_payload[k] = v.clone();
-                        }
-                    }
-                    &rerun_payload
-                } else {
-                    payload
-                };
-                write_event(w, kind, "makibad", Some(&task), payload)?;
-            }
-            Ok(())
-        })?;
+    }
+    Ok(out)
+}
+
+/// Whether the head of `e` is still the one to watch: recorded last for a pull request that is
+/// neither read closed nor merged (`end_merged` ends the rows of a merged one with the reason
+/// `merged`), its end not told as one without CI.
+fn still_wanted(c: &Connection, e: &Ended) -> Result<bool> {
+    let gone: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'pr_merged'
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_extract(payload_json, '$.pr') = ?2)
+         OR coalesce((SELECT kind = 'pr_closed' FROM events
+           WHERE kind IN ('pr_closed', 'pr_reopened', 'pr_opened', 'fix_pushed')
+           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_extract(payload_json, '$.pr') = ?2
+           ORDER BY id DESC LIMIT 1), 0)",
+        params![e.repo, e.pr],
+        |r| r.get(0),
+    )?;
+    Ok(!gone
+        && !told_without_ci(c, &e.repo, e.pr, &e.head)?
+        && registered_head(c, &e.repo, e.pr)?.as_deref() == Some(e.head.as_str()))
+}
+
+/// Issue 1806: each `failed` row whose newest watch result is a `ci_watch_failed` that ended
+/// without a result (not a merge or a close), of the head recorded last for a pull request that
+/// that is not closed or merged, finished at least `delay` ago, with tries left (`retries`), is watched
+/// again as a new activation: `watching`, with `ci_watch_retried` and `ci_watch_started`. The
+/// ledger holds the count, so the bound holds across a restart. A new head already replaced the
+/// row (`superseded`), so it is not read here.
+pub(super) fn watch_again(w: &StateWriter, delay: Duration, retries: i64) -> Result<()> {
+    if retries <= 0 {
+        return Ok(());
+    }
+    let ended = w.kept("prwatch: ended without a result", || {
+        ended_without_result(w.conn())
+    })?;
+    if ended.is_empty() {
+        return Ok(());
+    }
+    let now: f64 = w
+        .conn()
+        .query_row("SELECT julianday('now')", [], |r| r.get(0))?;
+    let delay = delay.as_millis() as f64;
+    for e in &ended {
+        // A row whose end has no time that can be read is not watched again.
+        let waited = e
+            .finished
+            .is_some_and(|at| (now - at) * 86400000.0 >= delay);
+        if waited && e.tried < retries {
+            watch_one_again(w, e, retries)?;
+        }
     }
     Ok(())
+}
+
+/// Watch the row of `e` again, if what `ended_without_result` read of it still holds.
+pub(super) fn watch_one_again(w: &StateWriter, e: &Ended, retries: i64) -> Result<()> {
+    let Ended {
+        id,
+        repo,
+        pr,
+        head,
+        task,
+        started_at,
+        finished_at,
+        ..
+    } = e;
+    w.transaction(|w| {
+        let c = w.conn();
+        let done = watch_events(c, "ci_watch_retried", repo, *pr, head)?;
+        if done >= retries || !still_wanted(c, e)? {
+            return Ok(());
+        }
+        // The rerun this activation began as, with the attempt it took up (`take_up`).
+        let rerun: Option<Value> = c
+            .query_row(
+                "SELECT payload_json FROM events WHERE kind = 'ci_rerun'
+                   AND json_extract(payload_json, '$.watch_id') = ?1
+                   AND json_extract(payload_json, '$.started_at') = ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![id, started_at],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|t| serde_json::from_str(&t).ok());
+        let n = c.execute(
+            "UPDATE pr_watches SET status = 'watching', conclusion = NULL,
+               finished_at = NULL, started_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE id = ?1 AND status = 'failed' AND conclusion IS NULL
+               AND started_at = ?2 AND finished_at = ?3",
+            params![id, started_at, finished_at],
+        )?;
+        if n == 0 {
+            return Ok(());
+        }
+        let stamp: String = c.query_row(
+            "SELECT started_at FROM pr_watches WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        let watched = json!({"repo": repo, "pr": pr, "head_oid": head});
+        let mut retried = watched.clone();
+        retried["watch_id"] = json!(id);
+        retried["started_at"] = json!(stamp);
+        retried["attempt"] = json!(done + 1);
+        // A watch that began as a rerun stays one (`is_rerun`).
+        for (kind, payload) in [
+            ("ci_watch_retried", &retried),
+            ("ci_rerun", &retried),
+            ("ci_watch_started", &watched),
+        ] {
+            let mut rerun_payload;
+            let payload = if kind == "ci_rerun" {
+                let Some(old) = &rerun else { continue };
+                rerun_payload = retried.clone();
+                for k in ["run_id", "run_attempt"] {
+                    if let Some(v) = old.get(k) {
+                        rerun_payload[k] = v.clone();
+                    }
+                }
+                &rerun_payload
+            } else {
+                payload
+            };
+            write_event(w, kind, "makibad", Some(task), payload)?;
+        }
+        Ok(())
+    })
 }
 
 /// End the `watching` row `id` (`failed`) with its `ci_watch_failed` and `reason`, no notice.
@@ -1046,7 +1200,7 @@ fn end_watches(w: &StateWriter, repo: &str, pr: i64, reason: &str) -> Result<()>
 /// The durable end: a `watching` row of a pull request with a `pr_merged` (also one registered
 /// after the merge was recorded) ends with the reason `merged`.
 pub(super) fn end_merged(w: &StateWriter) -> Result<()> {
-    let ids: Vec<i64> = {
+    let ids = w.kept("prwatch: watching a merged one", || -> Result<Vec<i64>> {
         let mut q = w.conn().prepare(
             "SELECT p.id FROM pr_watches p WHERE p.status = 'watching'
                AND EXISTS (SELECT 1 FROM events e WHERE e.kind = 'pr_merged'
@@ -1054,15 +1208,15 @@ pub(super) fn end_merged(w: &StateWriter) -> Result<()> {
                            AND json_extract(e.payload_json, '$.pr') = p.pr)
              ORDER BY p.id",
         )?;
-        q.query_map([], |r| r.get(0))?
-            .collect::<std::result::Result<_, _>>()?
-    };
+        Ok(q.query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?)
+    })?;
     if ids.is_empty() {
         return Ok(());
     }
     w.transaction(|w| {
-        for id in &ids {
-            end_row(w, *id, "merged")?;
+        for id in ids {
+            end_row(w, id, "merged")?;
         }
         Ok(())
     })

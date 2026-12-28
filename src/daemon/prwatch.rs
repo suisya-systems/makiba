@@ -419,7 +419,7 @@ impl PrWatch {
                 self.member_queued.push(m);
             }
         }
-        let follows = followed(w.conn(), None)?;
+        let follows = followed_kept(w)?;
         let mut fresh = Vec::new();
         while let Ok(r) = self.merge_rx.try_recv() {
             // A read held by makibad's merge act (Issue 434: the attempt open, or the read begun
@@ -561,13 +561,15 @@ impl PrWatch {
         }
         end_merged(w)?;
         watch_again(w, self.retry_delay, self.retries)?;
-        let mut stmt = w.conn().prepare(
-            "SELECT id, repo, pr, head_oid, started_at FROM pr_watches WHERE status = 'watching'",
-        )?;
-        let rows: Vec<(i64, String, i64, String, String)> =
-            stmt.query_map([], |r| r.try_into())?
-                .collect::<std::result::Result<_, _>>()?;
-        drop(stmt);
+        let rows = w.kept("prwatch: watching", || {
+            w.conn()
+                .prepare(
+                    "SELECT id, repo, pr, head_oid, started_at FROM pr_watches
+                     WHERE status = 'watching'",
+                )?
+                .query_map([], |r| r.try_into())?
+                .collect::<rusqlite::Result<Vec<(i64, String, i64, String, String)>>>()
+        })?;
         // A poller of a row that is not `watching` any more, or of an earlier activation.
         let ids: Vec<i64> = self.pollers.keys().copied().collect();
         for id in ids {
@@ -750,8 +752,8 @@ impl PrWatch {
         }
         // Read once after the pass's last write (`end_merged`): the scouts, the state pollers
         // and the membership read write nothing, so they share it (Issue 1203).
-        let follows = followed(w.conn(), None)?;
-        self.scouts(w, &follows)?;
+        let (follows, scouted) = scouted_kept(w)?;
+        self.scouts(w, scouted)?;
         self.state_pollers(w, &follows)?;
         self.memberships(w, &follows)
     }
@@ -855,16 +857,15 @@ impl PrWatch {
         Ok(())
     }
 
-    /// Every candidate (`scout_candidates`) has one attempt scout of its `finished_at`: one of a
-    /// row no longer a candidate, or of another `finished_at`, is stopped, and so is one that has
+    /// Every candidate in `now` (`scouted_kept`) has one attempt scout of its `finished_at`: one of
+    /// a row no longer a candidate, or of another `finished_at`, is stopped, and so is one that has
     /// ended with nothing of it queued (it crashed, or what it saw was dropped); the missing ones
     /// are started, each with the baseline read from the ledger now.
-    fn scouts(&mut self, w: &StateWriter, follows: &[Followed]) -> Result<()> {
+    fn scouts(&mut self, w: &StateWriter, now: Vec<Candidate>) -> Result<()> {
         // What a scout sent since the pass read the channel is its; written on the next pass.
         while let Ok(s) = self.seen_rx.try_recv() {
             self.seen_queued.push(s);
         }
-        let now = scout_candidates_of(w.conn(), follows)?;
         let ids: Vec<i64> = self.scouts.keys().copied().collect();
         for id in ids {
             let keep = self.scouts.get(&id).is_some_and(|s| {
