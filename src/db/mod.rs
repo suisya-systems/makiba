@@ -188,7 +188,7 @@ fn is_current(conn: &Connection) -> Result<bool> {
     let (versions, session, indexes): (i64, i64, i64) = conn.query_row(
         "SELECT (SELECT COUNT(DISTINCT version) FROM schema_migrations WHERE version BETWEEN 1 AND ?1),
                 (SELECT COUNT(*) FROM org_sessions WHERE id = 1),
-                (SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN
+                (SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name COLLATE NOCASE IN
                      ('idx_messages_run', 'idx_run_launch_stage', 'idx_pending_run'))",
         [SCHEMA_VERSION],
         |r| r.try_into(),
@@ -489,6 +489,21 @@ mod tests {
             ),
             1
         );
+        assert!(is_current(&conn).unwrap());
+    }
+
+    /// SQLite takes an index's name in any case, so the script of v18 makes no second one beside a
+    /// name in capitals: the ledger is current with it, and is not migrated at each open.
+    #[test]
+    fn an_index_named_in_capitals_is_the_index_of_v18() {
+        let mut conn = open_in_memory().unwrap();
+        migrate(&mut conn).unwrap();
+        conn.execute_batch(
+            "DROP INDEX idx_messages_run;
+             CREATE INDEX IDX_MESSAGES_RUN ON messages(run_id, kind);",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
         assert!(is_current(&conn).unwrap());
     }
 
