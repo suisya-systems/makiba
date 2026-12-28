@@ -1,9 +1,11 @@
 //! Issue 540: a design names its cut (docs/design/task-cut.md, section 5.2, second and third
 //! rows).
 //!
-//! The worker rules, section "The review", ask for a section Cut in the design, with the proposed
-//! Issue texts of the slices that leave, and send a behaviour the declared test does not claim,
-//! found after the test commit, to the done report as a proposed follow-up.
+//! The worker rules, section "The review", have a design whose section Cut holds a split reported
+//! with the proposed Issue texts of the slices that leave, and send a behaviour the declared test
+//! does not claim, found after the test commit, to the done report as a proposed follow-up. The
+//! form of the section is stated by the tool `review` (Issue 2875,
+//! `tests/design_note_form_2875.rs`).
 
 use std::path::Path;
 
@@ -36,7 +38,7 @@ fn assert_carries(what: &str, text: &str, phrases: &[&str]) {
 }
 
 #[test]
-fn the_worker_rules_ask_the_design_for_a_section_cut() {
+fn the_worker_rules_have_a_split_reported_before_the_test_commit() {
     let rel = "roles/worker/rules.md";
     let text = read(rel);
     let review = section(rel, &text, "## The review");
@@ -44,11 +46,7 @@ fn the_worker_rules_ask_the_design_for_a_section_cut() {
         "the section \"The review\" of roles/worker/rules.md",
         review,
         &[
-            "The design has a section **Cut**: the concerns you found in the code, by the signals of a split",
-            "either \"one slice\" with the reason, or the split",
-            "for each other slice that leaves a proposed Issue text (followup kind, `Follow-up of #N`)",
-            "the map of each item of #N's definition of done to the slice that carries it",
-            "With a split, `report` `blocked` with the design and its proposed Issue texts before the test commit",
+            "With a split in the design's section Cut, `report` `blocked` with the design and its proposed Issue texts before the test commit",
             "Build only your slice.",
         ],
     );

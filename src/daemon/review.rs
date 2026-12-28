@@ -175,10 +175,10 @@ pub const QUESTION_MAX: usize = 32 * 1024;
 /// The most bytes of an answer's text (Issue 743): every message of the reader's final turn.
 pub const ANSWER_MAX: usize = 64 * 1024;
 
-/// The design reader's check of the cut (Issue 539; docs/design/task-cut.md sections 5.1 and 5.3).
-/// The signals are carried in the prompt, since the tree under review may be another project's,
-/// without that document.
-const CUT: &str = "Also check the design's cut against the signals of a split: (1) two behaviours a user would notice that could each land and be useful alone; (2) groups of assertions in the declared test that could fail for separate causes in other modules; (3) two existing owners of separate duties extended, not one owner and its callers; (4) a part that waits for another open task or carries a risk another task closes, while the rest does not; (5) a part that must change a test helper, `.github/`, the merge gate or the acceptance checker while the rest does not. These are judgments found in the code, not counts. A part that no declared test of its own can show, or that is useful only with the rest, stays with it. When the design carries more than one such concern without saying why they stay together, list it as a [Major] finding that names the concerns.";
+/// The signals of a split (Issue 539; docs/design/task-cut.md sections 5.1 and 5.3). They are
+/// carried in the design reader's prompt, since the tree under review may be another project's,
+/// without that document; and in the refusal of a note with no section Cut (Issue 2875).
+pub(crate) const SPLIT_SIGNALS: &str = "(1) two behaviours a user would notice that could each land and be useful alone; (2) groups of assertions in the declared test that could fail for separate causes in other modules; (3) two existing owners of separate duties extended, not one owner and its callers; (4) a part that waits for another open task or carries a risk another task closes, while the rest does not; (5) a part that must change a test helper, `.github/`, the merge gate or the acceptance checker while the rest does not. These are judgments found in the code, not counts. A part that no declared test of its own can show, or that is useful only with the rest, stays with it.";
 
 /// Issue 2429: the design reader's question on a new place that writes a pending entry, for a tree
 /// that holds the test listing them; the check of the door sees only the files a design lists.
@@ -2404,7 +2404,7 @@ fn design_prompt_for(rules: bool, held: Option<Vec<String>>, pending_writers: bo
         String::new()
     };
     format!(
-        "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {LEFT_OUT}{rules}{same} {CUT} {pending}{FAILS_FIRST} {FORM}"
+        "The file {NOTE_FILE} in this folder is a design for a change to the repository whose tree is this folder. Verify it against the repository: check that every file, function, flag, path and behaviour it relies on exists and works as the design assumes, and that the design reaches its stated goal without gaps. {LEFT_OUT}{rules}{same} Also check the design's cut against the signals of a split: {SPLIT_SIGNALS} When the design carries more than one such concern without saying why they stay together, list it as a [Major] finding that names the concerns. {pending}{FAILS_FIRST} {FORM}"
     )
 }
 
