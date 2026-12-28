@@ -44,13 +44,14 @@ const INSERTS: [(&str, usize); 9] = [
 ];
 
 /// The lines of the stops (`belt::Stop`) each file writes, as its source names them.
-const STOP_LINES: [(&str, &str); 12] = [
+const STOP_LINES: [(&str, &str); 13] = [
     ("daemon/admit.rs", "LINE"),
     ("daemon/ahead.rs", "\"decision\""),
     ("daemon/auto_refused.rs", "LINE"),
     ("daemon/belt.rs", "\"budget\""),
     ("daemon/belt.rs", "\"ended\""),
     ("daemon/belt.rs", "\"gate\""),
+    ("daemon/belt.rs", "\"idle\""),
     ("daemon/belt.rs", "\"pause\""),
     ("daemon/belt.rs", "\"tests\""),
     ("daemon/push_gate.rs", "LINE"),
@@ -196,6 +197,19 @@ fn samples() -> Vec<(&'static str, &'static str, &'static str, Value)> {
             "question",
             q,
             stop("decision", "ahead-x", json!({"ahead_issue": 4})),
+        ),
+        // Issue 2933: a range that stands still, with the reasons in the reader's words.
+        (
+            "idle",
+            "question",
+            q,
+            stop(
+                "idle",
+                "idle:1:9",
+                json!({"project": "p",
+                       "idle": {"since": "2026-12-27 00:58 UTC",
+                                "reasons": [{"class": "later", "issues": "#1, #2"}]}}),
+            ),
         ),
         ("auto", "question", q, auto("", false)),
         ("auto_again", "question", q, auto("", true)),
