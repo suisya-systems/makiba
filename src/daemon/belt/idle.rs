@@ -4,8 +4,9 @@
 //! The record is `range_idle`, written by this pass alone; the newest one of a range holds the
 //! whole state: `since` (when this pass first saw the standstill), `counting` (false while the
 //! time does not count), `counted_ms` (the time counted up to the event), `told` (the kinds of
-//! reasons the secretary was told), `told_ms` (what was counted when the secretary was last told),
-//! `message` (that notice) and `asked_message` (the notice of the person's newest entry). What the
+//! reasons the secretary was told), `taken` (those of them told before the newest notice, which
+//! stay told when that one is taken back), `told_ms` (what was counted when the secretary was last
+//! told), `message` (that notice) and `asked_message` (the notice of the person's newest entry). What the
 //! person was asked stands on their entries alone (`asked`). A standstill is over once the range
 //! is approved, resumed or starts a task after the event: nothing is written for its end, so a
 //! restart reads the same.
@@ -19,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use crate::daemon::belt::fill::{fresh_read, open_runs, pick_only};
 use crate::daemon::belt::surface::{kept_out, one_range};
-use crate::daemon::belt::{Stop, event, stop};
+use crate::daemon::belt::{Stop, event, stop, stop_notice};
 use crate::daemon::settings::{IDLE_PERSON_KEY, IDLE_SECRETARY_KEY};
 
 /// The minutes of the two times while the person has set none.
@@ -292,7 +293,8 @@ pub(super) fn pass(w: &StateWriter, before: &Looked) -> Result<Looked> {
                     "makibad",
                     None,
                     json!({"range_id": id, "since": since, "counting": true, "counted_ms": 0,
-                           "told": [], "told_ms": null, "message": null, "asked_message": null}),
+                           "told": [], "taken": [], "told_ms": null, "message": null,
+                           "asked_message": null}),
                 )?;
             }
             None => {}
@@ -313,15 +315,25 @@ fn one(
     let c = w.conn();
     let since = now["since"].as_str().unwrap_or_default().to_string();
     let ready = waits(w, id, slug)?;
+    let mut changed = false;
     if ready {
         take_back(w, id)?;
+        // A telling not taken yet goes too, and counts as told no more.
+        if not_given(w, id, "$.message")? {
+            now["told"] = now["taken"].clone();
+            if texts(&now["told"]).is_empty() {
+                now["told_ms"] = Value::Null;
+            }
+            now["message"] = Value::Null;
+            changed = true;
+        }
     }
     let counting = !ready && !taken_by_hand(c, id, slug, &since)?;
     let was = now["counting"] == true;
     let counted = now["counted_ms"].as_i64().unwrap_or(0) + if was { age.max(0) } else { 0 };
     now["counted_ms"] = json!(counted);
     now["counting"] = json!(counting);
-    if counting != was {
+    if counting != was || changed {
         event(w, "range_idle", "makibad", None, now)?;
         return Ok(());
     }
@@ -397,17 +409,28 @@ fn one(
     );
     let idle = json!({"since": at, "reasons": classes, "kinds": current});
     // An entry not answered yet says the reasons as they are now, a new one too: the person is
-    // told nothing of that, and is not asked a second time beside it.
+    // told nothing of that, and is not asked a second time beside it. Its notice is written anew
+    // when the secretary did not take it yet.
     for entry in unanswered(c, id)? {
-        c.execute(
+        let updated = c.execute(
             "UPDATE pending SET question = ?2, context_json = json_set(context_json, '$.idle', json(?3))
              WHERE id = ?1 AND question != ?2",
             params![entry, question, idle.to_string()],
         )?;
+        if updated > 0 && not_given(w, id, "$.asked_message")? {
+            let body = stop_notice(id, LINE, entry, &question);
+            let to = crate::spec::AGENT_SECRETARY;
+            now["asked_message"] = json!(crate::daemon::door::notice_untasked(w, to, &body)?);
+            changed = true;
+        }
     }
     if !current.is_subset(&told) {
-        // This notice says all of the one before it, and more.
-        not_given(w, id, "$.message")?;
+        // This notice says all of the one before it, and more; one not taken told nothing.
+        let told = match not_given(w, id, "$.message")? {
+            true => texts(&now["taken"]),
+            false => told,
+        };
+        now["taken"] = json!(told);
         let message = crate::daemon::door::notice_untasked(
             w,
             crate::spec::AGENT_SECRETARY,
@@ -422,6 +445,9 @@ fn one(
         now["message"] = json!(message);
         event(w, "range_idle", "makibad", None, now)?;
         return Ok(());
+    }
+    if changed {
+        event(w, "range_idle", "makibad", None, now.clone())?;
     }
     if !person_due(c, id, slug, &current, past)? {
         return Ok(());
@@ -515,7 +541,8 @@ fn withdraw(w: &StateWriter, id: i64) -> Result<()> {
             [entry],
         )?;
     }
-    not_given(w, id, "$.asked_message")
+    not_given(w, id, "$.asked_message")?;
+    Ok(())
 }
 
 /// `withdraw` in a standstill that is not over: an Issue can start and waits only for a place, so
@@ -537,9 +564,9 @@ fn take_back(w: &StateWriter, id: i64) -> Result<()> {
 }
 
 /// The notice the newest `range_idle` of range `id` names at `path` is given to no secretary that
-/// did not take it yet.
-fn not_given(w: &StateWriter, id: i64, path: &str) -> Result<()> {
-    w.conn().execute(
+/// did not take it yet. Whether there was one to take back.
+fn not_given(w: &StateWriter, id: i64, path: &str) -> Result<bool> {
+    let n = w.conn().execute(
         "UPDATE event_deliveries SET status = 'failed',
            last_error = 'the range stands still no more'
          WHERE status = 'pending' AND attempt = 0 AND first_attempt_at IS NULL
@@ -551,7 +578,7 @@ fn not_given(w: &StateWriter, id: i64, path: &str) -> Result<()> {
                            ORDER BY id DESC LIMIT 1))",
         params![id, path],
     )?;
-    Ok(())
+    Ok(n > 0)
 }
 
 /// What range `id` told and asked goes when it stands still no more. Called in the transaction
@@ -566,7 +593,8 @@ pub(super) fn settle(w: &StateWriter, id: i64) -> Result<()> {
         return Ok(());
     }
     withdraw(w, id)?;
-    not_given(w, id, "$.message")
+    not_given(w, id, "$.message")?;
+    Ok(())
 }
 
 /// The triage scan asks the person about the whole project `slug` (Issue 2399), in its own
@@ -699,6 +727,34 @@ mod tests {
                     [],
                 )
                 .unwrap();
+        }
+
+        /// The secretary takes every notice there is.
+        fn taken(&self) {
+            self.w
+                .conn()
+                .execute(
+                    "UPDATE event_deliveries SET status = 'delivered', attempt = 1
+                     WHERE status = 'pending'",
+                    [],
+                )
+                .unwrap();
+        }
+
+        /// The notices with `words` that wait for the secretary to take them.
+        fn to_give(&self, words: &str) -> Vec<String> {
+            self.w
+                .conn()
+                .prepare(
+                    "SELECT m.body FROM event_deliveries d
+                     JOIN messages m ON m.event_id = d.source_event_id
+                     WHERE d.status = 'pending' AND instr(m.body, ?1) > 0 ORDER BY m.id",
+                )
+                .unwrap()
+                .query_map([words], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
         }
 
         /// The kinds on each card, with its status.
@@ -856,6 +912,7 @@ mod tests {
         let mut l = Lane::new();
         l.read(&[(1, LATER)]);
         l.later(61);
+        l.taken();
         l.scanned(&[]);
         l.later(181);
         assert_eq!(l.cards(), [card("escalated", &["lane (backlog"])]);
@@ -874,6 +931,62 @@ mod tests {
                 card("escalated", &["lane (backlog"])
             ]
         );
+        assert_eq!(l.to_give("stands still").len(), 0, "told once");
+    }
+
+    /// The same while the secretary took nothing yet: what waits for them goes too, before and
+    /// after the question, and counts as told no more. A kind they did take stays told.
+    #[test]
+    fn a_range_that_can_start_takes_back_what_the_secretary_did_not_take() {
+        for asked in [false, true] {
+            let mut l = Lane::new();
+            l.read(&[(1, LATER)]);
+            l.later(61);
+            l.taken();
+            l.read(&[(1, LATER), (2, YOURS)]);
+            assert_eq!(l.to_give("stands still").len(), 1);
+            if asked {
+                l.scanned(&[]);
+                l.later(181);
+                assert_eq!(l.to_give("line idle").len(), 1);
+            }
+            let read = l.reads();
+            l.candidate(read, 1, "Do it.", None);
+            l.look();
+            assert_eq!(l.to_give("Range").len(), 0, "asked: {asked}");
+            l.read(&[(1, LATER)]);
+            l.later(1);
+            assert_eq!(l.to_give("stands still").len(), 0, "told of it before");
+            l.read(&[(1, LATER), (2, YOURS)]);
+            assert_eq!(l.to_give("stands still").len(), 1, "never told of it");
+        }
+    }
+
+    /// The question changes before the secretary took its notice: the one that waits for them says
+    /// what the card says.
+    #[test]
+    fn the_notice_of_a_question_not_taken_yet_says_the_card_s_question() {
+        let mut l = Lane::new();
+        l.read(&[(1, LATER), (2, YOURS)]);
+        l.later(61);
+        l.scanned(&[]);
+        l.later(181);
+        for left_out in [&[(1, LATER)][..], &[(1, LATER), (3, YOURS)], &[(3, YOURS)]] {
+            l.read(left_out);
+            let question: String =
+                l.w.conn()
+                    .query_row("SELECT question FROM pending", [], |r| r.get(0))
+                    .unwrap();
+            let notices = l.to_give("line idle");
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert!(notices[0].contains(&question), "{question} in {notices:?}");
+        }
+        l.taken();
+        l.read(&[(1, LATER)]);
+        assert_eq!(l.to_give("line idle").len(), 0, "taken: not said again");
+        l.started();
+        settle(&l.w, l.id).unwrap();
+        assert_eq!(l.cards(), [card("withdrawn", &["lane (backlog"])]);
     }
 
     /// The person is asked for what stands now: a reason told to the secretary that is gone when
@@ -935,9 +1048,6 @@ mod tests {
     /// is still to be given, and none after a start.
     #[test]
     fn an_older_question_s_notice_is_taken_back_by_the_newer_one() {
-        let to_give = "SELECT count(*) FROM event_deliveries d
-             JOIN messages m ON m.event_id = d.source_event_id
-             WHERE d.status = 'pending' AND instr(m.body, 'line idle') > 0";
         let mut l = Lane::new();
         l.read(&[(1, LATER)]);
         l.later(61);
@@ -948,10 +1058,10 @@ mod tests {
         l.scanned(&[]);
         l.later(181);
         assert_eq!(l.cards().len(), 2, "{:?}", l.cards());
-        assert_eq!(l.number(to_give), 1, "only the newer");
+        assert_eq!(l.to_give("line idle").len(), 1, "only the newer");
         l.started();
         settle(&l.w, l.id).unwrap();
-        assert_eq!(l.number(to_give), 0);
+        assert_eq!(l.to_give("Range").len(), 0);
     }
 
     /// A skip takes an Issue out of the range at once, with no read after it: its reason leaves

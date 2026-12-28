@@ -893,15 +893,19 @@ pub(super) fn stop(w: &StateWriter, s: &Stop) -> Result<(i64, bool)> {
         json!({"range_id": s.range, "task_id": s.task, "line": s.line, "reason": reason,
                "pending_id": id}),
     )?;
-    let body = format!(
-        "A stop on the belt (range {}, line {}), pending entry {id}: {} Put it to the person with its link; the answer comes back to you.",
-        s.range, s.line, s.question
-    );
+    let body = stop_notice(s.range, s.line, id, &s.question);
     match s.task {
         Some(t) => super::door::notice(w, crate::spec::AGENT_SECRETARY, t, &body)?,
         None => super::door::notice_untasked(w, crate::spec::AGENT_SECRETARY, &body)?,
     };
     Ok((id, true))
+}
+
+/// The secretary's notice of the entry `id` a stop of the belt wrote.
+fn stop_notice(range: i64, line: &str, id: i64, question: &str) -> String {
+    format!(
+        "A stop on the belt (range {range}, line {line}), pending entry {id}: {question} Put it to the person with its link; the answer comes back to you."
+    )
 }
 
 /// Issue 1447: a request that the person merge a pull request by hand in the GitHub web UI, because
