@@ -148,6 +148,9 @@ fn new_notes(notes: &[OsString], baseline: Option<&HashSet<String>>) -> usize {
 /// A count from before the newest `ledger_moved` (Issue 2614) counts whatever its folder: the
 /// knowledge folder was carried over to this machine, where its path may be another one.
 fn last_reported(w: &StateWriter, folder: &str) -> Result<Option<Value>> {
+    // The `+` keeps SQLite off the index on `recipient`, which would read every message to the
+    // secretary once for each cycle that reported nothing (Issue 2973): by `event_id` each cycle
+    // reads its own interval.
     let payload: Option<String> = w
         .conn()
         .query_row(
@@ -159,7 +162,7 @@ fn last_reported(w: &StateWriter, folder: &str) -> Result<Option<Value>> {
                AND l.role = 'curator' AND l.stage = 'verified'
                AND EXISTS (
                  SELECT 1 FROM messages m
-                 WHERE m.sender = ?2 AND m.recipient = ?3 AND m.kind = 'message'
+                 WHERE +m.sender = ?2 AND +m.recipient = ?3 AND m.kind = 'message'
                    AND m.event_id > c.id
                    AND m.event_id < COALESCE(
                      (SELECT min(n.id) FROM events n
@@ -736,19 +739,27 @@ impl Curator {
     }
 
     /// `curator_started` for every curator launch that has a `worker_spawned`, once.
+    ///
+    /// Read again only when the ledger changed (Issue 2973), and then in one pass over each kind
+    /// of event: a subquery for each launch cost the launches times the events.
     fn record_started(&self, w: &StateWriter) -> Result<()> {
-        let spawns: Vec<String> = {
+        let spawns: Vec<String> = w.kept("curator.unstarted", || -> Result<_> {
             let mut st = w.conn().prepare(
                 "SELECT l.spawn_id FROM run_launch l
                  WHERE l.role = 'curator'
-                   AND EXISTS (SELECT 1 FROM events e WHERE e.kind = 'worker_spawned'
-                               AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id)
-                   AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 'curator_started'
-                                   AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id)",
+                   AND l.spawn_id IN
+                     (SELECT json_extract(payload_json, '$.spawn_id') FROM events
+                      WHERE kind = 'worker_spawned')
+                   AND l.spawn_id NOT IN
+                     (SELECT json_extract(payload_json, '$.spawn_id') FROM events
+                      WHERE kind = 'curator_started'
+                        AND json_extract(payload_json, '$.spawn_id') IS NOT NULL)
+                 ORDER BY l.id",
             )?;
-            st.query_map([], |r| r.get(0))?
-                .collect::<std::result::Result<_, _>>()?
-        };
+            Ok(st
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?)
+        })?;
         for spawn in spawns {
             write_event(
                 w,
@@ -827,31 +838,36 @@ impl Curator {
     /// Whether `makiba down` cut off the curator of launch `spawn` (Issue 2726): failed by it
     /// while under way, or verified with its keys all revoked, so that it can do nothing more.
     fn cut(&self, w: &StateWriter, spawn: &str) -> Result<bool> {
-        Ok(w.conn()
-            .query_row(
-                "SELECT (l.stage = 'failed' AND l.failed_reason IS ?2)
-                     OR (l.stage = 'verified'
-                         AND EXISTS (SELECT 1 FROM agents a WHERE a.spawn_id = l.spawn_id)
-                         AND NOT EXISTS (SELECT 1 FROM agents a
-                                         WHERE a.spawn_id = l.spawn_id AND a.revoked_at IS NULL))
-                 FROM run_launch l WHERE l.spawn_id = ?1",
-                [spawn, CUT_REASON],
-                |r| r.get::<_, bool>(0),
-            )
-            .optional()?
-            .unwrap_or(false))
+        w.kept(format!("curator.cut:{spawn}"), || {
+            Ok(w.conn()
+                .query_row(
+                    "SELECT (l.stage = 'failed' AND l.failed_reason IS ?2)
+                         OR (l.stage = 'verified'
+                             AND EXISTS (SELECT 1 FROM agents a WHERE a.spawn_id = l.spawn_id)
+                             AND NOT EXISTS (SELECT 1 FROM agents a
+                                             WHERE a.spawn_id = l.spawn_id
+                                               AND a.revoked_at IS NULL))
+                     FROM run_launch l WHERE l.spawn_id = ?1",
+                    [spawn, CUT_REASON],
+                    |r| r.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(false))
+        })
     }
 
     /// Whether the launch `spawn` failed.
     fn failed(&self, w: &StateWriter, spawn: &str) -> Result<bool> {
-        Ok(w.conn()
-            .query_row(
-                "SELECT stage = 'failed' FROM run_launch WHERE spawn_id = ?1",
-                [spawn],
-                |r| r.get::<_, bool>(0),
-            )
-            .optional()?
-            .unwrap_or(false))
+        w.kept(format!("curator.failed:{spawn}"), || {
+            Ok(w.conn()
+                .query_row(
+                    "SELECT stage = 'failed' FROM run_launch WHERE spawn_id = ?1",
+                    [spawn],
+                    |r| r.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(false))
+        })
     }
 
     /// Whether the curator of launch `spawn` sent its report (Issue 177): a message of the curator
@@ -861,16 +877,20 @@ impl Curator {
     /// order (Issue 1353): the message's event id is above the launch's `curator_counted`, written
     /// with the launch. Event ids, not times: the host clock can step back between the two.
     fn reported(&self, w: &StateWriter, spawn: &str) -> Result<bool> {
-        Ok(w.conn().query_row(
-            "SELECT EXISTS (SELECT 1 FROM run_launch l, events c, messages m
-                            WHERE l.spawn_id = ?1 AND l.stage IN ('verified', 'failed')
-                              AND c.kind = 'curator_counted'
-                              AND json_extract(c.payload_json, '$.spawn_id') = l.spawn_id
-                              AND m.sender = ?2 AND m.recipient = ?3 AND m.kind = 'message'
-                              AND m.event_id > c.id)",
-            [spawn, spec::AGENT_CURATOR, spec::AGENT_SECRETARY],
-            |r| r.get(0),
-        )?)
+        w.kept(format!("curator.reported:{spawn}"), || {
+            // CROSS JOIN fixes the order: the one launch, then its count, then the messages.
+            // Left to itself SQLite may read every count again for each message.
+            Ok(w.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM run_launch l CROSS JOIN events c CROSS JOIN messages m
+                                WHERE l.spawn_id = ?1 AND l.stage IN ('verified', 'failed')
+                                  AND c.kind = 'curator_counted'
+                                  AND json_extract(c.payload_json, '$.spawn_id') = l.spawn_id
+                                  AND m.sender = ?2 AND m.recipient = ?3 AND m.kind = 'message'
+                                  AND m.event_id > c.id)",
+                [spawn, spec::AGENT_CURATOR, spec::AGENT_SECRETARY],
+                |r| r.get(0),
+            )?)
+        })
     }
 
     fn limit(&self) -> i64 {
@@ -976,6 +996,63 @@ mod tests {
         let lock = crate::db::open(path).unwrap();
         lock.execute_batch("BEGIN IMMEDIATE").unwrap();
         lock
+    }
+
+    /// Issue 2973: with cycles that sent no report, finding the last reported one reads each
+    /// cycle's own messages, not every message to the secretary once for each cycle.
+    #[test]
+    fn unreported_cycles_do_not_cost_their_count_times_the_messages() {
+        let steps = |launches: i64| {
+            let db = tempfile::tempdir().unwrap();
+            let mut w = StateWriter::open(&db.path().join("state.db")).unwrap();
+            w.begin().unwrap();
+            for i in 1..=launches {
+                let spawn = format!("c{i}");
+                w.conn()
+                    .execute(
+                        "INSERT INTO run_launch (role, spawn_id, agent, brief, worktree, stage)
+                         VALUES ('curator', ?1, 'fake', 'b', '/k', 'verified')",
+                        [&spawn],
+                    )
+                    .unwrap();
+                let event = |kind: &str, payload: Value| {
+                    w.append_event(&NewEvent {
+                        kind,
+                        payload: Some(&payload),
+                        ..Default::default()
+                    })
+                    .unwrap()
+                };
+                event(
+                    "curator_counted",
+                    json!({"spawn_id": spawn, "knowledge": "/k", "notes": []}),
+                );
+                let message = event("message_sent", json!({}));
+                w.conn()
+                    .execute(
+                        "INSERT INTO messages (event_id, sender, recipient, kind, body)
+                         VALUES (?1, 'makibad', 'secretary', 'notice', 'b')",
+                        [message],
+                    )
+                    .unwrap();
+            }
+            w.commit().unwrap();
+            let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let of = count.clone();
+            w.conn_mut()
+                .progress_handler(
+                    1,
+                    Some(move || {
+                        of.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        false
+                    }),
+                )
+                .unwrap();
+            assert_eq!(last_reported(&w, "/k").unwrap(), None);
+            count.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let (short, long) = (steps(100), steps(200));
+        assert!(2 * long < 5 * short, "100: {short}, 200: {long}");
     }
 
     #[test]
