@@ -257,10 +257,20 @@ pub fn keep_setting_lanes(w: &StateWriter) -> Result<()> {
 /// `max_concurrent_workers`; runs above a lowered number finish and are not replaced.
 fn sync_lane_limit(w: &StateWriter, on: &SettingOn) -> Result<()> {
     if let Some((id, true)) = live_lane(w.conn(), on.project)? {
-        w.conn().execute(
-            "UPDATE ranges SET at_once = ?2 WHERE id = ?1 AND at_once != ?2",
-            params![id, lanes_wanted(w.conn(), &on.slug)?],
+        let wanted = lanes_wanted(w.conn(), &on.slug)?;
+        // Read first (Issue 2970): a write statement takes the write lock even when it changes
+        // nothing.
+        let off: bool = w.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM ranges WHERE id = ?1 AND at_once != ?2)",
+            params![id, wanted],
+            |r| r.get(0),
         )?;
+        if off {
+            w.conn().execute(
+                "UPDATE ranges SET at_once = ?2 WHERE id = ?1",
+                params![id, wanted],
+            )?;
+        }
     }
     Ok(())
 }

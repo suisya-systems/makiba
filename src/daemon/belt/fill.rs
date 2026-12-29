@@ -4,7 +4,10 @@ use crate::db::Result;
 use crate::db::writer::{RunUpsert, StateWriter};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::daemon::belt::admission::{DECISION, issue_model, starts_design_first};
 use crate::daemon::belt::lane::{LANE_DESIGNS_MAX, designs_open, is_lane, lane_run_sql};
@@ -287,8 +290,11 @@ pub(super) struct Landed {
 
 /// A run of a project whose `issue_refs` names a dependency, with its current pull request
 /// recorded, and either not read closed unmerged or read merged since.
+#[derive(Clone)]
 pub(super) struct DepRun {
     task: String,
+    /// Its `issue_refs`, as recorded.
+    refs: String,
     repo: String,
     pr: i64,
     /// Its current pull request has a `pr_merged`.
@@ -300,12 +306,36 @@ pub(super) struct DepRun {
     seen: Option<String>,
 }
 
-/// The runs of the project `slug` that name the Issue `d` (Issue 490): not abandoned or failed,
-/// with a current pull request (`current_pr_sql`) not read closed unmerged, or read merged after
-/// a closure (a merge read with no read of it open between).
-pub(super) fn dep_runs(c: &Connection, slug: &str, d: i64) -> Result<Vec<DepRun>> {
+/// The runs that name each dependency, by project slug and Issue number.
+type DepTable = HashMap<(String, i64), Vec<DepRun>>;
+
+/// The runs of the project `slug` that name the Issue `d` (Issue 490), for each `(slug, d)` of
+/// `wanted`: not abandoned or failed, with a current pull request (`current_pr_sql`) not read
+/// closed unmerged, or read merged after a closure (a merge read with no read of it open between).
+/// Each wanted dependency is in the table, also one that no run names. One statement for them
+/// all: the merges are read once, and a run's current pull request only when it names one of them.
+fn dep_table(c: &Connection, wanted: &[(String, i64)]) -> Result<DepTable> {
+    let mut table: DepTable = wanted.iter().map(|k| (k.clone(), Vec::new())).collect();
+    if table.is_empty() {
+        return Ok(table);
+    }
+    let asked: Vec<Value> = table
+        .keys()
+        .map(|(slug, d)| json!([slug, issue_ref(slug, *d), d]))
+        .collect();
     let mut q = c.prepare(&format!(
-        "SELECT r.task_id, {repo}, {pr}, m.run_id IS NOT NULL, m.merge,
+        "WITH wanted AS MATERIALIZED (
+           SELECT w.value ->> 0 AS slug, w.value ->> 1 AS ref, w.value ->> 2 AS d
+           FROM json_each(?1) w),
+         named AS MATERIALIZED (
+           SELECT DISTINCT w.slug, w.d, r.id AS run
+           FROM runs r
+           CROSS JOIN projects p ON p.id = r.project_id
+           CROSS JOIN json_each(CASE WHEN json_valid(r.issue_refs)
+                                     THEN r.issue_refs ELSE '[]' END) j
+           CROSS JOIN wanted w ON w.slug = p.slug AND w.ref = j.value
+           WHERE r.status NOT IN ('abandoned', 'failed'))
+         SELECT r.task_id, {repo}, {pr}, m.run_id IS NOT NULL, m.merge,
                 CASE WHEN m.run_id IS NOT NULL THEN (
                     SELECT json_extract(x.payload_json, '$.merge_commit') FROM events x
                     WHERE x.run_id = r.id AND x.kind = 'landed_in_clone'
@@ -313,20 +343,17 @@ pub(super) fn dep_runs(c: &Connection, slug: &str, d: i64) -> Result<Vec<DepRun>
                            OR (m.merge IS NULL
                                AND lower(json_extract(x.payload_json, '$.repo')) = lower(m.repo)
                                AND json_extract(x.payload_json, '$.pr') = m.pr))
-                    ORDER BY x.id LIMIT 1) END
-         FROM runs r
-         JOIN projects p ON p.id = r.project_id
+                    ORDER BY x.id LIMIT 1) END,
+                named.slug, named.d, r.issue_refs
+         FROM named
+         CROSS JOIN runs r ON r.id = named.run
          LEFT JOIN (SELECT run_id, json_extract(payload_json, '$.repo') AS repo,
                            json_extract(payload_json, '$.pr') AS pr,
                            json_extract(payload_json, '$.merge_commit') AS merge, min(id)
                     FROM events WHERE kind = 'pr_merged'
                     GROUP BY run_id, lower(json_extract(payload_json, '$.repo')), pr) m
               ON m.run_id = r.id AND {merged}
-         WHERE p.slug = ?1 AND r.status NOT IN ('abandoned', 'failed')
-           AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(r.issue_refs)
-                                                    THEN r.issue_refs ELSE '[]' END) j
-                       WHERE j.value = ?2)
-           AND {repo} IS NOT NULL AND {pr} IS NOT NULL
+         WHERE {repo} IS NOT NULL AND {pr} IS NOT NULL
            AND (NOT {closed} OR m.run_id IS NOT NULL)
          ORDER BY r.id",
         repo = current_pr_sql("r", "repo"),
@@ -334,19 +361,168 @@ pub(super) fn dep_runs(c: &Connection, slug: &str, d: i64) -> Result<Vec<DepRun>
         merged = is_current_pr_sql("r", "m.repo", "m.pr"),
         closed = pr_closed_sql("r"),
     ))?;
-    let rows = q
-        .query_map(params![slug, issue_ref(slug, d)], |r| {
-            Ok(DepRun {
-                task: r.get(0)?,
-                repo: r.get(1)?,
-                pr: r.get(2)?,
-                merged: r.get(3)?,
-                merge: r.get(4)?,
-                seen: r.get(5)?,
-            })
-        })?
+    let rows = q.query_map([json!(asked).to_string()], |r| {
+        let run = DepRun {
+            task: r.get(0)?,
+            refs: r.get(8)?,
+            repo: r.get(1)?,
+            pr: r.get(2)?,
+            merged: r.get(3)?,
+            merge: r.get(4)?,
+            seen: r.get(5)?,
+        };
+        Ok(((r.get::<_, String>(6)?, r.get::<_, i64>(7)?), run))
+    })?;
+    for row in rows {
+        let (key, run) = row?;
+        table.entry(key).or_default().push(run);
+    }
+    Ok(table)
+}
+
+/// The dependencies of the admitted ready candidates not yet taken, of the range `range`, or of
+/// every active one.
+fn wanted(c: &Connection, range: Option<i64>) -> Result<Vec<(String, i64)>> {
+    let rows: Vec<(String, String, i64)> = c
+        .prepare(
+            "SELECT p.slug, c.body, c.range_id
+             FROM range_candidates c
+             JOIN ranges g ON g.id = c.range_id
+             JOIN projects p ON p.id = g.project_id
+             WHERE (CASE WHEN ?1 IS NULL THEN g.status = 'active' ELSE g.id = ?1 END)
+               AND c.admitted = 1 AND c.waits_json IS NULL
+               AND NOT EXISTS (SELECT 1 FROM runs t WHERE t.task_id = 'r' || g.id || '-' || c.issue)",
+        )?
+        .query_map([range], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<std::result::Result<_, _>>()?;
-    Ok(rows)
+    let mut repos: HashMap<i64, Option<String>> = HashMap::new();
+    let mut out = Vec::new();
+    for (slug, body, range) in rows {
+        let repo = match repos.get(&range) {
+            Some(repo) => repo.clone(),
+            None => {
+                let repo = read_repo(c, range)?;
+                repos.insert(range, repo.clone());
+                repo
+            }
+        };
+        for d in admitted_dependencies(&body, repo.as_deref()) {
+            out.push((slug.clone(), d));
+        }
+    }
+    Ok(out)
+}
+
+/// Where a `Deps` reads.
+enum Source<'a> {
+    /// The belt: its reads are kept until the ledger changes (Issue 2970).
+    Belt(&'a StateWriter),
+    /// The read surface, for one range; without a range each dependency is read singly.
+    Surface(&'a Connection, Option<i64>),
+}
+
+/// What one call reads of the history to judge dependencies (Issue 2970): the runs that name them
+/// and the pull requests followed, each read at most once, when first asked for. A fill changes
+/// neither, but that a design-only dispatch makes runs followed again (`awaits`).
+pub(super) struct Deps<'a> {
+    from: Source<'a>,
+    table: OnceCell<Arc<DepTable>>,
+    /// The tasks of the pull requests followed (the belt's alone).
+    follows: OnceCell<HashSet<String>>,
+    /// What the design-only dispatches of this call wait for, as `issue_refs` names it, and the
+    /// tasks: those runs may be followed since `follows` was read.
+    awaited: RefCell<HashSet<String>>,
+}
+
+impl<'a> Deps<'a> {
+    fn new(from: Source<'a>) -> Deps<'a> {
+        Deps {
+            from,
+            table: OnceCell::new(),
+            follows: OnceCell::new(),
+            awaited: RefCell::default(),
+        }
+    }
+
+    pub(super) fn of(w: &'a StateWriter) -> Deps<'a> {
+        Deps::new(Source::Belt(w))
+    }
+
+    pub(super) fn surface(c: &'a Connection, range: Option<i64>) -> Deps<'a> {
+        Deps::new(Source::Surface(c, range))
+    }
+
+    fn conn(&self) -> &Connection {
+        match self.from {
+            Source::Belt(w) => w.conn(),
+            Source::Surface(c, _) => c,
+        }
+    }
+
+    fn table(&self) -> Result<&DepTable> {
+        if let Some(t) = self.table.get() {
+            return Ok(t);
+        }
+        let t = match self.from {
+            Source::Belt(w) => w.kept("belt: dependencies", || -> Result<_> {
+                Ok(Arc::new(dep_table(w.conn(), &wanted(w.conn(), None)?)?))
+            })?,
+            Source::Surface(c, Some(range)) => Arc::new(dep_table(c, &wanted(c, Some(range))?)?),
+            Source::Surface(_, None) => Arc::default(),
+        };
+        Ok(self.table.get_or_init(|| t))
+    }
+
+    /// The runs that name the Issue `d` of the project `slug`.
+    fn runs(&self, slug: &str, d: i64) -> Result<Vec<DepRun>> {
+        let key = (slug.to_string(), d);
+        if let Some(runs) = self.table()?.get(&key) {
+            return Ok(runs.clone());
+        }
+        Ok(dep_table(self.conn(), std::slice::from_ref(&key))?
+            .remove(&key)
+            .unwrap_or_default())
+    }
+
+    /// Whether the PR watch follows the pull request of the run `r`.
+    fn followed(&self, r: &DepRun) -> Result<bool> {
+        let one = || -> Result<bool> {
+            Ok(!crate::daemon::prwatch::followed(self.conn(), Some(&r.task))?.is_empty())
+        };
+        let Source::Belt(w) = self.from else {
+            return one();
+        };
+        let follows = match self.follows.get() {
+            Some(f) => f,
+            None => {
+                let f = crate::daemon::prwatch::followed_kept(w)?;
+                self.follows
+                    .get_or_init(|| f.into_iter().map(|f| f.task).collect())
+            }
+        };
+        if follows.contains(&r.task) {
+            return Ok(true);
+        }
+        let awaited = self.awaited.borrow();
+        // Refs that are no list are asked singly: the watch's SQL reads them its own way.
+        let newly = !awaited.is_empty()
+            && (awaited.contains(&r.task)
+                || serde_json::from_str::<Vec<Value>>(&r.refs).map_or(true, |refs| {
+                    refs.iter()
+                        .filter_map(Value::as_str)
+                        .any(|x| awaited.contains(x))
+                }));
+        Ok(newly && one()?)
+    }
+
+    /// A run of `slug` was dispatched: for its design only, when `n` waits for something.
+    pub(super) fn dispatched(&self, slug: &str, n: &Next) {
+        if let Some((issues, tasks)) = &n.waits {
+            let mut awaited = self.awaited.borrow_mut();
+            awaited.extend(issues.iter().map(|d| issue_ref(slug, *d)));
+            awaited.extend(tasks.iter().cloned());
+        }
+    }
 }
 
 /// The landings a ready candidate with the body `body` is dispatched on (Issue 490), or `None`
@@ -355,25 +531,26 @@ pub(super) fn dep_runs(c: &Connection, slug: &str, d: i64) -> Result<Vec<DepRun>
 /// the PR watch still reads its pull request (`prwatch::followed`). A dependency no such run
 /// names, or whose run the watch no longer reads, holds nothing.
 /// `repo` is the project's repository as the range's read recorded it (`read_repo`, Issue 1160).
+#[cfg(test)]
 pub(super) fn landings(
     c: &Connection,
     slug: &str,
     repo: Option<&str>,
     body: &str,
 ) -> Result<Option<Vec<Landed>>> {
-    Ok(landings_or_held(c, slug, repo, body)?.ok())
+    Ok(landings_or_held(&Deps::surface(c, None), slug, repo, body)?.ok())
 }
 
 /// `landings`, or the dependency that holds the candidate, which the read names (Issue 613).
 pub(super) fn landings_or_held(
-    c: &Connection,
+    deps: &Deps,
     slug: &str,
     repo: Option<&str>,
     body: &str,
 ) -> Result<std::result::Result<Vec<Landed>, i64>> {
     let mut out = Vec::new();
     for d in admitted_dependencies(body, repo) {
-        for r in dep_runs(c, slug, d)? {
+        for r in deps.runs(slug, d)? {
             if r.merged {
                 let Some(merge) = r.seen else {
                     return Ok(Err(d));
@@ -383,7 +560,7 @@ pub(super) fn landings_or_held(
                     task: r.task,
                     merge,
                 });
-            } else if !crate::daemon::prwatch::followed(c, Some(&r.task))?.is_empty() {
+            } else if deps.followed(&r)? {
                 return Ok(Err(d));
             }
         }
@@ -395,6 +572,11 @@ pub(super) fn landings_or_held(
 /// dependency names whose merge is recorded and not yet seen in the project's clone. A merge
 /// recorded without its commit is checked by its pull request, read again (`check_clone`).
 pub(super) fn held_checks(w: &StateWriter) -> Result<Vec<CloneCheck>> {
+    w.kept("belt: held_checks", || read_held_checks(w))
+}
+
+fn read_held_checks(w: &StateWriter) -> Result<Vec<CloneCheck>> {
+    let deps = Deps::of(w);
     let rows: Vec<(String, String, String, i64)> = w
         .conn()
         .prepare(
@@ -412,7 +594,7 @@ pub(super) fn held_checks(w: &StateWriter) -> Result<Vec<CloneCheck>> {
     for (slug, branch, body, range) in rows {
         let repo = read_repo(w.conn(), range)?;
         for d in admitted_dependencies(&body, repo.as_deref()) {
-            for r in dep_runs(w.conn(), &slug, d)? {
+            for r in deps.runs(&slug, d)? {
                 if !r.merged || r.seen.is_some() {
                     continue;
                 }
@@ -438,15 +620,25 @@ pub(super) fn held_checks(w: &StateWriter) -> Result<Vec<CloneCheck>> {
 /// only, and one of these goes in only while each Issue it waits for is still a task it may wait
 /// for (`ahead_of`, checked again here since the read). A ready candidate goes in only once the
 /// project's clone holds the landings of its dependencies (`landings`, Issue 490).
-pub(super) fn next_candidate(w: &StateWriter, id: i64, slug: &str) -> Result<Option<Next>> {
-    Ok(pick(w, id, slug)?.0)
+pub(super) fn next_candidate(
+    w: &StateWriter,
+    id: i64,
+    slug: &str,
+    deps: &Deps,
+) -> Result<Option<Next>> {
+    Ok(pick(w, id, slug, deps)?.0)
 }
 
 /// `next_candidate`, and whether a ready candidate was passed over for a landing its base must
 /// hold (Issue 490), for the request it came from (Issue 2884) or for the designs that wait for the
 /// person's yes (Issue 2932): such a range is not used up.
-pub(super) fn pick(w: &StateWriter, id: i64, slug: &str) -> Result<(Option<Next>, bool)> {
-    let (next, held) = pick_only(w, id, slug, None)?;
+pub(super) fn pick(
+    w: &StateWriter,
+    id: i64,
+    slug: &str,
+    deps: &Deps,
+) -> Result<(Option<Next>, bool)> {
+    let (next, held) = pick_only(w, id, slug, None, deps)?;
     Ok((next, held.any))
 }
 
@@ -465,6 +657,7 @@ pub(super) fn pick_only(
     id: i64,
     slug: &str,
     only: Option<i64>,
+    deps: &Deps,
 ) -> Result<(Option<Next>, Held)> {
     let mut held = Held::default();
     let repo = read_repo(w.conn(), id)?;
@@ -533,9 +726,9 @@ pub(super) fn pick_only(
         let mut landed = Vec::new();
         let waits = match waits {
             None => {
-                match landings(w.conn(), slug, repo.as_deref(), &body)? {
-                    Some(l) => landed = l,
-                    None => {
+                match landings_or_held(deps, slug, repo.as_deref(), &body)? {
+                    Ok(l) => landed = l,
+                    Err(_) => {
                         held.any = true;
                         continue;
                     }

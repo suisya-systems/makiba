@@ -402,6 +402,7 @@ pub const LANDING_RETRY_ENV: &str = "MAKIBA_LANDING_RETRY_MS";
 /// A dependency of a design-only run waiting for its landing (belt.md 4.3) whose task closed
 /// `completed` and that is not yet seen in the project's clone: (task, project, default branch,
 /// its merge commit when its pull request was read merged).
+#[derive(Clone)]
 pub(super) struct CloneCheck {
     pub(super) task: String,
     pub(super) slug: String,
@@ -412,13 +413,31 @@ pub(super) struct CloneCheck {
     pub(super) pr: Option<(String, i64)>,
 }
 
+#[cfg(test)]
 pub(super) fn clone_checks(w: &StateWriter) -> Result<Vec<CloneCheck>> {
+    Ok(clone_rows(w)?.into_iter().map(|(c, _)| c).collect())
+}
+
+/// The clone checks the belt makes: those whose merge is recorded (by the PR watch, Issue 388),
+/// kept until the ledger changes (Issue 2970).
+pub(super) fn clone_checks_due(w: &StateWriter) -> Result<Vec<CloneCheck>> {
+    w.kept("belt: clone_checks", || -> Result<_> {
+        Ok(clone_rows(w)?
+            .into_iter()
+            .filter(|(c, recorded)| c.merge.is_some() || *recorded)
+            .map(|(c, _)| c)
+            .collect())
+    })
+}
+
+/// Each clone check, and whether a merge of its current pull request is recorded.
+fn clone_rows(w: &StateWriter) -> Result<Vec<(CloneCheck, bool)>> {
     // The merge of its current pull request (`current_pr_sql`), if read: a merge of another, even
     // one of another repository with the same number, is not its landing. A merge recorded
     // without its commit is seen in the clone only by a `landed_in_clone` of the same pull request.
     let mut q = w.conn().prepare(&format!(
         "SELECT DISTINCT d.task_id, p.slug, coalesce(p.default_branch, 'main'), m.merge,
-                {repo}, {pr}
+                {repo}, {pr}, m.run_id IS NOT NULL
          FROM ({landers}) l
          JOIN runs d ON d.id = l.run
          JOIN projects p ON p.id = d.project_id
@@ -445,13 +464,14 @@ pub(super) fn clone_checks(w: &StateWriter) -> Result<Vec<CloneCheck>> {
     Ok(q.query_map([], |r| {
         let repo: Option<String> = r.get(4)?;
         let pr: Option<i64> = r.get(5)?;
-        Ok(CloneCheck {
+        let check = CloneCheck {
             task: r.get(0)?,
             slug: r.get(1)?,
             branch: r.get(2)?,
             merge: r.get(3)?,
             pr: repo.zip(pr),
-        })
+        };
+        Ok((check, r.get(6)?))
     })?
     .collect::<std::result::Result<_, _>>()?)
 }
@@ -778,23 +798,6 @@ pub(super) fn outdated(w: &StateWriter, origins: &Origins, id: i64) -> Result<Op
         }
         _ => None,
     })
-}
-
-/// Whether the run of `task` has a `pr_merged` of its current pull request (`current_pr_sql`).
-pub(super) fn merge_recorded(w: &StateWriter, task: &str) -> Result<bool> {
-    Ok(w.conn().query_row(
-        &format!(
-            "SELECT EXISTS (SELECT 1 FROM runs r JOIN events e ON e.run_id = r.id
-               WHERE r.task_id = ?1 AND e.kind = 'pr_merged' AND {})",
-            is_current_pr_sql(
-                "r",
-                "json_extract(e.payload_json, '$.repo')",
-                "json_extract(e.payload_json, '$.pr')"
-            )
-        ),
-        [task],
-        |r| r.get(0),
-    )?)
 }
 
 pub(super) fn gh_json(

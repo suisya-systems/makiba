@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 
 use crate::daemon::belt::admission::{issue_model, starts_design_first};
 use crate::daemon::belt::fill::{
-    ahead_of, busy_in, counts_sql, current_pr_sql, design_first, fresh_read_in, is_current_pr_sql,
-    landings_or_held, model, pr_ci, pr_head_sql, range_count_in,
+    Deps, ahead_of, busy_in, counts_sql, current_pr_sql, design_first, fresh_read_in,
+    is_current_pr_sql, landings_or_held, model, pr_ci, pr_head_sql, range_count_in,
 };
 use crate::daemon::belt::lane::{
     LANE_DESIGNS_MAX, LANE_TRIAGE, designs_open, is_lane, lane_count_in,
@@ -718,6 +718,8 @@ pub(super) fn items(
         })?
         .collect::<rusqlite::Result<_>>()?;
     let closed = closed_since(c, id)?.unwrap_or_default();
+    // Issue 2970: the dependencies of the range's candidates are read once, not for each.
+    let deps = Deps::surface(c, Some(id));
     for (issue, title, admitted, why, body, waits) in rest {
         if seen.contains(&issue) {
             continue;
@@ -736,7 +738,7 @@ pub(super) fn items(
             (true, _) if range["status"] != json!("active") =>
                 format!("range {}", range["status"].as_str().unwrap_or("")),
             (true, _) if budget_spent => "budget".into(),
-            (true, _) => kept_out(c, id, range, issue, &body, waits.as_deref())?,
+            (true, _) => kept_out(c, id, range, issue, &body, waits.as_deref(), &deps)?,
         });
         // Issue 1754: what it waits for that is held for the person's answer.
         let waited: Vec<i64> = waits
@@ -766,6 +768,7 @@ pub(super) fn kept_out(
     issue: i64,
     body: &str,
     waits: Option<&str>,
+    deps: &Deps,
 ) -> rusqlite::Result<String> {
     let sqlite = |e: crate::db::Error| match e {
         crate::db::Error::Sqlite(e) => e,
@@ -813,7 +816,7 @@ pub(super) fn kept_out(
     match waits {
         None => {
             let repo = read_repo(c, id)?;
-            if let Err(d) = landings_or_held(c, slug, repo.as_deref(), body).map_err(sqlite)? {
+            if let Err(d) = landings_or_held(deps, slug, repo.as_deref(), body).map_err(sqlite)? {
                 return Ok(format!("waits_landing #{d}"));
             }
         }

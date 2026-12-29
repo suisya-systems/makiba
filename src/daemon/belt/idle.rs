@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use crate::daemon::belt::fill::{fresh_read, open_runs, pick_only};
+use crate::daemon::belt::fill::{Deps, fresh_read, open_runs, pick_only};
 use crate::daemon::belt::surface::{kept_out, one_range};
 use crate::daemon::belt::{Stop, event, stop, stop_notice};
 use crate::daemon::settings::{IDLE_PERSON_KEY, IDLE_SECRETARY_KEY};
@@ -163,7 +163,7 @@ fn waits(w: &StateWriter, id: i64, slug: &str) -> Result<bool> {
     if !some || fresh_read(w, id)?.is_none() {
         return Ok(false);
     }
-    let (next, held) = pick_only(w, id, slug, None)?;
+    let (next, held) = pick_only(w, id, slug, None, &Deps::of(w))?;
     Ok(next.is_some() || held.by_designs)
 }
 
@@ -188,7 +188,8 @@ fn reasons(w: &StateWriter, id: i64) -> Result<Vec<(String, Vec<i64>)>> {
     let c = w.conn();
     let range = one_range(c, id)?;
     if fresh_read(w, id)?.is_none() {
-        return Ok(vec![(kept_out(c, id, &range, 0, "", None)?, Vec::new())]);
+        let why = kept_out(c, id, &range, 0, "", None, &Deps::surface(c, None))?;
+        return Ok(vec![(why, Vec::new())]);
     }
     let mut out: Vec<(String, Vec<i64>)> = Vec::new();
     for item in range["items"].as_array().into_iter().flatten() {
@@ -564,16 +565,28 @@ fn take_back(w: &StateWriter, id: i64) -> Result<()> {
 /// The notice the newest `range_idle` of range `id` names at `path` is given to no secretary that
 /// did not take it yet. Whether there was one to take back.
 fn not_given(w: &StateWriter, id: i64, path: &str) -> Result<bool> {
-    let n = w.conn().execute(
-        "UPDATE event_deliveries SET status = 'failed',
-           last_error = 'the range stands still no more'
-         WHERE status = 'pending' AND attempt = 0 AND first_attempt_at IS NULL
+    const UNTAKEN: &str = "status = 'pending' AND attempt = 0 AND first_attempt_at IS NULL
            AND (source_event_id, recipient) = (
              SELECT m.event_id, m.recipient FROM messages m
              WHERE m.id = (SELECT json_extract(payload_json, ?2) FROM events
                            WHERE kind = 'range_idle'
                              AND json_extract(payload_json, '$.range_id') = ?1
-                           ORDER BY id DESC LIMIT 1))",
+                           ORDER BY id DESC LIMIT 1))";
+    // Read first (Issue 2970): a write statement takes the write lock even when it changes nothing.
+    let any: bool = w.conn().query_row(
+        &format!("SELECT EXISTS (SELECT 1 FROM event_deliveries WHERE {UNTAKEN})"),
+        params![id, path],
+        |r| r.get(0),
+    )?;
+    if !any {
+        return Ok(false);
+    }
+    let n = w.conn().execute(
+        &format!(
+            "UPDATE event_deliveries SET status = 'failed',
+               last_error = 'the range stands still no more'
+             WHERE {UNTAKEN}"
+        ),
         params![id, path],
     )?;
     Ok(n > 0)
