@@ -29,7 +29,7 @@ static PLACES: LazyLock<tempfile::TempDir> = LazyLock::new(|| {
     for d in ["knowledge", "repos", "workers", "goals", "docs"] {
         std::fs::create_dir(dir.path().join(d)).unwrap();
     }
-    common::exe::write(&dir.path().join("gh"), "#!/bin/sh\nexit 1\n".to_string());
+    common::exe::write(&dir.path().join("gh"), "#!/bin/sh\nexit 1\n");
     // SAFETY: every test of this file comes here first and waits until this is done.
     unsafe {
         std::env::set_var("MAKIBA_GH", dir.path().join("gh"));
@@ -558,6 +558,7 @@ fn a_run_followed_since_a_design_only_dispatch_holds_in_the_same_fill() {
 /// The clone check of a merge the clone does not hold yet, and the clone catching up.
 #[test]
 fn a_clone_that_catches_up_is_noticed() {
+    LazyLock::force(&PLACES);
     // A repository is made in the system's temporary folder, not under the build's.
     let repos = tempfile::tempdir().unwrap();
     let upstream = repos.path().join("upstream");
