@@ -736,19 +736,27 @@ impl Curator {
     }
 
     /// `curator_started` for every curator launch that has a `worker_spawned`, once.
+    ///
+    /// Read again only when the ledger changed (Issue 2973), and then in one pass over each kind
+    /// of event: a subquery for each launch cost the launches times the events.
     fn record_started(&self, w: &StateWriter) -> Result<()> {
-        let spawns: Vec<String> = {
+        let spawns: Vec<String> = w.kept("curator.unstarted", || -> Result<_> {
             let mut st = w.conn().prepare(
                 "SELECT l.spawn_id FROM run_launch l
                  WHERE l.role = 'curator'
-                   AND EXISTS (SELECT 1 FROM events e WHERE e.kind = 'worker_spawned'
-                               AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id)
-                   AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 'curator_started'
-                                   AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id)",
+                   AND l.spawn_id IN
+                     (SELECT json_extract(payload_json, '$.spawn_id') FROM events
+                      WHERE kind = 'worker_spawned')
+                   AND l.spawn_id NOT IN
+                     (SELECT json_extract(payload_json, '$.spawn_id') FROM events
+                      WHERE kind = 'curator_started'
+                        AND json_extract(payload_json, '$.spawn_id') IS NOT NULL)
+                 ORDER BY l.id",
             )?;
-            st.query_map([], |r| r.get(0))?
-                .collect::<std::result::Result<_, _>>()?
-        };
+            Ok(st
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?)
+        })?;
         for spawn in spawns {
             write_event(
                 w,
@@ -827,31 +835,36 @@ impl Curator {
     /// Whether `makiba down` cut off the curator of launch `spawn` (Issue 2726): failed by it
     /// while under way, or verified with its keys all revoked, so that it can do nothing more.
     fn cut(&self, w: &StateWriter, spawn: &str) -> Result<bool> {
-        Ok(w.conn()
-            .query_row(
-                "SELECT (l.stage = 'failed' AND l.failed_reason IS ?2)
-                     OR (l.stage = 'verified'
-                         AND EXISTS (SELECT 1 FROM agents a WHERE a.spawn_id = l.spawn_id)
-                         AND NOT EXISTS (SELECT 1 FROM agents a
-                                         WHERE a.spawn_id = l.spawn_id AND a.revoked_at IS NULL))
-                 FROM run_launch l WHERE l.spawn_id = ?1",
-                [spawn, CUT_REASON],
-                |r| r.get::<_, bool>(0),
-            )
-            .optional()?
-            .unwrap_or(false))
+        w.kept(format!("curator.cut:{spawn}"), || {
+            Ok(w.conn()
+                .query_row(
+                    "SELECT (l.stage = 'failed' AND l.failed_reason IS ?2)
+                         OR (l.stage = 'verified'
+                             AND EXISTS (SELECT 1 FROM agents a WHERE a.spawn_id = l.spawn_id)
+                             AND NOT EXISTS (SELECT 1 FROM agents a
+                                             WHERE a.spawn_id = l.spawn_id
+                                               AND a.revoked_at IS NULL))
+                     FROM run_launch l WHERE l.spawn_id = ?1",
+                    [spawn, CUT_REASON],
+                    |r| r.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(false))
+        })
     }
 
     /// Whether the launch `spawn` failed.
     fn failed(&self, w: &StateWriter, spawn: &str) -> Result<bool> {
-        Ok(w.conn()
-            .query_row(
-                "SELECT stage = 'failed' FROM run_launch WHERE spawn_id = ?1",
-                [spawn],
-                |r| r.get::<_, bool>(0),
-            )
-            .optional()?
-            .unwrap_or(false))
+        w.kept(format!("curator.failed:{spawn}"), || {
+            Ok(w.conn()
+                .query_row(
+                    "SELECT stage = 'failed' FROM run_launch WHERE spawn_id = ?1",
+                    [spawn],
+                    |r| r.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(false))
+        })
     }
 
     /// Whether the curator of launch `spawn` sent its report (Issue 177): a message of the curator
@@ -861,16 +874,20 @@ impl Curator {
     /// order (Issue 1353): the message's event id is above the launch's `curator_counted`, written
     /// with the launch. Event ids, not times: the host clock can step back between the two.
     fn reported(&self, w: &StateWriter, spawn: &str) -> Result<bool> {
-        Ok(w.conn().query_row(
-            "SELECT EXISTS (SELECT 1 FROM run_launch l, events c, messages m
-                            WHERE l.spawn_id = ?1 AND l.stage IN ('verified', 'failed')
-                              AND c.kind = 'curator_counted'
-                              AND json_extract(c.payload_json, '$.spawn_id') = l.spawn_id
-                              AND m.sender = ?2 AND m.recipient = ?3 AND m.kind = 'message'
-                              AND m.event_id > c.id)",
-            [spawn, spec::AGENT_CURATOR, spec::AGENT_SECRETARY],
-            |r| r.get(0),
-        )?)
+        w.kept(format!("curator.reported:{spawn}"), || {
+            // CROSS JOIN fixes the order: the one launch, then its count, then the messages.
+            // Left to itself SQLite may read every count again for each message.
+            Ok(w.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM run_launch l CROSS JOIN events c CROSS JOIN messages m
+                                WHERE l.spawn_id = ?1 AND l.stage IN ('verified', 'failed')
+                                  AND c.kind = 'curator_counted'
+                                  AND json_extract(c.payload_json, '$.spawn_id') = l.spawn_id
+                                  AND m.sender = ?2 AND m.recipient = ?3 AND m.kind = 'message'
+                                  AND m.event_id > c.id)",
+                [spawn, spec::AGENT_CURATOR, spec::AGENT_SECRETARY],
+                |r| r.get(0),
+            )?)
+        })
     }
 
     fn limit(&self) -> i64 {
