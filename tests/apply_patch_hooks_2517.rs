@@ -815,10 +815,44 @@ fn a_refused_patch_holds_judging_until_stale_and_never_counts() {
     }
 }
 
-/// The second registration of a call id replaces the whole first one.
+/// The records in flight: one of the call `current` where it names one, and beside it nothing, or
+/// for each id of `twice` the two records of its first patch, replaced and granted nothing.
+fn holds_only(r: &Run, twice: &[&str], current: Option<&str>) {
+    let read = |f: &String| -> Value {
+        serde_json::from_slice(&std::fs::read(r.dir.join("inflight").join(f)).unwrap()).unwrap()
+    };
+    let all: Vec<Value> = r.records("inflight").iter().map(read).collect();
+    let (kept, live): (Vec<&Value>, Vec<&Value>) =
+        all.iter().partition(|v| v["replaced"] == json!(true));
+    let live: Vec<&str> = live.iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(live, Vec::from_iter(current), "{all:?}");
+    if kept.is_empty() {
+        return;
+    }
+    let mut first: Vec<(&str, &str)> = kept
+        .iter()
+        .map(|v| (v["id"].as_str().unwrap(), v["file"].as_str().unwrap()))
+        .collect();
+    first.sort();
+    let mut wanted: Vec<(&str, &str)> = twice
+        .iter()
+        .flat_map(|id| [(*id, "a.txt"), (*id, "b.txt")])
+        .collect();
+    wanted.sort();
+    assert_eq!(first, wanted, "{all:?}");
+    for v in kept {
+        assert_eq!(v["stale"], json!(true), "{v}");
+        for grant in ["git_only", "generator"] {
+            assert_ne!(v[grant], json!(true), "{v}");
+        }
+    }
+}
+
+/// The second registration of a call id takes the place of the whole first one.
 #[test]
 fn a_call_id_registered_again_keeps_nothing_of_the_first_patch() {
     let r = run("t8");
+    let mut twice = Vec::new();
     let up = |names: &[&str]| {
         let sections: Vec<String> = names
             .iter()
@@ -834,7 +868,8 @@ fn a_call_id_registered_again_keeps_nothing_of_the_first_patch() {
         let second = up(&[name]);
         r.passes("PreToolUse", PATCH, &two, id);
         r.passes("PreToolUse", PATCH, &second, id);
-        assert_eq!(r.records("inflight").len(), 1, "{id}");
+        twice.push(id);
+        holds_only(&r, &twice, Some(id));
         r.put("a.txt", "changed\n");
         r.put("b.txt", "changed\n");
         let new = format!("{own}more\n");
@@ -851,7 +886,7 @@ fn a_call_id_registered_again_keeps_nothing_of_the_first_patch() {
             [(id_of(&new), Some(id_of(&own)))],
             "{id}"
         );
-        assert!(r.records("inflight").is_empty(), "{id}");
+        holds_only(&r, &twice, None);
     }
     // A Bash call as the second registration.
     let (a, before) = (r.read("a.txt"), r.certs());
@@ -863,7 +898,8 @@ fn a_call_id_registered_again_keeps_nothing_of_the_first_patch() {
     assert!(code == 2 && err.contains("a.txt"), "{code} {err}");
     assert_eq!(r.read("a.txt"), a);
     assert_eq!(r.certs(), before);
-    assert!(r.records("inflight").is_empty());
+    twice.push("toolu_bash");
+    holds_only(&r, &twice, None);
 }
 
 #[test]
