@@ -43,7 +43,7 @@ fn keep(payload: &Value, who: Option<&str>) -> Result<(), String> {
     // empty.
     let call = super::field(payload, "/tool_use_id");
     if who.is_none() {
-        super::tracked_files::mark_refused(&call);
+        super::tracked_files::mark_refused(payload);
     }
     let id: String = call
         .chars()

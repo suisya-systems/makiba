@@ -371,7 +371,7 @@ pub fn main(args: &[String]) -> ExitCode {
         std::panic::set_hook(Box::new(|_| {}));
     }
     let mut raw = Vec::new();
-    let mut refused_before: Option<String> = None;
+    let mut refused_before: Option<Value> = None;
     let mut next = None;
     let verdict = match std::io::stdin().read_to_end(&mut raw) {
         Err(e) => Err(Stop::Frame(payload_refused(format!(
@@ -388,8 +388,7 @@ pub fn main(args: &[String]) -> ExitCode {
             // then takes for one that never ran.
             refused_before = read_payload(&raw)
                 .ok()
-                .filter(|p| field(p, "/hook_event_name") == "PreToolUse")
-                .map(|p| field(&p, "/tool_use_id"));
+                .filter(|p| field(p, "/hook_event_name") == "PreToolUse");
             next = read_payload(&raw)
                 .ok()
                 .and_then(|p| next_step(name.unwrap_or_default(), &p));
@@ -454,8 +453,10 @@ pub fn main(args: &[String]) -> ExitCode {
             eprintln!("{next}");
         }
         refusal_record::keep(name, &refusal);
-        if let Some(id) = &refused_before {
-            tracked_files::mark_refused(id);
+        match &refused_before {
+            Some(payload) if name == "tracked-files" => tracked_files::mark_own_refusal(payload),
+            Some(payload) => tracked_files::mark_refused(payload),
+            None => {}
         }
     }
     exit
