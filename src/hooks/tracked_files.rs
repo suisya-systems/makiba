@@ -2833,9 +2833,10 @@ fn own_mark(dir: &Path, r: &Rec) -> bool {
 
 /// Puts the call of the record `r`, which is about to go, on the list `lost/`; `ended` says that it has
 /// ended, so that the next judging is the last that counts it. Any other counts until its terminal
-/// is ended (`calls_ended`). The caller holds the lock.
+/// is ended (`calls_ended`). One that has ended and was counted leaves no line. The caller holds the
+/// lock.
 fn lose(dir: &Path, r: &Rec, ended: bool) -> Result<(), String> {
-    if r.b("synthetic") || r.b("placed") {
+    if r.b("synthetic") || r.b("placed") || r.b("counted") {
         return Ok(());
     }
     let mut line = as_lost(r, ended);
@@ -4216,8 +4217,12 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         let stood = earlier.as_ref().and_then(|(_, left)| left.as_ref());
         let stood = stood.unwrap_or(ef);
         // What a refusal puts back: an earlier call's bytes only where they were its own, else E's.
-        // Others may be a command's, also of one its record does not tell of.
-        let own = earlier.as_ref().is_some_and(|(o, _)| gave(o));
+        // Others may be a command's, also of one its record does not tell of. Beside a call on the
+        // list a certificate has to name them too.
+        let named = |o: &Rec| o.v["after"].as_str().is_none_or(|a| certs.contains(a));
+        let own = earlier
+            .as_ref()
+            .is_some_and(|(o, _)| gave(o) && (none_lost || named(o)));
         let back = if own { stood } else { ef };
         // An earlier call that is refused whatever stands there now is refused still.
         if matches!(earlier, Some((_, None))) {
@@ -4259,8 +4264,9 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
                     continue;
                 }
                 Some(_) if last_failed.is_some() => Target::E(back.clone()),
-                // Beside a call on the list only the bytes a call's input gives are put back.
-                Some(_) if !none_lost && !gave(r) => Target::E(ef.clone()),
+                // Beside a call on the list only the bytes a call's input gives, and a certificate
+                // names, are put back.
+                Some(_) if !(none_lost || gave(r) && named(r)) => Target::E(ef.clone()),
                 Some(after) => Target::After(after.to_string(), Kind::from(r.s("after_kind"))),
                 // Issue 2956: an earlier call's bytes made again are refused all the same, so that
                 // the index is looked at too.
@@ -4655,23 +4661,27 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         .chain(background.iter().map(|r| r.s("line").to_string()))
         .filter(|line| !no_background && !line.is_empty())
         .collect();
-    if !made.is_empty() && !none_lost && batch.iter().any(|r| r.b("generator")) {
-        let when = if lost_over {
-            "is over now: run the generator again, alone"
-        } else {
-            "may still run: report blocked naming the generator, and run it again once this terminal was started anew"
-        };
-        why.push_str(&format!(
-            ". Removed as new files: {}; a call whose end the check did not see may have made them, and {when}",
-            made.join(", ")
-        ));
-    } else if !made.is_empty() && !held_back.is_empty() {
+    let may_run = "a call whose end the check did not see may have made them, and may still run: report blocked naming the generator, and run it again once this terminal was started anew";
+    if !made.is_empty() && !held_back.is_empty() {
         why.push_str(&format!(". Removed as new files: {}", made.join(", ")));
         why.push_str(&held_back_words(
             &p.dir,
             &background,
             all_background,
             held_back,
+        ));
+        if !lost_over {
+            why.push_str(&format!(". Also, {may_run}"));
+        }
+    } else if !made.is_empty() && !none_lost && batch.iter().any(|r| r.b("generator")) {
+        let words = if lost_over {
+            "a call whose end the check did not see may have made them, and is over now: run the generator again, alone"
+        } else {
+            may_run
+        };
+        why.push_str(&format!(
+            ". Removed as new files: {}; {words}",
+            made.join(", ")
         ));
     } else if !made.is_empty() && generator_ran && patching {
         why.push_str(&format!(
