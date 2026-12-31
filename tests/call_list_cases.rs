@@ -342,10 +342,14 @@ impl Run {
         }
     }
 
-    /// What the end of a turn says with the generator's line kept to run again.
-    fn turn_end_says(&self) -> String {
+    /// Keeps the generator's line to run again.
+    fn keep_the_generator(&self) {
         let again = json!({"lines": [GENERATOR], "told": 0, "looks": 0});
         self.record("", "rerun", &again);
+    }
+
+    /// What the end of a turn says.
+    fn turn_end_says(&self) -> String {
         let stop = json!({"hook_event_name": "Stop", "background_tasks": [], "prompt_id": "p",
             "cwd": self.tree, "session_id": "s"});
         self.ask(&["tracked-files", "turn-end"], &stop, true).1
@@ -483,6 +487,37 @@ fn the_record_of_a_refused_call_leaves_no_line() {
         r.begins("Bash", &look(), "toolu_next");
         assert_eq!(r.lines(), 0, "{way}, mark first {mark_first}");
         assert_eq!(r.records("inflight").len(), 1, "{way}");
+    }
+}
+
+/// The record of a command under another call's mark goes at a relaunch, and at the person's no: the
+/// command goes on the list, as ended at the relaunch and as one that may still run at the no.
+#[test]
+fn a_command_with_anothers_mark_goes_on_the_list_with_its_record() {
+    for relaunched in [true, false] {
+        let r = Run::new();
+        r.begins("Bash", &look(), "toolu_own");
+        r.sibling_refuses("echo x > a.txt", "toolu_own");
+        let open = open_calls(&r.dir);
+        if relaunched {
+            // Ended while a Write holds judging off, so that the check after it is the first.
+            let answer = r.together(|| {
+                calls_ended(&r.dir, &open).unwrap();
+                assert_eq!(r.lines(), 1);
+                r.writes(BAD, "toolu_fails", ASKED, ASKED);
+            });
+            r.refused(answer, START, "the first check after a relaunch");
+            assert_eq!(r.lines(), 0);
+            let (code, err) = r.writes(BAD, "toolu_again", ASKED, ASKED);
+            assert_eq!(code, 0, "the next check: {err}");
+        } else {
+            r.no();
+            assert_eq!(r.lines(), 1);
+            for case in ["the first check after a no", "the next check"] {
+                r.a_command_counts(case);
+                assert_eq!(r.lines(), 1, "{case}");
+            }
+        }
     }
 }
 
@@ -639,11 +674,12 @@ fn certified_bytes_are_put_back_beside_the_list() {
     r.refused(answer, ASKED, "certified bytes");
 }
 
-/// The bytes of an Edit that has no certificate are not put back beside the list, whether or not a
-/// failed call came after it: the accepted state is.
+/// The bytes of an Edit that has no certificate are not put back beside the list: the accepted state
+/// is. So with no failed call after the Edit, with one that leaves other bytes, and with one that
+/// leaves the Edit's.
 #[test]
 fn bytes_with_no_certificate_are_not_put_back_beside_the_list() {
-    for failed_after in [true, false] {
+    for failed_leaves in [None, Some("B\n"), Some("A\n")] {
         let r = Run::unseen();
         let file = r.tree.join("a.txt");
         std::fs::remove_file(&file).unwrap();
@@ -657,13 +693,13 @@ fn bytes_with_no_certificate_are_not_put_back_beside_the_list() {
             r.put("a.txt", "A\n");
             r.hook(GOOD, "Edit", &edit, "toolu_edit");
             assert!(!r.holds("A\n"));
-            if failed_after {
-                r.writes(BAD, "toolu_bad", "asked\n", "B\n");
+            if let Some(left) = failed_leaves {
+                r.writes(BAD, "toolu_bad", "asked\n", left);
             }
             r.put("a.txt", "C\n");
         });
-        assert_eq!(code, 2, "failed after {failed_after}: {err}");
-        assert!(!r.there("a.txt"), "failed after {failed_after}: {err}");
+        assert_eq!(code, 2, "{failed_leaves:?}: {err}");
+        assert!(!r.there("a.txt"), "{failed_leaves:?}: {err}");
     }
 }
 
@@ -859,6 +895,7 @@ fn a_background_command_is_told_before_the_list() {
 #[test]
 fn the_end_of_a_turn_says_nothing_while_a_call_on_the_list_may_run() {
     let r = Run::with_a_line();
+    r.keep_the_generator();
     let quiet = r.turn_end_says();
     assert!(!quiet.contains(GENERATOR), "{quiet}");
     r.relaunch();
@@ -876,6 +913,7 @@ fn the_end_of_a_turn_says_nothing_beside_a_mark_that_came_late() {
         r.age(age);
         r.sibling_refuses("echo x > a.txt", "toolu_own");
         assert_eq!(r.lines(), 0);
+        r.keep_the_generator();
         let said = r.turn_end_says();
         assert_eq!(said.contains(GENERATOR), told, "{age}: {said}");
     }
