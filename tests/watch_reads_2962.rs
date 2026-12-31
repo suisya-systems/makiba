@@ -5,7 +5,8 @@
 //! Each pass has first run until it writes nothing more, its programs' threads started. Then it
 //! runs on a handle that has read nothing yet (cold), and once more (warm).
 //!
-//! - Cold, twice the history costs it more: the pass reaches its reads of the history.
+//! - Cold, twice the history costs it more: the pass reaches its reads of the history. Parking finds
+//!   them by an index (Issue 2975): it costs the same, and that it reads them is asked of SQLite.
 //! - Warm, twice the history costs it the same.
 //! - What another connection or makibad itself commits is acted on by the very next pass.
 //! - A wait that time alone ends is ended with nothing written meanwhile, and not before.
@@ -25,6 +26,7 @@ use makiba::daemon::prepare::Places;
 use makiba::daemon::prwatch::PrWatch;
 use makiba::daemon::required_checks::RequiredChecks;
 use makiba::db::writer::StateWriter;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::params;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -366,7 +368,39 @@ fn crosscheck_does_not_read_an_unchanged_history_again() {
 
 #[test]
 fn parking_does_not_read_an_unchanged_terminal_again() {
-    holds("park", Ledger::new(H, 2 * H));
+    // Cold, it finds the terminal's records by an index (Issue 2975), so twice as many cost it the
+    // same: that it reads `events` then, and not when warm, is asked of SQLite. A new authorizer
+    // makes SQLite compile every statement again before it first runs, so each read is seen.
+    let long = Ledger::new(H, 2 * H);
+    let (cold, warm) = Ledger::new(H, H).steps("park");
+    let (cold_long, warm_long) = long.steps("park");
+    println!("park: cold {cold} and {cold_long} steps, warm {warm} and {warm_long}");
+    assert_eq!(cold, cold_long, "park reads all of the terminal's records");
+    assert_eq!(
+        warm, warm_long,
+        "park reads the history again although nothing changed"
+    );
+    let mut w = long.other();
+    let mut pass = long.pass("park");
+    let mut reads = || {
+        let count = Arc::new(AtomicU64::new(0));
+        let of = count.clone();
+        w.conn_mut()
+            .authorizer(Some(move |c: AuthContext<'_>| {
+                if let AuthAction::Read { table_name, .. } = c.action
+                    && table_name == "events"
+                {
+                    of.fetch_add(1, Ordering::Relaxed);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        pass(&w);
+        count.load(Ordering::Relaxed)
+    };
+    let (first, second) = (reads(), reads());
+    assert!(first > 0, "park does not read events");
+    assert_eq!(second, 0, "park reads events again");
 }
 
 /// The state read of a pull request starts on the pass after its registration.

@@ -48,10 +48,12 @@ fn scenes(w: &StateWriter, filter: &str, p: impl rusqlite::Params) -> Result<Vec
            SELECT r.id AS run, r.task_id AS task, l.spawn_id AS spawn, l.agent AS agent,
                   l.stage AS stage,
                   (SELECT e.id FROM events e WHERE e.run_id = r.id AND e.kind = 'terminal_status'
-                     AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id
+                     AND json_valid(e.payload_json)
+                     AND json_extract(e.payload_json, '$.spawn_id') = +l.spawn_id
                    ORDER BY e.id DESC LIMIT 1) AS status,
                   EXISTS (SELECT 1 FROM events g WHERE g.run_id = r.id AND g.kind = 'terminal_gone'
-                     AND json_extract(g.payload_json, '$.spawn_id') = l.spawn_id) AS gone
+                     AND json_valid(g.payload_json)
+                     AND json_extract(g.payload_json, '$.spawn_id') = +l.spawn_id) AS gone
            FROM runs r JOIN run_launch l
              ON l.id = (SELECT MAX(id) FROM run_launch WHERE run_id = r.id)
            WHERE {filter})

@@ -85,11 +85,13 @@ fn standing(c: &Connection, id: i64) -> Result<Option<(Value, i64)>> {
             "SELECT s.payload_json, (julianday('now') - julianday(s.occurred_at)) * 86400000.0
              FROM events s
              WHERE s.id = (SELECT i.id FROM events i WHERE i.kind = 'range_idle'
+                             AND json_valid(i.payload_json)
                              AND json_extract(i.payload_json, '$.range_id') = ?1
                            ORDER BY i.id DESC LIMIT 1)
                AND NOT EXISTS (SELECT 1 FROM events b
                          WHERE b.kind IN ('range_approved', 'range_resumed', 'belt_dispatched')
-                           AND b.id > s.id AND json_extract(b.payload_json, '$.range_id') = ?1)",
+                           AND b.id > s.id AND json_valid(b.payload_json)
+                           AND json_extract(b.payload_json, '$.range_id') = ?1)",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -103,7 +105,7 @@ fn began(c: &Connection, id: i64) -> rusqlite::Result<(i64, i64)> {
     let started: i64 = c
         .query_row(
             "SELECT id FROM events WHERE kind = 'belt_dispatched'
-               AND json_extract(payload_json, '$.range_id') = ?1 ORDER BY id DESC LIMIT 1",
+               AND json_valid(payload_json) AND json_extract(payload_json, '$.range_id') = ?1 ORDER BY id DESC LIMIT 1",
             [id],
             |r| r.get(0),
         )
@@ -111,7 +113,7 @@ fn began(c: &Connection, id: i64) -> rusqlite::Result<(i64, i64)> {
         .unwrap_or(0);
     let active: i64 = c.query_row(
         "SELECT coalesce(max(id), 0) FROM events WHERE kind IN ('range_approved', 'range_resumed')
-           AND json_extract(payload_json, '$.range_id') = ?1",
+           AND json_valid(payload_json) AND json_extract(payload_json, '$.range_id') = ?1",
         [id],
         |r| r.get(0),
     )?;
@@ -125,8 +127,10 @@ fn asked(c: &Connection, id: i64, (started, began): (i64, i64)) -> Result<BTreeS
     let cards: Vec<String> = c
         .prepare(
             "SELECT json_extract(p.context_json, '$.idle') FROM events s
-             JOIN pending p ON p.id = json_extract(s.payload_json, '$.pending_id')
-             WHERE s.kind = 'belt_stopped' AND json_extract(s.payload_json, '$.range_id') = ?2
+             JOIN pending p
+             WHERE s.kind = 'belt_stopped' AND json_valid(s.payload_json)
+               AND json_extract(s.payload_json, '$.range_id') = ?2
+               AND p.id = json_extract(s.payload_json, '$.pending_id')
                AND s.id > ?3 AND json_valid(p.context_json)
                AND json_extract(p.context_json, '$.stop_line') = ?1
                AND (p.status != 'withdrawn' OR s.id > ?4)",
@@ -344,7 +348,7 @@ fn one(
     let read: Option<(i64, bool)> = c
         .query_row(
             "SELECT id, coalesce(json_extract(payload_json, '$.complete'), 0) = 1 FROM events
-             WHERE kind = 'range_read' AND json_extract(payload_json, '$.range_id') = ?1
+             WHERE kind = 'range_read' AND json_valid(payload_json) AND json_extract(payload_json, '$.range_id') = ?1
                AND id > (SELECT coalesce(max(id), 0) FROM events WHERE kind = 'dispatcher_started')
              ORDER BY id DESC LIMIT 1",
             [id],
@@ -357,7 +361,7 @@ fn one(
     // A skip takes an Issue out of the range with no read after it.
     let skip: i64 = c.query_row(
         "SELECT coalesce(max(id), 0) FROM events WHERE kind = 'belt_skipped'
-           AND json_extract(payload_json, '$.range_id') = ?1",
+           AND json_valid(payload_json) AND json_extract(payload_json, '$.range_id') = ?1",
         [id],
         |r| r.get(0),
     )?;
@@ -570,7 +574,7 @@ fn not_given(w: &StateWriter, id: i64, path: &str) -> Result<bool> {
              SELECT m.event_id, m.recipient FROM messages m
              WHERE m.id = (SELECT json_extract(payload_json, ?2) FROM events
                            WHERE kind = 'range_idle'
-                             AND json_extract(payload_json, '$.range_id') = ?1
+                             AND json_valid(payload_json) AND json_extract(payload_json, '$.range_id') = ?1
                            ORDER BY id DESC LIMIT 1))";
     // Read first (Issue 2970): a write statement takes the write lock even when it changes nothing.
     let any: bool = w.conn().query_row(
@@ -631,6 +635,59 @@ mod tests {
     use crate::daemon::belt::lane::{LANE_DESIGNS_MAX, designs_open};
     use crate::daemon::belt::tests::{active_range, org, run_of};
     use crate::daemon::triage::tests::starved_scan;
+
+    /// Issue 2975: a stop, a skip, a dispatch or a merge act that is no JSON is passed over, and
+    /// what stands beside it is read, also where SQLite reads every event for it.
+    #[test]
+    fn an_event_that_is_no_json_is_passed_over_by_the_belt() {
+        use crate::daemon::belt::{CHAIN, NOT_TAKEN};
+        let (_dir, w) = org();
+        let id = active_range(&w, None);
+        run_of(&w, id, "t9");
+        let c = w.conn();
+        c.execute_batch(
+            "DROP INDEX idx_events_range_id;
+             DROP INDEX idx_events_pr;
+             DROP INDEX idx_events_kind;
+             PRAGMA ignore_check_constraints = ON;
+             INSERT INTO events (kind, payload_json) VALUES
+               ('belt_stopped', '{no'), ('belt_skipped', '{no'), ('belt_dispatched', '{no'),
+               ('merge_attempted', '{no'), ('merge_dequeued', '{no');",
+        )
+        .unwrap();
+        let context = json!({"stop_line": LINE, "idle": {"kinds": ["k"]}}).to_string();
+        c.execute(
+            "INSERT INTO pending (kind, question, context_json, status)
+             VALUES ('question', 'q', ?1, 'escalated')",
+            [context],
+        )
+        .unwrap();
+        let card = json!({"range_id": id, "pending_id": c.last_insert_rowid()});
+        event(&w, "belt_stopped", "makibad", None, card).unwrap();
+        assert_eq!(asked(c, id, (0, 0)).unwrap(), BTreeSet::from(["k".into()]));
+
+        for issue in [3, 4] {
+            c.execute(
+                "INSERT INTO range_candidates (range_id, read_id, position, issue, title, body,
+                   admitted) VALUES (?1, 1, ?2, ?2, 'T', '', 1)",
+                [id, issue],
+            )
+            .unwrap();
+        }
+        let skip = json!({"range_id": id, "issue": 3});
+        event(&w, "belt_skipped", "makibad", None, skip).unwrap();
+        let sql = format!(
+            "{CHAIN} SELECT group_concat(c.issue) FROM range_candidates c
+             WHERE c.range_id = ?1 AND {NOT_TAKEN}"
+        );
+        let free: String = c.query_row(&sql, [id], |r| r.get(0)).unwrap();
+        assert_eq!(free, "4");
+
+        let opened = json!({"repo": "o/p", "pr": 9, "head_oid": "h"});
+        event(&w, "pr_opened", "makibad", Some("t9"), opened).unwrap();
+        let follows = crate::daemon::prwatch::followed(c, Some("t9")).unwrap();
+        assert_eq!(follows.len(), 1);
+    }
 
     const LATER: &str = "lane (backlog)";
     const YOURS: &str = "lane (ask: stop line irreversible)";

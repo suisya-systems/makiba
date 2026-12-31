@@ -282,10 +282,11 @@ fn waits_on(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<Option<i6
     }
     Ok(c.query_row(
         "SELECT a.id FROM events a WHERE a.kind = 'acceptance_approvable'
-           AND lower(json_extract(a.payload_json, '$.repo')) = lower(?1)
+           AND json_valid(a.payload_json) AND lower(json_extract(a.payload_json, '$.repo')) = lower(?1)
            AND json_extract(a.payload_json, '$.pr') = ?2
            AND lower(json_extract(a.payload_json, '$.head_oid')) = lower(?3)
            AND NOT EXISTS (SELECT 1 FROM events n WHERE n.kind = 'ci_completed' AND n.id > a.id
+                             AND json_valid(n.payload_json)
                              AND lower(json_extract(n.payload_json, '$.repo')) = lower(?1)
                              AND json_extract(n.payload_json, '$.pr') = ?2
                              AND lower(json_extract(n.payload_json, '$.head_oid')) = lower(?3))

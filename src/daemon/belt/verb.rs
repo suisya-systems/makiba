@@ -470,7 +470,7 @@ pub(super) fn newest_complete_read(w: &StateWriter, id: i64) -> Result<Option<i6
     Ok(w.conn()
         .query_row(
             "SELECT id FROM events WHERE kind = 'range_read'
-               AND json_extract(payload_json, '$.range_id') = ?1
+               AND json_valid(payload_json) AND json_extract(payload_json, '$.range_id') = ?1
                AND json_extract(payload_json, '$.complete') = 1
              ORDER BY id DESC LIMIT 1",
             [id],

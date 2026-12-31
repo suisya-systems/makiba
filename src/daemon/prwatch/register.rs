@@ -182,7 +182,7 @@ pub(in crate::daemon) fn rerun_row(
             "SELECT json_extract(payload_json, '$.head_oid')
              FROM events
              WHERE kind IN ('pr_opened', 'fix_pushed')
-               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                AND json_extract(payload_json, '$.pr') = ?2
              ORDER BY id DESC LIMIT 1",
             params![repo, pr],
@@ -214,7 +214,7 @@ pub(in crate::daemon) fn rerun_row(
         .query_row(
             "SELECT json_extract(payload_json, '$.status') FROM events
              WHERE kind = 'ci_completed'
-               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                AND json_extract(payload_json, '$.pr') = ?2
                AND json_extract(payload_json, '$.head_oid') = ?3
              ORDER BY id DESC LIMIT 1",

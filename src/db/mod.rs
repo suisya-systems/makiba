@@ -8,8 +8,8 @@
 //! `schema_v12.sql` the pending kind `merge`, `schema_v13.sql` the ended reason `operator` of a
 //! range, `schema_v14.sql` the pending status `set_aside`, `schema_v15.sql` the tokens of each
 //! launched session, `schema_v16.sql` a call of no launched session, `schema_v17.sql` the requests
-//! for new work that came with the person's key, `schema_v18.sql` three indexes. `open` opens a
-//! database with the project's pragmas and `migrate` brings it to v18.
+//! for new work that came with the person's key, `schema_v18.sql` three indexes, `schema_v19.sql`
+//! six more. `open` opens a database with the project's pragmas and `migrate` brings it to v19.
 
 use std::fmt;
 use std::path::Path;
@@ -66,6 +66,9 @@ pub const SCHEMA_V17: &str = include_str!("schema_v17.sql");
 /// v18: indexes on `messages(run_id, kind)`, `run_launch(stage)` and `pending(run_id)` (Issue 2963).
 /// Indexes are only added.
 pub const SCHEMA_V18: &str = include_str!("schema_v18.sql");
+/// v19: indexes on `events` by run and kind and by the pull request, range or launch a payload names,
+/// and on the merge commands and the watches of a pull request (Issue 2975). Indexes are only added.
+pub const SCHEMA_V19: &str = include_str!("schema_v19.sql");
 
 /// A row as a map of column name to value (what the carried Python returned as a dict).
 pub type Row = serde_json::Map<String, Value>;
@@ -173,7 +176,12 @@ fn ddl_of(table: &str) -> String {
 
 /// The newest schema version this build knows: an upgrade refuses a release whose own is older
 /// than the ledger's (Issue 1583).
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 19;
+
+/// How long `migrate` waits for the write lock while it has something to do: v19 builds its indexes
+/// on a large ledger for tens of seconds, and a process that migrates beside it must outwait that
+/// (Issue 2975).
+const MIGRATE_WAIT: Duration = Duration::from_secs(120);
 
 /// Whether every step of `migrate` is already done: versions 1 to `SCHEMA_VERSION` recorded, the session row and
 /// the delivery ledger present, and the indexes of v18, which an earlier step that makes a table
@@ -196,8 +204,9 @@ fn is_current(conn: &Connection) -> Result<bool> {
     Ok(versions == SCHEMA_VERSION && session == 1 && indexes == 3)
 }
 
-/// Bring a database to v9: apply v3 to an empty one, upgrade an older one in place, then add v4 to v9.
-/// Idempotent. Refuses to run inside a transaction, where it could not leave the caller's writes alone.
+/// Bring a database to v19: apply v3 to an empty one, upgrade an older one in place, then add v4 to
+/// v19. Idempotent. Refuses to run inside a transaction, where it could not leave the caller's writes
+/// alone. It waits `MIGRATE_WAIT` for the lock, and leaves the pragmas of `configure`.
 pub fn migrate(conn: &mut Connection) -> Result<()> {
     if !conn.is_autocommit() {
         return Err(Error::InTransaction("migrate"));
@@ -205,6 +214,14 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
     if is_current(conn)? {
         return Ok(());
     }
+    conn.busy_timeout(MIGRATE_WAIT)?;
+    let done = bring_up(conn);
+    configure(conn)?;
+    done
+}
+
+/// The steps of `migrate`, on a database that is not current.
+fn bring_up(conn: &mut Connection) -> Result<()> {
     if !has_table(conn, "schema_migrations")? {
         conn.execute_batch(SCHEMA)?;
     }
@@ -390,6 +407,25 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         }
         return Err(e.into());
     }
+    // v19 only adds indexes (Issue 2975), each in a transaction of its own. On a large ledger that
+    // takes tens of seconds, once, so it is said; a ledger with no event has nothing to wait for.
+    let (done, events): (bool, bool) = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 19),
+                EXISTS (SELECT 1 FROM events)",
+        [],
+        |r| r.try_into(),
+    )?;
+    if !done {
+        if events {
+            eprintln!(
+                "makiba: building the indexes of schema v19 on the ledger; this is done once and can take a minute"
+            );
+        }
+        conn.execute_batch(SCHEMA_V19)?;
+        if events {
+            eprintln!("makiba: the ledger is at schema v19");
+        }
+    }
     Ok(())
 }
 
@@ -481,7 +517,7 @@ mod tests {
         );
         assert!(!is_current(&conn).unwrap());
         migrate(&mut conn).unwrap();
-        assert_eq!(n(&conn, "SELECT MAX(version) FROM schema_migrations"), 18);
+        assert_eq!(n(&conn, "SELECT MAX(version) FROM schema_migrations"), 19);
         assert_eq!(
             n(
                 &conn,
@@ -534,9 +570,9 @@ mod tests {
         migrate(&mut conn).unwrap();
         migrate(&mut conn).unwrap();
         let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 18);
+        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 19);
         // Issue 1583: the version `upgrade --preflight` compares a ledger with.
-        assert_eq!(SCHEMA_VERSION, 18);
+        assert_eq!(SCHEMA_VERSION, 19);
         assert_eq!(n("PRAGMA foreign_keys"), 1);
         assert_eq!(n("SELECT count(*) FROM pragma_foreign_key_check"), 0);
         let row: (String, i64, i64, String, String, Option<f64>, i64) = conn
@@ -638,7 +674,7 @@ mod tests {
         migrate(&mut conn).unwrap();
         assert!(is_current(&conn).unwrap());
         let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 18);
+        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 19);
         assert_eq!(n("PRAGMA foreign_keys"), 1);
         assert_eq!(n("SELECT count(*) FROM pragma_foreign_key_check"), 0);
         assert_eq!(n("SELECT count(*) FROM run_launch WHERE run_id = 7"), 1);
@@ -721,7 +757,7 @@ mod tests {
         migrate(&mut conn).unwrap();
         assert!(is_current(&conn).unwrap());
         let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 18);
+        assert_eq!(n("SELECT MAX(version) FROM schema_migrations"), 19);
         assert_eq!(n("SELECT count(*) FROM ranges"), 1);
         assert_eq!(n("SELECT count(*) FROM range_candidates"), 1);
         let (follow, ahead, waits): (String, i64, Option<String>) = conn

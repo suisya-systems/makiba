@@ -171,21 +171,25 @@ pub(super) const CHAIN: &str = "WITH RECURSIVE chain(id) AS (
           WHERE o.status = 'ended'
             AND ((o.ended_reason = 'replaced'
                   AND NOT (o.approved_at IS NOT NULL AND EXISTS (SELECT 1 FROM events x
-                    WHERE x.kind = 'range_approved' AND json_extract(x.payload_json, '$.range_id') = g.id
+                    WHERE x.kind = 'range_approved' AND json_valid(x.payload_json)
+                      AND json_extract(x.payload_json, '$.range_id') = +g.id
                       AND json_extract(x.payload_json, '$.replaces_ignored') = g.replaces)))
                  OR (o.ended_reason IN ('budget_tasks', 'budget_hours')
                      AND EXISTS (SELECT 1 FROM events sx WHERE sx.kind = 'range_proposed'
-                       AND json_extract(sx.payload_json, '$.range_id') = g.id
+                       AND json_valid(sx.payload_json)
+                       AND json_extract(sx.payload_json, '$.range_id') = +g.id
                        AND json_extract(sx.payload_json, '$.setting') IS NOT NULL)))
     UNION SELECT j.value FROM chain c
           JOIN events e ON e.kind IN ('range_approved', 'range_resumed')
-                       AND json_extract(e.payload_json, '$.range_id') = c.id
+                       AND json_valid(e.payload_json)
+                       AND json_extract(e.payload_json, '$.range_id') = +c.id
           JOIN json_each(e.payload_json, '$.replaced') j)";
 
 /// The SQL of `TAKES`, as a literal so that `NOT_TAKEN` can be one constant.
 macro_rules! takes {
     () => {
         "(e.kind = 'belt_dispatched'
+          AND json_valid(e.payload_json)
           AND json_extract(e.payload_json, '$.range_id') IN (SELECT id FROM chain)
           AND NOT (json_extract(e.payload_json, '$.range_id') != ?1
                    AND EXISTS (SELECT 1 FROM runs tr WHERE tr.id = e.run_id
@@ -205,10 +209,11 @@ const TAKES: &str = takes!();
 /// and the range `?1` itself did not skip it (Issue 1179: a skip is the range's own).
 const NOT_TAKEN: &str = concat!(
     "NOT EXISTS (SELECT 1 FROM events e
-    WHERE json_extract(e.payload_json, '$.issue') = c.issue
+    WHERE json_valid(e.payload_json) AND json_extract(e.payload_json, '$.issue') = c.issue
       AND (",
     takes!(),
-    " OR e.kind = 'belt_skipped' AND json_extract(e.payload_json, '$.range_id') = ?1))"
+    " OR e.kind = 'belt_skipped' AND json_valid(e.payload_json)
+          AND json_extract(e.payload_json, '$.range_id') = ?1))"
 );
 
 /// Whether the range `g` is past its `budget_hours` by the clock, counted from its approval
@@ -226,7 +231,8 @@ const COUNTED: &str = "(SELECT count(*) FROM runs r WHERE r.range_id = g.id
     AND (NOT EXISTS (SELECT 1 FROM events d WHERE d.run_id = r.id AND d.kind = 'belt_dispatched'
                      AND json_extract(d.payload_json, '$.follow_up') = 1)
          OR EXISTS (SELECT 1 FROM events le WHERE le.kind = 'range_proposed'
-                      AND json_extract(le.payload_json, '$.range_id') = g.id
+                      AND json_valid(le.payload_json)
+                      AND json_extract(le.payload_json, '$.range_id') = +g.id
                       AND json_extract(le.payload_json, '$.lane') = 'triage'))
     AND NOT (r.status = 'abandoned'
              AND NOT EXISTS (SELECT 1 FROM events m WHERE m.run_id = r.id AND m.kind = 'pr_merged')))";
@@ -277,7 +283,7 @@ pub(super) use self::verb::{Answer, Closed, ClosedCheck};
 use self::{admission::*, fill::*, read::*, surface::*, verb::*};
 
 const HOURS_RECORDED: &str = "EXISTS (SELECT 1 FROM events e WHERE e.kind = 'range_hours_past'
-    AND json_extract(e.payload_json, '$.range_id') = g.id)";
+    AND json_valid(e.payload_json) AND json_extract(e.payload_json, '$.range_id') = +g.id)";
 
 /// The reference a run's `issue_refs` holds for an Issue of a project: `<slug>#<n>`.
 pub fn issue_ref(slug: &str, issue: i64) -> String {
@@ -683,6 +689,7 @@ fn budget_extended(
                     (SELECT json_extract(p.context_json, '$.waits_task') FROM pending p
                      WHERE p.id = json_extract(e.payload_json, '$.pending_id'))
              FROM events e WHERE e.kind = 'belt_budget_extended'
+               AND json_valid(e.payload_json)
                AND json_extract(e.payload_json, '$.range_id') = ?1 AND e.id <= ?2
              ORDER BY e.id",
         )?
@@ -1167,12 +1174,14 @@ fn acting(w: &StateWriter, range: i64) -> Result<Option<(i64, String)>> {
                       AND n.approved_at IS NOT NULL
                       AND NOT (o.approved_at IS NOT NULL AND EXISTS (SELECT 1 FROM events x
                             WHERE x.kind = 'range_approved'
-                              AND json_extract(x.payload_json, '$.range_id') = n.id
+                              AND json_valid(x.payload_json)
+                              AND json_extract(x.payload_json, '$.range_id') = +n.id
                               AND json_extract(x.payload_json, '$.replaces_ignored') = ?1))
                    UNION SELECT n.id FROM ranges n JOIN ranges o ON o.id = n.replaces
                     WHERE n.replaces = ?1 AND o.ended_reason IN ('budget_tasks', 'budget_hours')
                       AND EXISTS (SELECT 1 FROM events sx WHERE sx.kind = 'range_proposed'
-                            AND json_extract(sx.payload_json, '$.range_id') = n.id
+                            AND json_valid(sx.payload_json)
+                            AND json_extract(sx.payload_json, '$.range_id') = +n.id
                             AND json_extract(sx.payload_json, '$.setting') IS NOT NULL)
                    UNION SELECT json_extract(e.payload_json, '$.range_id') FROM events e
                      JOIN json_each(e.payload_json, '$.replaced') j
@@ -1272,7 +1281,7 @@ pub(super) fn recorded_head(w: &StateWriter, repo: &str, pr: i64) -> Result<Opti
         .query_row(
             "SELECT json_extract(payload_json, '$.head_oid') FROM events
              WHERE kind IN ('pr_opened', 'fix_pushed')
-               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                AND json_extract(payload_json, '$.pr') = ?2
              ORDER BY id DESC LIMIT 1",
             params![repo, pr],
@@ -1762,6 +1771,7 @@ fn gate_stop_with(
                     AND json_extract(e.payload_json, '$.head') = coalesce(
                       (SELECT json_extract(p.payload_json, '$.head_oid') FROM events p
                        WHERE p.kind IN ('pr_opened', 'fix_pushed') AND p.id < e.id
+                         AND json_valid(p.payload_json)
                          AND lower(json_extract(p.payload_json, '$.repo'))
                              = lower(json_extract(e.payload_json, '$.repo'))
                          AND json_extract(p.payload_json, '$.pr') = json_extract(e.payload_json, '$.pr')
@@ -1771,6 +1781,7 @@ fn gate_stop_with(
                          AND x.pr = json_extract(e.payload_json, '$.pr')
                        ORDER BY x.id DESC LIMIT 1))))
                AND e.id > coalesce((SELECT max(a.id) FROM events a WHERE a.kind = 'range_resumed'
+                     AND json_valid(a.payload_json)
                      AND json_extract(a.payload_json, '$.range_id') = ?1), 0)
              ORDER BY e.id DESC LIMIT 100"
         ))?;
@@ -1932,6 +1943,7 @@ pub(super) fn launch_failed(w: &StateWriter, task: &str) -> Result<()> {
          WHERE e.kind IN ('worker_spawn_failed', 'worker_spawn_verified') AND e.run_id IN
                (SELECT r.id FROM runs r WHERE r.range_id IN (SELECT id FROM chain))
                AND e.id > coalesce((SELECT max(a.id) FROM events a WHERE a.kind = 'range_resumed'
+                     AND json_valid(a.payload_json)
                      AND json_extract(a.payload_json, '$.range_id') = ?1), 0)
          ORDER BY e.id DESC LIMIT 2"
     ))?;
@@ -2436,6 +2448,7 @@ impl Drop for Belt {
 fn events_of(c: &Connection, id: i64, kind: &str) -> rusqlite::Result<Vec<(i64, String, Value)>> {
     let mut q = c.prepare(
         "SELECT id, occurred_at, payload_json FROM events WHERE kind = ?2
+           AND json_valid(payload_json)
            AND json_extract(payload_json, '$.range_id') = ?1 ORDER BY id",
     )?;
     q.query_map(params![id, kind], |r| {

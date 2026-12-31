@@ -284,7 +284,8 @@ fn one_sql() -> String {
     // again for each of those events (Issue 1203).
     let of_current = |t: &str| {
         format!(
-            "(lower(json_extract({t}.payload_json, '$.repo')) = lower(r.repo)
+            "(json_valid({t}.payload_json)
+              AND lower(json_extract({t}.payload_json, '$.repo')) = lower(r.repo)
               AND json_extract({t}.payload_json, '$.pr') = r.pr)"
         )
     };
@@ -306,8 +307,8 @@ fn one_sql() -> String {
                   EXISTS (SELECT 1 FROM events a WHERE a.kind = 'merge_attempted'
                           AND {attempted}) AS attempted,
                   EXISTS (SELECT 1 FROM events d WHERE d.kind = 'merge_dequeued'
-                          AND json_extract(d.payload_json, '$.why') = 'unmergeable'
-                          AND {dequeued}) AS dequeued
+                          AND {dequeued}
+                          AND json_extract(d.payload_json, '$.why') = 'unmergeable') AS dequeued
            FROM cur r
            WHERE r.repo IS NOT NULL AND r.pr IS NOT NULL
              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 'pr_merged'
@@ -334,7 +335,8 @@ fn one_sql() -> String {
 fn recovering(c: &Connection, repo: &str, pr: i64, now: Now) -> Result<bool> {
     let of = |t: &str| {
         format!(
-            "lower(json_extract({t}.payload_json, '$.repo')) = lower(?1)
+            "json_valid({t}.payload_json)
+             AND lower(json_extract({t}.payload_json, '$.repo')) = lower(?1)
              AND json_extract({t}.payload_json, '$.pr') = ?2"
         )
     };
@@ -463,7 +465,7 @@ pub(in crate::daemon) fn open_stay(
         .query_row(
             "SELECT id, json_extract(payload_json, '$.head') FROM events
              WHERE kind = 'merge_queue_entered'
-               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                AND json_extract(payload_json, '$.pr') = ?2
              ORDER BY id DESC LIMIT 1",
             params![repo, pr],
@@ -476,7 +478,7 @@ pub(in crate::daemon) fn open_stay(
     let ended: bool = c.query_row(
         "SELECT EXISTS (SELECT 1 FROM events WHERE id > ?3
            AND kind IN ('merge_dequeued', 'pr_merged', 'pr_closed')
-           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
            AND json_extract(payload_json, '$.pr') = ?2)",
         params![repo, pr, id],
         |r| r.get(0),
@@ -568,7 +570,7 @@ pub(super) fn apply_entered(w: &StateWriter, m: &Membership) -> Result<()> {
                 "SELECT EXISTS (SELECT 1 FROM events WHERE id > ?3
                    AND kind IN ('merge_attempted', 'merge_dequeued', 'merge_queue_entered',
                                 'pr_merged', 'pr_closed')
-                   AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+                   AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                    AND json_extract(payload_json, '$.pr') = ?2)",
                 params![f.repo, f.pr, m.mark],
                 |r| r.get(0),
@@ -772,7 +774,7 @@ pub(super) fn act_holds(c: &Connection, repo: &str, pr: i64, started_ms: i64) ->
     let newest: Option<i64> = c
         .query_row(
             "SELECT id FROM events WHERE kind = 'merge_attempted'
-               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                AND json_extract(payload_json, '$.pr') = ?2
              ORDER BY id DESC LIMIT 1",
             params![repo, pr],
@@ -827,7 +829,7 @@ fn merged_via(
     let attempt: Option<i64> = c
         .query_row(
             "SELECT id FROM events WHERE kind = 'merge_attempted'
-               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                AND json_extract(payload_json, '$.pr') = ?2
                AND lower(json_extract(payload_json, '$.head')) = lower(?3)
              ORDER BY id DESC LIMIT 1",
@@ -922,7 +924,7 @@ pub(super) fn watch_events(
 ) -> Result<i64> {
     Ok(c.query_row(
         "SELECT COUNT(*) FROM events WHERE kind = ?1
-           AND lower(json_extract(payload_json, '$.repo')) = lower(?2)
+           AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?2)
            AND json_extract(payload_json, '$.pr') = ?3
            AND json_extract(payload_json, '$.head_oid') = ?4",
         params![kind, repo, pr, head],
@@ -938,7 +940,7 @@ fn told_without_ci(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<bo
     Ok(c.query_row(
         "SELECT coalesce((SELECT json_extract(payload_json, '$.no_ci') = 1 FROM events
            WHERE kind = 'ci_watch_failed'
-             AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+             AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
              AND json_extract(payload_json, '$.pr') = ?2
              AND json_extract(payload_json, '$.head_oid') = ?3
            ORDER BY id DESC LIMIT 1), 0)",
@@ -952,7 +954,7 @@ fn registered_head(c: &Connection, repo: &str, pr: i64) -> Result<Option<String>
     Ok(c.query_row(
         "SELECT json_extract(payload_json, '$.head_oid') FROM events
          WHERE kind IN ('pr_opened', 'fix_pushed')
-           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
            AND json_extract(payload_json, '$.pr') = ?2
          ORDER BY id DESC LIMIT 1",
         params![repo, pr],
@@ -988,8 +990,9 @@ pub(super) fn ended_without_result(c: &Connection) -> Result<Vec<Ended>> {
                     julianday(p.finished_at),
                     (SELECT json_extract(e.payload_json, '$.reason') FROM events e
                       WHERE e.kind = 'ci_watch_failed'
+                        AND json_valid(e.payload_json)
                         AND lower(json_extract(e.payload_json, '$.repo')) = lower(p.repo)
-                        AND json_extract(e.payload_json, '$.pr') = p.pr
+                        AND json_extract(e.payload_json, '$.pr') = +p.pr
                         AND json_extract(e.payload_json, '$.head_oid') = p.head_oid
                       ORDER BY e.id DESC LIMIT 1)
              FROM pr_watches p JOIN runs r ON r.id = p.run_id
@@ -1032,11 +1035,11 @@ pub(super) fn ended_without_result(c: &Connection) -> Result<Vec<Ended>> {
 fn still_wanted(c: &Connection, e: &Ended) -> Result<bool> {
     let gone: bool = c.query_row(
         "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'pr_merged'
-           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
            AND json_extract(payload_json, '$.pr') = ?2)
          OR coalesce((SELECT kind = 'pr_closed' FROM events
            WHERE kind IN ('pr_closed', 'pr_reopened', 'pr_opened', 'fix_pushed')
-           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
            AND json_extract(payload_json, '$.pr') = ?2
            ORDER BY id DESC LIMIT 1), 0)",
         params![e.repo, e.pr],
@@ -1204,8 +1207,9 @@ pub(super) fn end_merged(w: &StateWriter) -> Result<()> {
         let mut q = w.conn().prepare(
             "SELECT p.id FROM pr_watches p WHERE p.status = 'watching'
                AND EXISTS (SELECT 1 FROM events e WHERE e.kind = 'pr_merged'
+                           AND json_valid(e.payload_json)
                            AND lower(json_extract(e.payload_json, '$.repo')) = lower(p.repo)
-                           AND json_extract(e.payload_json, '$.pr') = p.pr)
+                           AND json_extract(e.payload_json, '$.pr') = +p.pr)
              ORDER BY p.id",
         )?;
         Ok(q.query_map([], |r| r.get(0))?
@@ -1250,7 +1254,7 @@ pub(super) fn apply_state(w: &StateWriter, d: &StateDone) -> Result<bool> {
                 let head = v["headRefOid"].as_str();
                 let allowed: bool = w.conn().query_row(
                     "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'acceptance_gate'
-                       AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+                       AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                        AND json_extract(payload_json, '$.pr') = ?2
                        AND json_extract(payload_json, '$.head') = ?3
                        AND json_extract(payload_json, '$.allow') = 1)",
@@ -1411,7 +1415,7 @@ pub(in crate::daemon) fn base_read(
     c.query_row(
         "SELECT json_extract(payload_json, '$.base') FROM events
          WHERE kind = 'pr_base_read'
-           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
            AND json_extract(payload_json, '$.pr') = ?2
          ORDER BY id DESC LIMIT 1",
         params![repo, pr],

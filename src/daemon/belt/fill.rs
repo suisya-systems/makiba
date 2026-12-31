@@ -33,12 +33,14 @@ pub(super) fn fresh_read_in(c: &Connection, id: i64) -> rusqlite::Result<Option<
     c.query_row(
         &format!(
             "SELECT r.id FROM events r WHERE r.kind = 'range_read'
-           AND json_extract(r.payload_json, '$.range_id') = ?1
+           AND json_valid(r.payload_json) AND json_extract(r.payload_json, '$.range_id') = ?1
            AND json_extract(r.payload_json, '$.complete') = 1
            AND json_extract(r.payload_json, '$.activation') IS (
                SELECT max(a.id) FROM events a WHERE a.kind IN ('range_approved','range_resumed')
+                 AND json_valid(a.payload_json)
                  AND json_extract(a.payload_json, '$.range_id') = ?1)
            AND r.id = (SELECT max(n.id) FROM events n WHERE n.kind = 'range_read'
+                         AND json_valid(n.payload_json)
                          AND json_extract(n.payload_json, '$.range_id') = ?1)
            AND coalesce(json_extract(r.payload_json, '$.through'), 0) >=
                (SELECT coalesce(max(e.id), 0) FROM events e WHERE {HOLDS})"
@@ -69,7 +71,8 @@ pub(super) fn busy_in(c: &Connection) -> rusqlite::Result<usize> {
                AND NOT EXISTS (SELECT 1 FROM run_launch l WHERE l.run_id = r.id
                    AND l.stage NOT IN ('verified', 'failed')
                    AND EXISTS (SELECT 1 FROM events e WHERE e.kind = 'run_taken'
-                               AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id))",
+                               AND json_valid(e.payload_json)
+                               AND json_extract(e.payload_json, '$.spawn_id') = +l.spawn_id))",
             lane = lane_run_sql("r")
         ),
         [],
@@ -166,6 +169,7 @@ pub(crate) fn pr_head_sql(repo: &str, pr: &str) -> String {
     format!(
         "(SELECT json_extract(ph.payload_json, '$.head_oid') FROM events ph
           WHERE ph.kind IN ('pr_opened', 'fix_pushed')
+            AND json_valid(ph.payload_json)
             AND lower(json_extract(ph.payload_json, '$.repo')) = lower({repo})
             AND json_extract(ph.payload_json, '$.pr') = {pr}
           ORDER BY ph.id DESC LIMIT 1)"
@@ -191,7 +195,7 @@ pub(crate) fn pr_ci(
     if running {
         return Ok(Some("running".into()));
     }
-    let of = "lower(json_extract(payload_json, '$.repo')) = lower(?1)
+    let of = "json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
               AND json_extract(payload_json, '$.pr') = ?2";
     let head_is = "lower(json_extract(payload_json, '$.head_oid')) = lower(?3)";
     Ok(conn
@@ -201,6 +205,7 @@ pub(crate) fn pr_ci(
                  WHERE kind = 'ci_completed' AND {of} AND {head_is}
                    AND id > (SELECT CASE WHEN EXISTS (
                                  SELECT 1 FROM events g WHERE g.kind IN ('pr_opened', 'fix_pushed')
+                                   AND json_valid(g.payload_json)
                                    AND lower(json_extract(g.payload_json, '$.repo')) = lower(?1)
                                    AND json_extract(g.payload_json, '$.pr') = ?2
                                    AND lower(json_extract(g.payload_json, '$.head_oid')) = lower(?3)
@@ -247,6 +252,7 @@ pub(in crate::daemon) fn ahead_of(
              WHERE r.range_id IN (SELECT id FROM chain)
                AND r.task_id IN (SELECT json_extract(e.payload_json, '$.task_id') FROM events e
                    WHERE e.kind = 'belt_dispatched'
+                     AND json_valid(e.payload_json)
                      AND json_extract(e.payload_json, '$.range_id') IN (SELECT id FROM chain)
                      AND json_extract(e.payload_json, '$.issue') = ?2)
                AND r.status NOT IN ('abandoned', 'failed')
@@ -339,10 +345,11 @@ fn dep_table(c: &Connection, wanted: &[(String, i64)]) -> Result<DepTable> {
                 CASE WHEN m.run_id IS NOT NULL THEN (
                     SELECT json_extract(x.payload_json, '$.merge_commit') FROM events x
                     WHERE x.run_id = r.id AND x.kind = 'landed_in_clone'
+                      AND json_valid(x.payload_json)
                       AND (json_extract(x.payload_json, '$.merge_commit') = m.merge
                            OR (m.merge IS NULL
                                AND lower(json_extract(x.payload_json, '$.repo')) = lower(m.repo)
-                               AND json_extract(x.payload_json, '$.pr') = m.pr))
+                               AND json_extract(x.payload_json, '$.pr') = +m.pr))
                     ORDER BY x.id LIMIT 1) END,
                 named.slug, named.d, r.issue_refs
          FROM named
@@ -959,6 +966,7 @@ pub(super) fn dispatch_with(
 pub(super) fn model(c: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
     c.query_row(
         "SELECT json_extract(payload_json, '$.model') FROM events WHERE kind = 'range_proposed'
+           AND json_valid(payload_json)
            AND json_extract(payload_json, '$.range_id') = ?1 ORDER BY id LIMIT 1",
         [id],
         |r| r.get(0),
@@ -971,6 +979,7 @@ pub(super) fn model(c: &Connection, id: i64) -> rusqlite::Result<Option<String>>
 pub(super) fn design_first(c: &Connection, id: i64) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'range_proposed'
+                        AND json_valid(payload_json)
                         AND json_extract(payload_json, '$.range_id') = ?1
                         AND json_extract(payload_json, '$.design_first') = 1)",
         [id],
@@ -1011,6 +1020,7 @@ pub(super) fn built_waits(w: &StateWriter, id: i64) -> Result<i64> {
             &format!(
                 "{CHAIN} SELECT count(*) FROM events e JOIN runs r ON r.id = e.run_id
                  WHERE e.kind = 'belt_dispatched'
+                   AND json_valid(e.payload_json)
                    AND json_extract(e.payload_json, '$.range_id') IN (SELECT id FROM chain)
                    AND json_extract(e.payload_json, '$.issue') = ?2
                    AND r.status = 'completed'
@@ -1036,4 +1046,50 @@ pub(super) fn built_waits(w: &StateWriter, id: i64) -> Result<i64> {
         }
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::belt::read::clone_checks;
+
+    /// Issue 2975: a landing that is no JSON is passed over, and the one beside it is read: by the
+    /// dependencies of the candidates and by the clone checks.
+    #[test]
+    fn a_landing_that_is_no_json_is_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        w.conn()
+            .execute_batch(
+                r#"INSERT INTO projects (id, slug, display_name) VALUES (1, 'p', 'p');
+                   INSERT INTO runs (id, task_id, project_id, pattern, title, status, issue_refs)
+                   VALUES (1, 't1', 1, 'A', 't', 'completed', '["p#5"]'),
+                          (2, 't2', 1, 'A', 't', 'in_use', '["p#6"]');
+                   INSERT INTO events (kind, run_id, payload_json) VALUES
+                     ('pr_opened', 1, '{"repo": "o/p", "pr": 7}'),
+                     ('pr_merged', 1, '{"repo": "o/p", "pr": 7, "merge_commit": "c"}'),
+                     ('belt_dispatched', 2,
+                      '{"design_only": true, "waits_for": [5], "waits_tasks": ["t1"]}');
+                   PRAGMA ignore_check_constraints = ON;
+                   INSERT INTO events (kind, run_id, payload_json)
+                   VALUES ('landed_in_clone', 1, '{no');"#,
+            )
+            .unwrap();
+        let seen = || {
+            let wanted = ("p".to_string(), 5);
+            let runs = dep_table(w.conn(), std::slice::from_ref(&wanted)).unwrap();
+            runs[&wanted][0].seen.clone()
+        };
+        assert_eq!(seen(), None);
+        assert_eq!(clone_checks(&w).unwrap().len(), 1);
+        w.conn()
+            .execute(
+                r#"INSERT INTO events (kind, run_id, payload_json)
+                   VALUES ('landed_in_clone', 1, '{"merge_commit": "c"}')"#,
+                [],
+            )
+            .unwrap();
+        assert_eq!(seen(), Some("c".into()));
+        assert_eq!(clone_checks(&w).unwrap().len(), 0);
+    }
 }

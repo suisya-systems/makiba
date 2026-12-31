@@ -46,7 +46,8 @@ pub(super) fn capacity(c: &rusqlite::Connection) -> rusqlite::Result<usize> {
 
 /// A launch of `l` has been taken: its `run_taken` event exists.
 const TAKEN: &str = "EXISTS (SELECT 1 FROM events e WHERE e.kind = 'run_taken'
-                      AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id)";
+                      AND json_valid(e.payload_json)
+                      AND json_extract(e.payload_json, '$.spawn_id') = +l.spawn_id)";
 
 /// The runs counted against `max_concurrent_workers`: `in_use`, `review` with its fix due
 /// (`belt::FIX_DUE`, Issue 654), or `queued` / `suspended` with a taken launch not yet `verified`

@@ -210,6 +210,7 @@ fn again_due(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<Option<A
                          THEN json_extract(result_json, '$.result.status') END,
                     json_extract(result_json, '$.result.pending_id') IS NOT NULL, finished_at
              FROM commands m WHERE verb = 'merge'
+               AND json_valid(args_json)
                AND coalesce(json_extract(args_json, '$.action'), 'request') = 'request'
                AND lower(json_extract(args_json, '$.repo')) = lower(?1)
                AND json_extract(args_json, '$.pr') = ?2
@@ -250,7 +251,7 @@ fn again_due(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<Option<A
     // head, among them) takes the head out.
     let later: bool = c.query_row(
         "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'merge_attempted'
-           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
            AND json_extract(payload_json, '$.pr') = ?2
            AND lower(json_extract(payload_json, '$.head')) = lower(?3)
            AND json_extract(payload_json, '$.command') > ?4)",
@@ -309,7 +310,7 @@ fn wait_over(
     let row: Option<(i64, String)> = c
         .query_row(
             "SELECT id, payload_json FROM events WHERE kind = 'acceptance_gate'
-               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                AND json_extract(payload_json, '$.pr') = ?2
                AND lower(json_extract(payload_json, '$.head')) = lower(?3)
                AND json_extract(payload_json, '$.via') = 'merge'
@@ -365,7 +366,7 @@ fn tests_yes_due(
     let row: Option<(i64, String)> = c
         .query_row(
             "SELECT id, payload_json FROM events WHERE kind = 'acceptance_gate'
-               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                AND json_extract(payload_json, '$.pr') = ?2
                AND lower(json_extract(payload_json, '$.head')) = lower(?3)
                AND json_extract(payload_json, '$.via') = 'merge'
@@ -452,7 +453,7 @@ fn round_due(
             "SELECT id, json_type(payload_json, '$.waits_for_round') IS 'true',
                     json_extract(payload_json, '$.review_round_asked') IS NOT NULL FROM events
              WHERE kind = 'acceptance_gate'
-               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                AND json_extract(payload_json, '$.pr') = ?2
                AND lower(json_extract(payload_json, '$.head')) = lower(?3)
                AND json_extract(payload_json, '$.via') = 'merge'
@@ -553,11 +554,12 @@ pub(super) fn ci_wait_over(
                   coalesce(json_extract(payload_json, '$.verdict'),
                            json_extract(payload_json, '$.result'), '') AS verdict
            FROM events WHERE kind = 'acceptance_gate'
-             AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+             AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
              AND json_extract(payload_json, '$.pr') = ?2
              AND lower(json_extract(payload_json, '$.head')) = lower(?3))
          SELECT (julianday('now') - max(julianday(g.occurred_at), coalesce(
                   (SELECT julianday(e.occurred_at) FROM events e WHERE e.kind = 'ci_completed'
+                     AND json_valid(e.payload_json)
                      AND lower(json_extract(e.payload_json, '$.repo')) = lower(?1)
                      AND json_extract(e.payload_json, '$.pr') = ?2
                      AND lower(json_extract(e.payload_json, '$.head_oid')) = lower(?3)
@@ -638,7 +640,7 @@ fn ci_due_in(
         .query_row(
             "SELECT id, occurred_at, json_type(payload_json, '$.waits_for_ci') IS 'true' FROM events
              WHERE kind = 'acceptance_gate'
-               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                AND json_extract(payload_json, '$.pr') = ?2
                AND lower(json_extract(payload_json, '$.head')) = lower(?3)
                AND coalesce(json_extract(payload_json, '$.verdict'),
@@ -671,7 +673,7 @@ fn ci_due_in(
         .query_row(
             "SELECT json_extract(payload_json, '$.status') = 'passed' FROM events
              WHERE kind = 'ci_completed'
-               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                AND json_extract(payload_json, '$.pr') = ?2
                AND lower(json_extract(payload_json, '$.head_oid')) = lower(?3)
              ORDER BY id DESC LIMIT 1",
@@ -887,6 +889,7 @@ pub(super) fn hold_and_lift(
                     OR (e.kind IN ('pr_opened', 'fix_pushed', 'pr_closed')
                         AND EXISTS (SELECT 1 FROM events h WHERE h.kind = 'merge_held'
                                       AND h.id < e.id
+                                      AND json_valid(h.payload_json)
                                       AND lower(json_extract(h.payload_json, '$.repo')) = lower(?2)
                                       AND json_extract(h.payload_json, '$.pr') = ?3
                                       AND json_extract(h.payload_json, '$.keep') IS NULL
@@ -899,6 +902,7 @@ pub(super) fn hold_and_lift(
                                         SELECT 1 FROM events x
                                         WHERE x.kind IN ('merge_held', 'merge_hold_lifted')
                                           AND x.id > h.id AND x.id < e.id
+                                          AND json_valid(x.payload_json)
                                           AND lower(json_extract(x.payload_json, '$.repo'))
                                               = lower(?2)
                                           AND json_extract(x.payload_json, '$.pr') = ?3))))",
@@ -1082,11 +1086,12 @@ pub(super) fn old_hold(
     Ok(c.query_row(
         "SELECT h.id FROM events h
          WHERE h.id = (SELECT max(id) FROM events WHERE kind = 'merge_held'
-                         AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+                         AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
                          AND json_extract(payload_json, '$.pr') = ?2)
            AND json_extract(h.payload_json, '$.keep') IS NULL
            AND lower(json_extract(h.payload_json, '$.head')) = lower(?3)
            AND NOT EXISTS (SELECT 1 FROM events l WHERE l.kind = 'merge_hold_lifted' AND l.id > h.id
+                             AND json_valid(l.payload_json)
                              AND lower(json_extract(l.payload_json, '$.repo')) = lower(?1)
                              AND json_extract(l.payload_json, '$.pr') = ?2)
            AND NOT EXISTS (SELECT 1 FROM events e JOIN runs r ON r.id = e.run_id
@@ -1118,6 +1123,7 @@ pub(super) fn requested(c: &Connection, repo: &str, pr: i64, head: &str) -> Resu
     Ok(c.query_row(
         &format!(
             "SELECT EXISTS (SELECT 1 FROM commands m WHERE verb = 'merge'
+               AND json_valid(args_json)
                AND coalesce(json_extract(args_json, '$.action'), 'request') = 'request'
                AND lower(json_extract(args_json, '$.repo')) = lower(?1)
                AND json_extract(args_json, '$.pr') = ?2
@@ -1178,10 +1184,11 @@ fn approvable_record(
 ) -> Result<Option<(i64, String)>> {
     Ok(c.query_row(
         "SELECT a.id, a.occurred_at FROM events a WHERE a.kind = 'acceptance_approvable'
-           AND lower(json_extract(a.payload_json, '$.repo')) = lower(?1)
+           AND json_valid(a.payload_json) AND lower(json_extract(a.payload_json, '$.repo')) = lower(?1)
            AND json_extract(a.payload_json, '$.pr') = ?2
            AND lower(json_extract(a.payload_json, '$.head_oid')) = lower(?3)
            AND NOT EXISTS (SELECT 1 FROM events n WHERE n.kind = 'ci_completed' AND n.id > a.id
+                             AND json_valid(n.payload_json)
                              AND lower(json_extract(n.payload_json, '$.repo')) = lower(?1)
                              AND json_extract(n.payload_json, '$.pr') = ?2
                              AND lower(json_extract(n.payload_json, '$.head_oid')) = lower(?3))
@@ -1501,7 +1508,7 @@ fn waits_for(
         let text: Option<String> = c
             .query_row(
                 "SELECT payload_json FROM events WHERE kind = ?1
-                   AND lower(json_extract(payload_json, '$.repo')) = lower(?2)
+                   AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?2)
                    AND json_extract(payload_json, '$.pr') = ?3
                  ORDER BY id DESC LIMIT 1",
                 params![kind, repo, pr],
@@ -2131,7 +2138,53 @@ fn write_one(w: &StateWriter, command: i64, args: &Value, line: &Value) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{StateWriter, Value, json, record, waits_for, write_event};
+    use super::{StateWriter, Value, json, record, requested, waits_for, write_event};
+
+    /// Issue 2975: a guarded read passes over a row that is no JSON on every plan, so its guard
+    /// stands before the first field it reads. Without the indexes of v19 it reads each row of the
+    /// kind.
+    #[test]
+    fn a_row_that_is_no_json_is_passed_over_without_the_index_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        w.conn()
+            .execute_batch(
+                "DROP INDEX idx_events_pr;
+                 DROP INDEX idx_commands_merge_pr;
+                 PRAGMA ignore_check_constraints = ON;",
+            )
+            .unwrap();
+        let put = |kind: &str, text: &str| {
+            w.conn()
+                .execute(
+                    "INSERT INTO events (kind, payload_json) VALUES (?1, ?2)",
+                    [kind, text],
+                )
+                .unwrap();
+        };
+        let ask = |text: &str| {
+            w.conn()
+                .execute(
+                    "INSERT INTO commands (actor, verb, status, args_json)
+                     VALUES ('makibad', 'merge', 'done', ?1)",
+                    [text],
+                )
+                .unwrap();
+        };
+        let of = r#"{"repo": "o/r", "pr": 7, "head": "h"}"#;
+        put("merge_attempted", of);
+        put("merge_attempted", "{no");
+        put("pr_merged", "{no");
+        ask("{no");
+        let act = || crate::daemon::door::act_awaiting(w.conn(), "o/r", 7).unwrap();
+        let asked = || requested(w.conn(), "o/r", 7, "h").unwrap();
+        assert_eq!(act().map(|a| a.head), Some("h".into()));
+        assert!(!asked());
+        put("pr_merged", of);
+        ask(of);
+        assert!(act().is_none());
+        assert!(asked());
+    }
 
     /// Issue 2829: a head a passed round read waits for no review while a later round may still
     /// run, and does once that round ended with no answer.
