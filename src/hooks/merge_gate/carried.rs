@@ -99,13 +99,12 @@ fn kind(ws: &[String]) -> Kind {
     };
     let p = program(prog);
     let first = args.first().map_or("", String::as_str);
+    // Standard input by a path, or the output of a substitution.
+    let stream = first.starts_with("/dev/") || first.starts_with("/proc/") || first.contains('…');
     if interpreter(prog) {
-        let option = ["-", "+", "/dev/", "/proc/"]
-            .iter()
-            .any(|p| first.starts_with(p));
         return if args.iter().all(|a| a.starts_with('-')) {
             Kind::Stdin
-        } else if option || first.contains('…') {
+        } else if stream || first.starts_with(['-', '+']) {
             Kind::Inline
         } else {
             Kind::Script
@@ -116,7 +115,7 @@ fn kind(ws: &[String]) -> Kind {
         Kind::Client
     } else if text_only(&p, args) {
         Kind::Text
-    } else if sources && first.contains('…') {
+    } else if sources && stream {
         Kind::Stdin
     } else if sources || (prog.contains('/') && !prog.contains([' ', '\n', '…'])) {
         Kind::Script
@@ -224,6 +223,19 @@ pub(super) fn refused(line: &str) -> Option<String> {
         .collect();
     // Each command: its kind, its words, and all of it as one text, its assignments too.
     let values = |ws: &[words::Word]| ws.iter().map(|w| w.value.clone()).collect::<Vec<_>>();
+    // The commands that read their code from standard input, in the reading that finds the most:
+    // the two readings differ in how they expand a variable, and one may fail.
+    let readers = [words::commands_as_before(line), words::commands(line)]
+        .iter()
+        .flatten()
+        .map(|cmds| {
+            let read = cmds
+                .iter()
+                .filter(|c| kind(&values(&c.words)) == Kind::Stdin);
+            read.count()
+        })
+        .max()
+        .unwrap_or(0);
     let cmds: Vec<(Kind, Vec<String>, String)> = cmds
         .iter()
         .map(|c| {
@@ -233,13 +245,25 @@ pub(super) fn refused(line: &str) -> Option<String> {
         })
         .collect();
 
-    // What the line gives a program on standard input: its here-documents and here-strings.
-    let expanded = |r: &words::Redirect| shell::expand(&r.target.value, &assigned);
-    let strings = redirs.iter().filter(|r| r.op == "<<<");
-    let given: Vec<(Kind, String)> = bodies
+    // What the line gives a program on standard input, its here-documents and here-strings, and
+    // whether the text is all there: the shell expands nothing in it.
+    let bare = bodies
         .iter()
-        .map(|b| (owner_kind(&b.owner), b.body.clone()))
-        .chain(strings.map(|r| (owner_kind(&r.owner), expanded(r))))
+        .fold(line.replace("||", ""), |l, b| l.replace(&b.body, ""));
+    let expands = re(r"(^|[^<])<<-?[ \t]*\w").is_match(&bare);
+    let expanded = |r: &words::Redirect| shell::expand(&r.target.value, &assigned);
+    let strings = redirs.iter().filter(|r| r.op == "<<<").map(|r| {
+        let raw = r.target.raw.as_str();
+        let whole = re(r"^'[^']*'$").is_match(raw) || !raw.contains(['$', '`']);
+        (owner_kind(&r.owner), expanded(r), whole)
+    });
+    let given: Vec<(Kind, String, bool)> = bodies
+        .iter()
+        .map(|b| {
+            let whole = !expands || !b.body.contains(['$', '`']);
+            (owner_kind(&b.owner), b.body.clone(), whole)
+        })
+        .chain(strings)
         .collect();
 
     // Code that holds it where the line shows it.
@@ -253,7 +277,7 @@ pub(super) fn refused(line: &str) -> Option<String> {
             return Some(format!("{} {what}", shown(ws)));
         }
     }
-    for (k, text) in &given {
+    for (k, text, _) in &given {
         if !matches!(k, Kind::Text | Kind::Script)
             && let Some(what) = held(text)
         {
@@ -271,7 +295,7 @@ pub(super) fn refused(line: &str) -> Option<String> {
             .map(|(_, _, own)| own);
         given
             .iter()
-            .map(|(_, text)| text)
+            .map(|(_, text, _)| text)
             .chain(&assigned)
             .chain(printed)
             .find_map(|text| held(text))
@@ -298,20 +322,18 @@ pub(super) fn refused(line: &str) -> Option<String> {
 
     // Whether a pipe, a substituted file, a file of the line or a variable may bring it to a
     // program: `|` is looked for in the text without the here-documents, quoted or not.
-    let bare = bodies
-        .iter()
-        .fold(line.replace("||", ""), |l, b| l.replace(&b.body, ""));
     let fed = ["|", "<(", ">("].iter().any(|c| bare.contains(c))
         || assigned.iter().any(|a| held(a).is_some())
-        || redirs.iter().any(|r| r.op == "<" && written(&expanded(r)));
+        || redirs.iter().any(|r| r.op == "<" && written(&expanded(r)))
+        || given
+            .iter()
+            .any(|(k, _, whole)| !whole && !matches!(k, Kind::Text | Kind::Script));
 
-    // An interpreter with no here-document of its own reads what this reading does not see; one on
-    // another descriptor (`3<<`), or filled by a substitution, does not count. The commands stand
-    // in `cmds` twice, once for each way to expand a variable.
-    let readers = cmds.iter().filter(|(k, ..)| *k == Kind::Stdin).count();
-    let whole = |(k, text): &&(Kind, String)| *k == Kind::Stdin && !text.contains('…');
-    let own_input =
-        2 * given.iter().filter(whole).count() >= readers && !re("[0-9]<<").is_match(&bare);
+    // An interpreter with no whole here-document of its own reads what this reading does not see.
+    // One on another descriptor (`3<<`), or a second one of the same command, is not its input.
+    let other = re(r"(^|[\s;&|()])0*[1-9][0-9]*<<|<<[^|;&\n]*[^|;&\n<]<<");
+    let whole = |(k, _, whole): &&(Kind, String, bool)| *k == Kind::Stdin && *whole;
+    let own_input = given.iter().filter(whole).count() >= readers && !other.is_match(&bare);
 
     let variable = re(r"^\$\{?\w+\}?$");
     for (k, ws, own) in &cmds {
@@ -322,19 +344,17 @@ pub(super) fn refused(line: &str) -> Option<String> {
         // `…` stands for the output of a substitution; a word that is a variable alone is one the
         // line gives no value this reading knows.
         let filled = own.contains('…') || ws.iter().any(|w| variable.is_match(w));
+        // The script: the first argument of an interpreter or `source`, else the program itself.
+        let script = || {
+            let named = interpreter(&ws[0]) || !ws[0].contains('/');
+            written(&ws[0]) || named && ws.get(1).is_some_and(|f| written(f))
+        };
         let what = match k {
             Kind::Text => None,
             _ if checks && interpreter(&ws[0]) => None,
-            Kind::Script
-                if written(&ws[0])
-                    || ws
-                        .get(1)
-                        .is_some_and(|f| !ws[0].contains('/') && written(f)) =>
-            {
-                any
-            }
+            Kind::Script if script() => any,
             Kind::Stdin if !own_input => any,
-            Kind::Stdin if given.iter().any(|(g, t)| g == k && names_written(t)) => any,
+            Kind::Stdin if given.iter().any(|(g, t, _)| g == k && names_written(t)) => any,
             Kind::Inline if filled || names_written(own) => any,
             Kind::Client if fed || filled || names_written(own) => found,
             Kind::Inline | Kind::Other if fed || filled || code => said,
@@ -440,6 +460,27 @@ mod tests {
             "printf '@C' | bash 3<<<unused",
             "printf '@C' | bash 3<<'EOF'\nunused\nEOF",
             "bash <<'EOF'\nls\nEOF\necho '@C' | bash",
+            "bash <<< : <<< :; printf '@C' | bash",
+            "printf '@C' | source /dev/stdin",
+            "printf '@C' | . /dev/fd/0",
+        ]);
+        passes(&["echo @U; bash 0<<< :", "echo @U; bash <<< : ; bash <<< :"]);
+    }
+
+    /// A here-document or here-string the shell expands: what it becomes is not known.
+    #[test]
+    fn an_input_the_shell_fills_is_refused_beside_the_address() {
+        refused(&[
+            "u=@U; python3 - <<EOF\nimport urllib.request as r\nr.urlopen(\"$u\")\nEOF",
+            "read -r u <<< @U; python3 - <<EOF\nimport urllib.request as r\nr.urlopen(\"$u\")\nEOF",
+            "X=true; X='@C'; bash <<< \"$X\"",
+            "read -r X <<< '@C'; bash <<< \"$X\"",
+            "read -r X <<< '@C'; bash -s a <<< \"$X\"",
+        ]);
+        passes(&[
+            "echo @U; python3 - <<'EOF'\nprint('$5')\nEOF",
+            "echo @U; python3 - <<EOF\nprint(5)\nEOF",
+            "echo @U; bash <<< 'echo $HOME'",
         ]);
     }
 
@@ -483,6 +524,7 @@ mod tests {
             "cat > a.txt <<'EOF'\n@C\nEOF\ncat a.txt | bash",
             "cat > a.md <<'EOF'\n@C\nEOF\nbash a.md",
             "printf '@C' > run.txt; bash -e run.txt <<< unused",
+            "printf '@C' > run.txt; /bin/bash run.txt",
             "F=$TMPDIR/a.sh; cat > \"$F\" <<'EOF'\n@C\nEOF\nbash \"$F\"",
             "( echo '@C' ) > a.sh; bash a.sh",
             "echo '@C' | tee a.sh; bash a.sh",
