@@ -2846,9 +2846,11 @@ fn lose(dir: &Path, r: &Rec, ended: bool) -> Result<(), String> {
 
 /// The call of `r` as the list holds it: a command that vouches for nothing. It does not say what the
 /// call was, and has neither a place in the order nor a record's name, so it counts beside every git
-/// step. `call` and `call_ms` are `open_call`'s, only for `calls_ended` to find it by.
+/// step. A record that says so itself is of a call that has ended. `call` and `call_ms` are
+/// `open_call`'s, only for `calls_ended` to find it by.
 fn as_lost(r: &Rec, ended: bool) -> Rec {
     let (call, at) = open_call(r);
+    let ended = ended || r.b("ended");
     Rec {
         name: String::new(),
         v: json!({"tool": "Bash", "id": r.v["id"], "ended": ended, "call": call, "call_ms": at}),
@@ -2864,14 +2866,21 @@ fn unknown() -> Rec {
 }
 
 /// Writes the record `r` to `sub`. What stands in its place goes on the list first, `ended` or not:
-/// the record of its name among `there`, those of `sub` that could be read, else an unknown one. The
-/// file system says whether anything stands there, so that it also decides on letter case.
+/// the one among `there`, the records of `sub` that could be read, that is the same file, else an
+/// unknown one. The file system says what stands there, so that it also decides on letter case.
 fn write_over(dir: &Path, sub: &str, r: &Rec, there: &[Rec], ended: bool) -> Result<(), String> {
-    let file = dir.join(sub).join(format!("{}.json", r.name));
-    let free =
-        std::fs::symlink_metadata(&file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    if !free {
-        match there.iter().find(|old| old.name == r.name) {
+    let stands = |name: &str| {
+        let file = dir.join(sub).join(format!("{name}.json"));
+        std::fs::symlink_metadata(file).map(|m| (m.dev(), m.ino()))
+    };
+    let at = stands(&r.name);
+    if !matches!(&at, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        let same = |old: &&Rec| {
+            old.name == r.name
+                || old.name.eq_ignore_ascii_case(&r.name)
+                    && matches!((&at, stands(&old.name)), (Ok(at), Ok(old)) if *at == old)
+        };
+        match there.iter().find(same) {
             Some(old) => lose(dir, old, ended)?,
             None => lose(dir, &unknown(), ended)?,
         }
