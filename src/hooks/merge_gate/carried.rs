@@ -306,12 +306,20 @@ pub(super) fn refused(line: &str) -> Option<String> {
     let said = holds(|p| p == "git" || p == "rg" || p.ends_with("grep"));
 
     // The files the line writes, compared by their names without the folder.
+    // A redirection to a variable counts with each value the line gives it.
+    let targets = |r: &words::Redirect| {
+        let each = assigned.iter().map(|a| {
+            let first = shell::expand(&r.target.value, std::slice::from_ref(a));
+            shell::expand(&first, &assigned)
+        });
+        each.chain([expanded(r)]).collect::<Vec<_>>()
+    };
     let mut files = written_by(&cmds);
     files.extend(
         redirs
             .iter()
             .filter(|r| r.op.contains('>'))
-            .map(expanded)
+            .flat_map(targets)
             .filter(|f| !f.starts_with("/dev/") && !f.chars().all(|c| c.is_ascii_digit())),
     );
     files.retain(|f| !name_of(f).is_empty());
@@ -324,7 +332,9 @@ pub(super) fn refused(line: &str) -> Option<String> {
     // program: `|` is looked for in the text without the here-documents, quoted or not.
     let fed = ["|", "<(", ">("].iter().any(|c| bare.contains(c))
         || assigned.iter().any(|a| held(a).is_some())
-        || redirs.iter().any(|r| r.op == "<" && written(&expanded(r)))
+        || redirs
+            .iter()
+            .any(|r| r.op == "<" && targets(r).iter().any(|f| written(f)))
         || given
             .iter()
             .any(|(k, _, whole)| !whole && !matches!(k, Kind::Text | Kind::Script));
@@ -333,7 +343,10 @@ pub(super) fn refused(line: &str) -> Option<String> {
     // One on another descriptor (`3<<`), or a second one of the same command, is not its input.
     let other = re(r"(^|[\s;&|()])0*[1-9][0-9]*<<|<<[^|;&\n]*[^|;&\n<]<<");
     let whole = |(k, _, whole): &&(Kind, String, bool)| *k == Kind::Stdin && *whole;
-    let own_input = given.iter().filter(whole).count() >= readers && !other.is_match(&bare);
+    let unquoted = re(r#"'[^']*'|"[^"]*""#).replace_all(&bare, "q");
+    let own_input = given.iter().filter(whole).count() >= readers
+        && !other.is_match(&unquoted)
+        && !assigned.iter().any(|a| held(a).is_some());
 
     let variable = re(r"^\$\{?\w+\}?$");
     for (k, ws, own) in &cmds {
@@ -349,10 +362,17 @@ pub(super) fn refused(line: &str) -> Option<String> {
             let named = interpreter(&ws[0]) || !ws[0].contains('/');
             written(&ws[0]) || named && ws.get(1).is_some_and(|f| written(f))
         };
+        // The script of an interpreter behind a runner (`uv run bash a.txt`).
+        let behind = || {
+            let mut rest = ws.iter().skip_while(|w| !interpreter(w)).skip(1);
+            rest.find(|w| !w.starts_with('-'))
+                .is_some_and(|f| written(f))
+        };
         let what = match k {
             Kind::Text => None,
             _ if checks && interpreter(&ws[0]) => None,
             Kind::Script if script() => any,
+            Kind::Other if behind() => any,
             Kind::Stdin if !own_input => any,
             Kind::Stdin if given.iter().any(|(g, t, _)| g == k && names_written(t)) => any,
             Kind::Inline if filled || names_written(own) => any,
@@ -461,10 +481,15 @@ mod tests {
             "printf '@C' | bash 3<<'EOF'\nunused\nEOF",
             "bash <<'EOF'\nls\nEOF\necho '@C' | bash",
             "bash <<< : <<< :; printf '@C' | bash",
+            "bash <<< 'echo a; echo b' <<< :; printf '@C' | bash",
             "printf '@C' | source /dev/stdin",
             "printf '@C' | . /dev/fd/0",
         ]);
-        passes(&["echo @U; bash 0<<< :", "echo @U; bash <<< : ; bash <<< :"]);
+        passes(&[
+            "echo @U; bash 0<<< :",
+            "echo @U; bash <<< : ; bash <<< :",
+            "git commit -m 'api.github.com, shift 3<<x'; python3 - <<'EOF'\nprint(1)\nEOF",
+        ]);
     }
 
     /// A here-document or here-string the shell expands: what it becomes is not known.
@@ -502,6 +527,7 @@ mod tests {
             "python3 -c 'import sys,urllib.request as r; r.urlopen(sys.argv[1])' @U",
             "U=@U python3 -c 'import os; print(os.environ[\"U\"])'",
             "export U=@U; python3 -c 'import os; print(os.environ[\"U\"])'",
+            "export U=@U; python3 - <<'EOF'\nimport os\nprint(os.environ['U'])\nEOF",
             "python3 -c 'import pathlib; pathlib.os.system(\"@C\")'",
             "node -e 'fetch(\"@U\")'",
             "node <<'EOF'\nfetch('@U')\nEOF",
@@ -525,6 +551,10 @@ mod tests {
             "cat > a.md <<'EOF'\n@C\nEOF\nbash a.md",
             "printf '@C' > run.txt; bash -e run.txt <<< unused",
             "printf '@C' > run.txt; /bin/bash run.txt",
+            "printf '@C' > run.txt; uv run bash run.txt",
+            "printf '@C' > run.txt; uv run bash -e run.txt",
+            "F=old.txt; F=run.txt; printf '@C' > \"$F\"; bash run.txt",
+            "F=old.txt; F=run.txt; printf '@C' > run.txt; bash < \"$F\"",
             "F=$TMPDIR/a.sh; cat > \"$F\" <<'EOF'\n@C\nEOF\nbash \"$F\"",
             "( echo '@C' ) > a.sh; bash a.sh",
             "echo '@C' | tee a.sh; bash a.sh",
