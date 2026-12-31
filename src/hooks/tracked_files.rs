@@ -4175,14 +4175,14 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     // A record that cannot be read may be a command's, and the mark of a refused command may be of
     // an earlier call of its id.
     // Each call on the list counts as one more command, and so does each in flight whose mark is not
-    // its own.
+    // its own; one that has ended in one check only (`finish`).
     let (mut lost, all_lost) = read_known(&p.dir, LOST);
-    lost.extend(
-        in_flight
-            .iter()
-            .filter(|r| refused(&p.dir, r) && !own_mark(&p.dir, r))
-            .map(|r| as_lost(r, false)),
-    );
+    let marked: Vec<Rec> = in_flight
+        .iter()
+        .filter(|r| !r.b("counted") && refused(&p.dir, r) && !own_mark(&p.dir, r))
+        .cloned()
+        .collect();
+    lost.extend(marked.iter().map(|r| as_lost(r, false)));
     if !all_lost {
         lost.push(unknown());
     }
@@ -4531,7 +4531,7 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     }
     let keep_made = e.keep_missing && !c.keep_missing;
     if forbidden.is_empty() && !keep_made {
-        return finish(p, c, &done, &stale, &background);
+        return finish(p, c, &done, &stale, &background, marked);
     }
     // Restore, then tell whether the change went past the worktree.
     let mut paths: Vec<String> = forbidden.iter().map(|(r, _)| r.clone()).collect();
@@ -4582,7 +4582,7 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
             past = false;
         }
     }
-    finish(p, after, &done, &stale, &background)?;
+    finish(p, after, &done, &stale, &background, marked)?;
     // Issue 2874: a program may have written, and no declared generator is to be run again: its own
     // words say how, and `FORMS` would contradict them.
     let name_forms = no_background
@@ -4826,17 +4826,24 @@ fn calls_of(batch: &[&Rec]) -> Vec<String> {
     v
 }
 
-/// E replaced by `s`; the batch's records gone, and those of `background` that have ended; copies
-/// nothing names removed.
+/// E replaced by `s`; the batch's records gone, and those of `background` and of the list that have
+/// ended; those of `marked`, in flight with a mark not their own, that have ended noted as counted;
+/// copies nothing names removed.
 fn finish(
     p: &Places,
     s: State,
     done: &[Rec],
     stale: &[Rec],
     background: &[Rec],
+    marked: Vec<Rec>,
 ) -> Result<(), Fail> {
     s.save(&p.dir)?;
     remove_ended(&p.dir, LOST);
+    // The record stays, and says for itself that a command was near.
+    for mut r in marked.into_iter().filter(|r| r.b("ended")) {
+        r.v["counted"] = json!(true);
+        write_rec(&p.dir, INFLIGHT, &r)?;
+    }
     for r in background.iter().filter(|r| r.b("ended")) {
         remove_rec(&p.dir, BACKGROUND, &r.name);
     }
