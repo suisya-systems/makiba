@@ -13,7 +13,8 @@
 //! a file that is a document by its name (`DOCUMENTS`).
 //!
 //! Outside it: what a script or program on disk does; what code takes from disk through grep or
-//! git while its own words hold neither thing; sed's own commands that run or write; the host, the
+//! git while its own words hold neither thing; sed's own commands that run or write; which of
+//! several interpreters an input belongs to when it stands before a script's name; the host, the
 //! word merge or a file's name put together from parts; the variable of a loop and an earlier
 //! call's environment; a renamed program; for gh in code, an alias and a subcommand or a path the
 //! code computes. This stops mistakes, not an adversary.
@@ -92,6 +93,13 @@ fn interpreter(word: &str) -> bool {
     INTERPRETERS.contains(&p.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
 }
 
+/// Whether the path `prog` is a program in a `bin` folder of the system, of a package manager or of
+/// a tool's hidden folder (`~/.cargo/bin`): one read as its bare name, not as a script on disk.
+fn installed(prog: &str) -> bool {
+    re(r"^(/usr|/usr/local|/opt/.+|/snap|/nix/.+)?/s?bin/[^/]+$|(^|/)\.\w[\w.-]*/bin/[^/]+$")
+        .is_match(prog)
+}
+
 /// What the command `ws` (its program first) does with a text it is given.
 fn kind(ws: &[String]) -> Kind {
     let Some((prog, args)) = ws.split_first() else {
@@ -117,7 +125,9 @@ fn kind(ws: &[String]) -> Kind {
         Kind::Text
     } else if sources && stream {
         Kind::Stdin
-    } else if sources || (prog.contains('/') && !prog.contains([' ', '\n', '…'])) {
+    } else if sources
+        || (prog.contains('/') && !prog.contains([' ', '\n', '…']) && !installed(prog))
+    {
         Kind::Script
     } else {
         Kind::Other
@@ -349,6 +359,8 @@ pub(super) fn refused(line: &str) -> Option<String> {
         && !assigned.iter().any(|a| held(a).is_some());
 
     let variable = re(r"^\$\{?\w+\}?$");
+    // The options of a shell that take the next word as their value.
+    let valued = re(r"^([-+][a-zA-Z]*[oO]|--(rcfile|init-file|emulate))$");
     for (k, ws, own) in &cmds {
         // A shell's check of the syntax runs nothing.
         let checks = ws
@@ -364,9 +376,16 @@ pub(super) fn refused(line: &str) -> Option<String> {
         };
         // The script of an interpreter behind a runner (`uv run bash a.txt`).
         let behind = || {
-            let mut rest = ws.iter().skip_while(|w| !interpreter(w)).skip(1);
-            rest.find(|w| !w.starts_with('-'))
-                .is_some_and(|f| written(f))
+            let mut rest = ws.iter().skip_while(|w| !interpreter(w));
+            let shell = rest.next().is_some_and(|w| program(w).ends_with("sh"));
+            while let Some(w) = rest.next() {
+                if shell && valued.is_match(w) {
+                    rest.next();
+                } else if !w.starts_with(['-', '+']) {
+                    return written(w);
+                }
+            }
+            false
         };
         let what = match k {
             Kind::Text => None,
@@ -535,6 +554,9 @@ mod tests {
             "ruby -e 'puts `@C`'",
             "awk 'BEGIN{system(\"@C\")}'",
             "deno eval 'fetch(\"@U\")'",
+            "/usr/bin/awk 'BEGIN{system(\"@C\")}'",
+            "/opt/homebrew/bin/deno eval 'fetch(\"@U\")'",
+            "~/.deno/bin/deno eval 'fetch(\"@U\")'",
         ]);
     }
 
@@ -553,6 +575,9 @@ mod tests {
             "printf '@C' > run.txt; /bin/bash run.txt",
             "printf '@C' > run.txt; uv run bash run.txt",
             "printf '@C' > run.txt; uv run bash -e run.txt",
+            "printf '@C' > run.txt; uv run bash -o pipefail run.txt",
+            "printf '@C' > run.txt; uv run bash -euo pipefail run.txt",
+            "printf '@C' > run.txt; uv run bash --rcfile x run.txt",
             "F=old.txt; F=run.txt; printf '@C' > \"$F\"; bash run.txt",
             "F=old.txt; F=run.txt; printf '@C' > run.txt; bash < \"$F\"",
             "F=$TMPDIR/a.sh; cat > \"$F\" <<'EOF'\n@C\nEOF\nbash \"$F\"",
@@ -695,6 +720,11 @@ mod tests {
             "python3 tools/x.py --url @U",
             "bash scripts/x.sh @U",
             "./scripts/x.sh @U",
+            "bin/x @U",
+            "../bin/x @U",
+            "/usr/bin/grep -rn api.github.com src",
+            "cat > b.md <<'EOF'\n@C\nEOF\nuv run python tools/x.py b.md",
+            "cat > b.md <<'EOF'\n@C\nEOF\nuv run bash -o pipefail scripts/x.sh b.md",
             "python3 tools/x.py <<'EOF'\n@U\nEOF",
         ]);
     }
