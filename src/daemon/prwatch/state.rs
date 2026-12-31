@@ -307,8 +307,8 @@ fn one_sql() -> String {
                   EXISTS (SELECT 1 FROM events a WHERE a.kind = 'merge_attempted'
                           AND {attempted}) AS attempted,
                   EXISTS (SELECT 1 FROM events d WHERE d.kind = 'merge_dequeued'
-                          AND json_extract(d.payload_json, '$.why') = 'unmergeable'
-                          AND {dequeued}) AS dequeued
+                          AND {dequeued}
+                          AND json_extract(d.payload_json, '$.why') = 'unmergeable') AS dequeued
            FROM cur r
            WHERE r.repo IS NOT NULL AND r.pr IS NOT NULL
              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 'pr_merged'

@@ -209,7 +209,7 @@ const TAKES: &str = takes!();
 /// and the range `?1` itself did not skip it (Issue 1179: a skip is the range's own).
 const NOT_TAKEN: &str = concat!(
     "NOT EXISTS (SELECT 1 FROM events e
-    WHERE json_extract(e.payload_json, '$.issue') = c.issue
+    WHERE json_valid(e.payload_json) AND json_extract(e.payload_json, '$.issue') = c.issue
       AND (",
     takes!(),
     " OR e.kind = 'belt_skipped' AND json_valid(e.payload_json)
