@@ -2469,19 +2469,16 @@ fn register(p: &Places, call: &str, recs: Vec<Rec>, marks: &[Rec]) -> Result<(),
         write_rec(&p.dir, INFLIGHT, r)?;
     }
     let seq = next_seq(&p.dir);
-    for old in read_recs(&p.dir, INFLIGHT) {
-        // Names are compared as a file system that ignores case does.
-        if old.call().eq_ignore_ascii_case(call) {
-            lose(&p.dir, &old, false)?;
-        }
+    let there = read_recs(&p.dir, INFLIGHT);
+    for old in &there {
         if old.call() == call && !recs.iter().any(|r| r.name == old.name) {
+            lose(&p.dir, old, false)?;
             remove_rec(&p.dir, INFLIGHT, &old.name);
         }
     }
     for mut r in recs {
         r.v["at_seq"] = json!(seq);
-        lose_unread(&p.dir, INFLIGHT, &r.name, false)?;
-        write_rec(&p.dir, INFLIGHT, &r)?;
+        write_over(&p.dir, INFLIGHT, &r, &there, false)?;
     }
     Ok(())
 }
@@ -2847,12 +2844,14 @@ fn lose(dir: &Path, r: &Rec, ended: bool) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", dir.join(LOST).join(&line.name).display()))
 }
 
-/// The call of `r` as the list holds it: a command that vouches for nothing. It says neither what the
-/// call was nor when it ran, and has no record's name, so it counts beside every git step.
+/// The call of `r` as the list holds it: a command that vouches for nothing. It does not say what the
+/// call was, and has neither a place in the order nor a record's name, so it counts beside every git
+/// step. `call` and `call_ms` are `open_call`'s, only for `calls_ended` to find it by.
 fn as_lost(r: &Rec, ended: bool) -> Rec {
+    let (call, at) = open_call(r);
     Rec {
         name: String::new(),
-        v: json!({"tool": "Bash", "id": r.v["id"], "ended": ended}),
+        v: json!({"tool": "Bash", "id": r.v["id"], "ended": ended, "call": call, "call_ms": at}),
     }
 }
 
@@ -2864,25 +2863,25 @@ fn unknown() -> Rec {
     }
 }
 
-/// `lose` for the record `name` of `sub`, about to be written over, where it cannot be read.
-fn lose_unread(dir: &Path, sub: &str, name: &str, ended: bool) -> Result<(), String> {
-    match read_object(&dir.join(sub).join(format!("{name}.json"))) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => lose(dir, &unknown(), ended),
-        _ => Ok(()),
+/// Writes the record `r` to `sub`. What stands in its place goes on the list first, `ended` or not:
+/// the record of its name among `there`, those of `sub` that could be read, else an unknown one. The
+/// file system says whether anything stands there, so that it also decides on letter case.
+fn write_over(dir: &Path, sub: &str, r: &Rec, there: &[Rec], ended: bool) -> Result<(), String> {
+    let file = dir.join(sub).join(format!("{}.json", r.name));
+    let free =
+        std::fs::symlink_metadata(&file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if !free {
+        match there.iter().find(|old| old.name == r.name) {
+            Some(old) => lose(dir, old, ended)?,
+            None => lose(dir, &unknown(), ended)?,
+        }
     }
+    write_rec(dir, sub, r)
 }
 
-/// Writes the record `r` to `done/`; one of its name there, by any letter case, goes on the list.
+/// Writes the record `r` to `done/`; one in its place goes on the list, as ended.
 fn to_done(dir: &Path, r: &Rec) -> Result<(), String> {
-    let there = read_recs(dir, DONE);
-    for old in there
-        .iter()
-        .filter(|o| o.name.eq_ignore_ascii_case(&r.name))
-    {
-        lose(dir, old, true)?;
-    }
-    lose_unread(dir, DONE, &r.name, true)?;
-    write_rec(dir, DONE, r)
+    write_over(dir, DONE, r, &read_recs(dir, DONE), true)
 }
 
 /// Whether the call the record `r` is of was marked refused.
@@ -3071,21 +3070,22 @@ pub fn calls_ended(dir: &Path, ended: &BTreeSet<(String, u64)>) -> Result<(), St
         }
         for name in names {
             let file = dir.join(sub).join(format!("{name}.json"));
-            let v = match read_object(&file) {
-                Ok(v) => v,
+            // No file can be renamed over a folder in the record's place: the new record gets a name
+            // of its own, and is there before the folder goes.
+            let folder = file.is_dir();
+            let mut r = match read_object(&file) {
+                Ok(v) => Rec { name, v },
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => {
-                    // A folder in the record's place, which no file can be renamed over.
-                    if file.is_dir() {
-                        std::fs::remove_dir_all(&file)
-                            .map_err(|e| format!("{}: {e}", file.display()))?;
-                    }
-                    json!({})
-                }
+                Err(_) => Rec {
+                    name: if folder { random_id() } else { name },
+                    v: json!({}),
+                },
             };
-            let mut r = Rec { name, v };
             r.v["ended"] = json!(true);
             write_rec(dir, sub, &r)?;
+            if folder {
+                std::fs::remove_dir_all(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            }
         }
     }
     for mut r in read_recs(dir, INFLIGHT) {
@@ -3177,13 +3177,11 @@ fn discard_other_generations(dir: &Path, generation: &str) -> Result<(), String>
     Ok(())
 }
 
-/// Issue 2824: the records the call `name` has in flight removed, where its post-hook judges
-/// nothing by them: while a stop stands, and those `hold_over` left (`held`).
-fn drop_records(dir: &Path, name: &str, held: bool) {
-    for r in read_recs(dir, INFLIGHT) {
-        if r.call() == name && (!held || r.b("held")) {
-            remove_rec(dir, INFLIGHT, &r.name);
-        }
+/// Issue 2824: the records `own` a call has in flight removed, where its post-hook judges nothing
+/// by them: while a stop stands, and those `hold_over` left (`held`).
+fn drop_records(dir: &Path, own: &[Rec], held: bool) {
+    for r in own.iter().filter(|r| !held || r.b("held")) {
+        remove_rec(dir, INFLIGHT, &r.name);
     }
 }
 
@@ -3471,8 +3469,12 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
     let id = super::field(payload, "/tool_use_id");
     let name = rec_name(&id);
     keep_background(p, payload)?;
-    // The records that go below are of the id; one of a call that asked something else goes on the
-    // list.
+    // The records of the id, read once: only these go below, and one of a call that asked something
+    // else goes on the list first.
+    let own: Vec<Rec> = read_recs(&p.dir, INFLIGHT)
+        .into_iter()
+        .filter(|r| r.call() == name)
+        .collect();
     let ends = |r: &Rec| {
         r.tool() == super::field(payload, "/tool_name")
             && if r.is_file_tool() {
@@ -3481,17 +3483,17 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
                 r.s("command") == super::command(payload)
             }
     };
-    for r in read_recs(&p.dir, INFLIGHT) {
-        if r.call() == name && !r.s("asked").is_empty() && !ends(&r) {
-            lose(&p.dir, &r, false)?;
+    for r in &own {
+        if !r.s("asked").is_empty() && !ends(r) {
+            lose(&p.dir, r, false)?;
         }
     }
     // Nothing is judged while a stop stands: the person's answer decides. The call has ended.
     if !stops(&p.dir).is_empty() {
-        drop_records(&p.dir, &name, false);
+        drop_records(&p.dir, &own, false);
         return Ok(());
     }
-    drop_records(&p.dir, &name, true);
+    drop_records(&p.dir, &own, true);
     let Some(e) = State::load(&p.dir)? else {
         let s = State::take(p, None, &random_id(), &[])?;
         s.save(&p.dir)?;
@@ -3500,9 +3502,9 @@ fn post(p: &Places, payload: &Value, succeeded: bool) -> Result<(), Fail> {
     discard_other_generations(&p.dir, &e.generation)?;
     let tool = super::field(payload, "/tool_name");
     // Issue 2517: a patch has a record per path; every other call has one.
-    let mut recs: Vec<Rec> = read_recs(&p.dir, INFLIGHT)
+    let mut recs: Vec<Rec> = own
         .into_iter()
-        .filter(|r| r.call() == name && r.s("gen") == e.generation)
+        .filter(|r| !r.b("held") && r.s("gen") == e.generation)
         .collect();
     if recs.is_empty() {
         // [r6-2] No record of this generation: a call with no grant, which certifies nothing.
