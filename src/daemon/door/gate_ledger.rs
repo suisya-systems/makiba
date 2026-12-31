@@ -1158,11 +1158,11 @@ pub(in crate::daemon) fn replaced_candidates(
              WHERE r.task_id = ?1 AND lower(p.repo) = lower(?2) AND p.pr != ?3
                AND NOT EXISTS (SELECT 1 FROM events m WHERE m.kind = 'pr_merged'
                  AND lower(json_extract(m.payload_json, '$.repo')) = lower(?2)
-                 AND json_extract(m.payload_json, '$.pr') = p.pr)
+                 AND json_valid(m.payload_json) AND json_extract(m.payload_json, '$.pr') = +p.pr)
                AND coalesce((SELECT e.kind = 'pr_closed' FROM events e
                  WHERE e.kind IN ('pr_closed', 'pr_reopened', 'pr_opened', 'fix_pushed')
                    AND lower(json_extract(e.payload_json, '$.repo')) = lower(?2)
-                   AND json_extract(e.payload_json, '$.pr') = p.pr
+                   AND json_valid(e.payload_json) AND json_extract(e.payload_json, '$.pr') = +p.pr
                  ORDER BY e.id DESC LIMIT 1), 0)
              GROUP BY p.pr ORDER BY min(p.id)",
         )?

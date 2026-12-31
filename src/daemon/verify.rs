@@ -142,7 +142,8 @@ impl Verify {
             "SELECT l.id, r.id, r.task_id, l.spawn_id, l.stage, l.agent, l.worktree,
                COALESCE(
                  (SELECT max(e.occurred_at) FROM events e WHERE e.kind = 'worker_spawned'
-                  AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id),
+                  AND json_valid(e.payload_json)
+                  AND json_extract(e.payload_json, '$.spawn_id') = +l.spawn_id),
                  l.created_at)
              FROM run_launch l LEFT JOIN runs r ON r.id = l.run_id
              WHERE l.stage IN ('launched', 'dialog_passed')
@@ -256,7 +257,8 @@ impl Verify {
     ) -> Result<(Option<i64>, i64, bool)> {
         Ok(w.conn().query_row(
             "SELECT (SELECT min(e.id) FROM events e
-                     WHERE json_extract(e.payload_json, '$.spawn_id') = ?1
+                     WHERE json_valid(e.payload_json)
+                       AND json_extract(e.payload_json, '$.spawn_id') = ?1
                        AND (e.kind = 'terminal_turn' OR (e.kind = 'terminal_status'
                             AND json_extract(e.payload_json, '$.state') = 'working'))
                        AND julianday(e.occurred_at) <= s.start + ?2 / 86400000.0),

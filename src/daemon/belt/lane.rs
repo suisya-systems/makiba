@@ -19,7 +19,7 @@ pub const LANE_TRIAGE: &str = "triage";
 pub(crate) fn lane_sql(id: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM events le WHERE le.kind = 'range_proposed'
-           AND json_extract(le.payload_json, '$.range_id') = {id}
+           AND json_valid(le.payload_json) AND json_extract(le.payload_json, '$.range_id') = +{id}
            AND json_extract(le.payload_json, '$.lane') = 'triage')"
     )
 }
@@ -93,7 +93,7 @@ pub fn setting_lane_head(repo: &str) -> String {
 pub(super) fn setting_lane_sql(id: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM events se WHERE se.kind = 'range_proposed'
-           AND json_extract(se.payload_json, '$.range_id') = {id}
+           AND json_valid(se.payload_json) AND json_extract(se.payload_json, '$.range_id') = +{id}
            AND json_extract(se.payload_json, '$.setting') IS NOT NULL)"
     )
 }
@@ -102,6 +102,7 @@ pub(super) fn setting_lane_sql(id: &str) -> String {
 pub(super) fn setting_of(c: &Connection, id: i64) -> rusqlite::Result<Option<i64>> {
     c.query_row(
         "SELECT json_extract(payload_json, '$.setting') FROM events WHERE kind = 'range_proposed'
+           AND json_valid(payload_json)
            AND json_extract(payload_json, '$.range_id') = ?1 ORDER BY id LIMIT 1",
         [id],
         |r| r.get(0),
@@ -205,7 +206,8 @@ pub fn keep_setting_lanes(w: &StateWriter) -> Result<()> {
                 &format!(
                     "SELECT g.id, g.ended_reason,
                             (SELECT max(x.id) FROM events x WHERE x.kind = 'range_ended'
-                               AND json_extract(x.payload_json, '$.range_id') = g.id)
+                               AND json_valid(x.payload_json)
+                               AND json_extract(x.payload_json, '$.range_id') = +g.id)
                      FROM ranges g WHERE g.project_id = ?1 AND g.status = 'ended' AND {}
                      ORDER BY g.id DESC LIMIT 1",
                     setting_lane_sql("g.id")
@@ -418,5 +420,34 @@ pub fn setting_held(w: &StateWriter, slug: &str) -> Result<Option<String>> {
             "range {id}, a triage lane proposed by hand, is live: the setting starts a lane once it ends"
         ))),
         None => Ok(ledger_for_lane(w, slug).err().map(|e| e.message)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue 2975: a `range_id` of the other JSON type names no range, though its digits are the
+    /// range's. makibad writes the number.
+    #[test]
+    fn a_range_is_named_by_a_number_not_by_a_text_of_the_same_digits() {
+        let c = crate::db::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE ranges (id INTEGER PRIMARY KEY);
+             CREATE TABLE events (id INTEGER PRIMARY KEY, kind TEXT, payload_json TEXT);
+             INSERT INTO ranges VALUES (5);",
+        )
+        .unwrap();
+        let lane = format!("SELECT {} FROM ranges g", lane_sql("g.id"));
+        for (id, is) in [(json!("5"), false), (json!(5), true)] {
+            let proposed = json!({"range_id": id, "lane": "triage"}).to_string();
+            c.execute(
+                "INSERT INTO events (kind, payload_json) VALUES ('range_proposed', ?1)",
+                [proposed],
+            )
+            .unwrap();
+            let named: bool = c.query_row(&lane, [], |r| r.get(0)).unwrap();
+            assert_eq!(named, is, "{id}");
+        }
     }
 }

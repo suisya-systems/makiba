@@ -143,7 +143,8 @@ pub(super) fn admitted_dependencies(body: &str, repo: Option<&str>) -> Vec<i64> 
 pub(super) fn read_repo(c: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
     c.query_row(
         "SELECT json_extract(payload_json, '$.repo') FROM events
-         WHERE kind = 'range_read' AND json_extract(payload_json, '$.range_id') = ?1
+         WHERE kind = 'range_read' AND json_valid(payload_json)
+           AND json_extract(payload_json, '$.range_id') = ?1
            AND json_extract(payload_json, '$.complete') = 1
          ORDER BY id DESC LIMIT 1",
         [id],
@@ -454,7 +455,8 @@ fn clone_rows(w: &StateWriter) -> Result<Vec<(CloneCheck, bool)>> {
                                 OR (m.merge IS NULL
                                     AND lower(json_extract(x.payload_json, '$.repo'))
                                         = lower(m.repo)
-                                    AND json_extract(x.payload_json, '$.pr') = m.pr)))
+                                    AND json_valid(x.payload_json)
+                                    AND json_extract(x.payload_json, '$.pr') = +m.pr)))
          ORDER BY d.id",
         landers = crate::daemon::ahead::LANDERS,
         repo = current_pr_sql("d", "repo"),
@@ -694,11 +696,14 @@ pub(super) fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
             &format!(
                 "{CHAIN} SELECT coalesce(max(e.id), 0) FROM events e WHERE
                    (e.kind IN ('range_proposed', 'range_approved', 'range_resumed')
+                    AND json_valid(e.payload_json)
                     AND json_extract(e.payload_json, '$.range_id') = ?1)
                    OR (e.kind = 'range_issues_closed'
+                    AND json_valid(e.payload_json)
                     AND json_extract(e.payload_json, '$.range_id') = ?1
                     AND json_extract(e.payload_json, '$.reopened') = 1)
                    OR (e.kind = 'belt_budget_extended'
+                    AND json_valid(e.payload_json)
                     AND json_extract(e.payload_json, '$.range_id') = ?1)
                    OR (e.kind IN ('run_closed', 'pr_opened') AND e.run_id IN
                        (SELECT r.id FROM runs r WHERE r.range_id IN (SELECT id FROM chain)))
@@ -713,7 +718,7 @@ pub(super) fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
         )?;
         let activation: Option<i64> = w.conn().query_row(
             "SELECT max(id) FROM events WHERE kind IN ('range_approved', 'range_resumed')
-               AND json_extract(payload_json, '$.range_id') = ?1",
+               AND json_valid(payload_json) AND json_extract(payload_json, '$.range_id') = ?1",
             [id],
             |r| r.get(0),
         )?;
@@ -724,6 +729,7 @@ pub(super) fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
                         coalesce(json_extract(payload_json, '$.complete'), 0),
                         (julianday('now') - julianday(occurred_at)) * 86400000.0
                  FROM events WHERE kind = 'range_read'
+                   AND json_valid(payload_json)
                    AND json_extract(payload_json, '$.range_id') = ?1
                  ORDER BY id DESC LIMIT 1",
                 [id],
@@ -746,10 +752,11 @@ pub(super) fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
         let fresh = count(
             w,
             "SELECT NOT EXISTS (SELECT 1 FROM events r WHERE r.kind = 'range_read'
-               AND json_extract(r.payload_json, '$.range_id') = ?1
+               AND json_valid(r.payload_json) AND json_extract(r.payload_json, '$.range_id') = ?1
                AND json_extract(r.payload_json, '$.complete') = 1
                AND json_extract(r.payload_json, '$.through') >= (SELECT coalesce(max(e.id), 0)
                  FROM events e WHERE e.kind IN ('range_proposed', 'range_approved', 'range_resumed')
+                   AND json_valid(e.payload_json)
                    AND json_extract(e.payload_json, '$.range_id') = ?1))",
             [id],
         )? == 1;
@@ -764,6 +771,7 @@ pub(super) fn due(w: &StateWriter, interval_ms: i64) -> Result<Vec<DueRead>> {
             .prepare(&format!(
                 "{CHAIN} SELECT CAST(json_extract(payload_json, '$.issue') AS INTEGER) FROM events
                  WHERE kind = 'belt_dispatched'
+                   AND json_valid(payload_json)
                    AND json_extract(payload_json, '$.range_id') IN (SELECT id FROM chain)
                    AND json_extract(payload_json, '$.issue') IS NOT NULL"
             ))?

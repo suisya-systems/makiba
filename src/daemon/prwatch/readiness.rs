@@ -48,7 +48,7 @@ pub(in crate::daemon) fn newest_readiness(
                      THEN json_extract(payload_json, '$.rule') END
          FROM events WHERE kind = 'queue_readiness'
            AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-           AND json_extract(payload_json, '$.pr') = ?2
+           AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2
            AND lower(json_extract(payload_json, '$.head_oid')) = lower(?3)
          ORDER BY id DESC LIMIT 1",
         params![repo, pr, head],
@@ -367,7 +367,7 @@ pub(super) fn landed_peer(
             .query_row(
                 "SELECT id FROM events WHERE kind = 'pr_merged'
                    AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-                   AND json_extract(payload_json, '$.pr') = ?2 AND id > ?3
+                   AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2 AND id > ?3
                  ORDER BY id LIMIT 1",
                 params![repo, pr, h.id],
                 |q| q.get(0),
@@ -439,7 +439,7 @@ pub(super) fn ready_candidates_of(
                 "SELECT json_extract(payload_json, '$.status') FROM events
                  WHERE kind = 'ci_completed'
                    AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-                   AND json_extract(payload_json, '$.pr') = ?2
+                   AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2
                    AND lower(json_extract(payload_json, '$.head_oid')) = lower(?3)
                  ORDER BY id DESC LIMIT 1",
                 params![f.repo, f.pr, head],

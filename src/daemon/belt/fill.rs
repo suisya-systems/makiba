@@ -33,12 +33,14 @@ pub(super) fn fresh_read_in(c: &Connection, id: i64) -> rusqlite::Result<Option<
     c.query_row(
         &format!(
             "SELECT r.id FROM events r WHERE r.kind = 'range_read'
-           AND json_extract(r.payload_json, '$.range_id') = ?1
+           AND json_valid(r.payload_json) AND json_extract(r.payload_json, '$.range_id') = ?1
            AND json_extract(r.payload_json, '$.complete') = 1
            AND json_extract(r.payload_json, '$.activation') IS (
                SELECT max(a.id) FROM events a WHERE a.kind IN ('range_approved','range_resumed')
+                 AND json_valid(a.payload_json)
                  AND json_extract(a.payload_json, '$.range_id') = ?1)
            AND r.id = (SELECT max(n.id) FROM events n WHERE n.kind = 'range_read'
+                         AND json_valid(n.payload_json)
                          AND json_extract(n.payload_json, '$.range_id') = ?1)
            AND coalesce(json_extract(r.payload_json, '$.through'), 0) >=
                (SELECT coalesce(max(e.id), 0) FROM events e WHERE {HOLDS})"
@@ -69,7 +71,8 @@ pub(super) fn busy_in(c: &Connection) -> rusqlite::Result<usize> {
                AND NOT EXISTS (SELECT 1 FROM run_launch l WHERE l.run_id = r.id
                    AND l.stage NOT IN ('verified', 'failed')
                    AND EXISTS (SELECT 1 FROM events e WHERE e.kind = 'run_taken'
-                               AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id))",
+                               AND json_valid(e.payload_json)
+                               AND json_extract(e.payload_json, '$.spawn_id') = +l.spawn_id))",
             lane = lane_run_sql("r")
         ),
         [],
@@ -167,7 +170,7 @@ pub(crate) fn pr_head_sql(repo: &str, pr: &str) -> String {
         "(SELECT json_extract(ph.payload_json, '$.head_oid') FROM events ph
           WHERE ph.kind IN ('pr_opened', 'fix_pushed')
             AND lower(json_extract(ph.payload_json, '$.repo')) = lower({repo})
-            AND json_extract(ph.payload_json, '$.pr') = {pr}
+            AND json_valid(ph.payload_json) AND json_extract(ph.payload_json, '$.pr') = {pr}
           ORDER BY ph.id DESC LIMIT 1)"
     )
 }
@@ -192,7 +195,7 @@ pub(crate) fn pr_ci(
         return Ok(Some("running".into()));
     }
     let of = "lower(json_extract(payload_json, '$.repo')) = lower(?1)
-              AND json_extract(payload_json, '$.pr') = ?2";
+              AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2";
     let head_is = "lower(json_extract(payload_json, '$.head_oid')) = lower(?3)";
     Ok(conn
         .query_row(
@@ -202,6 +205,7 @@ pub(crate) fn pr_ci(
                    AND id > (SELECT CASE WHEN EXISTS (
                                  SELECT 1 FROM events g WHERE g.kind IN ('pr_opened', 'fix_pushed')
                                    AND lower(json_extract(g.payload_json, '$.repo')) = lower(?1)
+                                   AND json_valid(g.payload_json)
                                    AND json_extract(g.payload_json, '$.pr') = ?2
                                    AND lower(json_extract(g.payload_json, '$.head_oid')) = lower(?3)
                                    AND g.id > c.cut)
@@ -247,6 +251,7 @@ pub(in crate::daemon) fn ahead_of(
              WHERE r.range_id IN (SELECT id FROM chain)
                AND r.task_id IN (SELECT json_extract(e.payload_json, '$.task_id') FROM events e
                    WHERE e.kind = 'belt_dispatched'
+                     AND json_valid(e.payload_json)
                      AND json_extract(e.payload_json, '$.range_id') IN (SELECT id FROM chain)
                      AND json_extract(e.payload_json, '$.issue') = ?2)
                AND r.status NOT IN ('abandoned', 'failed')
@@ -342,7 +347,8 @@ fn dep_table(c: &Connection, wanted: &[(String, i64)]) -> Result<DepTable> {
                       AND (json_extract(x.payload_json, '$.merge_commit') = m.merge
                            OR (m.merge IS NULL
                                AND lower(json_extract(x.payload_json, '$.repo')) = lower(m.repo)
-                               AND json_extract(x.payload_json, '$.pr') = m.pr))
+                               AND json_valid(x.payload_json)
+                               AND json_extract(x.payload_json, '$.pr') = +m.pr))
                     ORDER BY x.id LIMIT 1) END,
                 named.slug, named.d, r.issue_refs
          FROM named
@@ -959,6 +965,7 @@ pub(super) fn dispatch_with(
 pub(super) fn model(c: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
     c.query_row(
         "SELECT json_extract(payload_json, '$.model') FROM events WHERE kind = 'range_proposed'
+           AND json_valid(payload_json)
            AND json_extract(payload_json, '$.range_id') = ?1 ORDER BY id LIMIT 1",
         [id],
         |r| r.get(0),
@@ -971,6 +978,7 @@ pub(super) fn model(c: &Connection, id: i64) -> rusqlite::Result<Option<String>>
 pub(super) fn design_first(c: &Connection, id: i64) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'range_proposed'
+                        AND json_valid(payload_json)
                         AND json_extract(payload_json, '$.range_id') = ?1
                         AND json_extract(payload_json, '$.design_first') = 1)",
         [id],
@@ -1011,6 +1019,7 @@ pub(super) fn built_waits(w: &StateWriter, id: i64) -> Result<i64> {
             &format!(
                 "{CHAIN} SELECT count(*) FROM events e JOIN runs r ON r.id = e.run_id
                  WHERE e.kind = 'belt_dispatched'
+                   AND json_valid(e.payload_json)
                    AND json_extract(e.payload_json, '$.range_id') IN (SELECT id FROM chain)
                    AND json_extract(e.payload_json, '$.issue') = ?2
                    AND r.status = 'completed'

@@ -85,11 +85,13 @@ fn standing(c: &Connection, id: i64) -> Result<Option<(Value, i64)>> {
             "SELECT s.payload_json, (julianday('now') - julianday(s.occurred_at)) * 86400000.0
              FROM events s
              WHERE s.id = (SELECT i.id FROM events i WHERE i.kind = 'range_idle'
+                             AND json_valid(i.payload_json)
                              AND json_extract(i.payload_json, '$.range_id') = ?1
                            ORDER BY i.id DESC LIMIT 1)
                AND NOT EXISTS (SELECT 1 FROM events b
                          WHERE b.kind IN ('range_approved', 'range_resumed', 'belt_dispatched')
-                           AND b.id > s.id AND json_extract(b.payload_json, '$.range_id') = ?1)",
+                           AND b.id > s.id AND json_valid(b.payload_json)
+                           AND json_extract(b.payload_json, '$.range_id') = ?1)",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -103,7 +105,7 @@ fn began(c: &Connection, id: i64) -> rusqlite::Result<(i64, i64)> {
     let started: i64 = c
         .query_row(
             "SELECT id FROM events WHERE kind = 'belt_dispatched'
-               AND json_extract(payload_json, '$.range_id') = ?1 ORDER BY id DESC LIMIT 1",
+               AND json_valid(payload_json) AND json_extract(payload_json, '$.range_id') = ?1 ORDER BY id DESC LIMIT 1",
             [id],
             |r| r.get(0),
         )
@@ -111,7 +113,7 @@ fn began(c: &Connection, id: i64) -> rusqlite::Result<(i64, i64)> {
         .unwrap_or(0);
     let active: i64 = c.query_row(
         "SELECT coalesce(max(id), 0) FROM events WHERE kind IN ('range_approved', 'range_resumed')
-           AND json_extract(payload_json, '$.range_id') = ?1",
+           AND json_valid(payload_json) AND json_extract(payload_json, '$.range_id') = ?1",
         [id],
         |r| r.get(0),
     )?;
@@ -126,7 +128,8 @@ fn asked(c: &Connection, id: i64, (started, began): (i64, i64)) -> Result<BTreeS
         .prepare(
             "SELECT json_extract(p.context_json, '$.idle') FROM events s
              JOIN pending p ON p.id = json_extract(s.payload_json, '$.pending_id')
-             WHERE s.kind = 'belt_stopped' AND json_extract(s.payload_json, '$.range_id') = ?2
+             WHERE s.kind = 'belt_stopped' AND json_valid(s.payload_json)
+               AND json_extract(s.payload_json, '$.range_id') = ?2
                AND s.id > ?3 AND json_valid(p.context_json)
                AND json_extract(p.context_json, '$.stop_line') = ?1
                AND (p.status != 'withdrawn' OR s.id > ?4)",
@@ -344,7 +347,7 @@ fn one(
     let read: Option<(i64, bool)> = c
         .query_row(
             "SELECT id, coalesce(json_extract(payload_json, '$.complete'), 0) = 1 FROM events
-             WHERE kind = 'range_read' AND json_extract(payload_json, '$.range_id') = ?1
+             WHERE kind = 'range_read' AND json_valid(payload_json) AND json_extract(payload_json, '$.range_id') = ?1
                AND id > (SELECT coalesce(max(id), 0) FROM events WHERE kind = 'dispatcher_started')
              ORDER BY id DESC LIMIT 1",
             [id],
@@ -357,7 +360,7 @@ fn one(
     // A skip takes an Issue out of the range with no read after it.
     let skip: i64 = c.query_row(
         "SELECT coalesce(max(id), 0) FROM events WHERE kind = 'belt_skipped'
-           AND json_extract(payload_json, '$.range_id') = ?1",
+           AND json_valid(payload_json) AND json_extract(payload_json, '$.range_id') = ?1",
         [id],
         |r| r.get(0),
     )?;
@@ -570,7 +573,7 @@ fn not_given(w: &StateWriter, id: i64, path: &str) -> Result<bool> {
              SELECT m.event_id, m.recipient FROM messages m
              WHERE m.id = (SELECT json_extract(payload_json, ?2) FROM events
                            WHERE kind = 'range_idle'
-                             AND json_extract(payload_json, '$.range_id') = ?1
+                             AND json_valid(payload_json) AND json_extract(payload_json, '$.range_id') = ?1
                            ORDER BY id DESC LIMIT 1))";
     // Read first (Issue 2970): a write statement takes the write lock even when it changes nothing.
     let any: bool = w.conn().query_row(

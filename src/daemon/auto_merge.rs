@@ -212,7 +212,7 @@ fn again_due(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<Option<A
              FROM commands m WHERE verb = 'merge'
                AND coalesce(json_extract(args_json, '$.action'), 'request') = 'request'
                AND lower(json_extract(args_json, '$.repo')) = lower(?1)
-               AND json_extract(args_json, '$.pr') = ?2
+               AND json_valid(args_json) AND json_extract(args_json, '$.pr') = ?2
                AND lower(json_extract(args_json, '$.head')) = lower(?3)
                AND NOT {NOT_COUNTED}
              ORDER BY id DESC LIMIT 1"
@@ -251,7 +251,7 @@ fn again_due(c: &Connection, repo: &str, pr: i64, head: &str) -> Result<Option<A
     let later: bool = c.query_row(
         "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'merge_attempted'
            AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-           AND json_extract(payload_json, '$.pr') = ?2
+           AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2
            AND lower(json_extract(payload_json, '$.head')) = lower(?3)
            AND json_extract(payload_json, '$.command') > ?4)",
         params![repo, pr, head, ended],
@@ -310,7 +310,7 @@ fn wait_over(
         .query_row(
             "SELECT id, payload_json FROM events WHERE kind = 'acceptance_gate'
                AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-               AND json_extract(payload_json, '$.pr') = ?2
+               AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2
                AND lower(json_extract(payload_json, '$.head')) = lower(?3)
                AND json_extract(payload_json, '$.via') = 'merge'
                AND (?4 IS NULL OR id = ?4)
@@ -366,7 +366,7 @@ fn tests_yes_due(
         .query_row(
             "SELECT id, payload_json FROM events WHERE kind = 'acceptance_gate'
                AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-               AND json_extract(payload_json, '$.pr') = ?2
+               AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2
                AND lower(json_extract(payload_json, '$.head')) = lower(?3)
                AND json_extract(payload_json, '$.via') = 'merge'
                AND (?4 IS NULL OR id = ?4)
@@ -453,7 +453,7 @@ fn round_due(
                     json_extract(payload_json, '$.review_round_asked') IS NOT NULL FROM events
              WHERE kind = 'acceptance_gate'
                AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-               AND json_extract(payload_json, '$.pr') = ?2
+               AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2
                AND lower(json_extract(payload_json, '$.head')) = lower(?3)
                AND json_extract(payload_json, '$.via') = 'merge'
              ORDER BY id DESC LIMIT 1",
@@ -554,12 +554,12 @@ pub(super) fn ci_wait_over(
                            json_extract(payload_json, '$.result'), '') AS verdict
            FROM events WHERE kind = 'acceptance_gate'
              AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-             AND json_extract(payload_json, '$.pr') = ?2
+             AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2
              AND lower(json_extract(payload_json, '$.head')) = lower(?3))
          SELECT (julianday('now') - max(julianday(g.occurred_at), coalesce(
                   (SELECT julianday(e.occurred_at) FROM events e WHERE e.kind = 'ci_completed'
                      AND lower(json_extract(e.payload_json, '$.repo')) = lower(?1)
-                     AND json_extract(e.payload_json, '$.pr') = ?2
+                     AND json_valid(e.payload_json) AND json_extract(e.payload_json, '$.pr') = ?2
                      AND lower(json_extract(e.payload_json, '$.head_oid')) = lower(?3)
                    ORDER BY e.id DESC LIMIT 1), 0))) * 86400000.0 >= ?4
          FROM g WHERE g.unfinished
@@ -639,7 +639,7 @@ fn ci_due_in(
             "SELECT id, occurred_at, json_type(payload_json, '$.waits_for_ci') IS 'true' FROM events
              WHERE kind = 'acceptance_gate'
                AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-               AND json_extract(payload_json, '$.pr') = ?2
+               AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2
                AND lower(json_extract(payload_json, '$.head')) = lower(?3)
                AND coalesce(json_extract(payload_json, '$.verdict'),
                             json_extract(payload_json, '$.result'), '') != 'unavailable'
@@ -672,7 +672,7 @@ fn ci_due_in(
             "SELECT json_extract(payload_json, '$.status') = 'passed' FROM events
              WHERE kind = 'ci_completed'
                AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-               AND json_extract(payload_json, '$.pr') = ?2
+               AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2
                AND lower(json_extract(payload_json, '$.head_oid')) = lower(?3)
              ORDER BY id DESC LIMIT 1",
             params![repo, pr, head],
@@ -888,7 +888,7 @@ pub(super) fn hold_and_lift(
                         AND EXISTS (SELECT 1 FROM events h WHERE h.kind = 'merge_held'
                                       AND h.id < e.id
                                       AND lower(json_extract(h.payload_json, '$.repo')) = lower(?2)
-                                      AND json_extract(h.payload_json, '$.pr') = ?3
+                                      AND json_valid(h.payload_json) AND json_extract(h.payload_json, '$.pr') = ?3
                                       AND json_extract(h.payload_json, '$.keep') IS NULL
                                       AND NOT EXISTS (
                                         SELECT 1 FROM events x WHERE x.run_id = e.run_id
@@ -901,7 +901,7 @@ pub(super) fn hold_and_lift(
                                           AND x.id > h.id AND x.id < e.id
                                           AND lower(json_extract(x.payload_json, '$.repo'))
                                               = lower(?2)
-                                          AND json_extract(x.payload_json, '$.pr') = ?3))))",
+                                          AND json_valid(x.payload_json) AND json_extract(x.payload_json, '$.pr') = ?3))))",
             params![f.task, repo, pr],
             |q| q.get(0),
         )?;
@@ -1083,12 +1083,12 @@ pub(super) fn old_hold(
         "SELECT h.id FROM events h
          WHERE h.id = (SELECT max(id) FROM events WHERE kind = 'merge_held'
                          AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-                         AND json_extract(payload_json, '$.pr') = ?2)
+                         AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2)
            AND json_extract(h.payload_json, '$.keep') IS NULL
            AND lower(json_extract(h.payload_json, '$.head')) = lower(?3)
            AND NOT EXISTS (SELECT 1 FROM events l WHERE l.kind = 'merge_hold_lifted' AND l.id > h.id
                              AND lower(json_extract(l.payload_json, '$.repo')) = lower(?1)
-                             AND json_extract(l.payload_json, '$.pr') = ?2)
+                             AND json_valid(l.payload_json) AND json_extract(l.payload_json, '$.pr') = ?2)
            AND NOT EXISTS (SELECT 1 FROM events e JOIN runs r ON r.id = e.run_id
                              WHERE r.task_id = ?4 AND e.id > h.id
                                AND (e.kind IN ('merge_hold_lifted', 'pr_opened', 'fix_pushed',
@@ -1120,7 +1120,7 @@ pub(super) fn requested(c: &Connection, repo: &str, pr: i64, head: &str) -> Resu
             "SELECT EXISTS (SELECT 1 FROM commands m WHERE verb = 'merge'
                AND coalesce(json_extract(args_json, '$.action'), 'request') = 'request'
                AND lower(json_extract(args_json, '$.repo')) = lower(?1)
-               AND json_extract(args_json, '$.pr') = ?2
+               AND json_valid(args_json) AND json_extract(args_json, '$.pr') = ?2
                AND lower(json_extract(args_json, '$.head')) = lower(?3)
                AND NOT {NOT_COUNTED})"
         ),
@@ -1179,11 +1179,11 @@ fn approvable_record(
     Ok(c.query_row(
         "SELECT a.id, a.occurred_at FROM events a WHERE a.kind = 'acceptance_approvable'
            AND lower(json_extract(a.payload_json, '$.repo')) = lower(?1)
-           AND json_extract(a.payload_json, '$.pr') = ?2
+           AND json_valid(a.payload_json) AND json_extract(a.payload_json, '$.pr') = ?2
            AND lower(json_extract(a.payload_json, '$.head_oid')) = lower(?3)
            AND NOT EXISTS (SELECT 1 FROM events n WHERE n.kind = 'ci_completed' AND n.id > a.id
                              AND lower(json_extract(n.payload_json, '$.repo')) = lower(?1)
-                             AND json_extract(n.payload_json, '$.pr') = ?2
+                             AND json_valid(n.payload_json) AND json_extract(n.payload_json, '$.pr') = ?2
                              AND lower(json_extract(n.payload_json, '$.head_oid')) = lower(?3))
          ORDER BY a.id DESC LIMIT 1",
         params![repo, pr, head],
@@ -1502,7 +1502,7 @@ fn waits_for(
             .query_row(
                 "SELECT payload_json FROM events WHERE kind = ?1
                    AND lower(json_extract(payload_json, '$.repo')) = lower(?2)
-                   AND json_extract(payload_json, '$.pr') = ?3
+                   AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?3
                  ORDER BY id DESC LIMIT 1",
                 params![kind, repo, pr],
                 |q| q.get(0),

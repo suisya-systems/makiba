@@ -724,7 +724,8 @@ impl Prepare {
              WHERE l.stage IN ('planned', 'worktree_ready')
                AND (l.run_id IS NULL
                     OR EXISTS (SELECT 1 FROM events e WHERE e.kind = 'run_taken'
-                               AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id))
+                               AND json_valid(e.payload_json)
+                               AND json_extract(e.payload_json, '$.spawn_id') = +l.spawn_id))
              ORDER BY l.id",
         )?;
         let rows = st
@@ -838,14 +839,16 @@ impl Prepare {
                         AND EXISTS (SELECT 1 FROM events e
                                     WHERE e.run_id = l.run_id
                                       AND +e.kind = 'worker_spawn_failed'
-                                      AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id
+                                      AND json_valid(e.payload_json)
+                                      AND json_extract(e.payload_json, '$.spawn_id') = +l.spawn_id
                                       AND json_extract(e.payload_json, '$.stage')
                                           IN ('planned', 'worktree_ready')))
                     OR (l.stage = 'failed'
                         AND l.run_id IS NULL
                         AND EXISTS (SELECT 1 FROM events e
                                     WHERE e.kind = 'worker_spawn_failed'
-                                      AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id
+                                      AND json_valid(e.payload_json)
+                                      AND json_extract(e.payload_json, '$.spawn_id') = +l.spawn_id
                                       AND json_extract(e.payload_json, '$.stage')
                                           IN ('planned', 'worktree_ready')))
                     OR EXISTS (SELECT 1 FROM run_launch n

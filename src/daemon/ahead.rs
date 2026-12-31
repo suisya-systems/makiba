@@ -528,7 +528,8 @@ fn reads_waits(c: &Connection, range: i64) -> rusqlite::Result<bool> {
         "SELECT coalesce((SELECT json_type(e.payload_json, '$.design_waits') IS NOT NULL
                           FROM events e
                           WHERE e.kind = 'range_read'
-                            AND json_extract(e.payload_json, '$.range_id') = g.id
+                            AND json_valid(e.payload_json)
+                            AND json_extract(e.payload_json, '$.range_id') = +g.id
                             AND json_extract(e.payload_json, '$.complete') = 1
                           ORDER BY e.id DESC LIMIT 1), 0)
          FROM ranges g WHERE g.id = ?1 AND g.status IN ('proposed', 'active')",

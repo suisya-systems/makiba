@@ -60,7 +60,7 @@ const NEWEST: &str = "run_launch l ON l.id = (SELECT max(id) FROM run_launch WHE
 /// The newest terminal record (status or turn) of the launch `l`, by event id.
 const LAST_SEEN: &str = "(SELECT max(e.id) FROM events e WHERE e.run_id = r.id
     AND e.kind IN ('terminal_status', 'terminal_turn')
-    AND json_extract(e.payload_json, '$.spawn_id') = l.spawn_id)";
+    AND json_valid(e.payload_json) AND json_extract(e.payload_json, '$.spawn_id') = +l.spawn_id)";
 
 /// True of a typed message, of the events row `m` of its `message_sent`.
 const TYPED: &str = "coalesce(json_extract(m.payload_json, '$.typed'), 0)";
@@ -74,7 +74,8 @@ const UNCONFIRMED: &str = "FROM event_deliveries d JOIN events m ON m.id = d.sou
 /// The newest turn recorded for the terminal of the launch `l`, 0 for none.
 const TURN: &str = "coalesce((SELECT max(json_extract(t.payload_json, '$.turn')) FROM events t
     WHERE t.run_id = r.id AND t.kind = 'terminal_turn'
-      AND json_extract(t.payload_json, '$.spawn_id') = l.spawn_id), 0)";
+      AND json_valid(t.payload_json)
+      AND json_extract(t.payload_json, '$.spawn_id') = +l.spawn_id), 0)";
 
 /// Whether the run `r` with its newest launch `l` may be parked now; `?1` is the wait in
 /// milliseconds. Read by the update that parks; the pass reads the same in its two parts.
@@ -113,7 +114,8 @@ fn parkable_once_idle_long() -> String {
                          AND (p.status = 'open' OR (p.status = 'escalated' AND p.kind = 'prompt')))
          AND l.stage = 'verified' AND l.conversation_id IS NOT NULL
          AND NOT EXISTS (SELECT 1 FROM events g WHERE g.run_id = r.id AND g.kind = 'terminal_gone'
-                         AND json_extract(g.payload_json, '$.spawn_id') = l.spawn_id)
+                         AND json_valid(g.payload_json)
+                         AND json_extract(g.payload_json, '$.spawn_id') = +l.spawn_id)
          AND NOT EXISTS (SELECT 1 FROM event_deliveries d JOIN events m ON m.id = d.source_event_id
                          WHERE d.recipient = '{prefix}' || r.task_id
                            AND ((d.status = 'pending'
@@ -125,7 +127,8 @@ fn parkable_once_idle_long() -> String {
                                     AND NOT EXISTS (SELECT 1 FROM events s
                                         WHERE s.run_id = r.id
                                           AND s.kind IN ('terminal_status', 'terminal_turn')
-                                          AND json_extract(s.payload_json, '$.spawn_id') = l.spawn_id
+                                          AND json_valid(s.payload_json)
+                                          AND json_extract(s.payload_json, '$.spawn_id') = +l.spawn_id
                                           AND s.id > d.source_event_id
                                           AND s.occurred_at > CASE
                                               WHEN json_extract(m.payload_json, '$.typed')
@@ -135,7 +138,8 @@ fn parkable_once_idle_long() -> String {
                                                             d.created_at) END))))
          AND (SELECT json_extract(s.payload_json, '$.state') FROM events s
               WHERE s.run_id = r.id AND s.kind = 'terminal_status'
-                AND json_extract(s.payload_json, '$.spawn_id') = l.spawn_id
+                AND json_valid(s.payload_json)
+                AND json_extract(s.payload_json, '$.spawn_id') = +l.spawn_id
               ORDER BY s.id DESC LIMIT 1) IN ('idle', 'done')",
         prefix = crate::spec::WORKER_AGENT_PREFIX,
         landing = super::belt::LANDING_WAIT,

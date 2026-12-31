@@ -417,7 +417,8 @@ impl Launch {
                     p.slug,
                     EXISTS (SELECT 1 FROM events u WHERE u.kind = 'run_unparked'
                             AND u.run_id = l.run_id
-                            AND json_extract(u.payload_json, '$.spawn_id') = l.spawn_id)
+                            AND json_valid(u.payload_json)
+                            AND json_extract(u.payload_json, '$.spawn_id') = +l.spawn_id)
              FROM run_launch l LEFT JOIN runs r ON r.id = l.run_id
              LEFT JOIN projects p ON p.id = r.project_id
              WHERE l.stage = 'settings_ready' ORDER BY l.id",
@@ -1371,6 +1372,28 @@ mod tests {
             assert_eq!(parse_jobs(bad), Err(bad.to_string()), "{bad}");
         }
         assert_eq!(WorkerPriority::default().payload(), None);
+    }
+
+    /// Issue 2975: a `spawn_id` of the other JSON type names no launch, though its digits are the
+    /// launch's. makibad writes the text.
+    #[test]
+    fn a_launch_is_named_by_a_text_not_by_a_number_of_the_same_digits() {
+        let (_dir, w, _) = org();
+        w.conn()
+            .execute("UPDATE run_launch SET spawn_id = '5'", [])
+            .unwrap();
+        for (payload, unpark) in [
+            (json!({"spawn_id": 5}), false),
+            (json!({"spawn_id": "5"}), true),
+        ] {
+            w.conn()
+                .execute(
+                    "INSERT INTO events (kind, run_id, payload_json) VALUES ('run_unparked', 1, ?1)",
+                    [payload.to_string()],
+                )
+                .unwrap();
+            assert_eq!(Launch::prepared(&w).unwrap()[0].unpark, unpark, "{payload}");
+        }
     }
 
     /// Issue 626: a worker's launch carries nice and the jobs; the secretary's does not.

@@ -453,7 +453,8 @@ pub(super) fn candidates_in(
                  WHERE h.run_id = r.id AND h.kind IN ('pr_opened', 'fix_pushed')
                  ORDER BY h.id DESC LIMIT 1)
          FROM runs r
-         WHERE r.project_id = ?1 AND r.task_id != ?2 AND r.status IN {OPEN}
+         -- The plus: by the status, of which few runs are open, not by the project (Issue 2975).
+         WHERE +r.project_id = ?1 AND r.task_id != ?2 AND r.status IN {OPEN}
          ORDER BY r.id",
         repo = current_pr_sql("r", "repo"),
         pr = current_pr_sql("r", "pr"),

@@ -250,7 +250,7 @@ pub(crate) fn open_pr(c: &rusqlite::Connection, task: &str) -> Result<Option<(St
     let merged: bool = c.query_row(
         "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'pr_merged'
            AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-           AND json_extract(payload_json, '$.pr') = ?2)",
+           AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2)",
         rusqlite::params![repo, pr],
         |r| r.get(0),
     )?;

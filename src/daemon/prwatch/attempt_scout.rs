@@ -74,7 +74,7 @@ fn scouted_runs(
          WHERE r.repo IS NOT NULL AND r.pr IS NOT NULL AND NOT {closed}
            AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 'pr_merged'
                            AND lower(json_extract(e.payload_json, '$.repo')) = lower(r.repo)
-                           AND json_extract(e.payload_json, '$.pr') = r.pr)",
+                           AND json_valid(e.payload_json) AND json_extract(e.payload_json, '$.pr') = r.pr)",
         repo = current_pr_sql("r", "repo"),
         pr = current_pr_sql("r", "pr"),
         closed = pr_closed_sql("r"),
@@ -128,7 +128,7 @@ pub(super) fn scout_candidates_of(
                  FROM events
                  WHERE kind IN ('pr_opened', 'fix_pushed')
                    AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-                   AND json_extract(payload_json, '$.pr') = ?2
+                   AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2
                  ORDER BY id DESC LIMIT 1",
                 params![f_repo, f_pr],
                 |r| r.try_into(),
@@ -161,7 +161,7 @@ pub(super) fn scout_candidates_of(
                 "SELECT json_extract(payload_json, '$.status') FROM events
                  WHERE kind = 'ci_completed'
                    AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-                   AND json_extract(payload_json, '$.pr') = ?2
+                   AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2
                    AND json_extract(payload_json, '$.head_oid') = ?3
                  ORDER BY id DESC LIMIT 1",
                 params![repo, f_pr, head],
@@ -204,7 +204,7 @@ pub(super) fn consumed_attempts(
     let of_head = |t: &str| {
         format!(
             "lower(json_extract({t}.payload_json, '$.repo')) = lower(?1)
-             AND json_extract({t}.payload_json, '$.pr') = ?2
+             AND json_valid({t}.payload_json) AND json_extract({t}.payload_json, '$.pr') = ?2
              AND json_extract({t}.payload_json, '$.head_oid') = ?3"
         )
     };

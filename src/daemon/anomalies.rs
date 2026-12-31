@@ -319,10 +319,12 @@ fn ms(col: &str) -> String {
 }
 
 /// An event that says a terminal is gone: its `terminal_gone`, or the `observation_lost` the
-/// monitor records when the database refused that write (#560). `e` is the events table.
-const GONE_EVENT: &str = "(e.kind = 'terminal_gone'
-    OR (e.kind = 'observation_lost'
-        AND json_extract(e.payload_json, '$.kind') = 'terminal_gone'))";
+/// monitor records when the database refused that write (#560). `e` is the events table. The kinds
+/// stand in an `IN` of their own: with an `OR` of the two SQLite does not use the index of a
+/// terminal's events (`idx_events_spawn_id`, Issue 2975).
+const GONE_EVENT: &str = "(e.kind IN ('terminal_gone', 'observation_lost')
+    AND (e.kind = 'terminal_gone'
+         OR json_extract(e.payload_json, '$.kind') = 'terminal_gone'))";
 
 /// When a gone event says the terminal went, in milliseconds: a lost observation's
 /// `observed_at`, since it is recorded later; else when it was recorded.
@@ -814,7 +816,7 @@ fn run_scene(w: &StateWriter, run: i64) -> Result<RunScene> {
                              ON e.id = json_extract(v.payload_json, '$.event_id')
                            WHERE v.run_id = l.run_id AND v.kind = 'worker_spawn_verified'
                              AND json_valid(v.payload_json)
-                             AND json_extract(v.payload_json, '$.spawn_id') = l.spawn_id
+                             AND json_extract(v.payload_json, '$.spawn_id') = +l.spawn_id
                            ORDER BY v.id DESC LIMIT 1)
                         END
                  FROM run_launch l WHERE l.run_id = ?1 ORDER BY l.id DESC LIMIT 1",
@@ -857,6 +859,7 @@ fn resumed_report_stands(w: &StateWriter, run: i64, since: i64) -> Result<bool> 
              SELECT COALESCE(
                (SELECT json_extract(payload_json, '$.prompt') FROM events
                 WHERE run_id = ?1 AND kind = 'worker_spawned'
+                  AND json_valid(payload_json)
                   AND json_extract(payload_json, '$.spawn_id') IS (SELECT spawn_id FROM newest)
                 ORDER BY id DESC LIMIT 1) IS 'resume'
                AND ((SELECT count(*) FROM turns) = 0
@@ -882,7 +885,7 @@ fn secretary_scene(w: &StateWriter, launched: i64, spawn: Option<&str>) -> Resul
     let c = w.conn();
     let at = ms("e.occurred_at");
     let mine = if spawn.is_some() {
-        "AND json_extract(e.payload_json, '$.spawn_id') = ?2"
+        "AND json_valid(e.payload_json) AND json_extract(e.payload_json, '$.spawn_id') = ?2"
     } else {
         "AND ?2 IS NULL"
     };
