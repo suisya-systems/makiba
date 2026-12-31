@@ -1281,8 +1281,8 @@ pub(super) fn recorded_head(w: &StateWriter, repo: &str, pr: i64) -> Result<Opti
         .query_row(
             "SELECT json_extract(payload_json, '$.head_oid') FROM events
              WHERE kind IN ('pr_opened', 'fix_pushed')
-               AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-               AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2
+               AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+               AND json_extract(payload_json, '$.pr') = ?2
              ORDER BY id DESC LIMIT 1",
             params![repo, pr],
             |r| r.get(0),
@@ -1771,9 +1771,9 @@ fn gate_stop_with(
                     AND json_extract(e.payload_json, '$.head') = coalesce(
                       (SELECT json_extract(p.payload_json, '$.head_oid') FROM events p
                        WHERE p.kind IN ('pr_opened', 'fix_pushed') AND p.id < e.id
+                         AND json_valid(p.payload_json)
                          AND lower(json_extract(p.payload_json, '$.repo'))
                              = lower(json_extract(e.payload_json, '$.repo'))
-                         AND json_valid(p.payload_json)
                          AND json_extract(p.payload_json, '$.pr') = json_extract(e.payload_json, '$.pr')
                        ORDER BY p.id DESC LIMIT 1),
                       (SELECT x.head_oid FROM pr_watches x

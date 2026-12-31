@@ -169,8 +169,9 @@ pub(crate) fn pr_head_sql(repo: &str, pr: &str) -> String {
     format!(
         "(SELECT json_extract(ph.payload_json, '$.head_oid') FROM events ph
           WHERE ph.kind IN ('pr_opened', 'fix_pushed')
+            AND json_valid(ph.payload_json)
             AND lower(json_extract(ph.payload_json, '$.repo')) = lower({repo})
-            AND json_valid(ph.payload_json) AND json_extract(ph.payload_json, '$.pr') = {pr}
+            AND json_extract(ph.payload_json, '$.pr') = {pr}
           ORDER BY ph.id DESC LIMIT 1)"
     )
 }
@@ -194,8 +195,8 @@ pub(crate) fn pr_ci(
     if running {
         return Ok(Some("running".into()));
     }
-    let of = "lower(json_extract(payload_json, '$.repo')) = lower(?1)
-              AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2";
+    let of = "json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+              AND json_extract(payload_json, '$.pr') = ?2";
     let head_is = "lower(json_extract(payload_json, '$.head_oid')) = lower(?3)";
     Ok(conn
         .query_row(
@@ -204,8 +205,8 @@ pub(crate) fn pr_ci(
                  WHERE kind = 'ci_completed' AND {of} AND {head_is}
                    AND id > (SELECT CASE WHEN EXISTS (
                                  SELECT 1 FROM events g WHERE g.kind IN ('pr_opened', 'fix_pushed')
-                                   AND lower(json_extract(g.payload_json, '$.repo')) = lower(?1)
                                    AND json_valid(g.payload_json)
+                                   AND lower(json_extract(g.payload_json, '$.repo')) = lower(?1)
                                    AND json_extract(g.payload_json, '$.pr') = ?2
                                    AND lower(json_extract(g.payload_json, '$.head_oid')) = lower(?3)
                                    AND g.id > c.cut)
@@ -344,10 +345,10 @@ fn dep_table(c: &Connection, wanted: &[(String, i64)]) -> Result<DepTable> {
                 CASE WHEN m.run_id IS NOT NULL THEN (
                     SELECT json_extract(x.payload_json, '$.merge_commit') FROM events x
                     WHERE x.run_id = r.id AND x.kind = 'landed_in_clone'
+                      AND json_valid(x.payload_json)
                       AND (json_extract(x.payload_json, '$.merge_commit') = m.merge
                            OR (m.merge IS NULL
                                AND lower(json_extract(x.payload_json, '$.repo')) = lower(m.repo)
-                               AND json_valid(x.payload_json)
                                AND json_extract(x.payload_json, '$.pr') = +m.pr))
                     ORDER BY x.id LIMIT 1) END,
                 named.slug, named.d, r.issue_refs
@@ -1045,4 +1046,50 @@ pub(super) fn built_waits(w: &StateWriter, id: i64) -> Result<i64> {
         }
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::belt::read::clone_checks;
+
+    /// Issue 2975: a landing that is no JSON is passed over, and the one beside it is read: by the
+    /// dependencies of the candidates and by the clone checks.
+    #[test]
+    fn a_landing_that_is_no_json_is_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = StateWriter::open(&dir.path().join("state.db")).unwrap();
+        w.conn()
+            .execute_batch(
+                r#"INSERT INTO projects (id, slug, display_name) VALUES (1, 'p', 'p');
+                   INSERT INTO runs (id, task_id, project_id, pattern, title, status, issue_refs)
+                   VALUES (1, 't1', 1, 'A', 't', 'completed', '["p#5"]'),
+                          (2, 't2', 1, 'A', 't', 'in_use', '["p#6"]');
+                   INSERT INTO events (kind, run_id, payload_json) VALUES
+                     ('pr_opened', 1, '{"repo": "o/p", "pr": 7}'),
+                     ('pr_merged', 1, '{"repo": "o/p", "pr": 7, "merge_commit": "c"}'),
+                     ('belt_dispatched', 2,
+                      '{"design_only": true, "waits_for": [5], "waits_tasks": ["t1"]}');
+                   PRAGMA ignore_check_constraints = ON;
+                   INSERT INTO events (kind, run_id, payload_json)
+                   VALUES ('landed_in_clone', 1, '{no');"#,
+            )
+            .unwrap();
+        let seen = || {
+            let wanted = ("p".to_string(), 5);
+            let runs = dep_table(w.conn(), std::slice::from_ref(&wanted)).unwrap();
+            runs[&wanted][0].seen.clone()
+        };
+        assert_eq!(seen(), None);
+        assert_eq!(clone_checks(&w).unwrap().len(), 1);
+        w.conn()
+            .execute(
+                r#"INSERT INTO events (kind, run_id, payload_json)
+                   VALUES ('landed_in_clone', 1, '{"merge_commit": "c"}')"#,
+                [],
+            )
+            .unwrap();
+        assert_eq!(seen(), Some("c".into()));
+        assert_eq!(clone_checks(&w).unwrap().len(), 0);
+    }
 }

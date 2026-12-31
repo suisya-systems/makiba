@@ -6733,8 +6733,9 @@ pub(super) fn act_awaiting_for(
     pr: i64,
     run: Option<i64>,
 ) -> rusqlite::Result<Option<Awaiting>> {
-    let of_pr = "lower(json_extract(payload_json, '$.repo')) = lower(?1)
-                 AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2";
+    let of_pr = "json_valid(payload_json)
+                 AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+                 AND json_extract(payload_json, '$.pr') = ?2";
     let newest: Option<(i64, Option<String>)> = c
         .query_row(
             &format!(

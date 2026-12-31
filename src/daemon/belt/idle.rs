@@ -127,9 +127,9 @@ fn asked(c: &Connection, id: i64, (started, began): (i64, i64)) -> Result<BTreeS
     let cards: Vec<String> = c
         .prepare(
             "SELECT json_extract(p.context_json, '$.idle') FROM events s
-             JOIN pending p ON p.id = json_extract(s.payload_json, '$.pending_id')
-             WHERE s.kind = 'belt_stopped' AND json_valid(s.payload_json)
-               AND json_extract(s.payload_json, '$.range_id') = ?2
+             JOIN pending p ON json_valid(s.payload_json)
+                           AND p.id = json_extract(s.payload_json, '$.pending_id')
+             WHERE s.kind = 'belt_stopped' AND json_extract(s.payload_json, '$.range_id') = ?2
                AND s.id > ?3 AND json_valid(p.context_json)
                AND json_extract(p.context_json, '$.stop_line') = ?1
                AND (p.status != 'withdrawn' OR s.id > ?4)",

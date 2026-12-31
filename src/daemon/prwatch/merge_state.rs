@@ -113,8 +113,8 @@ pub(super) fn record_read(w: &StateWriter, r: &MergeRead) -> Result<bool> {
                     &format!(
                         "SELECT json_extract(payload_json, '$.{field}') FROM events
                          WHERE kind IN ({kinds})
-                           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-                           AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2
+                           AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+                           AND json_extract(payload_json, '$.pr') = ?2
                          ORDER BY id DESC LIMIT 1"
                     ),
                     params![repo, pr],
@@ -258,8 +258,8 @@ pub(super) fn apply_merge(
             .query_row(
                 "SELECT json_extract(payload_json, '$.status') FROM events
                  WHERE kind = 'ci_completed'
-                   AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-                   AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2
+                   AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+                   AND json_extract(payload_json, '$.pr') = ?2
                    AND lower(json_extract(payload_json, '$.head_oid')) = lower(?3)
                  ORDER BY id DESC LIMIT 1",
                 params![repo, pr, r.head],

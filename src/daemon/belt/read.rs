@@ -451,11 +451,11 @@ fn clone_rows(w: &StateWriter) -> Result<Vec<(CloneCheck, bool)>> {
          WHERE d.status = 'completed'
            AND NOT EXISTS (SELECT 1 FROM events x WHERE x.run_id = d.id
                            AND x.kind = 'landed_in_clone' AND m.run_id IS NOT NULL
+                           AND json_valid(x.payload_json)
                            AND (json_extract(x.payload_json, '$.merge_commit') = m.merge
                                 OR (m.merge IS NULL
                                     AND lower(json_extract(x.payload_json, '$.repo'))
                                         = lower(m.repo)
-                                    AND json_valid(x.payload_json)
                                     AND json_extract(x.payload_json, '$.pr') = +m.pr)))
          ORDER BY d.id",
         landers = crate::daemon::ahead::LANDERS,

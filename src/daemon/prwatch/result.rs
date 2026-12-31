@@ -160,8 +160,8 @@ fn record_unproven(
 ) -> Result<Option<String>> {
     let known: bool = w.conn().query_row(
         "SELECT EXISTS (SELECT 1 FROM events WHERE kind = 'test_commit_unproven'
-           AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
-           AND json_valid(payload_json) AND json_extract(payload_json, '$.pr') = ?2
+           AND json_valid(payload_json) AND lower(json_extract(payload_json, '$.repo')) = lower(?1)
+           AND json_extract(payload_json, '$.pr') = ?2
            AND json_extract(payload_json, '$.test_commit') = ?3)",
         params![d.repo, d.pr, d.head],
         |r| r.get(0),
