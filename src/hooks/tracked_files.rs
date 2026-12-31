@@ -3285,18 +3285,24 @@ fn held_back_words(dir: &Path, background: &[Rec], all: bool, lines: BTreeSet<St
             open_background(dir, None).join("; ")
         )
     };
+    words.push_str(&keep_lines(dir, lines));
+    words
+}
+
+/// Keeps the generators' `lines` in `rerun.json`; what a refusal adds where they could not be.
+fn keep_lines(dir: &Path, lines: BTreeSet<String>) -> String {
     let mut kept = lines;
     kept.extend(strings(&rerun(dir).v["lines"]).unwrap_or_default());
     let r = Rec {
         name: RERUN.into(),
         v: json!({"lines": kept, "told": 0, "looks": 0}),
     };
-    if let Err(e) = write_rec(dir, "", &r) {
-        words.push_str(&format!(
+    match write_rec(dir, "", &r) {
+        Ok(()) => String::new(),
+        Err(e) => format!(
             ". The check could not keep the generator's line ({e}), so it will not say when"
-        ));
+        ),
     }
-    words
 }
 
 /// Takes out of `rerun.json` the lines of the generators of `batch` that ran with success. One that
@@ -3427,8 +3433,11 @@ fn turn_ended(dir: &Path, payload: &Value, there: &[Rec]) -> Result<Option<Strin
     if !all || lines.is_empty() || !stops(dir).is_empty() {
         return Ok(None);
     }
-    // Run now, its files would be removed again.
-    let (lost, all_lost) = read_known(dir, LOST);
+    // Run now, its files would be removed again: beside a call on the list, and beside one in flight
+    // whose mark is not its own (`judge_batch`).
+    let (mut lost, all_lost) = read_known(dir, LOST);
+    let in_flight = read_recs(dir, INFLIGHT).into_iter();
+    lost.extend(in_flight.filter(|r| refused(dir, r) && !own_mark(dir, r)));
     if !all_lost || lost.iter().any(|r| !r.b("ended")) {
         return Ok(None);
     }
@@ -4220,10 +4229,9 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
         // Others may be a command's, also of one its record does not tell of. Beside a call on the
         // list a certificate has to name them too.
         let named = |o: &Rec| o.v["after"].as_str().is_none_or(|a| certs.contains(a));
-        let own = earlier
-            .as_ref()
-            .is_some_and(|(o, _)| gave(o) && (none_lost || named(o)));
-        let back = if own { stood } else { ef };
+        let own = earlier.as_ref().filter(|(o, _)| gave(o));
+        let kept = own.is_some_and(|(o, _)| none_lost || named(o));
+        let back = if kept { stood } else { ef };
         // An earlier call that is refused whatever stands there now is refused still.
         if matches!(earlier, Some((_, None))) {
             forbidden.push((rel.clone(), Target::E(ef.clone())));
@@ -4269,8 +4277,8 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
                 Some(_) if !(none_lost || gave(r) && named(r)) => Target::E(ef.clone()),
                 Some(after) => Target::After(after.to_string(), Kind::from(r.s("after_kind"))),
                 // Issue 2956: an earlier call's bytes made again are refused all the same, so that
-                // the index is looked at too.
-                None if cf.same(ef) && cf.same(back) => continue,
+                // the index is looked at too: also where E's come back in their place.
+                None if cf.same(ef) && (own.is_none() || cf.same(stood)) => continue,
                 None => Target::E(back.clone()),
             };
             // Issue 2200: git-only steps after the file tool's call that alone carried the path
@@ -4664,14 +4672,19 @@ fn judge_batch(p: &Places, e: &State, undone: &mut String) -> Result<(), Fail> {
     let may_run = "a call whose end the check did not see may have made them, and may still run: report blocked naming the generator, and run it again once this terminal was started anew";
     if !made.is_empty() && !held_back.is_empty() {
         why.push_str(&format!(". Removed as new files: {}", made.join(", ")));
-        why.push_str(&held_back_words(
-            &p.dir,
-            &background,
-            all_background,
-            held_back,
-        ));
-        if !lost_over {
-            why.push_str(&format!(". Also, {may_run}"));
+        // With every background command over, only the call on the list is left to wait for.
+        if !lost_over && all_background && background.iter().all(|r| r.b("ended")) {
+            why.push_str(&format!("; {may_run}{}", keep_lines(&p.dir, held_back)));
+        } else {
+            why.push_str(&held_back_words(
+                &p.dir,
+                &background,
+                all_background,
+                held_back,
+            ));
+            if !lost_over {
+                why.push_str(&format!(". Also, {may_run}"));
+            }
         }
     } else if !made.is_empty() && !none_lost && batch.iter().any(|r| r.b("generator")) {
         let words = if lost_over {
