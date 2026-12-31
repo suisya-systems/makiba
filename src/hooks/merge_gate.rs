@@ -30,9 +30,11 @@
 //!
 //! A text program that only names one of these as an argument (`echo "gh pr merge"`, a commit
 //! message, a `grep` pattern) is not refused. Taking a pull request out of the merge queue
-//! (`dequeuePullRequest`) only narrows and passes. This stops mistakes, not an adversary: a renamed
-//! binary, a script on disk, other HTTP clients and the GitHub web UI are outside it. The bound
-//! against landing around makibad is GitHub's branch protection, not this hook.
+//! (`dequeuePullRequest`) only narrows and passes. The code a line carries (inline, on standard
+//! input, or in a file it writes and runs) is read by `carried`, whose head says where that reading
+//! ends. This stops mistakes, not an adversary: a renamed binary, a script on disk and the GitHub
+//! web UI are outside it. The bound against landing around makibad is GitHub's branch protection,
+//! not this hook.
 //!
 //! Before the landing rules it runs `ci_watch::check` (Issue 2020, step S-25 of `crate::lines`):
 //! a call that waits on CI or loops on sleep in the foreground is refused, unless it is run with
@@ -48,9 +50,14 @@
 //! frame's own refusals of this hook under line L-K11 (a check that panics or overruns, a payload
 //! it cannot read) go through the same `redacted` (Issue 2088, `super::main`).
 
+mod carried;
+
 use super::deny_push;
 use super::shell;
 use serde_json::Value;
+
+/// What a refusal of a call to the GitHub API says first: the tools that do the same.
+const READS: &str = "makibad makes these calls: Issues with mcp__makiba__issue, pull requests with mcp__makiba__pull, a CI job's log with mcp__makiba__job_log";
 
 /// What every refusal ends with: the way a landing goes now.
 const VERB: &str = "a merge or an enqueue goes through makibad: call mcp__makiba__merge with repo, pr and head (the full head of the CI notice); a merge it cannot run (under merge_approval_mode human, or with the gate's warning) the person does in the GitHub web UI";
@@ -112,7 +119,8 @@ pub(super) fn withheld(line: crate::lines::Id, why: &str) -> super::Refusal {
 
 /// `Ok` for a command that cannot land or enqueue; the reason for one the hook refuses.
 pub fn parse(command: &str) -> Result<(), String> {
-    match refused(command) {
+    match refused(command).or_else(|| carried::refused(command)) {
+        Some(why) if why.contains("GitHub API") => Err(format!("{why}; {READS}; {VERB}")),
         Some(why) => Err(format!("{why}; {VERB}")),
         None => Ok(()),
     }
