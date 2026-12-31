@@ -80,7 +80,7 @@ fn writer_migrates_a_pre_m2_database() {
         1
     );
     assert!(has_table(c, "event_deliveries"));
-    assert_eq!(count(c, "SELECT MAX(version) FROM schema_migrations"), 18);
+    assert_eq!(count(c, "SELECT MAX(version) FROM schema_migrations"), 19);
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn failed_v4_migration_is_rolled_back_and_can_be_retried() {
     assert!(has_table(&conn, "agents"));
     assert_eq!(
         count(&conn, "SELECT MAX(version) FROM schema_migrations"),
-        18
+        19
     );
     // Issue 2882: the `messages` made again takes the newest kind.
     conn.execute_batch(

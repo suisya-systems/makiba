@@ -281,8 +281,9 @@ fn number(c: &Connection, sql: &str) -> i64 {
     c.query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
+/// Current, with the indexes of v18.
 fn is_v18(c: &Connection) {
-    assert_eq!(number(c, "SELECT max(version) FROM schema_migrations"), 18);
+    assert_eq!(number(c, "SELECT max(version) FROM schema_migrations"), 19);
     for name in INDEXES {
         let there = format!("SELECT count(*) FROM sqlite_master WHERE name = '{name}'");
         assert_eq!(number(c, &there), 1, "{name}");
@@ -332,8 +333,14 @@ fn an_empty_an_old_and_a_half_migrated_ledger_come_to_v18() {
             old.execute_batch(&format!("DROP INDEX IF EXISTS {name}"))
                 .unwrap();
         }
-        old.execute_batch("DELETE FROM schema_migrations WHERE version = 18")
-            .unwrap();
+        // v19 (Issue 2975) came after it, so a ledger before v18 has none of it.
+        old.execute_batch(
+            "DROP INDEX IF EXISTS idx_events_run_kind; DROP INDEX IF EXISTS idx_events_pr;
+             DROP INDEX IF EXISTS idx_events_range_id; DROP INDEX IF EXISTS idx_events_spawn_id;
+             DROP INDEX IF EXISTS idx_commands_merge_pr; DROP INDEX IF EXISTS idx_pr_watches_pr;
+             DELETE FROM schema_migrations WHERE version >= 18",
+        )
+        .unwrap();
         let before = rows(&old);
         for _ in 0..2 {
             let w = StateWriter::open(&path).unwrap();
