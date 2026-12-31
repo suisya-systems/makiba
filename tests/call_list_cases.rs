@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, UNIX_EPOCH};
 
 /// What a.txt, b.txt and c.txt hold at first.
 const START: &str = "one\ntwo\n";
@@ -34,22 +34,25 @@ const MINUTES: u64 = 120_000;
 /// Past the age at which the record of a refused call goes.
 const DAYS: u64 = 2 * 86_400_000;
 
-fn git_status(dir: &Path, args: &[&str]) -> bool {
-    Command::new("git")
+/// Whether git succeeds, and what it prints.
+fn git_says(dir: &Path, args: &[&str]) -> (bool, String) {
+    let out = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .stdout(Stdio::null())
-        .status()
-        .unwrap()
-        .success()
+        .output()
+        .unwrap();
+    let said = [out.stdout, out.stderr].concat();
+    let said = String::from_utf8_lossy(&said).into_owned();
+    (out.status.success(), said)
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    assert!(git_status(dir, args), "git {args:?}");
+    let (good, said) = git_says(dir, args);
+    assert!(good, "git {args:?}: {said}");
 }
 
 fn line(command: &str) -> Value {
@@ -66,9 +69,10 @@ fn runs() -> Value {
     line("echo x > a.txt")
 }
 
-fn set_time(file: &Path, ago: u64) {
+/// Sets when `file` was last written, in milliseconds since 1970.
+fn set_time(file: &Path, at_ms: u64) {
     let file = std::fs::File::options().write(true).open(file).unwrap();
-    file.set_modified(SystemTime::now() - Duration::from_millis(ago))
+    file.set_modified(UNIX_EPOCH + Duration::from_millis(at_ms))
         .unwrap();
 }
 
@@ -292,6 +296,19 @@ impl Run {
         self.change(|v| v["at_ms"] = json!(v["at_ms"].as_u64().unwrap() - ms));
     }
 
+    /// When the call `id` in flight began, by its record.
+    fn began(&self, id: &str) -> u64 {
+        let file = self.dir.join("inflight").join(format!("{id}.json"));
+        let v: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        v["at_ms"].as_u64().unwrap()
+    }
+
+    /// Whether the generator's line, and no other, is kept to run again.
+    fn keeps_the_generator(&self) -> bool {
+        let kept = std::fs::read(self.dir.join("rerun.json")).unwrap_or_default();
+        serde_json::from_slice::<Value>(&kept).is_ok_and(|v| v["lines"] == json!([GENERATOR]))
+    }
+
     fn mark(&self, id: &str) -> PathBuf {
         self.dir.join("refused").join(id)
     }
@@ -306,6 +323,14 @@ impl Run {
     /// makibad ends the run's terminal: every call open now has ended.
     fn relaunch(&self) {
         calls_ended(&self.dir, &open_calls(&self.dir)).unwrap();
+    }
+
+    /// The one call on the list has ended; no other has.
+    fn end_the_list(&self) {
+        let mut open = open_calls(&self.dir);
+        open.retain(|(name, _)| name.starts_with("lost/"));
+        assert_eq!(open.len(), 1);
+        calls_ended(&self.dir, &open).unwrap();
     }
 
     /// The person's no to a stop, as makibad carries it out.
@@ -344,16 +369,18 @@ fn an_ended_command_counts_after_a_failed_call_of_its_id() {
 }
 
 /// A Write and a command under one id: the Write's end takes the command's record, and the command
-/// still counts.
+/// still counts. The Write's own line is over by then, so that only the command's is left.
 #[test]
 fn a_running_command_counts_after_the_other_call_of_its_id_ended() {
     let r = Run::new();
-    let input = r.write("b.txt", ASKED);
+    let input = r.write("b.txt", START);
     r.begins("Write", &input, "toolu_own");
     r.begins("Bash", &look(), "toolu_own");
-    r.put("b.txt", START);
+    r.end_the_list();
+    let of_the_write = r.records("lost");
     r.hook(GOOD, "Write", &input, "toolu_own");
-    assert_eq!(r.lines(), 2, "the Write's record was written over");
+    assert_eq!(r.lines(), 1);
+    assert_ne!(r.records("lost"), of_the_write, "it is the command's");
     r.a_command_counts("the Write ended first");
 }
 
@@ -385,7 +412,8 @@ fn an_unreadable_record_written_over_leaves_a_line() {
 }
 
 /// The mark of a refused call ends no command of another call of its id, however old the command's
-/// record is: each case breaks one of the signs by which a mark is a call's own.
+/// record is: in each case the mark lacks a sign by which it would be the command's own. The last one
+/// lacks two, as such a refusal does not say what was asked and is one more use of the id.
 #[test]
 fn a_mark_of_another_call_ends_no_command() {
     let text = runs()["command"].as_str().unwrap().to_string();
@@ -405,10 +433,7 @@ fn a_mark_of_another_call_ends_no_command() {
                 std::fs::write(&mark, "").unwrap();
             }
             "another command was refused" => r.sibling_refuses("echo y > b.txt", "toolu_own"),
-            "refused long before the command began" => {
-                r.sibling_refuses(&text, "toolu_own");
-                set_time(&mark, 600_000);
-            }
+            "refused long before the command began" => r.sibling_refuses(&text, "toolu_own"),
             "the same command was refused while a stop stood" => {
                 let id = write_stop(&r.dir, "t", &[], &[]).unwrap();
                 assert_eq!(r.ask(&["tracked-files"], &again, true).0, 2, "{case}");
@@ -418,17 +443,16 @@ fn a_mark_of_another_call_ends_no_command() {
         }
         r.begins("Bash", &runs(), "toolu_own");
         r.age(DAYS);
-        // The mark is as much older as the record.
-        let made = std::fs::metadata(&mark).and_then(|m| m.modified()).unwrap();
-        let ago = SystemTime::now().duration_since(made).unwrap().as_millis() as u64;
-        set_time(&mark, ago + DAYS);
+        // But for the one case, the mark's time is the command's.
+        let long = u64::from(case.starts_with("refused long before")) * 600_000;
+        set_time(&mark, r.began("toolu_own") - long);
         r.a_command_counts(case);
         assert_eq!(r.lines(), 1, "{case}");
     }
 }
 
-/// The record of a call a hook refused leaves no line, whether its mark came before or after it, when
-/// it goes after a day, at a relaunch or at the person's no.
+/// The record of a call a hook refused leaves no line, whether its mark was made half a minute before
+/// or after it, when it goes after a day, at a relaunch or at the person's no.
 #[test]
 fn the_record_of_a_refused_call_leaves_no_line() {
     let text = runs()["command"].as_str().unwrap().to_string();
@@ -439,18 +463,20 @@ fn the_record_of_a_refused_call_leaves_no_line() {
         (false, "no"),
     ] {
         let r = Run::new();
-        if mark_first {
-            r.sibling_refuses(&text, "toolu_own");
-        }
         r.begins("Bash", &runs(), "toolu_own");
-        if !mark_first {
-            r.sibling_refuses(&text, "toolu_own");
+        r.sibling_refuses(&text, "toolu_own");
+        if way == "day" {
+            r.age(DAYS);
         }
+        let began = r.began("toolu_own");
+        let made = if mark_first {
+            began - 30_000
+        } else {
+            began + 30_000
+        };
+        set_time(&r.mark("toolu_own"), made);
         match way {
-            "day" => {
-                r.age(DAYS);
-                set_time(&r.mark("toolu_own"), DAYS);
-            }
+            "day" => {}
             "relaunch" => r.relaunch(),
             _ => r.no(),
         }
@@ -502,7 +528,8 @@ fn a_call_whose_use_cannot_be_noted_is_refused_and_ends_no_other() {
 
 // ---- What a call on the list counts for
 
-/// A line that cannot be read counts as a command that runs, until its terminal is ended.
+/// A line that cannot be read counts as a command that runs, beside a generator and beside a failed
+/// call, until its terminal is ended.
 #[test]
 fn an_unreadable_line_counts_until_a_relaunch() {
     for folder in [false, true] {
@@ -514,6 +541,9 @@ fn an_unreadable_line_counts_until_a_relaunch() {
         } else {
             std::fs::write(&line, "{").unwrap();
         }
+        let (code, err) = r.generates("n.txt", "toolu_generator", || {});
+        assert_eq!(code, 2, "folder {folder}: {err}");
+        assert!(!r.there("n.txt"), "folder {folder}: {err}");
         r.a_command_counts("an unreadable line");
         r.relaunch();
         r.command(START, "toolu_after");
@@ -557,7 +587,14 @@ fn a_merge_vouches_for_no_conflict_beside_the_list() {
     r.age(MINUTES);
     let step = line("git merge --no-edit side");
     r.begins("Bash", &step, "toolu_step");
-    assert!(!git_status(&r.tree, &["merge", "-q", "side"]), "a conflict");
+    let (merged, said) = git_says(&r.tree, &["merge", "-q", "side"]);
+    assert!(!merged, "{said}");
+    let (_, unmerged) = git_says(&r.tree, &["ls-files", "--unmerged"]);
+    assert_eq!(
+        unmerged.matches("a.txt").count(),
+        3,
+        "a conflict: {unmerged}"
+    );
     r.put("a.txt", "stray\n");
     let answer = r.hook(GOOD, "Bash", &step, "toolu_step");
     r.refused(answer, "ours\ntwo\n", "a merge");
@@ -631,7 +668,7 @@ fn bytes_with_no_certificate_are_not_put_back_beside_the_list() {
 }
 
 /// The index is looked at too where the accepted state stands again: other bytes staged for a path
-/// an earlier call wrote, and a failed one found empty, are refused beside the list.
+/// an earlier call wrote, and a failed one found empty, stop the run beside the list.
 #[test]
 fn staged_bytes_are_refused_beside_the_list() {
     let r = Run::with_a_line();
@@ -651,6 +688,13 @@ fn staged_bytes_are_refused_beside_the_list() {
         r.put("a.txt", START);
     });
     assert_eq!(code, 2, "{err}");
+    let stops = stops(&r.dir);
+    assert_eq!(stops.len(), 1, "{err}");
+    let cause = stops[0].1.as_ref().unwrap()["cause"].to_string();
+    assert!(
+        cause.contains("the index or a commit holds a.txt"),
+        "{cause}"
+    );
 }
 
 // ---- When a call leaves the list
@@ -689,8 +733,8 @@ fn a_call_lost_to_an_id_of_another_letter_case_is_ended_by_a_relaunch() {
     r.hook(GOOD, "Bash", &look(), "toolu_own");
     assert_eq!(r.lines(), usize::from(one_name));
     calls_ended(&r.dir, &open).unwrap();
-    // The later call's record keeps the earlier spelling, so its end does not find it: it holds the
-    // judging off until it is stale.
+    // Where the two are one name, the later call's record may keep the earlier spelling, so that its
+    // end does not find it: it then holds judging off until it is stale.
     r.age(MINUTES);
     r.command(START, "toolu_after");
     assert_eq!(r.lines(), 0);
@@ -703,25 +747,37 @@ fn an_ended_call_whose_id_is_taken_counts_in_one_check() {
     let r = Run::new();
     r.begins("Bash", &runs(), "toolu_own");
     let open = open_calls(&r.dir);
-    r.begins("Bash", &look(), "toolu_holds");
-    calls_ended(&r.dir, &open).unwrap();
-    r.begins("Bash", &look(), "toolu_own");
-    assert_eq!(r.lines(), 1);
-    r.hook(GOOD, "Bash", &look(), "toolu_own");
-    r.hook(GOOD, "Bash", &look(), "toolu_holds");
+    // No command but the one on the list is near the failed Write.
+    let answer = r.together(|| {
+        calls_ended(&r.dir, &open).unwrap();
+        let input = r.write("b.txt", START);
+        r.begins("Write", &input, "toolu_own");
+        assert_eq!(r.lines(), 1);
+        r.hook(GOOD, "Write", &input, "toolu_own");
+        r.writes(BAD, "toolu_fails", ASKED, ASKED);
+    });
+    r.refused(answer, START, "the first check");
     assert_eq!(r.lines(), 0);
+    let answer = r.writes(BAD, "toolu_again", ASKED, ASKED);
+    assert_eq!(answer.0, 0, "the next check: {}", answer.1);
 }
 
-/// A call a relaunch ended, and then the mark of another call of its id: it counts in one check
-/// only, the one before the generator runs. Its record stays, and leaves no line when it goes.
+/// A call a relaunch ended while a generator ran, and then the mark of another call of its id: it
+/// counts in the generator's check, and not in the next one. Its record stays, and leaves no line
+/// when it goes.
 #[test]
 fn an_ended_call_with_anothers_mark_counts_in_one_check() {
     for relaunched in [true, false] {
         let r = Run::new();
         r.begins("Bash", &look(), "toolu_own");
-        r.relaunch();
-        r.sibling_refuses("echo x > a.txt", "toolu_own");
-        let (code, err) = r.generates("n.txt", "toolu_generator", || {});
+        let open = open_calls(&r.dir);
+        let (code, err) = r.generates("n.txt", "toolu_g1", || {
+            calls_ended(&r.dir, &open).unwrap();
+            r.sibling_refuses("echo x > a.txt", "toolu_own");
+        });
+        assert_eq!(code, 2, "{err}");
+        assert!(!r.there("n.txt"), "{err}");
+        let (code, err) = r.generates("n.txt", "toolu_g2", || {});
         assert_eq!(code, 0, "{err}");
         assert_eq!(r.records("inflight").len(), 1);
         if relaunched {
@@ -743,10 +799,7 @@ fn a_generator_beside_the_list_is_told_what_to_do() {
         let r = Run::with_a_line();
         let (code, err) = r.generates("n.txt", "toolu_g1", || {
             if relaunched {
-                let mut open = open_calls(&r.dir);
-                open.retain(|(name, _)| name.starts_with("lost/"));
-                assert_eq!(open.len(), 1);
-                calls_ended(&r.dir, &open).unwrap();
+                r.end_the_list();
             }
         });
         assert_eq!(code, 2, "{err}");
@@ -776,7 +829,7 @@ fn a_line_is_told_once_the_background_is_over() {
     assert_eq!(code, 2, "{err}");
     assert!(!err.contains("Run again now"), "{err}");
     assert!(err.contains("may still run: report blocked"), "{err}");
-    assert!(r.dir.join("rerun.json").exists());
+    assert!(r.keeps_the_generator());
 }
 
 /// Beside an open background command its own words come first and the generator's line is kept,
@@ -791,11 +844,13 @@ fn a_background_command_is_told_before_the_list() {
             r.record("lost", "l1", &json!({"tool": "Bash", "ended": ended}));
         });
         assert_eq!(code, 2, "{err}");
-        assert!(err.contains("still open in the background"), "{err}");
         assert!(!err.contains("again, alone"), "{err}");
-        let told = err.contains("may still run: report blocked");
-        assert_eq!(told, !ended, "{err}");
-        assert!(r.dir.join("rerun.json").exists());
+        let background = err.find("still open in the background");
+        let list = err.find("may still run: report blocked");
+        assert!(background.is_some(), "{err}");
+        assert_eq!(list.is_some(), !ended, "{err}");
+        assert!(list.is_none() || background < list, "{err}");
+        assert!(r.keeps_the_generator());
     }
 }
 
