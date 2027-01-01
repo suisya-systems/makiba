@@ -138,6 +138,7 @@ tests/merge_approve_later_read_unavailable.rs
 tests/merge_approve_pass.rs
 tests/merge_approve_pass_signed.rs
 tests/merge_approve_unavailable.rs
+tests/merge_gate_api_tools.rs
 tests/merge_gate_hook.rs
 tests/merge_gate_hook_newline.rs
 tests/merge_gate_no_form.rs
